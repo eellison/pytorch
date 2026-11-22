@@ -5221,6 +5221,26 @@ def user_autotune(
     )
 
 
+def schedule_tree(
+    configs,
+    triton_meta: TritonMeta,
+    filename=None,
+    inductor_meta: InductorMeta | None = None,
+):
+    """
+    Compile a schedule-tree kernel: the realization already fixed the tile
+    blocks; the configs enumerate the remaining tunables.
+    """
+    return cached_autotune(
+        None,
+        [*map(config_from_dict, configs)],
+        triton_meta=triton_meta,
+        heuristic_type=HeuristicType.USER_AUTOTUNE,
+        filename=filename,
+        inductor_meta=inductor_meta,
+    )
+
+
 def foreach(
     triton_meta: TritonMeta, filename=None, inductor_meta: InductorMeta | None = None
 ):

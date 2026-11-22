@@ -1,0 +1,448 @@
+"""loopir.Program -> Triton source and wrapper calls, through a thin adapter
+over Inductor's TritonKernel.
+
+Reused from TritonKernel as-is: the ops handler (TritonKernelOverrides via
+CSEProxy), CSE, KernelArgs, `indexing()`, `load()`/`store()`, printers,
+imports, meta construction helpers. Owned here: range-tree construction from
+Dims, dim definitions and masks, sequential loops with carried accumulators,
+tile reductions, masked regions, region-scoped code buffers + CSE caches, the
+heuristics decorator and the kernel call.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import sympy
+
+import torch
+
+from .. import config, ir
+from ..codegen.common import ArgName, ConstexprArg, SizeArg
+from ..codegen.simd import constant_repr, IterationRangesRoot
+from ..codegen.simd_kernel_features import SIMDKernelFeatures
+from ..codegen.triton import TritonKernel
+from ..codegen.triton_utils import (
+    config_of,
+    equal_1_arg_indices,
+    signature_to_meta,
+    triton_meta_device_props,
+)
+from ..runtime import triton_heuristics
+from ..utils import IndentedBuffer, Placeholder, ScopedDict, triton_type
+from ..virtualized import V
+from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
+from .realization import LaunchConfig
+
+
+_REDUCE_FN = {"sum": "tl.sum", "max": "tl.max", "min": "tl.min", "prod": "tl.prod"}
+_COMBINE = {
+    "sum": lambda a, b: f"{a} + {b}",
+    "prod": lambda a, b: f"{a} * {b}",
+    "max": lambda a, b: f"triton_helpers.maximum({a}, {b})",
+    "min": lambda a, b: f"triton_helpers.minimum({a}, {b})",
+}
+_GRID_PREFIXES = ("x", "y", "z")
+_INNER_PREFIXES = ("r0_", "r1_", "r2_", "r3_")
+
+
+def _is_pow2(n: sympy.Expr) -> bool:
+    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
+
+
+def assign_prefixes(prog: Program) -> dict[Dim, str]:
+    grid = [d for d in prog.dims if d.kind == "grid"]
+    inner = [d for d in prog.dims if d.kind != "grid"]
+    if len(grid) > len(_GRID_PREFIXES) or len(inner) > len(_INNER_PREFIXES):
+        raise NotImplementedError(f"schedule_tree: {len(grid)} grid / {len(inner)} inner dims")
+    out = dict(zip(grid, _GRID_PREFIXES))
+    out.update(zip(inner, _INNER_PREFIXES))
+    return out
+
+
+class Adapter(TritonKernel):
+    """TritonKernel whose range trees come from LoopIR dims and whose loop
+    structure, masks and code buffers are driven by the Emitter."""
+
+    def __init__(self, prog: Program, nodes: list[Any], prefixes: dict[Dim, str]) -> None:
+        self.prog = prog
+        self.prefixes = prefixes
+        self.active: set[str] = set()  # prefixes of dims live in the current region
+        self.const_mask: set[str] = set()  # prefixes whose mask is provably all-true
+        tiling = {prefixes[d]: d.extent for d in prog.dims}
+        numel = sympy.Mul(*[d.extent for d in prog.grid])
+        rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
+        features = SIMDKernelFeatures(list(nodes), numel, rnumel)
+        super().__init__(
+            tiling,
+            features=features,
+            override_persistent_reduction=True,
+            override_cooperative_reduction=False,
+        )
+
+    def construct_range_trees(self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim):
+        trees, grid = [], 0
+        for i, d in enumerate(self.prog.dims):
+            is_grid = d.kind == "grid"
+            prefix = self.prefixes[d]
+            trees.append(
+                IterationRangesRoot(
+                    f"{prefix}index",
+                    d.extent,
+                    prefix,
+                    i,
+                    self,
+                    pid_cache or {},
+                    is_loop=False,
+                    tensor_dim=d.axis,
+                    grid_dim=grid if is_grid else None,
+                    has_zdim=False,
+                )
+            )
+            grid += is_grid
+        return trees
+
+    # The prologue, loops and per-entry assignments are emitted by Emitter.
+    def codegen_range_tree(self):
+        pass
+
+    def codegen_reduction_numels(self, buffer):
+        pass
+
+    def codegen_iteration_ranges_entry(self, entry):
+        pass
+
+    def active_range_trees(self):
+        return [t for t in self.range_trees if t.prefix in self.active]
+
+    def _has_constant_mask(self, tree):
+        return tree.prefix in self.const_mask
+
+    def codegen_kernel(self, name=None):
+        raise AssertionError("schedule_tree kernels are emitted by Emitter")
+
+
+class Emitter:
+    def __init__(self, prog: Program, nodes: list[Any], configs: list[LaunchConfig]) -> None:
+        self.p = prog
+        self.prefix = assign_prefixes(prog)
+        self.k = Adapter(prog, nodes, self.prefix)
+        self.configs = configs
+        self.val: dict[Any, Any] = {}
+        self.entry: dict[Dim, Any] = {}
+        self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
+        self.nacc = 0
+        self.workspace: dict[str, tuple[str, str]] = {}  # loopir ws name -> (ptr arg, outer name)
+
+    # ---------------------------------------------------------------- kernel
+
+    def block_name(self, d: Dim) -> str | None:
+        if d.kind == "grid" and not d.blocked:
+            return None
+        return f"{self.prefix[d].upper()}BLOCK"
+
+    def source(self) -> str:
+        k, p = self.k, self.p
+        with k:
+            for d, tree in zip(p.dims, k.range_trees):
+                e = tree.lookup(sympy.S.One, d.extent)
+                e.set_name(e.name)
+                self.entry[d], self.sub[d.sym] = e, e.symbol()
+            k.const_mask = {self.prefix[d] for d in p.dims if self._const_mask(d)}
+            k.active = {self.prefix[d] for d in p.dims if d.kind != "seq"}
+            for name, (dtype, sizes) in p.workspaces.items():
+                ptr, outer, off = k.args.workspace(sympy.Mul(*sizes), False, dtype=dtype)
+                if off != 0:
+                    raise AssertionError(f"unexpected workspace offset {off}")
+                self.workspace[name] = (ptr, outer)
+            code = IndentedBuffer()
+            for d in p.dims:
+                if d.kind != "seq":
+                    self.define_dim(code, d)
+            self.region(code, p.body, {})
+            body = code.getvalue()
+            k.remove_kernel_local_buffers()
+        return self._wrap(body)
+
+    def _wrap(self, body: str) -> str:
+        k, p = self.k, self.p
+        argdefs, _, signature, _ = k.args.python_argdefs()
+        for d in p.grid:
+            sizearg = SizeArg(f"{self.prefix[d]}numel", d.extent)
+            signature.append(sizearg)
+            argdefs.append(ArgName(sizearg.name))
+        blocks = [b for d in p.dims if (b := self.block_name(d))]
+        for b in blocks:
+            signature.append(ConstexprArg(b))
+            argdefs.append(ArgName(b, is_constexpr=True))
+        triton_meta: dict[str, Any] = {
+            "signature": signature_to_meta(signature, size_dtype=k.index_dtype, argdefs=argdefs),
+            "device": triton_meta_device_props(V.graph.get_current_device_or_throw()),
+            "constants": {},
+            **k.triton_meta_common(),
+        }
+        for arg_num in equal_1_arg_indices(signature):
+            triton_meta["constants"][signature[arg_num].name] = 1
+        triton_meta["configs"] = [
+            config_of(signature, skip_cpp_wrapper_input_tensor_alignment=True, pointer_range_override=k.pointer_range_override())
+        ]
+        inductor_meta = {
+            "grid_type": ("Grid1D", "Grid2D", "Grid3D")[len(p.grid) - 1],
+            "kernel_name": str(Placeholder.DESCRIPTIVE_NAME),
+            "mutated_arg_names": [],
+            "optimize_mem": V.graph.is_inference or V.graph.is_backward,
+            **k.inductor_meta_per_kernel(),
+            **k.inductor_meta_common(),
+        }
+        k.triton_meta, k.inductor_meta = triton_meta, inductor_meta
+        cfgs = []
+        for c in self.configs:
+            cfg = {self.block_name(d): b for d in p.dims for n, b in c.blocks.items() if n == d.name and self.block_name(d)}
+            cfg.update(num_warps=c.num_warps, num_stages=c.num_stages)
+            cfgs.append(cfg)
+        src = IndentedBuffer()
+        src.splice(TritonKernel.gen_common_triton_imports())
+        src.writeline("triton_helpers.set_driver_to_gpu()")
+        src.splice(
+            f"""
+            @triton_heuristics.schedule_tree(
+                configs={cfgs!r},
+                filename=__file__,
+                triton_meta={triton_meta!r},
+                inductor_meta={inductor_meta!r}
+            )
+            @triton.jit
+            """
+        )
+        src.writeline(f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):")
+        with src.indent():
+            src.splice(body)
+        return src.getvalue()
+
+    def call_kernel(self, name: str) -> None:
+        k = self.k
+        wrapper = V.graph.wrapper_code
+        wrapper.write_triton_header_once()
+        _, call_args, _, arg_types = k.args.python_argdefs()
+        for d, tree in zip(self.p.dims, k.range_trees):
+            if d.kind != "grid":
+                continue
+            if isinstance(tree.numel, (sympy.Integer, sympy.Symbol)):
+                expr = tree.numel
+            else:
+                expr = wrapper.generate_numel_expr(name, tree)
+            call_args.append(expr)
+            arg_types.append(type(expr))
+        for ws in k.args.workspace_args:
+            wrapper.generate_workspace_allocation(ws)
+        wrapper.generate_kernel_call(
+            name, call_args, triton=True, arg_types=arg_types, triton_meta=k.triton_meta, inductor_meta=k.inductor_meta
+        )
+        self.finalize_partials()
+        k.deallocate_workspaces()
+
+    def finalize_partials(self) -> None:
+        """The cross-program half of a split reduction: reduce the per-program
+        partials in the wrapper (as the mix-order path does)."""
+        wrapper = V.graph.wrapper_code
+        for buf, part in self.p.partials.items():
+            if buf in V.graph.removed_buffers:
+                continue
+            _, outer = self.workspace[part.ws]
+            parts = wrapper.codegen_python_sizevar(part.parts)
+            numel = wrapper.codegen_python_sizevar(part.numel)
+            op = {"max": "amax", "min": "amin"}.get(part.rtype, part.rtype)
+            reduced = f"{outer}.view({parts}, {numel}).{op}(dim=0)"
+            buffer = V.graph.get_buffer(buf)
+            shape = [wrapper.codegen_python_sizevar(s) for s in buffer.get_layout().size]
+            reduced += f".view([{', '.join(shape)}])"
+            if part.dtype != part.ws_dtype:
+                reduced += f".to({part.dtype})"
+            spec = buffer.get_output_spec()
+            if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
+                raise NotImplementedError(f"schedule_tree: partial output spec {type(spec).__name__}")
+            wrapper.writeline(f"{buf} = {reduced}")
+            wrapper.allocated.add(buf)
+
+    # ---------------------------------------------------------------- dims / masks
+
+    def _const_mask(self, d: Dim) -> bool:
+        if d.bounds:
+            return False
+        return (d.kind == "grid" and not d.blocked) or _is_pow2(d.extent)
+
+    def idx(self, expr: Any) -> str:
+        return self.k.kexpr(self.k.rename_indexing(sympy.sympify(expr).xreplace(self.sub)))
+
+    def shape_idx(self, d: Dim) -> str:
+        ndim = self.k.triton_tensor_ndim()
+        return "[" + ", ".join(":" if i == d.axis else "None" for i in range(ndim)) + "]"
+
+    def define_dim(self, code: IndentedBuffer, d: Dim) -> None:
+        p, e, ndim = self.prefix[d], self.entry[d], self.k.triton_tensor_ndim()
+        block = self.block_name(d)
+        if d.kind == "grid":
+            g = self.p.grid.index(d)
+            if block is None:
+                code.writeline(f"{p}index = tl.full([{', '.join(['1'] * ndim)}], tl.program_id({g}), tl.int32)")
+            else:
+                code.writeline(f"{p}offset = tl.program_id({g}) * {block}")
+                code.writeline(f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}")
+        elif d.kind == "tile":
+            code.writeline(f"{p}index = tl.arange(0, {block}){self.shape_idx(d)}")
+        else:
+            code.writeline(f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}")
+        code.writeline(f"{e.name} = {p}index")
+        if p not in self.k.const_mask:
+            terms = [] if _is_pow2(d.extent) else [f"({p}index < {self.idx(d.extent)})"]
+            terms += [f"(({self.idx(b.lhs)}) < ({self.idx(b.rhs)}))" for b in d.bounds]
+            code.writeline(f"{p}mask = {' & '.join(terms)}")
+
+    def live_masks(self, dims: list[Dim]) -> list[str]:
+        return [f"{self.prefix[d]}mask" for d in dims if self.prefix[d] not in self.k.const_mask]
+
+    def active_dims(self) -> list[Dim]:
+        return [d for d in self.p.dims if self.prefix[d] in self.k.active]
+
+    # ---------------------------------------------------------------- statements
+
+    def arg(self, a: Any) -> Any:
+        if isinstance(a, (tuple, list)):
+            return type(a)(self.arg(x) for x in a)
+        if isinstance(a, sympy.Expr) and not isinstance(a, sympy.Number):
+            return a.xreplace(self.sub)
+        return self.val[a] if a in self.val else a
+
+    def region(self, code: IndentedBuffer, stmts: list[Any], cache: Any) -> None:
+        k = self.k
+        for s in stmts:
+            k.loads = k.compute = k.stores = code
+            k.cse._cache = cache
+            if isinstance(s, Op):
+                self.val[s.out] = getattr(V.ops, s.name)(
+                    *[self.arg(a) for a in s.args], **{kk: self.arg(v) for kk, v in s.kwargs.items()}
+                )
+            elif isinstance(s, Load):
+                self.val[s.out] = V.ops.load(s.buf, s.index.xreplace(self.sub))
+            elif isinstance(s, Store):
+                self.store(code, s)
+            elif isinstance(s, Reduce):
+                self.reduce(code, s)
+            elif isinstance(s, Carry):
+                self.carry(code, s)
+            elif isinstance(s, Masked):
+                self.masked(code, s, cache)
+            elif isinstance(s, Loop):
+                self.loop(code, s, cache)
+            else:
+                raise AssertionError(f"unknown statement {s!r}")
+
+    def store(self, code: IndentedBuffer, s: Store) -> None:
+        k, v = self.k, self.val[s.value]
+        # A store is as dense as its value: hide dims the value does not vary
+        # along so TritonKernel.store does not broadcast the pointer to the tile.
+        saved = k.active
+        k.active = {
+            self.prefix[d] for d in self.p.dims if self.prefix[d] in saved and (d.axis is None or str(v.shape[d.axis]) != "1")
+        }
+        try:
+            index = s.index.xreplace(self.sub)
+            if s.buf in self.workspace:
+                ptr, _ = self.workspace[s.buf]
+                indexing = k.indexing(index, dense_indexing=True, block_ptr=False)
+                code.writeline(f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})")
+            else:
+                V.ops.store(s.buf, index, v, s.mode)
+        finally:
+            k.active = saved
+
+    def _upcast(self, v: Any) -> Any:
+        if v.dtype in (torch.float16, torch.bfloat16):
+            return V.ops.to_dtype(v, torch.float32)
+        return v
+
+    def reduce(self, code: IndentedBuffer, s: Reduce) -> None:
+        k = self.k
+        v = self._upcast(self.val[s.value])
+        shape, masks = [str(x) for x in v.shape], self.live_masks(s.dims)
+        default = ir.Reduction.default_accumulator(s.rtype, v.dtype)
+        if masks:
+            for d in s.dims:
+                shape[d.axis] = self.block_name(d)
+            dflt = default[0] if isinstance(default, (tuple, list)) else default
+            v = k.cse.generate(code, f"tl.where({' & '.join(masks)}, {v}, {constant_repr(dflt)})", dtype=v.dtype, shape=tuple(shape))
+        if s.rtype == "online_softmax_reduce":
+            if len(s.dims) != 1:
+                raise NotImplementedError("schedule_tree: online softmax over several tile axes")
+            d = s.dims[0]
+            out_shape = list(shape)
+            out_shape[d.axis] = "1"
+            mx = k.cse.newvar(dtype=v.dtype, shape=tuple(out_shape))
+            sm = k.cse.newvar(dtype=v.dtype, shape=tuple(out_shape))
+            ones = f"tl.full({v}.shape, 1, {triton_type(v.dtype)})"
+            code.writeline(
+                f"{mx}, {sm} = triton_helpers.online_softmax_reduce({v}, {ones}, {d.axis}, "
+                f"{config.use_fast_math}, {config.strict_signed_zero})"
+            )
+            code.writeline(f"{mx} = tl.expand_dims({mx}, {d.axis})")
+            code.writeline(f"{sm} = tl.expand_dims({sm}, {d.axis})")
+            self.val[s.out[0]], self.val[s.out[1]] = mx, sm
+            return
+        for d in sorted(s.dims, key=lambda d: -d.axis):
+            shape[d.axis] = "1"
+            v = k.cse.generate(code, f"{_REDUCE_FN[s.rtype]}({v}, {d.axis}, keep_dims=True)", dtype=v.dtype, shape=tuple(shape))
+        self.val[s.out] = v if v.dtype == s.dtype else V.ops.to_dtype(v, s.dtype)
+
+    def carry(self, code: IndentedBuffer, c: Carry) -> None:
+        k = self.k
+        v = self._upcast(self.val[c.value])
+        masks = self.live_masks(self.active_dims())
+        default = ir.Reduction.default_accumulator(c.rtype, v.dtype)
+        if masks:
+            v = k.cse.generate(code, f"tl.where({' & '.join(masks)}, {v}, {constant_repr(default)})", dtype=v.dtype, shape=tuple(k.dense_size_list()))
+        code.writeline(f"{c.acc} = {_COMBINE[c.rtype](c.acc, v)}")
+
+    def masked(self, code: IndentedBuffer, s: Masked, cache: Any) -> None:
+        k = self.k
+        mask = self.arg(s.mask)
+        with k.mask_loads(mask, value=None) as new_mask:
+            self.region(code, s.body, cache)
+            result = self.val[s.result]
+        k.loads = k.compute = k.stores = code
+        other = s.other
+        if result.bounds.is_bool:
+            other = bool(other)
+        other_var = k.cse.generate(
+            code, f"tl.full({result}.shape, {constant_repr(other)}, {result}.dtype)", dtype=result.dtype, shape=result.shape
+        )
+        ret = V.ops.where(new_mask, result, other_var)
+        ret.mask_vars.discard(new_mask)
+        self.val[s.out] = ret
+
+    def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:
+        k, d = self.k, lp.dim
+        p, block = self.prefix[d], self.block_name(d)
+        k.active.add(p)
+        dense = k.dense_size_list()
+        for c in lp.carries:
+            c.acc = f"_acc{self.nacc}"
+            self.nacc += 1
+            acc_dtype = torch.float32 if c.dtype in (torch.float16, torch.bfloat16) else c.dtype
+            default = constant_repr(ir.Reduction.default_accumulator(c.rtype, acc_dtype))
+            code.writeline(f"{c.acc} = tl.full([{', '.join(dense)}], {default}, {triton_type(acc_dtype)})")
+        code.writeline(f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):")
+        with code.indent():
+            self.define_dim(code, d)
+            self.region(code, lp.body, ScopedDict(cache))
+        k.active.discard(p)
+        k.cse._cache = cache
+        for c in lp.carries:
+            shape = list(dense)
+            shape[d.axis] = "1"
+            acc_dtype = torch.float32 if c.dtype in (torch.float16, torch.bfloat16) else c.dtype
+            v = k.cse.generate(code, f"{_REDUCE_FN[c.rtype]}({c.acc}, {d.axis}, keep_dims=True)", dtype=acc_dtype, shape=tuple(shape))
+            self.val[c.out] = v if acc_dtype == c.dtype else V.ops.to_dtype(v, c.dtype)
+        self.region(code, lp.post, ScopedDict(cache))
+
+
+__all__ = ["Adapter", "Emitter", "assign_prefixes"]

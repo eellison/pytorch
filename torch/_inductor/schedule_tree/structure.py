@@ -118,9 +118,41 @@ class Term:
     stride: sympy.Expr  # buffer stride of the lowest digit
 
 
-def terms(index: sympy.Expr, vars_: list[sympy.Symbol]) -> tuple[list[Term], sympy.Expr]:
+def _distribute_mod(e: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr]) -> sympy.Expr:
+    """ModularIndexing(sum of var terms, 1, m) -> per-term form when the terms
+    form a mixed radix that never carries, e.g. with d1 < 128:
+    ModularIndexing(128*d0 + d1, 1, 4096) == 128*ModularIndexing(d0, 1, 32) + d1."""
+    if not isinstance(e, ModularIndexing) or e.args[1] != 1 or not e.args[2].is_Integer:
+        return e
+    m = int(e.args[2])
+    items = []
+    for t in sympy.Add.make_args(sympy.expand(e.args[0])):
+        coef, rest = t.as_coeff_Mul()
+        if not (coef.is_Integer and int(coef) > 0 and isinstance(rest, sympy.Symbol) and rest in ranges and ranges[rest].is_Integer):
+            return e
+        items.append((int(coef), rest, int(ranges[rest])))
+    items.sort()
+    out, below = sympy.S.Zero, 0  # below: max value of the lower terms
+    for i, (c, v, r) in enumerate(items):
+        if c % m == 0:
+            continue
+        if below + c * (r - 1) < m:
+            out += c * v
+        elif m % c == 0 and below < c and all(cj % m == 0 for cj, _, _ in items[i + 1 :]):
+            out += c * ModularIndexing(v, 1, m // c)
+        else:
+            return e
+        below += c * (r - 1)
+    return out
+
+
+def terms(
+    index: sympy.Expr, vars_: list[sympy.Symbol], ranges: dict[sympy.Symbol, sympy.Expr] | None = None
+) -> tuple[list[Term], sympy.Expr]:
     index = sympy.sympify(index)
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    if ranges:
+        index = index.replace(lambda e: isinstance(e, ModularIndexing), lambda e: _distribute_mod(e, ranges))
     index = index.replace(lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div)
     out, const = [], sympy.S.Zero
     for t in sympy.Add.make_args(sympy.expand(index)):
@@ -181,7 +213,8 @@ def _full_terms(ts: list[Term], const: sympy.Expr, ranges: dict[sympy.Symbol, sy
     return out
 
 
-_SUPPORTED_REDUCTIONS = ("sum", "max", "min", "prod")
+_SUPPORTED_REDUCTIONS = ("sum", "max", "min", "prod", "online_softmax_reduce")
+MULTI_OUTPUT_REDUCTIONS = ("online_softmax_reduce",)
 
 
 class Member:
@@ -211,7 +244,7 @@ class Member:
         for is_w, items in ((False, reads), (True, writes)):
             for buf, index in items:
                 try:
-                    ts, c = terms(index, self.vars)
+                    ts, c = terms(index, self.vars, self.ranges)
                 except NotImplementedError as e:
                     self.bad = self.bad or str(e)
                     continue
@@ -320,7 +353,11 @@ class _Points:
         return True
 
 
-def unify(members: list[Member], cmp: Cmp | None = None) -> dict[str, sympy.Expr]:
+def unify(
+    members: list[Member],
+    cmp: Cmp | None = None,
+    split: dict[tuple[str, sympy.Symbol], int] | None = None,
+) -> dict[str, sympy.Expr]:
     """Refine members' vars and buffers into digits until all accesses agree;
     union digits linked by an access. Fills each member's digits, atoms and
     roles; returns atom -> size. Members whose structure cannot be expressed
@@ -332,6 +369,8 @@ def unify(members: list[Member], cmp: Cmp | None = None) -> dict[str, sympy.Expr
     for m in members:
         for v in m.vars:
             pts[(m.name, v)] = _Points(m.ranges[v])
+    for key, chunk in (split or {}).items():  # the split move seeds a place
+        pts[key].add(sympy.Integer(chunk), False, cmp)
     acc = [
         (m, a)
         for m in members
@@ -510,12 +549,27 @@ def _topo(members: list[Member]) -> list[Member]:
 class Kernel:
     """A candidate kernel: unified members, grid atoms and the placement tree."""
 
-    def __init__(self, members: list[Member], partial_over: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        members: list[Member],
+        split: dict[tuple[str, sympy.Symbol], int] | None = None,
+        partial_over: dict[str, sympy.Symbol] | None = None,
+    ) -> None:
+        """`split` seeds a place in a member var (the split move); `partial_over`
+        names, per member, a reduce var whose outermost digit becomes a grid
+        atom: the member writes one partial per program instead of reducing it."""
         self.cmp = Cmp()
         self.error: str | None = None
-        self.sizes = unify(members, self.cmp)
+        self.split = dict(split or {})
+        self.sizes = unify(members, self.cmp, self.split)
         self.members = _topo(members)
-        self.partial_over = dict(partial_over or {})  # member name -> reduced atom moved to the grid
+        self.partial_over: dict[str, str] = {}  # member name -> reduced atom moved to the grid
+        for name_, v in (partial_over or {}).items():
+            m = next(x for x in members if x.name == name_)
+            if v in m.var_digits:
+                self.partial_over[name_] = m.atoms_of(v)[0]
+        # (consumer, buf) -> (producer, {read index: slot decomposition}); filled by _verify
+        self.edge_decomp: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
@@ -537,8 +591,15 @@ class Kernel:
             m.reduced.remove(atom)
             m.parallel.append(atom)
         common = set.intersection(*(set(m.parallel) for m in self.members))
-        self.grid = [a for a in self.members[0].parallel if a in common]
+        self.replan([a for a in self.members[0].parallel if a in common])
+
+    def replan(self, grid: list[str]) -> None:
+        """Place every member under `grid` and verify legality (tests use this
+        to force a grid other than the natural one)."""
+        self.grid = list(grid)
         self.root = []
+        self.edge_decomp = {}
+        self.error = None
         for m in self.members:
             self.error = self._insert(m)
             if self.error:
@@ -625,8 +686,10 @@ class Kernel:
                         break
                     common.append(x.atom)
                 shared = set(self.grid) | set(common)
-                if err := check_edge(c, by[pn], buf, shared, self.cmp):
+                err, decomps = check_edge(c, by[pn], buf, shared, self.cmp)
+                if err:
                     return err
+                self.edge_decomp[(c.name, buf)] = (by[pn], decomps)
         return None
 
     def show(self) -> str:

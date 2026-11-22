@@ -5306,6 +5306,14 @@ class GroupedSchedulerNode(BaseSchedulerNode):
         return False
 
 
+def _is_schedule_tree_node(node: BaseSchedulerNode) -> bool:
+    if not config.triton.schedule_tree_fusion:
+        return False
+    from .schedule_tree.fusion import ScheduleTreeFusedNode
+
+    return isinstance(node, ScheduleTreeFusedNode)
+
+
 def pick_loop_order(
     stride_lengths: list[list[int]],
     sizes: Sequence[sympy.Expr],
@@ -6824,8 +6832,9 @@ class Scheduler:
             return
 
         for node in self.nodes:
-            # Nested-reduction plans depend on the bodies used during fusion.
-            if isinstance(node, FusedNestedReductions):
+            # Nested-reduction and schedule-tree plans depend on the bodies
+            # used during fusion.
+            if isinstance(node, FusedNestedReductions) or _is_schedule_tree_node(node):
                 continue
             # Even for CPU, if we are using the halide backend, we still need
             # the merge loops steps below
@@ -6882,6 +6891,10 @@ class Scheduler:
                 or config.loop_index_inversion_in_fusion
             ):
                 nodes = self.fuse_nodes_once(nodes, is_reorder_round=True)
+            if config.triton.schedule_tree_fusion:
+                from .schedule_tree.fusion import fuse_post_pass
+
+                nodes = fuse_post_pass(self, nodes)
             return nodes
 
     def process_grouped_nodes(self) -> None:
@@ -12174,6 +12187,9 @@ class Scheduler:
                 else:
                     raise AssertionError(f"{type(self)=}")
                 backend.codegen_combo_kernel(node)
+            elif _is_schedule_tree_node(node):
+                # pyrefly: ignore [unbound-name]
+                node.codegen_schedule_tree(self.get_backend(device))
             elif isinstance(node, FusedStagedReduction):
                 # pyrefly: ignore [unbound-name]
                 self.get_backend(device).codegen_staged_reduction(node)

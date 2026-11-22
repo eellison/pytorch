@@ -123,37 +123,50 @@ def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     return w0, slots
 
 
-def check_edge(c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp) -> str | None:
-    """None if every read of buf by c is proven same-program on the shared
-    atoms given p's write; else a reason."""
+Decomp = dict[str, tuple[int, list[tuple[str, sympy.Expr]]]]  # producer atom -> (offset, [(consumer atom, k)])
+
+
+def check_edge(
+    c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp
+) -> tuple[str | None, dict[sympy.Expr, Decomp]]:
+    """(None, decompositions) if every read of buf by c is proven same-program
+    on the shared atoms given p's write, else (reason, {}). The decomposition
+    of each read index (producer atom -> offset and consumer digits) lets the
+    lowering recompute a pointwise producer at the consumer's coordinates."""
+    err, decomps = _check_edge(c, p, buf, shared, cmp)
+    return (err, {}) if err else (None, decomps)
+
+
+def _check_edge(c, p, buf, shared, cmp):
+    decomps: dict[sympy.Expr, Decomp] = {}
     wdeps = [a for a in p.accesses if a.is_write and a.buf == buf]
     rdeps = [a for a in c.accesses if not a.is_write and a.buf == buf]
     if len(wdeps) != 1:
-        return f"{p.name} writes {buf} {len(wdeps)} times"
+        return f"{p.name} writes {buf} {len(wdeps)} times", decomps
     if not rdeps:
-        return f"{c.name} has no indexed read of {buf}"
+        return f"{c.name} has no indexed read of {buf}", decomps
     dense = dense_write(p, wdeps[0].index, cmp)
     if isinstance(dense, str):
-        return f"{p.name}->{c.name} via {buf}: {dense}"
+        return f"{p.name}->{c.name} via {buf}: {dense}", decomps
     w0, slots = dense
     slot_atoms = {atom for _, _, atom in slots}
     for a in shared:
         if a not in slot_atoms:
             size1 = any(cmp.eq(dict(p.var_digits[v])[pl], pl) for (v, pl), b in p.digit_atom.items() if b == a)
             if not size1:
-                return f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}"
+                return f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}", decomps
     csyms = {_digit_sym("c", v, pl): (v, pl) for v, ds in c.var_digits.items() for pl, _ in ds}
     for rd in rdeps:
         r = digitize(rd.index, c, "c", cmp)
         if r is None:
-            return f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}"
+            return f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}", decomps
         lin = _linear(r, list(csyms))
         if lin is None:
-            return f"{c.name} reads {buf} nonlinearly"
+            return f"{c.name} reads {buf} nonlinearly", decomps
         r0, coefs = lin
         off = cmp.sv.simplify(r0 - w0)
         if not off.is_Integer or off < 0:
-            return f"{c.name} reads {buf} at a non-static or negative offset {off}"
+            return f"{c.name} reads {buf} at a non-static or negative offset {off}", decomps
         off = int(off)
         # per-slot offset and extent
         slot_off = {}
@@ -166,7 +179,7 @@ def check_edge(c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp) -> st
             elif cmp.lt(rem, s):
                 slot_off[atom] = 0
             else:
-                return f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}"
+                return f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}", decomps
         for sym, coef in coefs.items():
             # home slot: the largest write stride dividing the coefficient; the
             # per-slot bound below rejects overflow into the next slot
@@ -176,7 +189,7 @@ def check_edge(c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp) -> st
                     home = (atom, cmp.div(coef, s))
                     break
             if home is None:
-                return f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot"
+                return f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot", decomps
             slot_terms[home[0]].append((sym, home[1]))
         for s, size, atom in slots:
             hi = sympy.Integer(slot_off[atom])
@@ -185,15 +198,19 @@ def check_edge(c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp) -> st
                 rng = cmp.div(dict(c.var_digits[v])[pl], pl)
                 hi = hi + k * (rng - 1)
             if not cmp.lt(hi, size):
-                return f"{c.name} reads {buf} past atom {atom} of {p.name} (max {hi} >= {size})"
+                return f"{c.name} reads {buf} past atom {atom} of {p.name} (max {hi} >= {size})", decomps
             if atom in shared:
                 ts = slot_terms[atom]
                 if slot_off[atom] != 0 or len(ts) != 1 or not cmp.eq(ts[0][1], 1):
-                    return f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}"
+                    return f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}", decomps
                 v, pl = csyms[ts[0][0]]
                 if c.digit_atom[(v, pl)] != atom:
-                    return f"{c.name} reads {buf} on shared atom {atom} through a different digit"
-    return None
+                    return f"{c.name} reads {buf} on shared atom {atom} through a different digit", decomps
+        decomps[rd.index] = {
+            atom: (slot_off[atom], [(c.digit_atom[csyms[sym]], k) for sym, k in slot_terms[atom]])
+            for _, _, atom in slots
+        }
+    return None, decomps
 
 
 __all__ = ["check_edge", "dense_write", "digitize"]
