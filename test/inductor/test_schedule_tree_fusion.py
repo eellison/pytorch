@@ -100,6 +100,30 @@ def blockwise_weight_quant(w):
     return q.view(h // 128, wd // 128, 128, 128).permute(0, 2, 1, 3).reshape(h, wd), s
 
 
+def stacked_rmsnorm_bwd(x, r, w1, w2, g1, g2):
+    """Two chained rms norms (h1 = norm(x) * w1, y = h1 + r, h2 = norm(y) * w2)
+    and their backward for upstream grads g2 (of h2) and g1 (of h1): the
+    recomputed row stats, the per-row backward sums and dx, and the dw column
+    sums, as in a recsys training graph."""
+
+    def fwd(v):
+        rs = torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return v * rs, rs
+
+    def bwd(n, rs, w, g):
+        gw = g * w
+        return (gw - n * (gw * n).mean(-1, keepdim=True)) * rs, (g * n).sum(0)
+
+    w1f, w2f = w1.float(), w2.float()
+    n1, rs1 = fwd(x.float())
+    h1 = n1 * w1f
+    n2, rs2 = fwd(h1 + r.float())
+    dy, dw2 = bwd(n2, rs2, w2f, g2.float())
+    dx, dw1 = bwd(n1, rs1, w1f, g1.float() + dy)
+    outs = (h1, n2 * w2f, dx, dy, dw1, dw2)
+    return tuple(o.to(x.dtype) for o in outs)
+
+
 def _mla_args(rot, dtype=torch.float32):
     return (
         torch.randn(4096, 256, device=GPU_TYPE, dtype=dtype),
@@ -152,9 +176,10 @@ class TestScheduleTreeFusion(TestCase):
         self._check(t2_chunk, args, 1, 1, ref=ref)
 
     @parametrize("dynamic", [False, True])
-    def test_t6_rms_col(self, dynamic):
+    @parametrize("rows", [32768, 30001])  # 30001: ragged last row chunk
+    def test_t6_rms_col(self, dynamic, rows):
         args = (
-            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
         )
         # main tree kernel + the lowering's split finalize
@@ -175,17 +200,47 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch(split_reductions=False)
     @parametrize("dynamic", [False, True])
-    def test_t6_split_move(self, dynamic):
+    @parametrize("rows", [32768, 30001])  # 30001: ragged last row chunk
+    def test_t6_split_move(self, dynamic, rows):
         # the lowering did not split the column sum: the tree does (grid part +
         # partial workspace), and the finalize is a wrapper-side reduction
         args = (
-            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
         )
         cfn = self._check(t6_rms_col, args, 1, 1, dynamic_dim0=dynamic)
         if dynamic:
-            alt = (args[0][:16000], args[1])
-            self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+            for n in (16000, 100):  # ragged, and fewer rows than one chunk
+                alt = (args[0][:n], args[1])
+                self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    def test_stacked_rmsnorm_bwd(self):
+        # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
+        # row chunks, a loop over the rows of a chunk with the dw column
+        # partials carried, 96-wide tile; the two split finalizes stay.
+        bf = torch.bfloat16
+        args = (
+            torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
+            torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
+            torch.randn(96, device=GPU_TYPE, dtype=bf),
+            torch.randn(96, device=GPU_TYPE, dtype=bf),
+            torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
+            torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(stacked_rmsnorm_bwd)(*args)
+        torch._dynamo.reset()
+        cfn = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)
+        out, codes = run_and_get_code(cfn, *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), 3, names)
+        self.assertTrue(names[0].startswith("triton_sch_"), names)
+        src = codes[0][codes[0].index("def triton_sch_") :]
+        src = src[: src.index("\n\n\n")]
+        self.assertIn("for r0_offset in range(", src)
+        self.assertEqual(src.count("= tl.full([R0_BLOCK, R1_BLOCK], 0, tl.float32)"), 2)
+        self.assertIn("< (8191)", src)
+        self._close(out, ref, dict(rtol=2e-2, atol=2e-2))
 
     def test_q1_mxfp4_pack(self):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -380,6 +435,88 @@ class TestScheduleTreeLegality(TestCase):
             self.assertEqual(k.sizes[chunk], 32)
             k.replan([chunk])
             self.assertIsNotNone(k.error)
+
+    def test_masked_split_static(self):
+        # 1000 rows in chunks of 128: the lowering's split column sum covers
+        # 8 * 128 = 1024 rows and masks the tail; every row member is refined
+        # to (chunk, row) with the ceil top, including op2, which touches none
+        # of the split member's buffers
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 1000)],
+                    [(d1, 96)],
+                    [("x", 96 * d0 + d1)],
+                    [("s", d0)],
+                    "sum",
+                ),
+                _node(
+                    "op1",
+                    [(d0, 8), (d1, 96)],
+                    [(d2, 128)],
+                    [("x", 12288 * d0 + d1 + 96 * d2), ("s", 128 * d0 + d2)],
+                    [("part", 96 * d0 + d1)],
+                    "sum",
+                ),
+                _node(
+                    "op2",
+                    [(d0, 1000), (d1, 96)],
+                    [],
+                    [("s", d0), ("w", d1)],
+                    [("y", 96 * d0 + d1)],
+                ),
+            ]
+        )
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual([k.sizes[a] for a in k.grid], [8])
+        for name in ("op0", "op2"):
+            m = k.by_name[name]
+            self.assertEqual(list(m.bounded), [d0])
+            self.assertEqual(m.var_digits[d0], [(1, 128), (128, 1024)])
+        self.assertEqual(list(k.by_name["op1"].bounded), [])
+
+    @parametrize("rows", [30001, None])  # None: dynamic
+    def test_masked_split_move(self, rows):
+        # the split move on an unsplit column sum: 64-row chunks with a ceil
+        # top, static ragged and dynamic (where 64 < rows is not provable)
+        g = _FakeGraph()
+        if rows is None:
+            rows = sympy.Symbol("s7", integer=True, positive=True)
+            g.sizevars.shape_env.var_to_range[rows] = ValueRanges(2, 10**9)
+        with V.set_graph_handler(g):
+            k = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, rows)],
+                        [(d1, 768)],
+                        [("x", 768 * d0 + d1)],
+                        [("buf0", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 768)],
+                        [(d1, rows)],
+                        [("x", d0 + 768 * d1), ("buf0", d1)],
+                        [("buf1", d0)],
+                        "sum",
+                    ),
+                ],
+                split={("op1", d1): 64},
+                partial_over={"op1": d1},
+            )
+        self.assertIsNone(k.error, k.error)
+        chunks = FloorDiv(rows + 63, 64)
+        self.assertEqual(len(k.grid), 1)
+        self.assertEqual(k.sizes[k.grid[0]], chunks)
+        for name in ("op0", "op1"):
+            m = k.by_name[name]
+            v = d0 if name == "op0" else d1
+            self.assertEqual(list(m.bounded), [v])
+            self.assertEqual(m.var_digits[v], [(1, 64), (64, 64 * chunks)])
+        self.assertEqual(k.partial_over, {"op1": k.grid[0]})
 
     def test_dynamic_ceil_split(self):
         # rows [s] against the lowering's 256-way split with a ceil block B

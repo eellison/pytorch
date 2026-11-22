@@ -40,6 +40,10 @@ from .structure import (
 
 MAX_TILE_PER_STEP = 16384  # elements per iteration of the innermost loop
 MIN_TILE = 2048  # below this a program does too little work per launch
+# elements of full-tile values live per program before spilling: 8 warps at
+# 256 registers per thread (fp32 words)
+REG_BUDGET_ELEMS = 65536
+REGS_PER_WARP = 256 * 32
 
 
 @dataclasses.dataclass
@@ -83,8 +87,9 @@ def realize(
     strides = min_strides(members)
     paths = kernel.paths()
     produced = OrderedSet(b for m in members for b in m.write_bufs)
-    # accesses: (numel hint, contiguous atom); the largest ones must coalesce
-    accesses: list[tuple[int, str | None]] = []
+    # accesses: (numel hint, contiguous atom, buffer); the largest ones must
+    # coalesce, and each distinct buffer among them is a live full-size tile
+    accesses: list[tuple[int, str | None, str]] = []
     external_reads: dict[str, int] = {}
     for m in members:
         for a in m.accesses:
@@ -94,16 +99,19 @@ def realize(
                 else m.reads.get(a.buf, OrderedSet())
             )
             numel = math.prod(_hint(sizes[x]) for x in atoms)
-            accesses.append((numel, contiguous_atom(m, a)))
+            accesses.append((numel, contiguous_atom(m, a), a.buf))
             if not a.is_write and a.buf not in produced:
                 external_reads[a.buf] = max(
                     external_reads.get(a.buf, 0), numel * _itemsize(a.buf)
                 )
-    biggest = max((n for n, _ in accesses), default=1)
+    biggest = max((n for n, _, _ in accesses), default=1)
     must_coalesce = OrderedSet(
-        ca for n, ca in accesses if ca is not None and n * 4 >= biggest
+        ca for n, ca, _ in accesses if ca is not None and n * 4 >= biggest
     )
-    contiguous = OrderedSet(ca for _, ca in accesses if ca is not None)
+    # stride-1 dims of the large accesses only: a row-stat store is stride-1
+    # along rows but says nothing about how rows should be tiled
+    contiguous = must_coalesce
+    live = max(1, len(OrderedSet(b for n, _, b in accesses if n * 4 >= biggest)))
     tile_only = OrderedSet(
         a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced
     )
@@ -142,7 +150,7 @@ def realize(
             dims, atom_dim = _make_dims(
                 kernel, grid, grid_blocked, inner, mode, strides, contiguous
             )
-            cfgs = _configs(dims, tile_elems, max_configs)
+            cfgs = _configs(dims, tile_elems, max_configs, live)
             programs = _programs(dims, cfgs[0])
             if programs < min_programs:
                 continue
@@ -150,8 +158,19 @@ def realize(
                 1 for a in inner if a in contiguous and mode[a] == "tile"
             )
             n_seq = sum(1 for a in inner if mode[a] == "seq")
+            # the smallest config bounds the register pressure autotuning can
+            # fall back to; the largest bounds the work per step it can reach
             step = math.prod(cfgs[0].blocks.values()) if cfgs[0].blocks else 1
-            cost = (passes, max(0, MIN_TILE - step), -n_contig_tile, n_seq, step)
+            big = math.prod(cfgs[-1].blocks.values()) if cfgs[-1].blocks else 1
+            pressure = max(0, step * live - REG_BUDGET_ELEMS)
+            cost = (
+                passes,
+                pressure,
+                max(0, MIN_TILE - big),
+                -n_contig_tile,
+                n_seq,
+                step,
+            )
             out.append(Realization(dims, atom_dim, cfgs, programs, cost))
     out.sort(key=lambda r: r.cost)
     return out
@@ -217,26 +236,32 @@ def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
     return programs
 
 
-def _block_candidates(base: int, lo: int) -> list[int]:
-    cands = [
+def _block_candidates(base: int, lo: int, live: int) -> list[int]:
+    """Up to three blocks, ascending: the largest that keep `live` tiles of
+    base * block elements within the register budget, preferring blocks with
+    at least MIN_TILE elements per step."""
+    fits = [
         b
-        for b in (2, 4, 8, 16, 32, 64, 128)
-        if b >= lo and MIN_TILE <= base * b <= MAX_TILE_PER_STEP
+        for b in (128, 64, 32, 16, 8, 4, 2, 1)
+        if b >= lo and base * b <= MAX_TILE_PER_STEP
     ]
+    small = [b for b in fits if base * b * live <= REG_BUDGET_ELEMS]
+    cands = [b for b in small if base * b >= MIN_TILE]
+    cands += [b for b in small if base * b < MIN_TILE]
     if not cands:
-        cands = (
-            [max(lo, 1)]
-            if base * lo <= MAX_TILE_PER_STEP
-            else [max(1, MAX_TILE_PER_STEP // base)]
-        )
-    return cands[:3]
+        cands = fits[-1:] if fits else [max(1, MAX_TILE_PER_STEP // base)]
+    return sorted(cands[:3])
 
 
-def _configs(dims: list[Dim], tile_elems: int, max_configs: int) -> list[LaunchConfig]:
+def _configs(
+    dims: list[Dim], tile_elems: int, max_configs: int, live: int
+) -> list[LaunchConfig]:
     fixed = {d.name: next_power_of_2(int(d.extent)) for d in dims if d.kind == "tile"}
     base = math.prod(fixed.values()) if fixed else 1
     tunable = [d for d in dims if d.kind == "seq" or (d.kind == "grid" and d.blocked)]
-    options = [_block_candidates(base, 16 if d.contiguous else 2) for d in tunable]
+    options = [
+        _block_candidates(base, 16 if d.contiguous else 2, live) for d in tunable
+    ]
     cfgs: list[LaunchConfig] = []
     for choice in itertools.product(*options) if options else [()]:
         blocks = dict(fixed)
@@ -252,6 +277,9 @@ def _configs(dims: list[Dim], tile_elems: int, max_configs: int) -> list[LaunchC
             if elems >= MIN_TILE
             else [2, 4]
         )
+        # fewer warps than the live tiles need would spill for certain
+        need = next_power_of_2(-(-elems * live // REGS_PER_WARP))
+        warps = sorted(OrderedSet(min(16, max(w, need)) for w in warps))
         stages = [1, 2] if any(d.kind == "seq" for d in dims) else [1]
         for w in warps:
             for s in stages:

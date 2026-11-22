@@ -372,10 +372,12 @@ class _Points:
         p = cmp.sv.simplify(p)
         if p in self.splits or p in self.ends:
             return False
-        if self.top is not None and not cmp.lt(p, self.top):
-            end = True  # at or beyond the var's range: an end, maybe a ceil top
-        elif self.top is not None:
-            end = False  # strictly inside the var's span: splits it
+        if self.top is not None:
+            # at or beyond the var's range: an end, maybe a ceil top; inside
+            # it, or not comparable to a symbolic range: a split (the chain
+            # then gets a ceil top, which is also correct when the split
+            # turns out larger than the range: one chunk, masked)
+            end = cmp.leq(self.top, p)
         (self.ends if end else self.splits).add(p)
         return True
 
@@ -396,8 +398,10 @@ def unify(
     for m in members:
         for v in m.vars:
             pts[(m.name, v)] = _Points(m.ranges[v])
-    for key, chunk in (split or {}).items():  # the split move seeds a place
-        pts[key].add(sympy.Integer(chunk), False, cmp)
+    for key, chunk in (split or {}).items():
+        # the split move seeds a place; a split even when the var's range is
+        # symbolic (the chain then gets a ceil top and a bound)
+        pts[key].splits.add(sympy.Integer(chunk))
     acc = [
         (m, a)
         for m in members
@@ -418,7 +422,9 @@ def unify(
                 vp, bp = pts[(m.name, t.var)], pts[a.buf]
                 hi = hi_of(m, t)
                 for p in list(vp.splits):
-                    if cmp.leq(t.lo, p) and cmp.leq(p, hi) and cmp.divides(t.lo, p):
+                    # a split not provably beyond the span propagates (symbolic
+                    # ranges: see _Points.add)
+                    if cmp.leq(t.lo, p) and not cmp.lt(hi, p) and cmp.divides(t.lo, p):
                         changed |= bp.add(t.stride * cmp.div(p, t.lo), False, cmp)
                 # a var's own range is a soft end for the buffer; ends that
                 # landed on a var from elsewhere never propagate further
@@ -433,13 +439,13 @@ def unify(
                         continue
                     if t.hi is not None and not cmp.leq(q, s_hi):
                         continue
-                    if t.hi is None and not (cmp.leq(q, s_hi) or cmp.leq(s_hi, q)):
-                        continue
                     changed |= vp.add(cmp.div(q, t.stride) * t.lo, end, cmp)
 
     # digit chains: splits (all inside the span) plus a top. The top is the
     # var's range when the chain divides it, else the smallest end at or
-    # beyond the range that it divides (then the var is bounded: ceil split).
+    # beyond the range that it divides, else R * ceil(range / R) for the
+    # outermost split R (a masked split: the var is bounded and the lowering
+    # masks the iterations past its range).
     chains: dict[Any, list[sympy.Expr] | None] = {}
     bad: dict[str, str] = {}
     for key, p in pts.items():
@@ -455,8 +461,8 @@ def unify(
             ]
             tops = [t for t in tops if cmp.divides(places[-1], t)]
             if not tops:
-                chains[key] = None
-                continue
+                r = places[-1]
+                tops = [cmp.sv.simplify(r * FloorDiv(p.top + r - 1, r))]
             best = tops[0]
             for t in tops[1:]:
                 if cmp.lt(t, best):

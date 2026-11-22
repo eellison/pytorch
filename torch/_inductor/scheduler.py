@@ -350,6 +350,12 @@ class MixOrderReduction:
         if not config.triton.mix_order_reduction:
             return False
 
+        # The schedule tree fuses the same pairs (row reductions + split
+        # column partials over row chunks) together with their pointwise
+        # neighbours; keep them apart here so its post-pass sees them.
+        if config.triton.schedule_tree_fusion:
+            return False
+
         # TODO: Mix order reduction is not supported with cpp_wrapper yet
         if V.graph.cpp_wrapper:
             return False
