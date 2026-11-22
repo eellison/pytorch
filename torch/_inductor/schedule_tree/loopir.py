@@ -15,6 +15,8 @@ from typing import Any
 
 import sympy
 
+from torch.utils._ordered_set import OrderedSet
+
 
 @dataclasses.dataclass(eq=False)
 class Dim:
@@ -105,7 +107,7 @@ class Program:
     name: str
     dims: list[Dim]
     body: list[Any] = dataclasses.field(default_factory=list)
-    internal: set[str] = dataclasses.field(default_factory=set)  # register buffers
+    internal: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)  # register buffers
     workspaces: dict[str, tuple[Any, list[sympy.Expr]]] = dataclasses.field(default_factory=dict)
     partials: dict[str, Any] = dataclasses.field(default_factory=dict)
     _n: int = 0

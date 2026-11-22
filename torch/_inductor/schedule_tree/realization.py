@@ -23,6 +23,8 @@ from typing import Any
 
 import sympy
 
+from torch.utils._ordered_set import OrderedSet
+
 from .. import config
 from ..runtime.runtime_utils import next_power_of_2
 from ..virtualized import V
@@ -72,21 +74,21 @@ def realize(kernel: Kernel, min_programs: int = 1, max_configs: int = 8) -> list
         return []
     strides = min_strides(members)
     paths = kernel.paths()
-    produced = {b for m in members for b in m.write_bufs}
+    produced = OrderedSet(b for m in members for b in m.write_bufs)
     # accesses: (numel hint, contiguous atom); the largest ones must coalesce
     accesses: list[tuple[int, str | None]] = []
     external_reads: dict[str, int] = {}
     for m in members:
         for a in m.accesses:
-            atoms = m.writes.get(a.buf, set()) if a.is_write else m.reads.get(a.buf, set())
+            atoms = m.writes.get(a.buf, OrderedSet()) if a.is_write else m.reads.get(a.buf, OrderedSet())
             numel = math.prod(_hint(sizes[x]) for x in atoms)
             accesses.append((numel, contiguous_atom(m, a)))
             if not a.is_write and a.buf not in produced:
                 external_reads[a.buf] = max(external_reads.get(a.buf, 0), numel * _itemsize(a.buf))
     biggest = max((n for n, _ in accesses), default=1)
-    must_coalesce = {ca for n, ca in accesses if ca is not None and n * 4 >= biggest}
-    contiguous = {ca for _, ca in accesses if ca is not None}
-    tile_only = {a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced}
+    must_coalesce = OrderedSet(ca for n, ca in accesses if ca is not None and n * 4 >= biggest)
+    contiguous = OrderedSet(ca for _, ca in accesses if ca is not None)
+    tile_only = OrderedSet(a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced)
     out: list[Realization] = []
     for blocked in itertools.product((False, True), repeat=len(grid)):
         grid_blocked = dict(zip(grid, blocked))
@@ -130,7 +132,7 @@ def realize(kernel: Kernel, min_programs: int = 1, max_configs: int = 8) -> list
 
 
 def _passes(kernel: Kernel, buf: str, mode: dict[str, str]) -> int:
-    keys: set[tuple[int, ...]] = set()
+    keys: OrderedSet[tuple[int, ...]] = OrderedSet()
 
     def walk(t: Any, key: tuple[int, ...]) -> None:
         if isinstance(t, Leaf):
@@ -165,10 +167,9 @@ def _make_dims(kernel, grid, grid_blocked, inner, mode, strides, contiguous):
         dims.append(d)
         atom_dim[a] = d
     # tensor axes: blocked grid dims first, then inner dims, contiguous one last
-    axis = 0
-    for d in [d for d in dims if d.kind == "grid" and d.blocked] + [d for d in dims if d.kind != "grid"]:
+    with_axis = [d for d in dims if d.kind == "grid" and d.blocked] + [d for d in dims if d.kind != "grid"]
+    for axis, d in enumerate(with_axis):
         d.axis = axis
-        axis += 1
     return dims, atom_dim
 
 

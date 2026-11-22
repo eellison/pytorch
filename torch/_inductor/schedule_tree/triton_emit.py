@@ -11,9 +11,11 @@ heuristics decorator and the kernel call.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
+
+from torch.utils._ordered_set import OrderedSet
 
 import torch
 
@@ -28,11 +30,13 @@ from ..codegen.triton_utils import (
     signature_to_meta,
     triton_meta_device_props,
 )
-from ..runtime import triton_heuristics
 from ..utils import IndentedBuffer, Placeholder, ScopedDict, triton_type
 from ..virtualized import V
 from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
-from .realization import LaunchConfig
+
+
+if TYPE_CHECKING:
+    from .realization import LaunchConfig
 
 
 _REDUCE_FN = {"sum": "tl.sum", "max": "tl.max", "min": "tl.min", "prod": "tl.prod"}
@@ -67,8 +71,8 @@ class Adapter(TritonKernel):
     def __init__(self, prog: Program, nodes: list[Any], prefixes: dict[Dim, str]) -> None:
         self.prog = prog
         self.prefixes = prefixes
-        self.active: set[str] = set()  # prefixes of dims live in the current region
-        self.const_mask: set[str] = set()  # prefixes whose mask is provably all-true
+        self.active: OrderedSet[str] = OrderedSet()  # prefixes of dims live in the current region
+        self.const_mask: OrderedSet[str] = OrderedSet()  # prefixes whose mask is provably all-true
         tiling = {prefixes[d]: d.extent for d in prog.dims}
         numel = sympy.Mul(*[d.extent for d in prog.grid])
         rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
@@ -148,8 +152,8 @@ class Emitter:
                 e = tree.lookup(sympy.S.One, d.extent)
                 e.set_name(e.name)
                 self.entry[d], self.sub[d.sym] = e, e.symbol()
-            k.const_mask = {self.prefix[d] for d in p.dims if self._const_mask(d)}
-            k.active = {self.prefix[d] for d in p.dims if d.kind != "seq"}
+            k.const_mask = OrderedSet(self.prefix[d] for d in p.dims if self._const_mask(d))
+            k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             for name, (dtype, sizes) in p.workspaces.items():
                 ptr, outer, off = k.args.workspace(sympy.Mul(*sizes), False, dtype=dtype)
                 if off != 0:
@@ -311,7 +315,7 @@ class Emitter:
             return type(a)(self.arg(x) for x in a)
         if isinstance(a, sympy.Expr) and not isinstance(a, sympy.Number):
             return a.xreplace(self.sub)
-        return self.val[a] if a in self.val else a
+        return self.val.get(a, a)
 
     def region(self, code: IndentedBuffer, stmts: list[Any], cache: Any) -> None:
         k = self.k
@@ -342,9 +346,9 @@ class Emitter:
         # A store is as dense as its value: hide dims the value does not vary
         # along so TritonKernel.store does not broadcast the pointer to the tile.
         saved = k.active
-        k.active = {
+        k.active = OrderedSet(
             self.prefix[d] for d in self.p.dims if self.prefix[d] in saved and (d.axis is None or str(v.shape[d.axis]) != "1")
-        }
+        )
         try:
             index = s.index.xreplace(self.sub)
             if s.buf in self.workspace:

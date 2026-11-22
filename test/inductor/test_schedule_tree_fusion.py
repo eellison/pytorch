@@ -1,0 +1,322 @@
+# Owner(s): ["module: inductor"]
+
+import re
+import unittest
+
+import sympy
+
+import torch
+import torch._inductor.config as inductor_config
+import torch.nn.functional as F
+from torch._inductor.schedule_tree.structure import Kernel, Member
+from torch._inductor.sizevars import SizeVarAllocator
+from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import run_and_get_code
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
+from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
+from torch.utils._sympy.functions import FloorDiv
+
+
+E4 = torch.float8_e4m3fn
+
+
+def kernel_names(codes):
+    return [m for c in codes for m in re.findall(r"(triton_\w+)\.run\(", c)]
+
+
+# ---------------------------------------------------------------- the patterns
+
+
+def t2_chunk(x, residual, weight):
+    x = x + residual
+    var = x.pow(2).mean(-1, keepdim=True)
+    xn = x * torch.rsqrt(var + 1e-6) * weight
+    gate, up = xn.chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
+def t6_rms_col(x, w):
+    return (x * torch.rsqrt(x.pow(2).mean(1, keepdim=True)) * w).sum(0)
+
+
+def t6_softmax_col(x):
+    return x.softmax(1).sum(0)
+
+
+def t6_rownorm_col(x):
+    return (x / x.sum(1, keepdim=True)).sum(0)
+
+
+def q1_mxfp4_pack(x):
+    b = x.float().view(4096, 128, 32)
+    e = torch.ceil(torch.log2(b.abs().amax(-1, keepdim=True).clamp(min=2**-127) / 6))
+    q = torch.round(b * torch.exp2(-e)).clamp(-7, 7).to(torch.int8).view(4096, 2048, 2)
+    packed = ((q[..., 0] & 0xF) | ((q[..., 1] & 0xF) << 4)).to(torch.uint8)
+    return packed, (e + 127).to(torch.uint8)
+
+
+def q2a_block128x128(x):
+    M, N = x.shape
+    b = x.float().view(M // 128, 128, N // 128, 128)
+    s = b.abs().amax((1, 3), keepdim=True) / 448
+    return (b / s).to(E4).view(-1, N), s
+
+
+def q2b_colgroups128(x):
+    b = x.float().view(32, 128, 4096)
+    s = b.abs().amax(1, keepdim=True) / 448
+    return (b / s).to(E4).view(4096, 4096), s
+
+
+def q5_sum_group_amax(x):
+    return x.float().sum(1).view(64, 64).amax(1)
+
+
+def t7_mla(x, ln_w, ln_b, cos, sin, split=(64, 192)):
+    mean = x.mean(-1, keepdim=True)
+    var = ((x - mean) ** 2).mean(-1, keepdim=True)
+    normed = (x - mean) / torch.sqrt(var + 1e-5) * ln_w + ln_b
+    k_rot, k_pass = torch.split(normed.unsqueeze(1), list(split), dim=-1)
+    return k_rot * cos + k_rot * sin, k_pass * 2
+
+
+def blockwise_weight_quant(w):
+    # torchao torch_blockwise_scale_weight_quant(w, 128) in plain torch
+    h, wd = w.shape
+    b = w.reshape(h // 128, 128, wd // 128, 128).permute(0, 2, 1, 3).reshape(-1, 128 * 128)
+    amax = b.abs().amax(1, keepdim=True).clamp(min=1e-12)
+    s = (448.0 / amax).to(torch.float32)
+    q = (b * s).clamp(-448.0, 448.0).to(E4)
+    return q.view(h // 128, wd // 128, 128, 128).permute(0, 2, 1, 3).reshape(h, wd), s
+
+
+def _mla_args(rot, dtype=torch.float32):
+    return (
+        torch.randn(4096, 256, device=GPU_TYPE, dtype=dtype),
+        torch.randn(256, device=GPU_TYPE, dtype=dtype),
+        torch.randn(256, device=GPU_TYPE, dtype=dtype),
+        torch.randn(4096, 1, rot, device=GPU_TYPE, dtype=dtype),
+        torch.randn(4096, 1, rot, device=GPU_TYPE, dtype=dtype),
+    )
+
+
+@instantiate_parametrized_tests
+class TestScheduleTreeFusion(TestCase):
+    def setUp(self):
+        super().setUp()
+        ctx = inductor_config.patch({"triton.schedule_tree_fusion": True})
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    def _check(self, fn, args, n_tree, n_total, tol=None, dynamic_dim0=False):
+        """Compile with the flag on; expect n_tree schedule-tree kernels among
+        n_total Triton kernels and numerics against eager."""
+        tol = tol or dict(rtol=1e-3, atol=1e-2)
+        if dynamic_dim0:
+            torch._dynamo.mark_dynamic(args[0], 0)
+        ref = fn(*args)
+        cfn = torch.compile(fn, fullgraph=True)
+        out, codes = run_and_get_code(cfn, *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), n_total, names)
+        self.assertEqual(sum(n.startswith("triton_sch_") for n in names), n_tree, names)
+        self._close(out, ref, tol)
+        return cfn
+
+    def _close(self, out, ref, tol):
+        outs = out if isinstance(out, (tuple, list)) else [out]
+        refs = ref if isinstance(ref, (tuple, list)) else [ref]
+        for o, r in zip(outs, refs):
+            self.assertEqual(o.float(), r.float(), **tol)
+
+    def test_t2_chunk(self):
+        args = (
+            torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(8192, device=GPU_TYPE, dtype=torch.bfloat16),
+        )
+        self._check(t2_chunk, args, 1, 1, tol=dict(rtol=2e-2, atol=2e-2))
+
+    @parametrize("dynamic", [False, True])
+    def test_t6_rms_col(self, dynamic):
+        args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+        # main tree kernel + the lowering's split finalize
+        cfn = self._check(t6_rms_col, args, 1, 2, dynamic_dim0=dynamic)
+        if dynamic:
+            alt = (args[0][:16000], args[1])  # not a multiple of the row chunk
+            self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    def test_t6_softmax_col(self):
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        self._check(t6_softmax_col, (x,), 1, 2)
+
+    def test_t6_rownorm_col(self):
+        x = torch.rand(32768, 768, device=GPU_TYPE) + 0.5  # keep row sums away from zero
+        self._check(t6_rownorm_col, (x,), 1, 2)
+
+    @inductor_config.patch(split_reductions=False)
+    @parametrize("dynamic", [False, True])
+    def test_t6_split_move(self, dynamic):
+        # the lowering did not split the column sum: the tree does (grid part +
+        # partial workspace), and the finalize is a wrapper-side reduction
+        args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+        cfn = self._check(t6_rms_col, args, 1, 1, dynamic_dim0=dynamic)
+        if dynamic:
+            alt = (args[0][:16000], args[1])
+            self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    def test_q1_mxfp4_pack(self):
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._check(q1_mxfp4_pack, (x,), 1, 1, tol=dict(rtol=0, atol=0))
+
+    @parametrize("dynamic", [False, True])
+    def test_q2a_block128x128(self, dynamic):
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        fp8_ulp = dict(rtol=0.5, atol=0.0)
+        cfn = self._check(q2a_block128x128, (x,), 1, 1, tol=fp8_ulp, dynamic_dim0=dynamic)
+        if dynamic:
+            self._close(cfn(x[:2048]), q2a_block128x128(x[:2048]), fp8_ulp)
+
+    def test_q2b_colgroups128(self):
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._check(q2b_colgroups128, (x,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
+
+    def test_q5_sum_group_amax(self):
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._check(q5_sum_group_amax, (x,), 1, 1)
+
+    def test_t7_mla_indexer(self):
+        self._check(t7_mla, _mla_args(64), 1, 1, tol=dict(rtol=1e-3, atol=1e-3))
+
+    def test_t7b_mla_indexer_96_160(self):
+        fn = lambda *a: t7_mla(*a, split=(96, 160))  # noqa: E731
+        self._check(fn, _mla_args(96), 1, 1, tol=dict(rtol=1e-3, atol=1e-3))
+
+    def test_ao_blockwise_weight_128x128(self):
+        w = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._check(blockwise_weight_quant, (w,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
+
+    def test_flag_off_is_todays_code(self):
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+            _, codes = run_and_get_code(torch.compile(t6_rms_col), *args)
+            names = kernel_names(codes)
+            self.assertEqual(len(names), 3)
+            self.assertFalse(any("sch" in n.split("_")[1] for n in names), names)
+            self.assertFalse(any("schedule_tree" in c for c in codes))
+            x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+            _, codes = run_and_get_code(torch.compile(q2a_block128x128), x)
+            self.assertEqual(len(kernel_names(codes)), 2)
+
+
+# ---------------------------------------------------------------- legality (no compile)
+
+
+class _FakeGraph:
+    def __init__(self):
+        self.sizevars = SizeVarAllocator(ShapeEnv())
+
+    def get_dtype(self, name):
+        return torch.float32
+
+
+d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True, nonnegative=True)
+
+
+def _node(name, pw, rd, reads, writes, rtype=None):
+    return Member(name, dict(list(pw) + list(rd)), len(pw), reads, writes, rtype)
+
+
+@instantiate_parametrized_tests
+class TestScheduleTreeLegality(TestCase):
+    def _kernel(self, members):
+        with V.set_graph_handler(_FakeGraph()):
+            return Kernel(members)
+
+    def test_neighbour_read_rejected(self):
+        k = self._kernel(
+            [
+                _node("op0", [(d0, 1024)], [], [("x", d0)], [("y", d0)]),
+                _node("op1", [(d0, 1023)], [], [("y", d0), ("y", d0 + 1)], [("out", d0)]),
+            ]
+        )
+        self.assertIsNotNone(k.error)
+
+    def test_window_read_rejected(self):
+        k = self._kernel(
+            [
+                _node("op0", [(d0, 1024)], [], [("x", d0)], [("y", d0)]),
+                _node("op1", [(d0, 1000), (d1, 25)], [], [("y", d0 + d1)], [("out", 25 * d0 + d1)]),
+            ]
+        )
+        self.assertIsNotNone(k.error)
+
+    def test_reduction_result_read_at_next_row_rejected(self):
+        k = self._kernel(
+            [
+                _node("op0", [(d0, 64)], [(d1, 128)], [("x", 128 * d0 + d1)], [("s", d0)], "sum"),
+                _node("op1", [(d0, 63), (d1, 128)], [], [("x", 128 * d0 + d1), ("s", d0 + 1)], [("out", 128 * d0 + d1)]),
+            ]
+        )
+        self.assertIsNotNone(k.error)
+
+    @parametrize("offset,extent,legal", [(96, 160, True), (200, 96, False)])
+    def test_affine_subrange(self, offset, extent, legal):
+        k = self._kernel(
+            [
+                _node("op0", [(d0, 64)], [(d1, 256)], [("x", 256 * d0 + d1)], [("s", d0)], "sum"),
+                _node("op1", [(d0, 64), (d1, 256)], [], [("x", 256 * d0 + d1), ("s", d0)], [("y", 256 * d0 + d1)]),
+                _node("op2", [(d0, 64), (d1, extent)], [], [("y", 256 * d0 + d1 + offset)], [("out", extent * d0 + d1)]),
+            ]
+        )
+        self.assertEqual(k.error is None, legal, k.error)
+
+    def test_q4_column_cast_not_in_row_chunk_kernel(self):
+        # col-amax partial over row chunks, its finalize, and the column cast:
+        # legal with column-owning programs, illegal on the row-chunk grid
+        # (the cast would read a column amax other programs have not finished)
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(
+                [
+                    _node("op2", [(d0, 32), (d1, 4096)], [(d2, 128)], [("x", 524288 * d0 + d1 + 4096 * d2)], [("buf2", 4096 * d0 + d1)], "max"),
+                    _node("op3", [(d0, 4096)], [(d1, 32)], [("buf2", d0 + 4096 * d1)], [("buf3", d0)], "max"),
+                    _node("op4", [(d0, 4096), (d1, 4096)], [], [("x", d0 + 4096 * d1), ("buf3", d0)], [("buf4", 4096 * d0 + d1)]),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            chunk = k.by_name["op2"].parallel[0]
+            self.assertEqual(k.sizes[chunk], 32)
+            k.replan([chunk])
+            self.assertIsNotNone(k.error)
+
+    def test_dynamic_ceil_split(self):
+        # rows [s] against the lowering's 256-way split with a ceil block B
+        g = _FakeGraph()
+        s = sympy.Symbol("s77", integer=True, positive=True)
+        g.sizevars.shape_env.var_to_range[s] = ValueRanges(2, 10**9)
+        B = FloorDiv(s + 255, 256)
+        with V.set_graph_handler(g):
+            k = Kernel(
+                [
+                    _node("op0", [(d0, s)], [(d1, 768)], [("x", 768 * d0 + d1)], [("buf0", d0)], "sum"),
+                    _node("op1", [(d0, 256), (d1, 768)], [(d2, B)], [("x", 768 * B * d0 + d1 + 768 * d2), ("buf0", B * d0 + d2), ("w", d1)], [("buf1", 768 * d0 + d1)], "sum"),
+                ]
+            )
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual(len(k.grid), 1)
+        self.assertEqual(k.sizes[k.grid[0]], 256)
+        self.assertEqual(list(k.by_name["op0"].bounded), [d0])
+
+
+if __name__ == "__main__":
+    if HAS_GPU and IS_H100:
+        run_tests()
+    else:
+        # the legality tests need no device
+        unittest.main(defaultTest="TestScheduleTreeLegality")

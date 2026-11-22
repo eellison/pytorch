@@ -12,9 +12,11 @@ using the slot decomposition legality proved).
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
+
+from torch.utils._ordered_set import OrderedSet
 
 import torch
 
@@ -22,8 +24,11 @@ from ..ops_handler import DefaultHandler
 from ..utils import sympy_subs
 from ..virtualized import V
 from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
-from .realization import Realization
-from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member
+from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member, MULTI_OUTPUT_REDUCTIONS
+
+
+if TYPE_CHECKING:
+    from .realization import Realization
 
 
 @dataclasses.dataclass
@@ -61,7 +66,7 @@ class Partial:
     ws_dtype: torch.dtype
 
 
-_MULTI_OUTPUT = {"online_softmax_reduce": 2}
+_MULTI_OUTPUT = dict.fromkeys(MULTI_OUTPUT_REDUCTIONS, 2)
 
 
 class _Recorder(DefaultHandler):
@@ -164,7 +169,7 @@ class _Recorder(DefaultHandler):
 
 
 class Lowering:
-    def __init__(self, name: str, kernel: Kernel, real: Realization, internal: set[str]) -> None:
+    def __init__(self, name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]) -> None:
         self.kernel = kernel
         self.real = real
         self.defs: dict[str, tuple[Any, sympy.Expr]] = {}
@@ -173,7 +178,7 @@ class Lowering:
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
         self.leaves: dict[str, Leaf] = {}
-        self.prog = Program(name, real.dims, internal=set(internal))
+        self.prog = Program(name, real.dims, internal=OrderedSet(internal))
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
@@ -246,7 +251,7 @@ class Lowering:
         return self.leaf(producer), exprs, identity
 
 
-def lower(name: str, kernel: Kernel, real: Realization, internal: set[str]) -> Program:
+def lower(name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]) -> Program:
     return Lowering(name, kernel, real, internal).run()
 
 

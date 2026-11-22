@@ -24,6 +24,8 @@ from typing import Any
 
 import sympy
 
+from torch.utils._ordered_set import OrderedSet
+
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 
 from ..loop_body import LoopBody, MemoryUsageType
@@ -251,20 +253,20 @@ class Member:
                 full = _full_terms(ts, c, self.ranges, cmp)
                 view = (buf, tuple(sorted((str(t.var), t.lo, t.hi, t.stride) for t in full)))
                 self.accesses.append(Access(buf, index, ts, full, c, is_w, view))
-        views: dict[str, set[tuple[Any, ...]]] = {}
+        views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
         for a in self.accesses:
-            views.setdefault(a.buf, set()).add(a.view)
-        self.inconsistent = {b for b, vs in views.items() if len(vs) > 1}
-        self.read_bufs = {b for b, _ in reads}
-        self.write_bufs = {b for b, _ in writes}
+            views.setdefault(a.buf, OrderedSet()).add(a.view)
+        self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
+        self.read_bufs = OrderedSet(b for b, _ in reads)
+        self.write_bufs = OrderedSet(b for b, _ in writes)
         # filled by unify()
         self.var_digits: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
         self.digit_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
-        self.bounded: set[sympy.Symbol] = set()
+        self.bounded: OrderedSet[sympy.Symbol] = OrderedSet()
         self.parallel: list[str] = []
         self.reduced: list[str] = []
-        self.reads: dict[str, set[str]] = {}
-        self.writes: dict[str, set[str]] = {}
+        self.reads: dict[str, OrderedSet[str]] = {}
+        self.writes: dict[str, OrderedSet[str]] = {}
 
     @staticmethod
     def from_scheduler_node(snode: Any) -> Member:
@@ -337,8 +339,8 @@ class _Points:
     """Breakpoints of one var or buffer: hard split places plus soft ends."""
 
     def __init__(self, top: sympy.Expr | None) -> None:
-        self.splits: set[sympy.Expr] = {sympy.S.One}
-        self.ends: set[sympy.Expr] = set()
+        self.splits: OrderedSet[sympy.Expr] = OrderedSet([sympy.S.One])
+        self.ends: OrderedSet[sympy.Expr] = OrderedSet()
         self.top = top  # the var's own range; None for buffers
 
     def add(self, p: sympy.Expr, end: bool, cmp: Cmp) -> bool:
@@ -364,7 +366,7 @@ def unify(
     (non-divisible chain, incomparable symbolic places, two digits of one var
     on one atom) get `bad` set."""
     cmp = cmp or Cmp()
-    written = {b for m in members for b in m.write_bufs}
+    written = OrderedSet(b for m in members for b in m.write_bufs)
     pts: dict[Any, _Points] = {}
     for m in members:
         for v in m.vars:
@@ -415,7 +417,7 @@ def unify(
     bad: dict[str, str] = {}
     for key, p in pts.items():
         places = cmp.order(list(p.splits))
-        if places is None or not all(cmp.divides(a, b) for a, b in zip(places, places[1:])):
+        if places is None or not all(cmp.divides(a, b) for a, b in itertools.pairwise(places)):
             chains[key] = None
             continue
         if p.top is not None:
@@ -440,7 +442,7 @@ def unify(
 
     def digits(chain: list[sympy.Expr], lo: sympy.Expr, hi: sympy.Expr) -> list[tuple[sympy.Expr, sympy.Expr]]:
         ps = [p for p in chain if cmp.leq(lo, p) and cmp.leq(p, hi)]
-        return list(zip(ps, ps[1:]))
+        return list(itertools.pairwise(ps))
 
     def term_hi(ch: list[sympy.Expr], t: Term) -> sympy.Expr:
         return t.hi if t.hi is not None else ch[-1]  # chain top, not the range: bounded vars
@@ -454,13 +456,13 @@ def unify(
             for p, _ in digits(ch, t.lo, term_hi(ch, t)):
                 uf.union(("v", m.name, t.var, p), ("b", a.buf, cmp.sv.simplify(t.stride * cmp.div(p, t.lo))))
     atom_size: dict[Any, sympy.Expr] = {}
-    conflicts: set[Any] = set()
+    conflicts: OrderedSet[Any] = OrderedSet()
     for m in members:
         for v in m.vars:
             ch = chains[(m.name, v)]
             if ch is None:
                 continue
-            for p, q in zip(ch, ch[1:]):
+            for p, q in itertools.pairwise(ch):
                 a_ = uf.find(("v", m.name, v, p))
                 size = cmp.div(q, p)
                 if a_ in atom_size and not cmp.eq(atom_size[a_], size):
@@ -475,16 +477,16 @@ def unify(
         return names[a]
 
     for m in members:
-        m.var_digits, m.digit_atom, m.bounded = {}, {}, set()
+        m.var_digits, m.digit_atom, m.bounded = {}, {}, OrderedSet()
         m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
-        seen: set[str] = set()
+        seen: OrderedSet[str] = OrderedSet()
         for i, v in enumerate(m.vars):
             ch = chains[(m.name, v)]
             if ch is None:
                 continue
             if not cmp.eq(ch[-1], m.ranges[v]):
                 m.bounded.add(v)
-            ds = list(zip(ch, ch[1:]))
+            ds = list(itertools.pairwise(ch))
             m.var_digits[v] = ds
             atoms = []
             for p, _ in ds:
@@ -499,14 +501,14 @@ def unify(
                 atoms.append(a_)
             (m.parallel if i < m.n_iter else m.reduced).extend(reversed(atoms))
         for a in m.accesses:
-            atoms_: set[str] = set()
+            atoms_: OrderedSet[str] = OrderedSet()
             for t in a.terms:
                 ch = chains[(m.name, t.var)]
                 if ch is None:
                     continue
                 for p, _ in digits(ch, t.lo, term_hi(ch, t)):
                     atoms_.add(name(uf.find(("v", m.name, t.var, p))))
-            (m.writes if a.is_write else m.reads).setdefault(a.buf, set()).update(atoms_)
+            (m.writes if a.is_write else m.reads).setdefault(a.buf, OrderedSet()).update(atoms_)
         m.bad = m.bad or bad.get(m.name)
     return {names[a]: s for a, s in atom_size.items() if a in names}
 
@@ -532,7 +534,7 @@ def leaves(t: Any) -> list[Member]:
 
 
 def _topo(members: list[Member]) -> list[Member]:
-    left, out, done = list(members), [], set()
+    left, out, done = list(members), [], OrderedSet()
     writer = {b: m.name for m in members for b in m.write_bufs}
     while left:
         for m in left:
@@ -590,7 +592,9 @@ class Kernel:
                 return
             m.reduced.remove(atom)
             m.parallel.append(atom)
-        common = set.intersection(*(set(m.parallel) for m in self.members))
+        common = OrderedSet(self.members[0].parallel)
+        for m in self.members[1:]:
+            common &= OrderedSet(m.parallel)
         self.replan([a for a in self.members[0].parallel if a in common])
 
     def replan(self, grid: list[str]) -> None:
@@ -614,10 +618,10 @@ class Kernel:
         return {m.name: b for m in self.members if m is not c for b in m.write_bufs if b in c.read_bufs}
 
     def _insert(self, c: Member) -> str | None:
-        prods = set(self.producers(c))
+        prods = OrderedSet(self.producers(c))
         children, enclosing = self.root, []
         while True:
-            idx = [i for i, ch in enumerate(children) if {n.name for n in leaves(ch)} & prods]
+            idx = [i for i, ch in enumerate(children) if OrderedSet(n.name for n in leaves(ch)) & prods]
             share = [i for i, ch in enumerate(children) if any(n.read_bufs & c.read_bufs for n in leaves(ch))]
             k = idx[-1] if idx else (share[-1] if share else None)
             if k is None or (k != len(children) - 1 and not idx):
@@ -685,7 +689,7 @@ class Kernel:
                     if x is not y:
                         break
                     common.append(x.atom)
-                shared = set(self.grid) | set(common)
+                shared = OrderedSet(self.grid) | OrderedSet(common)
                 err, decomps = check_edge(c, by[pn], buf, shared, self.cmp)
                 if err:
                     return err

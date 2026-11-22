@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import sympy
 
+from torch.utils._ordered_set import OrderedSet
+
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 
 from .structure import _norm_div, Cmp, Member
@@ -57,7 +59,7 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
     index = index.replace(lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div)
     rep = {}
-    vars_ = set(m.vars)
+    vars_ = OrderedSet(m.vars)
     for f in index.atoms(sympy.Function):
         if not f.free_symbols & vars_:
             continue  # a size expression such as FloorDiv(s + 255, 256): a coefficient
@@ -80,7 +82,7 @@ def _linear(expr: sympy.Expr, syms: list[sympy.Symbol]) -> tuple[sympy.Expr, dic
     coefs = {}
     for s in syms:
         c = expr.diff(s)
-        if c.free_symbols & set(syms):
+        if c.free_symbols & OrderedSet(syms):
             return None
         if c != 0:
             coefs[s] = c
@@ -127,7 +129,7 @@ Decomp = dict[str, tuple[int, list[tuple[str, sympy.Expr]]]]  # producer atom ->
 
 
 def check_edge(
-    c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp
+    c: Member, p: Member, buf: str, shared: OrderedSet[str], cmp: Cmp
 ) -> tuple[str | None, dict[sympy.Expr, Decomp]]:
     """(None, decompositions) if every read of buf by c is proven same-program
     on the shared atoms given p's write, else (reason, {}). The decomposition
@@ -149,7 +151,7 @@ def _check_edge(c, p, buf, shared, cmp):
     if isinstance(dense, str):
         return f"{p.name}->{c.name} via {buf}: {dense}", decomps
     w0, slots = dense
-    slot_atoms = {atom for _, _, atom in slots}
+    slot_atoms = OrderedSet(atom for _, _, atom in slots)
     for a in shared:
         if a not in slot_atoms:
             size1 = any(cmp.eq(dict(p.var_digits[v])[pl], pl) for (v, pl), b in p.digit_atom.items() if b == a)

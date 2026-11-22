@@ -38,7 +38,7 @@ WINDOW = 4  # how far ahead in the schedule a partner may be
 class Plan:
     kernel: Kernel
     real: Realization
-    internal: set[str]
+    internal: OrderedSet[str]
     members: list[Member]
     min_programs: int = 1
 
@@ -92,9 +92,9 @@ def _shares_data(a: BaseSchedulerNode, b: BaseSchedulerNode) -> bool:
     return bool(reads_a & reads_b)
 
 
-def _internal_buffers(scheduler: Scheduler, snodes: list[BaseSchedulerNode]) -> set[str]:
+def _internal_buffers(scheduler: Scheduler, snodes: list[BaseSchedulerNode]) -> OrderedSet[str]:
     names = OrderedSet(s.get_name() for s in snodes)
-    out: set[str] = set()
+    out: OrderedSet[str] = OrderedSet()
     for s in snodes:
         for buf in s.get_buffer_names():
             if scheduler.can_buffer_be_removed_through_fusion(buf, names):
@@ -155,10 +155,10 @@ def _split_candidates(members: list[Member]) -> list[tuple[dict[tuple[str, sympy
     for m in members:
         if not m.is_reduction or m.rtype not in ("sum", "max", "min", "prod") or m.snode is None:
             continue
-        parallel_elsewhere = {a for o in members if o is not m for a in o.parallel}
+        parallel_elsewhere = OrderedSet(a for o in members if o is not m for a in o.parallel)
         itemsize = max((V.graph.get_dtype(b).itemsize for b in m.read_bufs if b in V.graph.name_to_buffer or b in V.graph.graph_inputs), default=4)
         for v in m.reduce_vars:
-            if v not in m.var_digits or not set(m.atoms_of(v)) & parallel_elsewhere:
+            if v not in m.var_digits or not OrderedSet(m.atoms_of(v)) & parallel_elsewhere:
                 continue
             others = sympy.Mul(*[m.ranges[u] for u in m.vars if u != v])
             chunk = split_chunk(itemsize, others)
@@ -244,7 +244,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     kernel.removed_buffers |= OrderedSet(plan.internal)
     kernel_name = backend.define_kernel(src_code, snodes, kernel)
     kernel.kernel_name = kernel_name
-    partial_bufs = set(prog.partials)
+    partial_bufs = OrderedSet(prog.partials)
     with V.set_kernel_handler(kernel):
         for snode in snodes:
             if not (snode.get_buffer_names() & partial_bufs):
