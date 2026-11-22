@@ -2464,6 +2464,20 @@ class triton:
         default=True,
     )
 
+    # Schedule-tree fusion: an additive post-pass after the regular fuser that
+    # merges adjacent kernels the fuser kept apart for structural reasons
+    # (numel/rnumel mismatch) into one kernel with an explicit loop tree.
+    schedule_tree_fusion: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_FUSION", "0") == "1"
+    )
+    # Reject a tree kernel whose grid has fewer programs than this, unless one
+    # of the inputs already had fewer.
+    schedule_tree_min_programs: int = 64
+    # Elements per tensor kept in registers by a tree kernel (persistent tile budget).
+    schedule_tree_tile_budget: int = 16384
+    # Bytes of input per program for the split move's chunk (rows per program).
+    schedule_tree_split_bytes: int = 192 * 1024
+
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}

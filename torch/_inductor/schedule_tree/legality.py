@@ -1,0 +1,199 @@
+"""Exact legality of one in-kernel producer -> consumer edge, on the real indices.
+
+The consumer may read the producer's buffer inside the same program only if
+every element it reads was written by the same program in the same iteration
+of every loop the two share. Proven arithmetically on the affine-after-split
+form (no solver; unproven = reject):
+
+  1. the producer's write index, in its digit symbols, is a dense mixed-radix
+     encoding of its parallel atoms: strides 1, n0, n0*n1, ...;
+  2. every consumer read index, in the consumer's digit symbols, decomposes
+     term by term into those radix slots (coefficient = k * slot stride,
+     0 <= k) with a static offset, and no slot overflows its size given the
+     digit ranges (interval bound per slot => the whole read stays inside
+     the write and decodes without carries);
+  3. for every shared atom the decoded slot coordinate is exactly the
+     consumer's own digit on that atom (one term, k = 1, offset 0).
+
+Symbolic strides and sizes go through sizevars facts (structure.Cmp).
+"""
+
+from __future__ import annotations
+
+import sympy
+
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+
+from .structure import _norm_div, Cmp, Member
+
+
+def _digit_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
+    return sympy.Symbol(f"{tag}_{v}_{p}".replace(" ", ""), integer=True, nonnegative=True)
+
+
+def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | None:
+    """Exact rewrite of index into m's digit symbols; None if a FloorDiv or
+    ModularIndexing is not aligned with the var's digit places."""
+    var_expr: dict[sympy.Symbol, sympy.Expr] = {}
+    for v, ds in m.var_digits.items():
+        var_expr[v] = sum((_digit_sym(tag, v, p) * p for p, _ in ds), sympy.S.Zero)
+
+    def span(v: sympy.Symbol, lo: sympy.Expr, hi: sympy.Expr | None) -> sympy.Expr | None:
+        ds = m.var_digits.get(v)
+        if ds is None:
+            return None
+        places = [p for p, _ in ds] + [ds[-1][1]]
+        if not any(cmp.eq(lo, p) for p in places):
+            return None
+        if hi is not None and not any(cmp.eq(hi, p) for p in places):
+            return None
+        out = sympy.S.Zero
+        for p, q in ds:
+            if cmp.leq(lo, p) and (hi is None or cmp.leq(q, hi)):
+                out += _digit_sym(tag, v, p) * cmp.div(p, lo)
+        return out
+
+    index = sympy.sympify(index)
+    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    index = index.replace(lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div)
+    rep = {}
+    vars_ = set(m.vars)
+    for f in index.atoms(sympy.Function):
+        if not f.free_symbols & vars_:
+            continue  # a size expression such as FloorDiv(s + 255, 256): a coefficient
+        if not isinstance(f, (FloorDiv, ModularIndexing)):
+            return None
+        if f.args[0] not in vars_ or not all(a.is_Integer for a in f.args[1:]):
+            return None
+        v, div = f.args[0], f.args[1]
+        hi = div * f.args[2] if isinstance(f, ModularIndexing) else None
+        e = span(v, div, hi)
+        if e is None:
+            return None
+        rep[f] = e
+    if any(s not in var_expr for s in index.free_symbols if s in m.vars):
+        return None
+    return sympy.expand(index.xreplace(rep).xreplace(var_expr))
+
+
+def _linear(expr: sympy.Expr, syms: list[sympy.Symbol]) -> tuple[sympy.Expr, dict[sympy.Symbol, sympy.Expr]] | None:
+    coefs = {}
+    for s in syms:
+        c = expr.diff(s)
+        if c.free_symbols & set(syms):
+            return None
+        if c != 0:
+            coefs[s] = c
+    return expr.xreplace(dict.fromkeys(syms, 0)), coefs
+
+
+def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
+    """(w0, [(stride, size, atom)] ascending) if the write is a dense bijection
+    from p's parallel digits, else an error string."""
+    syms = {_digit_sym("p", v, pl): (v, pl) for v, ds in p.var_digits.items() for pl, _ in ds}
+    w = digitize(windex, p, "p", cmp)
+    if w is None:
+        return "write index is not affine in the digits"
+    lin = _linear(w, list(syms))
+    if lin is None:
+        return "nonlinear write index"
+    w0, coefs = lin
+    slots = []
+    for s, (v, pl) in syms.items():
+        atom = p.digit_atom[(v, pl)]
+        size = cmp.div(dict(p.var_digits[v])[pl], pl)
+        if s not in coefs:
+            if atom in p.parallel and not cmp.eq(size, 1):
+                return f"write does not depend on parallel atom {atom}"
+            continue
+        if atom not in p.parallel:
+            return f"write depends on non-parallel atom {atom}"
+        if not cmp.leq(1, coefs[s]):
+            return f"non-positive write stride on {atom}"
+        slots.append((coefs[s], size, atom))
+    strides = cmp.order([s for s, _, _ in slots])
+    if strides is None:
+        return "incomparable write strides"
+    slots.sort(key=lambda t: strides.index(t[0]))
+    numel = sympy.S.One
+    for s, size, atom in slots:
+        if not cmp.eq(s, numel):
+            return f"write not dense at atom {atom} (stride {s}, expected {numel})"
+        numel = cmp.sv.simplify(numel * size)
+    return w0, slots
+
+
+def check_edge(c: Member, p: Member, buf: str, shared: set[str], cmp: Cmp) -> str | None:
+    """None if every read of buf by c is proven same-program on the shared
+    atoms given p's write; else a reason."""
+    wdeps = [a for a in p.accesses if a.is_write and a.buf == buf]
+    rdeps = [a for a in c.accesses if not a.is_write and a.buf == buf]
+    if len(wdeps) != 1:
+        return f"{p.name} writes {buf} {len(wdeps)} times"
+    if not rdeps:
+        return f"{c.name} has no indexed read of {buf}"
+    dense = dense_write(p, wdeps[0].index, cmp)
+    if isinstance(dense, str):
+        return f"{p.name}->{c.name} via {buf}: {dense}"
+    w0, slots = dense
+    slot_atoms = {atom for _, _, atom in slots}
+    for a in shared:
+        if a not in slot_atoms:
+            size1 = any(cmp.eq(dict(p.var_digits[v])[pl], pl) for (v, pl), b in p.digit_atom.items() if b == a)
+            if not size1:
+                return f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}"
+    csyms = {_digit_sym("c", v, pl): (v, pl) for v, ds in c.var_digits.items() for pl, _ in ds}
+    for rd in rdeps:
+        r = digitize(rd.index, c, "c", cmp)
+        if r is None:
+            return f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}"
+        lin = _linear(r, list(csyms))
+        if lin is None:
+            return f"{c.name} reads {buf} nonlinearly"
+        r0, coefs = lin
+        off = cmp.sv.simplify(r0 - w0)
+        if not off.is_Integer or off < 0:
+            return f"{c.name} reads {buf} at a non-static or negative offset {off}"
+        off = int(off)
+        # per-slot offset and extent
+        slot_off = {}
+        slot_terms: dict[str, list[tuple[sympy.Symbol, sympy.Expr]]] = {atom: [] for _, _, atom in slots}
+        rem = off
+        for s, size, atom in reversed(slots):
+            if s.is_Integer:
+                slot_off[atom] = rem // int(s)
+                rem = rem % int(s)
+            elif cmp.lt(rem, s):
+                slot_off[atom] = 0
+            else:
+                return f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}"
+        for sym, coef in coefs.items():
+            # home slot: the largest write stride dividing the coefficient; the
+            # per-slot bound below rejects overflow into the next slot
+            home = None
+            for s, size, atom in reversed(slots):
+                if cmp.leq(s, coef) and cmp.divides(s, coef):
+                    home = (atom, cmp.div(coef, s))
+                    break
+            if home is None:
+                return f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot"
+            slot_terms[home[0]].append((sym, home[1]))
+        for s, size, atom in slots:
+            hi = sympy.Integer(slot_off[atom])
+            for sym, k in slot_terms[atom]:
+                v, pl = csyms[sym]
+                rng = cmp.div(dict(c.var_digits[v])[pl], pl)
+                hi = hi + k * (rng - 1)
+            if not cmp.lt(hi, size):
+                return f"{c.name} reads {buf} past atom {atom} of {p.name} (max {hi} >= {size})"
+            if atom in shared:
+                ts = slot_terms[atom]
+                if slot_off[atom] != 0 or len(ts) != 1 or not cmp.eq(ts[0][1], 1):
+                    return f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}"
+                v, pl = csyms[ts[0][0]]
+                if c.digit_atom[(v, pl)] != atom:
+                    return f"{c.name} reads {buf} on shared atom {atom} through a different digit"
+    return None
+
+
+__all__ = ["check_edge", "dense_write", "digitize"]

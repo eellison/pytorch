@@ -1,0 +1,687 @@
+"""Kernel structure: dims, roles, split/merge unification, the tree, placement.
+
+Every member node's loop vars and every buffer coordinate are refined into
+mixed-radix digits until all accesses agree; digits linked by an access are
+unioned into atoms ("the same loop dim" across nodes). Splits such as
+D -> D/G x G or rows -> chunks x rows_per_chunk fall out of this. Extents are
+sympy expressions: a var whose range is not a multiple of its digit chain gets
+a bounded (ceil) top digit, which is the shape every dynamic split has.
+
+Per node an atom is parallel (the node's output varies along it) or reduced.
+A kernel is the set of grid atoms (parallel for every member) plus a tree of
+Loop(atom) / Leaf(member). One rule places each member: descend into the last
+loop that holds its producers while the loop atom is one the member iterates
+and every producer inside is parallel along it; then append the member's
+remaining loops. Atoms may reject a fusion but never approve one: legality is
+checked on the real indices afterwards (legality.py).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+from typing import Any
+
+import sympy
+
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+
+from ..loop_body import LoopBody, MemoryUsageType
+from ..virtualized import V
+
+
+class Cmp:
+    """Symbolic comparisons on extents and strides; unknown is never True."""
+
+    def __init__(self) -> None:
+        self.sv = V.graph.sizevars
+
+    @staticmethod
+    def _relax(e: sympy.Expr, upper: bool) -> sympy.Expr:
+        # floor(n/d) <= n/d and floor(n/d) >= (n - d + 1)/d; sound for the
+        # non-negative sizes these expressions describe.
+        def rep(f: sympy.Expr) -> sympy.Expr:
+            n, d = f.args
+            return n / d if upper else (n - d + 1) / d
+
+        return e.replace(lambda f: isinstance(f, FloorDiv), rep)
+
+    def eq(self, a: Any, b: Any) -> bool:
+        return a == b or self.sv.statically_known_equals(a, b)
+
+    def _rel(self, a: Any, b: Any, strict: bool) -> bool:
+        a, b = sympy.sympify(a), sympy.sympify(b)
+        if a == b:
+            return not strict
+        if (self.sv.statically_known_lt if strict else self.sv.statically_known_leq)(a, b):
+            return True
+        # relax FloorDivs, then bound the difference (ranges of a and b alone
+        # cannot show ceil(s/256) < s; their difference can)
+        diff = sympy.expand(self._relax(b, False) - self._relax(a, True))
+        if diff.free_symbols:
+            return (self.sv.statically_known_gt if strict else self.sv.statically_known_geq)(diff, 0)
+        return bool(diff > 0) if strict else bool(diff >= 0)
+
+    def leq(self, a: Any, b: Any) -> bool:
+        return self._rel(a, b, False)
+
+    def lt(self, a: Any, b: Any) -> bool:
+        return self._rel(a, b, True)
+
+    def divides(self, p: Any, q: Any) -> bool:
+        return self.sv.statically_known_multiple_of(q, p)
+
+    def div(self, q: Any, p: Any) -> sympy.Expr:
+        return self.sv.simplify(sympy.cancel(sympy.sympify(q) / sympy.sympify(p)))
+
+    def order(self, items: list[Any]) -> list[Any] | None:
+        """Sort expressions non-decreasingly (ties allowed: a digit may have
+        size 1); None if some pair is incomparable."""
+        out: list[Any] = []
+        for x in items:
+            for i, y in enumerate(out):
+                if self.leq(x, y):
+                    out.insert(i, x)
+                    break
+                if not self.leq(y, x):
+                    return None
+            else:
+                out.append(x)
+        return out
+
+
+def _norm_div(e: sympy.Expr) -> sympy.Expr:
+    """FloorDiv(a*v + b, c) == FloorDiv(v, c/a) exactly when a | c and 0 <= b < a."""
+    if isinstance(e, (FloorDiv, ModularIndexing)):
+        base, div = e.args[0], e.args[1]
+        lin = sympy.expand(base)
+        syms = list(lin.free_symbols)
+        if len(syms) == 1 and div.is_Integer:
+            v = syms[0]
+            try:
+                p = sympy.Poly(lin, v)
+            except sympy.PolynomialError:
+                return e
+            if p.degree() == 1 and all(c.is_Integer for c in p.all_coeffs()):
+                a, b = (int(c) for c in p.all_coeffs())
+                if a > 0 and int(div) % a == 0 and 0 <= b < a and (a, b) != (1, 0):
+                    args = (v, sympy.Integer(int(div) // a)) + tuple(e.args[2:])
+                    return type(e)(*args)
+    return e
+
+
+@dataclasses.dataclass(frozen=True)
+class Term:
+    var: sympy.Symbol
+    lo: sympy.Expr  # digit place of the term's lowest digit
+    hi: sympy.Expr | None  # exclusive upper place; None = the var's top
+    stride: sympy.Expr  # buffer stride of the lowest digit
+
+
+def terms(index: sympy.Expr, vars_: list[sympy.Symbol]) -> tuple[list[Term], sympy.Expr]:
+    index = sympy.sympify(index)
+    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    index = index.replace(lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div)
+    out, const = [], sympy.S.Zero
+    for t in sympy.Add.make_args(sympy.expand(index)):
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        if rest == 1:
+            const += coef
+        elif isinstance(rest, sympy.Symbol) and rest in vars_:
+            out.append(Term(rest, sympy.S.One, None, coef))
+        elif (
+            isinstance(rest, FloorDiv)
+            and rest.args[0] in vars_
+            and rest.args[1].is_Integer
+        ):
+            out.append(Term(rest.args[0], rest.args[1], None, coef))
+        elif (
+            isinstance(rest, ModularIndexing)
+            and rest.args[0] in vars_
+            and rest.args[1].is_Integer
+            and rest.args[2].is_Integer
+        ):
+            v, div, mod = rest.args
+            out.append(Term(v, div, div * mod, coef))
+        else:
+            raise NotImplementedError(f"non-separable index term {t}")
+    return out, const
+
+
+@dataclasses.dataclass
+class Access:
+    buf: str
+    index: sympy.Expr
+    terms: list[Term]  # all terms (legality works on `index` itself)
+    full: list[Term]  # terms that cover a whole digit span: these unify
+    const: sympy.Expr
+    is_write: bool
+    view: tuple[Any, ...]
+
+
+def _full_terms(ts: list[Term], const: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr], cmp: Cmp) -> list[Term]:
+    """Terms whose span is a whole digit of the buffer: the span divides the
+    next-outer stride and the constant offset does not land inside the span.
+    Anything else is an affine sub-range read (stride, offset, extent) and is
+    left to legality."""
+    out = []
+    for t in ts:
+        hi = t.hi if t.hi is not None else ranges[t.var]
+        n = cmp.div(hi, t.lo)
+        span = cmp.sv.simplify(t.stride * n)
+        outer = [u.stride for u in ts if cmp.lt(t.stride, u.stride)]
+        if outer and not all(cmp.divides(span, o) for o in outer):
+            continue
+        if const != 0:
+            if not (const.is_Integer and t.stride.is_Integer and n.is_Integer):
+                continue
+            if (int(const) // int(t.stride)) % int(n) != 0:
+                continue
+        out.append(t)
+    return out
+
+
+_SUPPORTED_REDUCTIONS = ("sum", "max", "min", "prod")
+
+
+class Member:
+    """One scheduler node as the structure layer sees it."""
+
+    def __init__(
+        self,
+        name: str,
+        var_ranges: dict[sympy.Symbol, sympy.Expr],
+        n_iter: int,
+        reads: list[tuple[str, sympy.Expr]],
+        writes: list[tuple[str, sympy.Expr]],
+        reduction_type: str | None,
+        snode: Any = None,
+        body: LoopBody | None = None,
+    ) -> None:
+        self.name = name
+        self.snode = snode
+        self.body = body
+        self.vars = list(var_ranges)
+        self.ranges = dict(var_ranges)
+        self.n_iter = n_iter
+        self.rtype = reduction_type
+        self.bad: str | None = None
+        self.accesses: list[Access] = []
+        cmp = Cmp()
+        for is_w, items in ((False, reads), (True, writes)):
+            for buf, index in items:
+                try:
+                    ts, c = terms(index, self.vars)
+                except NotImplementedError as e:
+                    self.bad = self.bad or str(e)
+                    continue
+                full = _full_terms(ts, c, self.ranges, cmp)
+                view = (buf, tuple(sorted((str(t.var), t.lo, t.hi, t.stride) for t in full)))
+                self.accesses.append(Access(buf, index, ts, full, c, is_w, view))
+        views: dict[str, set[tuple[Any, ...]]] = {}
+        for a in self.accesses:
+            views.setdefault(a.buf, set()).add(a.view)
+        self.inconsistent = {b for b, vs in views.items() if len(vs) > 1}
+        self.read_bufs = {b for b, _ in reads}
+        self.write_bufs = {b for b, _ in writes}
+        # filled by unify()
+        self.var_digits: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
+        self.digit_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
+        self.bounded: set[sympy.Symbol] = set()
+        self.parallel: list[str] = []
+        self.reduced: list[str] = []
+        self.reads: dict[str, set[str]] = {}
+        self.writes: dict[str, set[str]] = {}
+
+    @staticmethod
+    def from_scheduler_node(snode: Any) -> Member:
+        body: LoopBody = snode._body
+        reads, writes = [], []
+        for mtype, lst in body.memory_usage.items():
+            for entry in lst:
+                index = body.indexing_exprs[entry.index_name]
+                if mtype == MemoryUsageType.LOAD:
+                    reads.append((entry.buffer_name, index))
+                elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
+                    writes.append((entry.buffer_name, index))
+        rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
+        m = Member(
+            snode.get_name(),
+            dict(body.var_ranges),
+            len(body.iter_vars),
+            reads,
+            writes,
+            rtype,
+            snode=snode,
+            body=body,
+        )
+        if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
+            m.bad = m.bad or f"reduction type {rtype}"
+        if body.indirect_vars:
+            m.bad = m.bad or "indirect indexing"
+        for op in ("scan", "sort", "bucketize", "partial_accumulate", "load_seed"):
+            if body.has_op(op):
+                m.bad = m.bad or f"ops.{op}"
+        return m
+
+    @property
+    def is_reduction(self) -> bool:
+        return self.rtype is not None
+
+    @property
+    def loop_atoms(self) -> list[str]:
+        return self.parallel + self.reduced
+
+    @property
+    def iter_vars(self) -> list[sympy.Symbol]:
+        return self.vars[: self.n_iter]
+
+    @property
+    def reduce_vars(self) -> list[sympy.Symbol]:
+        return self.vars[self.n_iter :]
+
+    def atoms_of(self, v: sympy.Symbol) -> list[str]:
+        """Atoms of var v, outer to inner."""
+        return [self.digit_atom[(v, p)] for p, _ in reversed(self.var_digits[v])]
+
+
+class _UF:
+    def __init__(self) -> None:
+        self.p: dict[Any, Any] = {}
+
+    def find(self, x: Any) -> Any:
+        self.p.setdefault(x, x)
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+
+    def union(self, a: Any, b: Any) -> None:
+        self.p[self.find(a)] = self.find(b)
+
+
+class _Points:
+    """Breakpoints of one var or buffer: hard split places plus soft ends."""
+
+    def __init__(self, top: sympy.Expr | None) -> None:
+        self.splits: set[sympy.Expr] = {sympy.S.One}
+        self.ends: set[sympy.Expr] = set()
+        self.top = top  # the var's own range; None for buffers
+
+    def add(self, p: sympy.Expr, end: bool, cmp: Cmp) -> bool:
+        p = cmp.sv.simplify(p)
+        if p in self.splits or p in self.ends:
+            return False
+        if self.top is not None and not cmp.lt(p, self.top):
+            end = True  # at or beyond the var's range: an end, maybe a ceil top
+        elif self.top is not None:
+            end = False  # strictly inside the var's span: splits it
+        (self.ends if end else self.splits).add(p)
+        return True
+
+
+def unify(members: list[Member], cmp: Cmp | None = None) -> dict[str, sympy.Expr]:
+    """Refine members' vars and buffers into digits until all accesses agree;
+    union digits linked by an access. Fills each member's digits, atoms and
+    roles; returns atom -> size. Members whose structure cannot be expressed
+    (non-divisible chain, incomparable symbolic places, two digits of one var
+    on one atom) get `bad` set."""
+    cmp = cmp or Cmp()
+    written = {b for m in members for b in m.write_bufs}
+    pts: dict[Any, _Points] = {}
+    for m in members:
+        for v in m.vars:
+            pts[(m.name, v)] = _Points(m.ranges[v])
+    acc = [
+        (m, a)
+        for m in members
+        for a in m.accesses
+        if a.buf in written or a.buf not in m.inconsistent
+    ]
+    for _, a in acc:
+        pts.setdefault(a.buf, _Points(None))
+
+    def hi_of(m: Member, t: Term) -> sympy.Expr:
+        return t.hi if t.hi is not None else m.ranges[t.var]
+
+    changed = True
+    while changed:
+        changed = False
+        for m, a in acc:
+            for t in a.full:
+                vp, bp = pts[(m.name, t.var)], pts[a.buf]
+                hi = hi_of(m, t)
+                for p in list(vp.splits):
+                    if cmp.leq(t.lo, p) and cmp.leq(p, hi) and cmp.divides(t.lo, p):
+                        changed |= bp.add(t.stride * cmp.div(p, t.lo), False, cmp)
+                # a var's own range is a soft end for the buffer; ends that
+                # landed on a var from elsewhere never propagate further
+                p = m.ranges[t.var]
+                if t.hi is None and cmp.divides(t.lo, p):
+                    changed |= bp.add(t.stride * cmp.div(p, t.lo), True, cmp)
+                s_hi = t.stride * cmp.div(hi, t.lo)
+                for q, end in [(q, False) for q in bp.splits] + [(q, True) for q in bp.ends]:
+                    if not cmp.divides(t.stride, q) or not cmp.leq(t.stride, q):
+                        continue
+                    if t.hi is not None and not cmp.leq(q, s_hi):
+                        continue
+                    if t.hi is None and not (cmp.leq(q, s_hi) or cmp.leq(s_hi, q)):
+                        continue
+                    changed |= vp.add(cmp.div(q, t.stride) * t.lo, end, cmp)
+
+    # digit chains: splits (all inside the span) plus a top. The top is the
+    # var's range when the chain divides it, else the smallest end at or
+    # beyond the range that it divides (then the var is bounded: ceil split).
+    chains: dict[Any, list[sympy.Expr] | None] = {}
+    bad: dict[str, str] = {}
+    for key, p in pts.items():
+        places = cmp.order(list(p.splits))
+        if places is None or not all(cmp.divides(a, b) for a, b in zip(places, places[1:])):
+            chains[key] = None
+            continue
+        if p.top is not None:
+            tops = [p.top] + [e for e in p.ends if not cmp.eq(e, p.top) and cmp.leq(p.top, e)]
+            tops = [t for t in tops if cmp.divides(places[-1], t)]
+            if not tops:
+                chains[key] = None
+                continue
+            best = tops[0]
+            for t in tops[1:]:
+                if cmp.lt(t, best):
+                    best = t
+            places = places + [best]
+        chains[key] = places
+    for m in members:
+        for v in m.vars:
+            if chains[(m.name, v)] is None:
+                bad.setdefault(m.name, f"non-divisible or unordered split of {v}")
+    for m, a in acc:
+        if chains.get(a.buf) is None and a.full:
+            bad.setdefault(m.name, f"non-divisible split of buffer {a.buf}")
+
+    def digits(chain: list[sympy.Expr], lo: sympy.Expr, hi: sympy.Expr) -> list[tuple[sympy.Expr, sympy.Expr]]:
+        ps = [p for p in chain if cmp.leq(lo, p) and cmp.leq(p, hi)]
+        return list(zip(ps, ps[1:]))
+
+    def term_hi(ch: list[sympy.Expr], t: Term) -> sympy.Expr:
+        return t.hi if t.hi is not None else ch[-1]  # chain top, not the range: bounded vars
+
+    uf = _UF()
+    for m, a in acc:
+        for t in a.full:
+            ch = chains[(m.name, t.var)]
+            if ch is None:
+                continue
+            for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+                uf.union(("v", m.name, t.var, p), ("b", a.buf, cmp.sv.simplify(t.stride * cmp.div(p, t.lo))))
+    atom_size: dict[Any, sympy.Expr] = {}
+    conflicts: set[Any] = set()
+    for m in members:
+        for v in m.vars:
+            ch = chains[(m.name, v)]
+            if ch is None:
+                continue
+            for p, q in zip(ch, ch[1:]):
+                a_ = uf.find(("v", m.name, v, p))
+                size = cmp.div(q, p)
+                if a_ in atom_size and not cmp.eq(atom_size[a_], size):
+                    conflicts.add(a_)
+                atom_size.setdefault(a_, size)
+
+    names: dict[Any, str] = {}
+
+    def name(a: Any) -> str:
+        if a not in names:
+            names[a] = f"a{len(names)}"
+        return names[a]
+
+    for m in members:
+        m.var_digits, m.digit_atom, m.bounded = {}, {}, set()
+        m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
+        seen: set[str] = set()
+        for i, v in enumerate(m.vars):
+            ch = chains[(m.name, v)]
+            if ch is None:
+                continue
+            if not cmp.eq(ch[-1], m.ranges[v]):
+                m.bounded.add(v)
+            ds = list(zip(ch, ch[1:]))
+            m.var_digits[v] = ds
+            atoms = []
+            for p, _ in ds:
+                raw = uf.find(("v", m.name, v, p))
+                a_ = name(raw)
+                m.digit_atom[(v, p)] = a_
+                if raw in conflicts:
+                    bad.setdefault(m.name, f"conflicting sizes on atom {a_}")
+                if a_ in seen:
+                    bad.setdefault(m.name, f"two digits of {m.name} on atom {a_}")
+                seen.add(a_)
+                atoms.append(a_)
+            (m.parallel if i < m.n_iter else m.reduced).extend(reversed(atoms))
+        for a in m.accesses:
+            atoms_: set[str] = set()
+            for t in a.terms:
+                ch = chains[(m.name, t.var)]
+                if ch is None:
+                    continue
+                for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+                    atoms_.add(name(uf.find(("v", m.name, t.var, p))))
+            (m.writes if a.is_write else m.reads).setdefault(a.buf, set()).update(atoms_)
+        m.bad = m.bad or bad.get(m.name)
+    return {names[a]: s for a, s in atom_size.items() if a in names}
+
+
+# ---------------------------------------------------------------- tree
+
+
+@dataclasses.dataclass
+class Loop:
+    atom: str
+    children: list[Any] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Leaf:
+    member: Member
+
+
+def leaves(t: Any) -> list[Member]:
+    if isinstance(t, Leaf):
+        return [t.member]
+    return [m for c in t.children for m in leaves(c)]
+
+
+def _topo(members: list[Member]) -> list[Member]:
+    left, out, done = list(members), [], set()
+    writer = {b: m.name for m in members for b in m.write_bufs}
+    while left:
+        for m in left:
+            if all(writer.get(b) in (None, m.name) or writer[b] in done for b in m.read_bufs):
+                out.append(m)
+                done.add(m.name)
+                left.remove(m)
+                break
+        else:
+            return members
+    return out
+
+
+class Kernel:
+    """A candidate kernel: unified members, grid atoms and the placement tree."""
+
+    def __init__(self, members: list[Member], partial_over: dict[str, str] | None = None) -> None:
+        self.cmp = Cmp()
+        self.error: str | None = None
+        self.sizes = unify(members, self.cmp)
+        self.members = _topo(members)
+        self.partial_over = dict(partial_over or {})  # member name -> reduced atom moved to the grid
+        for m in self.members:
+            if m.bad:
+                self.error = self.error or f"{m.name}: {m.bad}"
+        writers: dict[str, str] = {}
+        for m in self.members:
+            for b in m.write_bufs:
+                if b in writers:
+                    self.error = self.error or f"{b} written by {writers[b]} and {m.name}"
+                writers[b] = m.name
+        if self.error:
+            self.grid: list[str] = []
+            self.root: list[Any] = []
+            return
+        for name_, atom in self.partial_over.items():
+            m = self.by_name[name_]
+            if atom not in m.reduced:
+                self.error = f"{name_} does not reduce {atom}"
+                return
+            m.reduced.remove(atom)
+            m.parallel.append(atom)
+        common = set.intersection(*(set(m.parallel) for m in self.members))
+        self.grid = [a for a in self.members[0].parallel if a in common]
+        self.root = []
+        for m in self.members:
+            self.error = self._insert(m)
+            if self.error:
+                return
+        self.error = self._verify()
+
+    @property
+    def by_name(self) -> dict[str, Member]:
+        return {m.name: m for m in self.members}
+
+    def producers(self, c: Member) -> dict[str, str]:
+        return {m.name: b for m in self.members if m is not c for b in m.write_bufs if b in c.read_bufs}
+
+    def _insert(self, c: Member) -> str | None:
+        prods = set(self.producers(c))
+        children, enclosing = self.root, []
+        while True:
+            idx = [i for i, ch in enumerate(children) if {n.name for n in leaves(ch)} & prods]
+            share = [i for i, ch in enumerate(children) if any(n.read_bufs & c.read_bufs for n in leaves(ch))]
+            k = idx[-1] if idx else (share[-1] if share else None)
+            if k is None or (k != len(children) - 1 and not idx):
+                break
+            ch = children[k]
+            inside = [n for n in leaves(ch) if n.name in prods]
+            if isinstance(ch, Loop) and ch.atom in c.loop_atoms and all(ch.atom in n.parallel for n in inside):
+                enclosing.append(ch.atom)
+                children = ch.children
+            else:
+                break
+        rest = [a for a in c.loop_atoms if a not in enclosing and a not in self.grid]
+        tail = children
+        for a in rest:
+            lp = Loop(a)
+            tail.append(lp)
+            tail = lp.children
+        tail.append(Leaf(c))
+        return None
+
+    def paths(self) -> list[tuple[Member, list[str]]]:
+        out: list[tuple[Member, list[str]]] = []
+
+        def walk(t: Any, path: list[str]) -> None:
+            if isinstance(t, Leaf):
+                out.append((t.member, path))
+            else:
+                for ch in t.children:
+                    walk(ch, path + [t.atom])
+
+        for t in self.root:
+            walk(t, [])
+        return out
+
+    def inner_atoms(self) -> list[str]:
+        seen: dict[str, None] = {}
+        for _, path in self.paths():
+            for a in path:
+                seen.setdefault(a, None)
+        return list(seen)
+
+    def _verify(self) -> str | None:
+        from .legality import check_edge
+
+        pos: dict[str, int] = {}
+        path: dict[str, list[Any]] = {}
+
+        def walk(t: Any, loops: list[Any]) -> None:
+            if isinstance(t, Leaf):
+                pos[t.member.name] = len(pos)
+                path[t.member.name] = loops
+            else:
+                for ch in t.children:
+                    walk(ch, loops + [t])
+
+        for t in self.root:
+            walk(t, [])
+        by = self.by_name
+        for c in self.members:
+            for pn, buf in self.producers(c).items():
+                if pos[pn] > pos[c.name]:
+                    return f"{c.name} placed before its producer {pn}"
+                common = []
+                for x, y in zip(path[pn], path[c.name]):
+                    if x is not y:
+                        break
+                    common.append(x.atom)
+                shared = set(self.grid) | set(common)
+                if err := check_edge(c, by[pn], buf, shared, self.cmp):
+                    return err
+        return None
+
+    def show(self) -> str:
+        lines = [f"grid {self.grid} sizes {dict(sorted(self.sizes.items()))}"]
+
+        def walk(t: Any, d: int) -> None:
+            if isinstance(t, Leaf):
+                m = t.member
+                lines.append("  " * d + f"{m.name} ({m.rtype or 'pw'}; par={m.parallel} red={m.reduced})")
+            else:
+                lines.append("  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]:")
+                for ch in t.children:
+                    walk(ch, d + 1)
+
+        for t in self.root:
+            walk(t, 1)
+        return "\n".join(lines)
+
+
+def contiguous_atom(m: Member, a: Access) -> str | None:
+    """The atom of the stride-1 digit of an access, if any."""
+    for t in a.terms:
+        if t.stride == 1 and (t.var, t.lo) in m.digit_atom:
+            return m.digit_atom[(t.var, t.lo)]
+    return None
+
+
+def min_strides(members: list[Member]) -> dict[str, sympy.Expr]:
+    """atom -> smallest stride at which any member's access touches it."""
+    out: dict[str, sympy.Expr] = {}
+    cmp = Cmp()
+    for m in members:
+        for a in m.accesses:
+            for t in a.terms:
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                for p, _ in m.var_digits.get(t.var, []):
+                    if cmp.leq(t.lo, p) and cmp.leq(p, hi):
+                        atom = m.digit_atom[(t.var, p)]
+                        s = cmp.sv.simplify(t.stride * cmp.div(p, t.lo))
+                        if atom not in out or cmp.lt(s, out[atom]):
+                            out[atom] = s
+    return out
+
+
+__all__ = [
+    "Access",
+    "Cmp",
+    "Kernel",
+    "Leaf",
+    "Loop",
+    "Member",
+    "Term",
+    "contiguous_atom",
+    "leaves",
+    "min_strides",
+    "terms",
+    "unify",
+]
