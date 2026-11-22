@@ -16,15 +16,21 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
-from torch.utils._ordered_set import OrderedSet
-
 import torch
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import ModularIndexing
 
 from ..ops_handler import DefaultHandler
 from ..utils import sympy_subs
 from ..virtualized import V
 from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
-from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member, MULTI_OUTPUT_REDUCTIONS
+from .structure import (
+    Kernel,
+    Leaf as TreeLeaf,
+    Loop as TreeLoop,
+    Member,
+    MULTI_OUTPUT_REDUCTIONS,
+)
 
 
 if TYPE_CHECKING:
@@ -34,8 +40,12 @@ if TYPE_CHECKING:
 @dataclasses.dataclass
 class Leaf:
     member: Member
-    vars: list[tuple[sympy.Symbol, sympy.Expr, list[Dim]]]  # (var, range, dims outer..inner)
-    partial_over: Dim | None = None  # grid dim this member nominally reduces: write a partial
+    vars: list[
+        tuple[sympy.Symbol, sympy.Expr, list[Dim]]
+    ]  # (var, range, dims outer..inner)
+    partial_over: Dim | None = (
+        None  # grid dim this member nominally reduces: write a partial
+    )
 
     @property
     def name(self) -> str:
@@ -70,12 +80,21 @@ _MULTI_OUTPUT = dict.fromkeys(MULTI_OUTPUT_REDUCTIONS, 2)
 
 
 class _Recorder(DefaultHandler):
-    def __init__(self, lw: Lowering, leaf: Leaf, loops: list[Loop], region: list[Any]) -> None:
+    def __init__(
+        self, lw: Lowering, leaf: Leaf, loops: list[Loop], region: list[Any]
+    ) -> None:
         self.lw, self.leaf, self.loops, self.region = lw, leaf, loops, region
         self.recomputing = 0
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if name in ("indirect_indexing", "scan", "sort", "bucketize", "partial_accumulate", "load_seed"):
+        if name in (
+            "indirect_indexing",
+            "scan",
+            "sort",
+            "bucketize",
+            "partial_accumulate",
+            "load_seed",
+        ):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
         out = self.lw.prog.value()
         self.region.append(Op(name, args, kwargs, out))
@@ -106,7 +125,9 @@ class _Recorder(DefaultHandler):
             lw.recomputed[key] = value
             return value
         if producer.member.is_reduction:
-            raise NotImplementedError(f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates")
+            raise NotImplementedError(
+                f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
+            )
         self.recomputing += 1
         saved, self.leaf = self.leaf, producer
         lw.recompute_value = None
@@ -117,7 +138,9 @@ class _Recorder(DefaultHandler):
             self.recomputing -= 1
         value = lw.recompute_value
         if value is None:
-            raise NotImplementedError(f"schedule_tree: recompute of {producer.name} produced no value")
+            raise NotImplementedError(
+                f"schedule_tree: recompute of {producer.name} produced no value"
+            )
         lw.recomputed[key] = value
         return value
 
@@ -136,8 +159,12 @@ class _Recorder(DefaultHandler):
             numel = sympy.Mul(*[r for _, r, dims in ivars if hi not in dims])
             rtype, dtype = lw.dtypes[value]
             ws = f"{name}_partial"
-            ws_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-            lw.partials[name] = Partial(name, ws, numel, hi.extent, rtype, dtype, ws_dtype)
+            ws_dtype = (
+                torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+            )
+            lw.partials[name] = Partial(
+                name, ws, numel, hi.extent, rtype, dtype, ws_dtype
+            )
             lw.prog.workspaces[ws] = (ws_dtype, [hi.extent, numel])
             name, index = ws, index + numel * hi.sym
         self.region.append(Store(name, index, value, mode))
@@ -153,7 +180,9 @@ class _Recorder(DefaultHandler):
         if n_out > 1 and seq:
             raise NotImplementedError(f"schedule_tree: {rtype} carried across a loop")
         if tile:
-            out = tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
+            out = (
+                tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
+            )
             self.region.append(Reduce(rtype, dtype, value, tile, out))
             value = out
         for lp in seq:  # innermost first; the rest of the member runs after that loop
@@ -169,7 +198,12 @@ class _Recorder(DefaultHandler):
 
 
 class Lowering:
-    def __init__(self, name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]) -> None:
+    """One tree walk: seq atoms open Loops, tile atoms add tensor axes, every
+    member body runs once under _Recorder with its vars expressed in the dims."""
+
+    def __init__(
+        self, name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]
+    ) -> None:
         self.kernel = kernel
         self.real = real
         self.defs: dict[str, tuple[Any, sympy.Expr]] = {}
@@ -183,8 +217,13 @@ class Lowering:
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
             partial = self.kernel.partial_over.get(m.name)
-            vars_ = [(v, m.ranges[v], [self.real.atom_dim[a] for a in m.atoms_of(v)]) for v in m.vars]
-            self.leaves[m.name] = Leaf(m, vars_, self.real.atom_dim[partial] if partial else None)
+            vars_ = [
+                (v, m.ranges[v], [self.real.atom_dim[a] for a in m.atoms_of(v)])
+                for v in m.vars
+            ]
+            self.leaves[m.name] = Leaf(
+                m, vars_, self.real.atom_dim[partial] if partial else None
+            )
         return self.leaves[m.name]
 
     def run(self) -> Program:
@@ -215,20 +254,26 @@ class Lowering:
                 bound = sympy.Lt(expr, rng)
                 inner = [d for d in dims if d.kind != "grid"]
                 if not inner:
-                    raise NotImplementedError(f"{leaf.name}: bound {bound} on a grid-only var")
+                    raise NotImplementedError(
+                        f"{leaf.name}: bound {bound} on a grid-only var"
+                    )
                 if bound not in inner[-1].bounds:
                     inner[-1].bounds.append(bound)
         n = leaf.member.n_iter
         with V.set_ops_handler(_Recorder(self, leaf, loops, region)):
             leaf.member.body(exprs[:n], exprs[n:])
 
-    def recompute_exprs(self, consumer: Leaf, buf: str, index: sympy.Expr) -> tuple[Leaf, list[sympy.Expr], bool]:
+    def recompute_exprs(
+        self, consumer: Leaf, buf: str, index: sympy.Expr
+    ) -> tuple[Leaf, list[sympy.Expr], bool]:
         """Producer leaf, its var values at the consumer's read coordinates, and
         whether those are exactly the producer's own coordinates."""
         c = consumer.member
         entry = self.kernel.edge_decomp.get((c.name, buf))
         if entry is None:
-            raise NotImplementedError(f"schedule_tree: {c.name} reads {buf} without a proven edge")
+            raise NotImplementedError(
+                f"schedule_tree: {c.name} reads {buf} without a proven edge"
+            )
         producer, decomps = entry
         subs = dict(zip(c.vars, consumer.exprs()))
         decomp = None
@@ -237,21 +282,39 @@ class Lowering:
                 decomp = d
                 break
         if decomp is None:
-            raise NotImplementedError(f"schedule_tree: no decomposition for {c.name} reading {buf}[{index}]")
+            raise NotImplementedError(
+                f"schedule_tree: no decomposition for {c.name} reading {buf}[{index}]"
+            )
         atom_dim = self.real.atom_dim
 
         def slot(atom: str) -> sympy.Expr:
-            off, parts = decomp.get(atom, (0, []))
-            return sympy.Integer(off) + sum((k * atom_dim[a].sym for a, k in parts), sympy.S.Zero)
+            off, parts, div, mod = decomp.get(atom, (0, [], 1, None))
+            flat = sympy.Integer(off) + sum(
+                (k * atom_dim[a].sym for a, k in parts), sympy.S.Zero
+            )
+            return flat if mod is None else ModularIndexing(flat, div, mod)
 
-        identity = all(off == 0 and len(parts) == 1 and parts[0] == (atom, 1) for atom, (off, parts) in decomp.items())
+        identity = all(
+            mod is None and off == 0 and len(parts) == 1 and parts[0] == (atom, 1)
+            for atom, (off, parts, div, mod) in decomp.items()
+        )
         exprs = []
         for v in producer.vars:
-            exprs.append(sum((p * slot(producer.digit_atom[(v, p)]) for p, _ in producer.var_digits[v]), sympy.S.Zero))
+            exprs.append(
+                sum(
+                    (
+                        p * slot(producer.digit_atom[(v, p)])
+                        for p, _ in producer.var_digits[v]
+                    ),
+                    sympy.S.Zero,
+                )
+            )
         return self.leaf(producer), exprs, identity
 
 
-def lower(name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]) -> Program:
+def lower(
+    name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]
+) -> Program:
     return Lowering(name, kernel, real, internal).run()
 
 

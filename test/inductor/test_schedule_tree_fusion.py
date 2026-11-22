@@ -12,7 +12,6 @@ from torch._inductor.schedule_tree.structure import Kernel, Member
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
-from torch.utils._sympy.value_ranges import ValueRanges
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
@@ -21,6 +20,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.value_ranges import ValueRanges
 
 
 E4 = torch.float8_e4m3fn
@@ -89,7 +89,11 @@ def t7_mla(x, ln_w, ln_b, cos, sin, split=(64, 192)):
 def blockwise_weight_quant(w):
     # torchao torch_blockwise_scale_weight_quant(w, 128) in plain torch
     h, wd = w.shape
-    b = w.reshape(h // 128, 128, wd // 128, 128).permute(0, 2, 1, 3).reshape(-1, 128 * 128)
+    b = (
+        w.reshape(h // 128, 128, wd // 128, 128)
+        .permute(0, 2, 1, 3)
+        .reshape(-1, 128 * 128)
+    )
     amax = b.abs().amax(1, keepdim=True).clamp(min=1e-12)
     s = (448.0 / amax).to(torch.float32)
     q = (b * s).clamp(-448.0, 448.0).to(E4)
@@ -114,13 +118,13 @@ class TestScheduleTreeFusion(TestCase):
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
 
-    def _check(self, fn, args, n_tree, n_total, tol=None, dynamic_dim0=False):
+    def _check(self, fn, args, n_tree, n_total, tol=None, dynamic_dim0=False, ref=None):
         """Compile with the flag on; expect n_tree schedule-tree kernels among
         n_total Triton kernels and numerics against eager."""
         tol = tol or dict(rtol=1e-3, atol=1e-2)
         if dynamic_dim0:
             torch._dynamo.mark_dynamic(args[0], 0)
-        ref = fn(*args)
+        ref = fn(*args) if ref is None else ref
         cfn = torch.compile(fn, fullgraph=True)
         out, codes = run_and_get_code(cfn, *args)
         names = kernel_names(codes)
@@ -141,11 +145,18 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
             torch.randn(8192, device=GPU_TYPE, dtype=torch.bfloat16),
         )
-        self._check(t2_chunk, args, 1, 1, tol=dict(rtol=2e-2, atol=2e-2))
+        # bf16 output: compare with today's compiled kernels (same fp32 math)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(t2_chunk)(*args)
+        torch._dynamo.reset()
+        self._check(t2_chunk, args, 1, 1, ref=ref)
 
     @parametrize("dynamic", [False, True])
     def test_t6_rms_col(self, dynamic):
-        args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+        args = (
+            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
         # main tree kernel + the lowering's split finalize
         cfn = self._check(t6_rms_col, args, 1, 2, dynamic_dim0=dynamic)
         if dynamic:
@@ -157,7 +168,9 @@ class TestScheduleTreeFusion(TestCase):
         self._check(t6_softmax_col, (x,), 1, 2)
 
     def test_t6_rownorm_col(self):
-        x = torch.rand(32768, 768, device=GPU_TYPE) + 0.5  # keep row sums away from zero
+        x = (
+            torch.rand(32768, 768, device=GPU_TYPE) + 0.5
+        )  # keep row sums away from zero
         self._check(t6_rownorm_col, (x,), 1, 2)
 
     @inductor_config.patch(split_reductions=False)
@@ -165,7 +178,10 @@ class TestScheduleTreeFusion(TestCase):
     def test_t6_split_move(self, dynamic):
         # the lowering did not split the column sum: the tree does (grid part +
         # partial workspace), and the finalize is a wrapper-side reduction
-        args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+        args = (
+            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
         cfn = self._check(t6_rms_col, args, 1, 1, dynamic_dim0=dynamic)
         if dynamic:
             alt = (args[0][:16000], args[1])
@@ -179,7 +195,9 @@ class TestScheduleTreeFusion(TestCase):
     def test_q2a_block128x128(self, dynamic):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         fp8_ulp = dict(rtol=0.5, atol=0.0)
-        cfn = self._check(q2a_block128x128, (x,), 1, 1, tol=fp8_ulp, dynamic_dim0=dynamic)
+        cfn = self._check(
+            q2a_block128x128, (x,), 1, 1, tol=fp8_ulp, dynamic_dim0=dynamic
+        )
         if dynamic:
             self._close(cfn(x[:2048]), q2a_block128x128(x[:2048]), fp8_ulp)
 
@@ -204,7 +222,10 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
-            args = (torch.randn(32768, 768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE))
+            args = (
+                torch.randn(32768, 768, device=GPU_TYPE),
+                torch.randn(768, device=GPU_TYPE),
+            )
             _, codes = run_and_get_code(torch.compile(t6_rms_col), *args)
             names = kernel_names(codes)
             self.assertEqual(len(names), 3)
@@ -235,15 +256,22 @@ def _node(name, pw, rd, reads, writes, rtype=None):
 
 @instantiate_parametrized_tests
 class TestScheduleTreeLegality(TestCase):
+    def setUp(self):
+        super().setUp()
+        ctx = V.set_graph_handler(_FakeGraph())
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
     def _kernel(self, members):
-        with V.set_graph_handler(_FakeGraph()):
-            return Kernel(members)
+        return Kernel(members)
 
     def test_neighbour_read_rejected(self):
         k = self._kernel(
             [
                 _node("op0", [(d0, 1024)], [], [("x", d0)], [("y", d0)]),
-                _node("op1", [(d0, 1023)], [], [("y", d0), ("y", d0 + 1)], [("out", d0)]),
+                _node(
+                    "op1", [(d0, 1023)], [], [("y", d0), ("y", d0 + 1)], [("out", d0)]
+                ),
             ]
         )
         self.assertIsNotNone(k.error)
@@ -252,7 +280,13 @@ class TestScheduleTreeLegality(TestCase):
         k = self._kernel(
             [
                 _node("op0", [(d0, 1024)], [], [("x", d0)], [("y", d0)]),
-                _node("op1", [(d0, 1000), (d1, 25)], [], [("y", d0 + d1)], [("out", 25 * d0 + d1)]),
+                _node(
+                    "op1",
+                    [(d0, 1000), (d1, 25)],
+                    [],
+                    [("y", d0 + d1)],
+                    [("out", 25 * d0 + d1)],
+                ),
             ]
         )
         self.assertIsNotNone(k.error)
@@ -260,8 +294,21 @@ class TestScheduleTreeLegality(TestCase):
     def test_reduction_result_read_at_next_row_rejected(self):
         k = self._kernel(
             [
-                _node("op0", [(d0, 64)], [(d1, 128)], [("x", 128 * d0 + d1)], [("s", d0)], "sum"),
-                _node("op1", [(d0, 63), (d1, 128)], [], [("x", 128 * d0 + d1), ("s", d0 + 1)], [("out", 128 * d0 + d1)]),
+                _node(
+                    "op0",
+                    [(d0, 64)],
+                    [(d1, 128)],
+                    [("x", 128 * d0 + d1)],
+                    [("s", d0)],
+                    "sum",
+                ),
+                _node(
+                    "op1",
+                    [(d0, 63), (d1, 128)],
+                    [],
+                    [("x", 128 * d0 + d1), ("s", d0 + 1)],
+                    [("out", 128 * d0 + d1)],
+                ),
             ]
         )
         self.assertIsNotNone(k.error)
@@ -270,9 +317,28 @@ class TestScheduleTreeLegality(TestCase):
     def test_affine_subrange(self, offset, extent, legal):
         k = self._kernel(
             [
-                _node("op0", [(d0, 64)], [(d1, 256)], [("x", 256 * d0 + d1)], [("s", d0)], "sum"),
-                _node("op1", [(d0, 64), (d1, 256)], [], [("x", 256 * d0 + d1), ("s", d0)], [("y", 256 * d0 + d1)]),
-                _node("op2", [(d0, 64), (d1, extent)], [], [("y", 256 * d0 + d1 + offset)], [("out", extent * d0 + d1)]),
+                _node(
+                    "op0",
+                    [(d0, 64)],
+                    [(d1, 256)],
+                    [("x", 256 * d0 + d1)],
+                    [("s", d0)],
+                    "sum",
+                ),
+                _node(
+                    "op1",
+                    [(d0, 64), (d1, 256)],
+                    [],
+                    [("x", 256 * d0 + d1), ("s", d0)],
+                    [("y", 256 * d0 + d1)],
+                ),
+                _node(
+                    "op2",
+                    [(d0, 64), (d1, extent)],
+                    [],
+                    [("y", 256 * d0 + d1 + offset)],
+                    [("out", extent * d0 + d1)],
+                ),
             ]
         )
         self.assertEqual(k.error is None, legal, k.error)
@@ -284,9 +350,29 @@ class TestScheduleTreeLegality(TestCase):
         with V.set_graph_handler(_FakeGraph()):
             k = Kernel(
                 [
-                    _node("op2", [(d0, 32), (d1, 4096)], [(d2, 128)], [("x", 524288 * d0 + d1 + 4096 * d2)], [("buf2", 4096 * d0 + d1)], "max"),
-                    _node("op3", [(d0, 4096)], [(d1, 32)], [("buf2", d0 + 4096 * d1)], [("buf3", d0)], "max"),
-                    _node("op4", [(d0, 4096), (d1, 4096)], [], [("x", d0 + 4096 * d1), ("buf3", d0)], [("buf4", 4096 * d0 + d1)]),
+                    _node(
+                        "op2",
+                        [(d0, 32), (d1, 4096)],
+                        [(d2, 128)],
+                        [("x", 524288 * d0 + d1 + 4096 * d2)],
+                        [("buf2", 4096 * d0 + d1)],
+                        "max",
+                    ),
+                    _node(
+                        "op3",
+                        [(d0, 4096)],
+                        [(d1, 32)],
+                        [("buf2", d0 + 4096 * d1)],
+                        [("buf3", d0)],
+                        "max",
+                    ),
+                    _node(
+                        "op4",
+                        [(d0, 4096), (d1, 4096)],
+                        [],
+                        [("x", d0 + 4096 * d1), ("buf3", d0)],
+                        [("buf4", 4096 * d0 + d1)],
+                    ),
                 ]
             )
             self.assertIsNone(k.error, k.error)
@@ -304,8 +390,26 @@ class TestScheduleTreeLegality(TestCase):
         with V.set_graph_handler(g):
             k = Kernel(
                 [
-                    _node("op0", [(d0, s)], [(d1, 768)], [("x", 768 * d0 + d1)], [("buf0", d0)], "sum"),
-                    _node("op1", [(d0, 256), (d1, 768)], [(d2, B)], [("x", 768 * B * d0 + d1 + 768 * d2), ("buf0", B * d0 + d2), ("w", d1)], [("buf1", 768 * d0 + d1)], "sum"),
+                    _node(
+                        "op0",
+                        [(d0, s)],
+                        [(d1, 768)],
+                        [("x", 768 * d0 + d1)],
+                        [("buf0", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 256), (d1, 768)],
+                        [(d2, B)],
+                        [
+                            ("x", 768 * B * d0 + d1 + 768 * d2),
+                            ("buf0", B * d0 + d2),
+                            ("w", d1),
+                        ],
+                        [("buf1", 768 * d0 + d1)],
+                        "sum",
+                    ),
                 ]
             )
         self.assertIsNone(k.error, k.error)

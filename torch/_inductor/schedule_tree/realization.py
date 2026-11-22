@@ -29,7 +29,13 @@ from .. import config
 from ..runtime.runtime_utils import next_power_of_2
 from ..virtualized import V
 from .loopir import Dim
-from .structure import contiguous_atom, Kernel, Leaf, min_strides, MULTI_OUTPUT_REDUCTIONS
+from .structure import (
+    contiguous_atom,
+    Kernel,
+    Leaf,
+    min_strides,
+    MULTI_OUTPUT_REDUCTIONS,
+)
 
 
 MAX_TILE_PER_STEP = 16384  # elements per iteration of the innermost loop
@@ -63,7 +69,9 @@ def _itemsize(buf: str) -> int:
         return 4
 
 
-def realize(kernel: Kernel, min_programs: int = 1, max_configs: int = 8) -> list[Realization]:
+def realize(
+    kernel: Kernel, min_programs: int = 1, max_configs: int = 8
+) -> list[Realization]:
     """All feasible realizations of `kernel`, best first (empty = infeasible)."""
     sizes = kernel.sizes
     budget = config.triton.schedule_tree_tile_budget
@@ -80,15 +88,25 @@ def realize(kernel: Kernel, min_programs: int = 1, max_configs: int = 8) -> list
     external_reads: dict[str, int] = {}
     for m in members:
         for a in m.accesses:
-            atoms = m.writes.get(a.buf, OrderedSet()) if a.is_write else m.reads.get(a.buf, OrderedSet())
+            atoms = (
+                m.writes.get(a.buf, OrderedSet())
+                if a.is_write
+                else m.reads.get(a.buf, OrderedSet())
+            )
             numel = math.prod(_hint(sizes[x]) for x in atoms)
             accesses.append((numel, contiguous_atom(m, a)))
             if not a.is_write and a.buf not in produced:
-                external_reads[a.buf] = max(external_reads.get(a.buf, 0), numel * _itemsize(a.buf))
+                external_reads[a.buf] = max(
+                    external_reads.get(a.buf, 0), numel * _itemsize(a.buf)
+                )
     biggest = max((n for n, _ in accesses), default=1)
-    must_coalesce = OrderedSet(ca for n, ca in accesses if ca is not None and n * 4 >= biggest)
+    must_coalesce = OrderedSet(
+        ca for n, ca in accesses if ca is not None and n * 4 >= biggest
+    )
     contiguous = OrderedSet(ca for _, ca in accesses if ca is not None)
-    tile_only = OrderedSet(a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced)
+    tile_only = OrderedSet(
+        a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced
+    )
     out: list[Realization] = []
     for blocked in itertools.product((False, True), repeat=len(grid)):
         grid_blocked = dict(zip(grid, blocked))
@@ -103,26 +121,34 @@ def realize(kernel: Kernel, min_programs: int = 1, max_configs: int = 8) -> list
             ok = True
             tile_elems = 1
             for m, path in paths:
-                elems = math.prod(next_power_of_2(int(sizes[a])) for a in path if mode[a] == "tile")
+                elems = math.prod(
+                    next_power_of_2(int(sizes[a])) for a in path if mode[a] == "tile"
+                )
                 elems *= math.prod(8 for a in grid if grid_blocked[a])
                 tile_elems = max(tile_elems, elems)
                 if elems > budget:
                     ok = False
                 for i, a in enumerate(path):
                     if a in m.reduced and mode[a] == "seq":
-                        if any(b in m.parallel and mode[b] != "tile" for b in path[i + 1 :]):
+                        if any(
+                            b in m.parallel and mode[b] != "tile" for b in path[i + 1 :]
+                        ):
                             ok = False
             if not ok:
                 continue
             passes = 0
             for buf, nbytes in external_reads.items():
                 passes += nbytes * _passes(kernel, buf, mode)
-            dims, atom_dim = _make_dims(kernel, grid, grid_blocked, inner, mode, strides, contiguous)
+            dims, atom_dim = _make_dims(
+                kernel, grid, grid_blocked, inner, mode, strides, contiguous
+            )
             cfgs = _configs(dims, tile_elems, max_configs)
             programs = _programs(dims, cfgs[0])
             if programs < min_programs:
                 continue
-            n_contig_tile = sum(1 for a in inner if a in contiguous and mode[a] == "tile")
+            n_contig_tile = sum(
+                1 for a in inner if a in contiguous and mode[a] == "tile"
+            )
             n_seq = sum(1 for a in inner if mode[a] == "seq")
             step = math.prod(cfgs[0].blocks.values()) if cfgs[0].blocks else 1
             cost = (passes, max(0, MIN_TILE - step), -n_contig_tile, n_seq, step)
@@ -159,7 +185,13 @@ def _make_dims(kernel, grid, grid_blocked, inner, mode, strides, contiguous):
     dims: list[Dim] = []
     atom_dim: dict[str, Dim] = {}
     for a in grid_sorted:
-        d = Dim(a, kernel.sizes[a], "grid", blocked=grid_blocked[a], contiguous=a in contiguous)
+        d = Dim(
+            a,
+            kernel.sizes[a],
+            "grid",
+            blocked=grid_blocked[a],
+            contiguous=a in contiguous,
+        )
         dims.append(d)
         atom_dim[a] = d
     for a in inner_sorted:
@@ -167,7 +199,9 @@ def _make_dims(kernel, grid, grid_blocked, inner, mode, strides, contiguous):
         dims.append(d)
         atom_dim[a] = d
     # tensor axes: blocked grid dims first, then inner dims, contiguous one last
-    with_axis = [d for d in dims if d.kind == "grid" and d.blocked] + [d for d in dims if d.kind != "grid"]
+    with_axis = [d for d in dims if d.kind == "grid" and d.blocked] + [
+        d for d in dims if d.kind != "grid"
+    ]
     for axis, d in enumerate(with_axis):
         d.axis = axis
     return dims, atom_dim
@@ -184,9 +218,17 @@ def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
 
 
 def _block_candidates(base: int, lo: int) -> list[int]:
-    cands = [b for b in (2, 4, 8, 16, 32, 64, 128) if b >= lo and MIN_TILE <= base * b <= MAX_TILE_PER_STEP]
+    cands = [
+        b
+        for b in (2, 4, 8, 16, 32, 64, 128)
+        if b >= lo and MIN_TILE <= base * b <= MAX_TILE_PER_STEP
+    ]
     if not cands:
-        cands = [max(lo, 1)] if base * lo <= MAX_TILE_PER_STEP else [max(1, MAX_TILE_PER_STEP // base)]
+        cands = (
+            [max(lo, 1)]
+            if base * lo <= MAX_TILE_PER_STEP
+            else [max(1, MAX_TILE_PER_STEP // base)]
+        )
     return cands[:3]
 
 
@@ -203,7 +245,13 @@ def _configs(dims: list[Dim], tile_elems: int, max_configs: int) -> list[LaunchC
         elems = math.prod(blocks.values()) if blocks else 1
         if elems > MAX_TILE_PER_STEP:
             continue
-        warps = [8, 16] if elems >= MAX_TILE_PER_STEP else [4, 8] if elems >= MIN_TILE else [2, 4]
+        warps = (
+            [8, 16]
+            if elems >= MAX_TILE_PER_STEP
+            else [4, 8]
+            if elems >= MIN_TILE
+            else [2, 4]
+        )
         stages = [1, 2] if any(d.kind == "seq" for d in dims) else [1]
         for w in warps:
             for s in stages:

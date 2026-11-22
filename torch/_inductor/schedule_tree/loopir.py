@@ -25,7 +25,9 @@ class Dim:
     kind: str  # 'grid' | 'seq' | 'tile'
     blocked: bool = True  # False: one element per program (scalar grid dim)
     axis: int | None = None  # tensor axis; None = scalar
-    bounds: list[sympy.Expr] = dataclasses.field(default_factory=list)  # extra predicates
+    bounds: list[sympy.Expr] = dataclasses.field(
+        default_factory=list
+    )  # extra predicates
     contiguous: bool = False  # stride-1 dim of some access (coalescing hint)
 
     def __post_init__(self) -> None:
@@ -107,8 +109,12 @@ class Program:
     name: str
     dims: list[Dim]
     body: list[Any] = dataclasses.field(default_factory=list)
-    internal: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)  # register buffers
-    workspaces: dict[str, tuple[Any, list[sympy.Expr]]] = dataclasses.field(default_factory=dict)
+    internal: OrderedSet[str] = dataclasses.field(
+        default_factory=OrderedSet
+    )  # register buffers
+    workspaces: dict[str, tuple[Any, list[sympy.Expr]]] = dataclasses.field(
+        default_factory=dict
+    )
     partials: dict[str, Any] = dataclasses.field(default_factory=dict)
     _n: int = 0
 
@@ -149,11 +155,24 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         elif isinstance(s, Reduce):
             lines.append(f"{pad}{s.out} = {s.rtype}({s.value}, tile axes {s.dims})")
         elif isinstance(s, Carry):
-            lines.append(f"{pad}{s.out} = carry {s.rtype}({s.value}) across {s.loop.dim}")
+            lines.append(
+                f"{pad}{s.out} = carry {s.rtype}({s.value}) across {s.loop.dim}"
+            )
         elif isinstance(s, Masked):
             lines.append(f"{pad}{s.out} = masked({s.mask}, other={s.other}):")
             _print(s.body, lines, depth + 1)
             lines.append(f"{pad}  -> {s.result}")
 
 
-__all__ = ["Carry", "Dim", "Load", "Loop", "Masked", "Op", "Program", "Reduce", "Store", "Value"]
+__all__ = [
+    "Carry",
+    "Dim",
+    "Load",
+    "Loop",
+    "Masked",
+    "Op",
+    "Program",
+    "Reduce",
+    "Store",
+    "Value",
+]

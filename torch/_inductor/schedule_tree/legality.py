@@ -23,14 +23,15 @@ from __future__ import annotations
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
-
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 
 from .structure import _norm_div, Cmp, Member
 
 
 def _digit_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
-    return sympy.Symbol(f"{tag}_{v}_{p}".replace(" ", ""), integer=True, nonnegative=True)
+    return sympy.Symbol(
+        f"{tag}_{v}_{p}".replace(" ", ""), integer=True, nonnegative=True
+    )
 
 
 def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | None:
@@ -40,7 +41,9 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
     for v, ds in m.var_digits.items():
         var_expr[v] = sum((_digit_sym(tag, v, p) * p for p, _ in ds), sympy.S.Zero)
 
-    def span(v: sympy.Symbol, lo: sympy.Expr, hi: sympy.Expr | None) -> sympy.Expr | None:
+    def span(
+        v: sympy.Symbol, lo: sympy.Expr, hi: sympy.Expr | None
+    ) -> sympy.Expr | None:
         ds = m.var_digits.get(v)
         if ds is None:
             return None
@@ -57,7 +60,9 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
 
     index = sympy.sympify(index)
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
-    index = index.replace(lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div)
+    index = index.replace(
+        lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div
+    )
     rep = {}
     vars_ = OrderedSet(m.vars)
     for f in index.atoms(sympy.Function):
@@ -78,7 +83,9 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
     return sympy.expand(index.xreplace(rep).xreplace(var_expr))
 
 
-def _linear(expr: sympy.Expr, syms: list[sympy.Symbol]) -> tuple[sympy.Expr, dict[sympy.Symbol, sympy.Expr]] | None:
+def _linear(
+    expr: sympy.Expr, syms: list[sympy.Symbol]
+) -> tuple[sympy.Expr, dict[sympy.Symbol, sympy.Expr]] | None:
     coefs = {}
     for s in syms:
         c = expr.diff(s)
@@ -92,7 +99,11 @@ def _linear(expr: sympy.Expr, syms: list[sympy.Symbol]) -> tuple[sympy.Expr, dic
 def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     """(w0, [(stride, size, atom)] ascending) if the write is a dense bijection
     from p's parallel digits, else an error string."""
-    syms = {_digit_sym("p", v, pl): (v, pl) for v, ds in p.var_digits.items() for pl, _ in ds}
+    syms = {
+        _digit_sym("p", v, pl): (v, pl)
+        for v, ds in p.var_digits.items()
+        for pl, _ in ds
+    }
     w = digitize(windex, p, "p", cmp)
     if w is None:
         return "write index is not affine in the digits"
@@ -125,7 +136,12 @@ def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     return w0, slots
 
 
-Decomp = dict[str, tuple[int, list[tuple[str, sympy.Expr]]]]  # producer atom -> (offset, [(consumer atom, k)])
+# producer atom -> (offset, [(consumer atom, k)], div, mod): the atom's value at
+# the consumer's coordinates is ((offset + sum(k * atom)) // div) % mod; mod is
+# None for a slot that was proven to hold the whole read on its own
+Decomp = dict[
+    str, tuple[sympy.Expr, list[tuple[str, sympy.Expr]], sympy.Expr, sympy.Expr | None]
+]
 
 
 def check_edge(
@@ -154,25 +170,44 @@ def _check_edge(c, p, buf, shared, cmp):
     slot_atoms = OrderedSet(atom for _, _, atom in slots)
     for a in shared:
         if a not in slot_atoms:
-            size1 = any(cmp.eq(dict(p.var_digits[v])[pl], pl) for (v, pl), b in p.digit_atom.items() if b == a)
+            size1 = any(
+                cmp.eq(dict(p.var_digits[v])[pl], pl)
+                for (v, pl), b in p.digit_atom.items()
+                if b == a
+            )
             if not size1:
-                return f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}", decomps
-    csyms = {_digit_sym("c", v, pl): (v, pl) for v, ds in c.var_digits.items() for pl, _ in ds}
+                return (
+                    f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}",
+                    decomps,
+                )
+    csyms = {
+        _digit_sym("c", v, pl): (v, pl)
+        for v, ds in c.var_digits.items()
+        for pl, _ in ds
+    }
     for rd in rdeps:
         r = digitize(rd.index, c, "c", cmp)
         if r is None:
-            return f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}", decomps
+            return (
+                f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}",
+                decomps,
+            )
         lin = _linear(r, list(csyms))
         if lin is None:
             return f"{c.name} reads {buf} nonlinearly", decomps
         r0, coefs = lin
         off = cmp.sv.simplify(r0 - w0)
         if not off.is_Integer or off < 0:
-            return f"{c.name} reads {buf} at a non-static or negative offset {off}", decomps
+            return (
+                f"{c.name} reads {buf} at a non-static or negative offset {off}",
+                decomps,
+            )
         off = int(off)
         # per-slot offset and extent
         slot_off = {}
-        slot_terms: dict[str, list[tuple[sympy.Symbol, sympy.Expr]]] = {atom: [] for _, _, atom in slots}
+        slot_terms: dict[str, list[tuple[sympy.Symbol, sympy.Expr]]] = {
+            atom: [] for _, _, atom in slots
+        }
         rem = off
         for s, size, atom in reversed(slots):
             if s.is_Integer:
@@ -181,7 +216,10 @@ def _check_edge(c, p, buf, shared, cmp):
             elif cmp.lt(rem, s):
                 slot_off[atom] = 0
             else:
-                return f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}", decomps
+                return (
+                    f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}",
+                    decomps,
+                )
         for sym, coef in coefs.items():
             # home slot: the largest write stride dividing the coefficient; the
             # per-slot bound below rejects overflow into the next slot
@@ -191,27 +229,76 @@ def _check_edge(c, p, buf, shared, cmp):
                     home = (atom, cmp.div(coef, s))
                     break
             if home is None:
-                return f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot", decomps
+                return (
+                    f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot",
+                    decomps,
+                )
             slot_terms[home[0]].append((sym, home[1]))
-        for s, size, atom in slots:
+
+        # a consumer term whose extent spans several producer digits is checked
+        # against the merged (flattened) size of consecutive slots; a shared slot
+        # never merges (it must carry the program's own coordinate exactly)
+        def term_hi(atom: str) -> sympy.Expr:
             hi = sympy.Integer(slot_off[atom])
             for sym, k in slot_terms[atom]:
                 v, pl = csyms[sym]
-                rng = cmp.div(dict(c.var_digits[v])[pl], pl)
-                hi = hi + k * (rng - 1)
-            if not cmp.lt(hi, size):
-                return f"{c.name} reads {buf} past atom {atom} of {p.name} (max {hi} >= {size})", decomps
+                hi = hi + k * (cmp.div(dict(c.var_digits[v])[pl], pl) - 1)
+            return hi
+
+        groups: list[list[int]] = []
+        i = 0
+        while i < len(slots):
+            j = i
+            while True:
+                hi, rel = sympy.S.Zero, sympy.S.One
+                for s_, n_, a_ in slots[i : j + 1]:
+                    hi = hi + term_hi(a_) * rel
+                    rel = cmp.sv.simplify(rel * n_)
+                if cmp.lt(hi, rel):
+                    break
+                if (
+                    j + 1 >= len(slots)
+                    or slots[j][2] in shared
+                    or slots[j + 1][2] in shared
+                ):
+                    return (
+                        f"{c.name} reads {buf} past atom {slots[j][2]} of {p.name} (max {hi} >= {rel})",
+                        decomps,
+                    )
+                j += 1
+            groups.append(list(range(i, j + 1)))
+            i = j + 1
+        for s, size, atom in slots:
             if atom in shared:
                 ts = slot_terms[atom]
                 if slot_off[atom] != 0 or len(ts) != 1 or not cmp.eq(ts[0][1], 1):
-                    return f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}", decomps
+                    return (
+                        f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}",
+                        decomps,
+                    )
                 v, pl = csyms[ts[0][0]]
                 if c.digit_atom[(v, pl)] != atom:
-                    return f"{c.name} reads {buf} on shared atom {atom} through a different digit", decomps
-        decomps[rd.index] = {
-            atom: (slot_off[atom], [(c.digit_atom[csyms[sym]], k) for sym, k in slot_terms[atom]])
-            for _, _, atom in slots
-        }
+                    return (
+                        f"{c.name} reads {buf} on shared atom {atom} through a different digit",
+                        decomps,
+                    )
+        decomp: Decomp = {}
+        for group in groups:
+            off_flat, parts_flat, rel = sympy.S.Zero, [], sympy.S.One
+            rels = []
+            for l in group:
+                _, n_, a_ = slots[l]
+                rels.append(rel)
+                off_flat = off_flat + slot_off[a_] * rel
+                parts_flat += [
+                    (c.digit_atom[csyms[sym]], k * rel) for sym, k in slot_terms[a_]
+                ]
+                rel = cmp.sv.simplify(rel * n_)
+            for l, div in zip(group, rels):
+                _, n_, a_ = slots[l]
+                mod = n_ if len(group) > 1 else None
+                decomp[a_] = (off_flat, parts_flat, div, mod)
+        decomps[rd.index] = decomp
     return None, decomps
 
 
