@@ -17,6 +17,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.value_ranges import ValueRanges
 
 from .. import config, ir
 from ..codegen.common import ArgName, ConstexprArg, SizeArg
@@ -31,11 +32,25 @@ from ..codegen.triton_utils import (
 )
 from ..utils import IndentedBuffer, Placeholder, ScopedDict, triton_type
 from ..virtualized import V
-from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
+from .loopir import (
+    Dim,
+    Fold,
+    Load,
+    Loop,
+    Masked,
+    Op,
+    Param,
+    Partial,
+    Program,
+    Reduce,
+    Splat,
+    Store,
+    uses,
+    Value,
+)
 
 
 if TYPE_CHECKING:
-    from .lower import Partial
     from .realization import LaunchConfig
 
 
@@ -152,10 +167,15 @@ class Emitter:
         self.val: dict[Any, Any] = {}
         self.entry: dict[Dim, Any] = {}
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
-        self.nacc = 0
         self.workspace: dict[
-            str, tuple[str, str, int]
-        ] = {}  # loopir ws name -> (ptr arg, outer name, element offset)
+            Param, tuple[str, str, int]
+        ] = {}  # workspace param -> (ptr arg, outer name, element offset)
+        # loop-carried slots: the iter arg (and its init, when nothing else
+        # reads it) are emitted under one `_accN` name; a Fold that is the
+        # slot's yield and the iter arg's only use is written in place
+        self.acc_name: dict[Value, str] = {}
+        self.nacc = 0
+        self.inplace: OrderedSet[Value] = OrderedSet()
 
     # ---------------------------------------------------------------- kernel
 
@@ -175,19 +195,49 @@ class Emitter:
                 self.prefix[d] for d in p.dims if self._const_mask(d)
             )
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
-            for name, (dtype, sizes) in p.workspaces.items():
-                # same-dtype workspaces share one allocation, at element offsets
-                self.workspace[name] = k.args.workspace(
-                    sympy.Mul(*sizes), False, dtype=dtype
-                )
+            for prm in p.params:
+                self.declare(prm)
+            self.plan_loops(p.body, uses(p.body))
             code = IndentedBuffer()
             for d in p.dims:
                 if d.kind != "seq":
                     self.define_dim(code, d)
             self.region(code, p.body, {})
             body = code.getvalue()
-            k.remove_kernel_local_buffers()
         return self._wrap(body)
+
+    def declare(self, prm: Param) -> None:
+        k = self.k
+        if prm.role == "in":
+            k.args.input(prm.name)
+        elif prm.role == "out":
+            k.args.output(prm.name)
+        elif prm.role == "workspace":
+            # same-dtype workspaces share one allocation, at element offsets
+            self.workspace[prm] = k.args.workspace(
+                sympy.Mul(*prm.shape), False, dtype=prm.dtype
+            )
+        elif prm.role == "size":
+            k.args.size(prm.sym)
+        else:
+            raise NotImplementedError(f"schedule_tree: {prm.role} param {prm.name}")
+
+    def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
+        for s in stmts:
+            if isinstance(s, Loop):
+                folds = {f.out: f for f in s.body if isinstance(f, Fold)}
+                for arg, init, y in zip(s.iter_args, s.inits, s.yields):
+                    name = f"_acc{self.nacc}"
+                    self.nacc += 1
+                    self.acc_name[arg] = name
+                    if n_uses[init] == 1:
+                        self.acc_name[init] = name
+                    f = folds.get(y)
+                    if f is not None and f.acc is arg and n_uses[arg] == 1:
+                        self.inplace.add(y)
+                self.plan_loops(s.body, n_uses)
+            elif isinstance(s, Masked):
+                self.plan_loops(s.body, n_uses)
 
     def _wrap(self, body: str) -> str:
         k, p = self.k, self.p
@@ -302,9 +352,8 @@ class Emitter:
                 _, outer1, off1 = self.workspace[part.ws]
                 same = (
                     outer0 == outer1
-                    and off1 == off0 + prev.parts * prev.numel
-                    and (prev.parts, prev.numel, prev.rtype)
-                    == (part.parts, part.numel, part.rtype)
+                    and off1 == off0 + sympy.Mul(*prev.ws.shape)
+                    and (prev.ws.shape, prev.rtype) == (part.ws.shape, part.rtype)
                 )
                 if same:
                     g.append(part)
@@ -313,9 +362,9 @@ class Emitter:
         for gi, g in enumerate(groups):
             first = g[0]
             _, outer, off = self.workspace[first.ws]
-            parts, numel = sv(first.parts), sv(first.numel)
+            parts, numel = (sv(x) for x in first.ws.shape)
             op = {"max": "amax", "min": "amin"}.get(first.rtype, first.rtype)
-            end = sv(off + len(g) * first.parts * first.numel)
+            end = sv(off + len(g) * sympy.Mul(*first.ws.shape))
             if len(g) == 1:
                 results = [f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"]
             else:
@@ -328,7 +377,7 @@ class Emitter:
                 buffer = V.graph.get_buffer(part.buf)
                 shape = [sv(s) for s in buffer.get_layout().size]
                 reduced += f".view([{', '.join(shape)}])"
-                if part.dtype != part.ws_dtype:
+                if part.dtype != part.ws.dtype:
                     reduced += f".to({part.dtype})"
                 spec = buffer.get_output_spec()
                 if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
@@ -383,10 +432,11 @@ class Emitter:
             code.writeline(f"{p}mask = {' & '.join(terms)}")
 
     def live_masks(self, dims: list[Dim]) -> list[str]:
+        k = self.k
         return [
             f"{self.prefix[d]}mask"
             for d in dims
-            if self.prefix[d] not in self.k.const_mask
+            if self.prefix[d] in k.active and self.prefix[d] not in k.const_mask
         ]
 
     def active_dims(self) -> list[Dim]:
@@ -412,13 +462,15 @@ class Emitter:
                     **{kk: self.arg(v) for kk, v in s.kwargs.items()},
                 )
             elif isinstance(s, Load):
-                self.val[s.out] = V.ops.load(s.buf, s.index.xreplace(self.sub))
+                self.val[s.out] = V.ops.load(s.buf.name, s.index.xreplace(self.sub))
             elif isinstance(s, Store):
                 self.store(code, s)
+            elif isinstance(s, Splat):
+                self.splat(code, s)
             elif isinstance(s, Reduce):
                 self.reduce(code, s)
-            elif isinstance(s, Carry):
-                self.carry(code, s)
+            elif isinstance(s, Fold):
+                self.fold(code, s)
             elif isinstance(s, Masked):
                 self.masked(code, s, cache)
             elif isinstance(s, Loop):
@@ -439,14 +491,14 @@ class Emitter:
         )
         try:
             index = s.index.xreplace(self.sub)
-            if s.buf in self.workspace:
+            if s.buf.role == "workspace":
                 ptr, _, off = self.workspace[s.buf]
                 indexing = k.indexing(index + off, dense_indexing=True, block_ptr=False)
                 code.writeline(
                     f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})"
                 )
             else:
-                V.ops.store(s.buf, index, v, s.mode)
+                V.ops.store(s.buf.name, index, v, s.mode)
         finally:
             k.active = saved
 
@@ -499,19 +551,42 @@ class Emitter:
             )
         self.val[s.out] = v if v.dtype == s.dtype else V.ops.to_dtype(v, s.dtype)
 
-    def carry(self, code: IndentedBuffer, c: Carry) -> None:
+    def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k = self.k
-        v = self._upcast(self.val[c.value])
+        shape = ["1"] * k.triton_tensor_ndim()
+        for d in s.dims:
+            shape[d.axis] = self.block_name(d)
+        expr = f"tl.full([{', '.join(shape)}], {constant_repr(s.value)}, {triton_type(s.dtype)})"
+        name = self.acc_name.get(s.out)
+        if name is None:
+            self.val[s.out] = k.cse.generate(
+                code, expr, dtype=s.dtype, shape=tuple(shape)
+            )
+        else:
+            code.writeline(f"{name} = {expr}")
+            self.val[s.out] = k.create_cse_var(
+                name, ValueRanges.unknown(), s.dtype, tuple(shape)
+            )
+
+    def fold(self, code: IndentedBuffer, s: Fold) -> None:
+        k = self.k
+        acc, v = self.val[s.acc], self._upcast(self.val[s.value])
         masks = self.live_masks(self.active_dims())
-        default = ir.Reduction.default_accumulator(c.rtype, v.dtype)
         if masks:
+            default = ir.Reduction.default_accumulator(s.rtype, v.dtype)
             v = k.cse.generate(
                 code,
                 f"tl.where({' & '.join(masks)}, {v}, {constant_repr(default)})",
                 dtype=v.dtype,
                 shape=tuple(k.dense_size_list()),
             )
-        code.writeline(f"{c.acc} = {_COMBINE[c.rtype](c.acc, v)}")
+        expr = _COMBINE[s.rtype](acc, v)
+        if s.out in self.inplace:
+            code.writeline(f"{acc} = {expr}")
+            self.val[s.out] = acc
+            return
+        shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
+        self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
 
     def masked(self, code: IndentedBuffer, s: Masked, cache: Any) -> None:
         k = self.k
@@ -536,40 +611,25 @@ class Emitter:
     def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:
         k, d = self.k, lp.dim
         p, block = self.prefix[d], self.block_name(d)
+        for arg, init in zip(lp.iter_args, lp.inits):
+            name, v = self.acc_name[arg], self.val[init]
+            if str(v) != name:
+                code.writeline(f"{name} = {v}")
+                v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
+            self.val[arg] = v
         k.active.add(p)
-        dense = k.dense_size_list()
-        for c in lp.carries:
-            c.acc = f"_acc{self.nacc}"
-            self.nacc += 1
-            acc_dtype = (
-                torch.float32 if c.dtype in (torch.float16, torch.bfloat16) else c.dtype
-            )
-            default = constant_repr(
-                ir.Reduction.default_accumulator(c.rtype, acc_dtype)
-            )
-            code.writeline(
-                f"{c.acc} = tl.full([{', '.join(dense)}], {default}, {triton_type(acc_dtype)})"
-            )
         code.writeline(f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):")
         with code.indent():
             self.define_dim(code, d)
             self.region(code, lp.body, ScopedDict(cache))
+            k.loads = k.compute = k.stores = code
+            for arg, y in zip(lp.iter_args, lp.yields):
+                if str(self.val[y]) != str(self.val[arg]):
+                    code.writeline(f"{self.val[arg]} = {self.val[y]}")
         k.active.discard(p)
         k.cse._cache = cache
-        for c in lp.carries:
-            shape = list(dense)
-            shape[d.axis] = "1"
-            acc_dtype = (
-                torch.float32 if c.dtype in (torch.float16, torch.bfloat16) else c.dtype
-            )
-            v = k.cse.generate(
-                code,
-                f"{_REDUCE_FN[c.rtype]}({c.acc}, {d.axis}, keep_dims=True)",
-                dtype=acc_dtype,
-                shape=tuple(shape),
-            )
-            self.val[c.out] = v if acc_dtype == c.dtype else V.ops.to_dtype(v, c.dtype)
-        self.region(code, lp.post, ScopedDict(cache))
+        for arg, r in zip(lp.iter_args, lp.results):
+            self.val[r] = self.val[arg]
 
 
 __all__ = ["Adapter", "Emitter", "assign_prefixes"]

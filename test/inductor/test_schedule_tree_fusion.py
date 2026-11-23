@@ -8,6 +8,7 @@ import sympy
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+from torch._inductor.schedule_tree import loopir
 from torch._inductor.schedule_tree.structure import Kernel, Member
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
@@ -595,6 +596,55 @@ class TestScheduleTreeLegality(TestCase):
         self.assertEqual(len(k.grid), 1)
         self.assertEqual(k.sizes[k.grid[0]], 256)
         self.assertEqual(list(k.by_name["op0"].bounded), [d0])
+
+
+class TestLoopIR(TestCase):
+    def test_general_recurrence_is_expressible(self):
+        # an EMA across the sequential dim: loop state that is not a reduction
+        # fold (no Fold, no identity), carried as an explicit iter arg
+        g, seq, tile = (
+            loopir.Dim("a0", 64, "grid", blocked=False),
+            loopir.Dim("a1", 128, "seq", axis=0),
+            loopir.Dim("a2", 256, "tile", axis=1),
+        )
+        x = loopir.Param("arg0_1", "in", torch.float32, [64, 128, 256])
+        y = loopir.Param("buf0", "out", torch.float32, [64, 256])
+        prog = loopir.Program("ema", [g, seq, tile], [x, y])
+        v = [prog.value() for _ in range(8)]
+        lp = loopir.Loop(
+            seq, iter_args=[v[1]], inits=[v[0]], yields=[v[5]], results=[v[6]]
+        )
+        lp.body = [
+            loopir.Load(x, 256 * seq.sym + 32768 * g.sym + tile.sym, v[2]),
+            loopir.Op("constant", (0.9, torch.float32), {}, v[3]),
+            loopir.Op("mul", (v[1], v[3]), {}, v[4]),
+            loopir.Op("add", (v[4], v[2]), {}, v[5]),
+        ]
+        prog.body = [
+            loopir.Splat(0.0, torch.float32, [tile], v[0]),
+            lp,
+            loopir.Reduce("sum", torch.float32, v[6], [seq], v[7]),
+            loopir.Store(y, 256 * g.sym + tile.sym, v[7]),
+        ]
+        self.assertExpectedInline(
+            str(prog),
+            """\
+program ema grid [a0[64]] dims [a0[64], a1[128], a2[256]]
+  in arg0_1: torch.float32[64, 128, 256]
+  out buf0: torch.float32[64, 256]
+  %1 = splat(0.0, torch.float32, dims [a2[256]])
+  loop a1[128] iter(%2 = %1) -> %7:
+    %3 = load arg0_1[32768*d_a0 + 256*d_a1 + d_a2]
+    %4 = constant(0.9, torch.float32)
+    %5 = mul(%2, %4)
+    %6 = add(%5, %3)
+    yield %6
+  %8 = sum(%7, tile axes [a1[128]])
+  store buf0[256*d_a0 + d_a2] = %8""",
+        )
+        n = loopir.uses(prog.body)
+        self.assertEqual((n[v[0]], n[v[1]], n[v[5]], n[v[6]]), (1, 1, 1, 1))
+        self.assertEqual(n[v[7]], 1)
 
 
 if __name__ == "__main__":

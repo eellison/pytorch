@@ -20,10 +20,24 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import ModularIndexing
 
+from .. import ir
 from ..ops_handler import DefaultHandler
 from ..utils import sympy_subs
 from ..virtualized import V
-from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
+from .loopir import (
+    Dim,
+    Fold,
+    Load,
+    Loop,
+    Masked,
+    Op,
+    Param,
+    Partial,
+    Program,
+    Reduce,
+    Splat,
+    Store,
+)
 from .structure import (
     Kernel,
     Leaf as TreeLeaf,
@@ -65,18 +79,6 @@ class Leaf:
         return out
 
 
-@dataclasses.dataclass
-class Partial:
-    buf: str  # the buffer the finalize writes
-    src: str  # the member's own output buffer (== buf unless renamed)
-    ws: str
-    numel: sympy.Expr  # elements per program-slice of the partial
-    parts: sympy.Expr  # number of slices (the grid dim's extent)
-    rtype: str
-    dtype: torch.dtype
-    ws_dtype: torch.dtype
-
-
 _MULTI_OUTPUT = dict.fromkeys(MULTI_OUTPUT_REDUCTIONS, 2)
 
 
@@ -98,6 +100,7 @@ class _Recorder(DefaultHandler):
         ):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
         out = self.lw.prog.value()
+        self.lw.note_syms(*args)
         self.region.append(Op(name, args, kwargs, out))
         return out
 
@@ -113,7 +116,8 @@ class _Recorder(DefaultHandler):
         lw = self.lw
         if name not in lw.defs:
             out = lw.prog.value()
-            self.region.append(Load(name, index, out))
+            lw.note_syms(index)
+            self.region.append(Load(lw.param(name, "in"), index, out))
             return out
         value, store_index = lw.defs[name]
         if V.graph.sizevars.statically_known_equals(store_index, index):
@@ -151,7 +155,7 @@ class _Recorder(DefaultHandler):
             return
         lw = self.lw
         lw.defs[name] = (value, index)
-        if name in lw.prog.internal:
+        if name in lw.internal:
             return
         if mode is not None:
             raise NotImplementedError(f"schedule_tree: store mode {mode}")
@@ -161,16 +165,17 @@ class _Recorder(DefaultHandler):
             rtype, _ = lw.dtypes[value]
             out = lw.renames.get(name, name)
             dtype = V.graph.get_dtype(out)
-            ws = f"{out}_partial"
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            lw.partials[out] = Partial(
-                out, name, ws, numel, hi.extent, rtype, dtype, ws_dtype
-            )
-            lw.prog.workspaces[ws] = (ws_dtype, [hi.extent, numel])
-            name, index = ws, index + numel * hi.sym
-        self.region.append(Store(name, index, value, mode))
+            ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.extent, numel])
+            lw.prog.params.append(ws)
+            lw.prog.partials[out] = Partial(out, name, ws, rtype, dtype)
+            buf, index = ws, index + numel * hi.sym
+        else:
+            buf = lw.param(name, "out")
+        lw.note_syms(index)
+        self.region.append(Store(buf, index, value, mode))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value)
@@ -189,15 +194,38 @@ class _Recorder(DefaultHandler):
             self.region.append(Reduce(rtype, dtype, value, tile, out))
             value = out
         for lp in seq:  # innermost first; the rest of the member runs after that loop
-            out = prog.value()
-            c = Carry(rtype, dtype, value, lp, out)
-            self.region.append(c)
-            lp.carries.append(c)
-            self.region = lp.post
-            value = out
+            value = self.fold_across(lp, rtype, dtype, value)
         if n_out == 1:
             self.lw.dtypes[value] = (rtype, dtype)
         return value
+
+    def fold_across(self, lp: Loop, rtype: str, dtype: Any, value: Any) -> Any:
+        """Accumulate `value` across `lp` as an explicit iter arg: a full-tile
+        identity splat before the loop, a Fold in the body yielded back, and the
+        reduction over the loop axis of the result after the loop. Recording
+        continues in the loop's parent region."""
+        prog = self.lw.prog
+        acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        inside = self.loops[: self.loops.index(lp) + 1]
+        dims = [
+            d
+            for d in prog.dims
+            if d.axis is not None
+            and (d.kind != "seq" or any(d is l.dim for l in inside))
+        ]
+        init, acc, out, res, red = (prog.value() for _ in range(5))
+        identity = ir.Reduction.default_accumulator(rtype, acc_dtype)
+        parent = self.lw.parent_region[lp]
+        at = next(i for i, s in enumerate(parent) if s is lp)
+        parent.insert(at, Splat(identity, acc_dtype, dims, init))
+        self.region.append(Fold(rtype, acc, value, out))
+        lp.iter_args.append(acc)
+        lp.inits.append(init)
+        lp.yields.append(out)
+        lp.results.append(res)
+        self.region = parent
+        parent.append(Reduce(rtype, dtype, res, [lp.dim], red))
+        return red
 
 
 class Lowering:
@@ -214,14 +242,39 @@ class Lowering:
     ) -> None:
         self.kernel = kernel
         self.real = real
+        self.internal = OrderedSet(internal)
         self.renames = dict(renames or {})
         self.defs: dict[str, tuple[Any, sympy.Expr]] = {}
         self.dtypes: dict[Any, tuple[str, Any]] = {}
-        self.partials: dict[str, Partial] = {}
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
         self.leaves: dict[str, Leaf] = {}
-        self.prog = Program(name, real.dims, internal=OrderedSet(internal))
+        self.params: dict[str, Param] = {}
+        self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
+        self.parent_region: dict[Loop, list[Any]] = {}
+        self.prog = Program(name, real.dims)
+
+    def param(self, name: str, role: str) -> Param:
+        p = self.params.get(name)
+        if p is None:
+            buf = V.graph.get_buffer(name)
+            p = Param(
+                name,
+                role,
+                V.graph.get_dtype(name),
+                list(buf.get_size()),
+                list(buf.get_stride()),
+            )
+            self.params[name] = p
+            self.prog.params.append(p)
+        elif p.role != role:
+            p.role = "inout"  # codespell:ignore inout
+        return p
+
+    def note_syms(self, *exprs: Any) -> None:
+        for e in exprs:
+            if isinstance(e, sympy.Expr):
+                self.syms |= e.free_symbols
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
@@ -237,7 +290,11 @@ class Lowering:
 
     def run(self) -> Program:
         self._walk(self.kernel.root, self.prog.body, [])
-        self.prog.partials = self.partials
+        for d in self.prog.dims:
+            self.note_syms(d.extent, *d.bounds)
+        dim_syms = OrderedSet(d.sym for d in self.prog.dims)
+        for s in sorted(self.syms - dim_syms, key=str):
+            self.prog.params.append(Param(str(s), "size", sym=s))
         return self.prog
 
     def _walk(self, children: list[Any], region: list[Any], loops: list[Loop]) -> None:
@@ -247,6 +304,7 @@ class Lowering:
                 if dim.kind == "seq":
                     lp = Loop(dim)
                     region.append(lp)
+                    self.parent_region[lp] = region
                     self._walk(ch.children, lp.body, loops + [lp])
                 else:  # tile atoms add a tensor axis, not a loop
                     self._walk(ch.children, region, loops)
@@ -331,4 +389,4 @@ def lower(
     return Lowering(name, kernel, real, internal, renames).run()
 
 
-__all__ = ["Leaf", "Lowering", "Partial", "lower"]
+__all__ = ["Leaf", "Lowering", "lower"]
