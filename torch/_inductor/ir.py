@@ -1995,7 +1995,9 @@ class Reduction(Loops):
 
             # Find the reduction that get split
             split_reduction = None
-            if config.triton.mix_order_reduction and isinstance(out, TensorBox):
+            if (
+                config.triton.mix_order_reduction or config.triton.schedule_tree_fusion
+            ) and isinstance(out, TensorBox):
 
                 def _find_split_reduction(
                     cur_node: TensorBox,

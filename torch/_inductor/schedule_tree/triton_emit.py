@@ -153,8 +153,8 @@ class Emitter:
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.nacc = 0
         self.workspace: dict[
-            str, tuple[str, str]
-        ] = {}  # loopir ws name -> (ptr arg, outer name)
+            str, tuple[str, str, int]
+        ] = {}  # loopir ws name -> (ptr arg, outer name, element offset)
 
     # ---------------------------------------------------------------- kernel
 
@@ -175,12 +175,10 @@ class Emitter:
             )
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             for name, (dtype, sizes) in p.workspaces.items():
-                ptr, outer, off = k.args.workspace(
+                # same-dtype workspaces share one allocation, at element offsets
+                self.workspace[name] = k.args.workspace(
                     sympy.Mul(*sizes), False, dtype=dtype
                 )
-                if off != 0:
-                    raise AssertionError(f"unexpected workspace offset {off}")
-                self.workspace[name] = (ptr, outer)
             code = IndentedBuffer()
             for d in p.dims:
                 if d.kind != "seq":
@@ -292,11 +290,12 @@ class Emitter:
         for buf, part in self.p.partials.items():
             if buf in V.graph.removed_buffers:
                 continue
-            _, outer = self.workspace[part.ws]
+            _, outer, off = self.workspace[part.ws]
             parts = wrapper.codegen_python_sizevar(part.parts)
             numel = wrapper.codegen_python_sizevar(part.numel)
             op = {"max": "amax", "min": "amin"}.get(part.rtype, part.rtype)
-            reduced = f"{outer}.view({parts}, {numel}).{op}(dim=0)"
+            end = wrapper.codegen_python_sizevar(off + part.parts * part.numel)
+            reduced = f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"
             buffer = V.graph.get_buffer(buf)
             shape = [
                 wrapper.codegen_python_sizevar(s) for s in buffer.get_layout().size
@@ -414,8 +413,8 @@ class Emitter:
         try:
             index = s.index.xreplace(self.sub)
             if s.buf in self.workspace:
-                ptr, _ = self.workspace[s.buf]
-                indexing = k.indexing(index, dense_indexing=True, block_ptr=False)
+                ptr, _, off = self.workspace[s.buf]
+                indexing = k.indexing(index + off, dense_indexing=True, block_ptr=False)
                 code.writeline(
                     f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})"
                 )

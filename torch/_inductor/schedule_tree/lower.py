@@ -67,7 +67,8 @@ class Leaf:
 
 @dataclasses.dataclass
 class Partial:
-    buf: str
+    buf: str  # the buffer the finalize writes
+    src: str  # the member's own output buffer (== buf unless renamed)
     ws: str
     numel: sympy.Expr  # elements per program-slice of the partial
     parts: sympy.Expr  # number of slices (the grid dim's extent)
@@ -157,13 +158,15 @@ class _Recorder(DefaultHandler):
         if (hi := self.leaf.partial_over) is not None:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
             numel = sympy.Mul(*[r for _, r, dims in ivars if hi not in dims])
-            rtype, dtype = lw.dtypes[value]
-            ws = f"{name}_partial"
+            rtype, _ = lw.dtypes[value]
+            out = lw.renames.get(name, name)
+            dtype = V.graph.get_dtype(out)
+            ws = f"{out}_partial"
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            lw.partials[name] = Partial(
-                name, ws, numel, hi.extent, rtype, dtype, ws_dtype
+            lw.partials[out] = Partial(
+                out, name, ws, numel, hi.extent, rtype, dtype, ws_dtype
             )
             lw.prog.workspaces[ws] = (ws_dtype, [hi.extent, numel])
             name, index = ws, index + numel * hi.sym
@@ -202,10 +205,16 @@ class Lowering:
     member body runs once under _Recorder with its vars expressed in the dims."""
 
     def __init__(
-        self, name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]
+        self,
+        name: str,
+        kernel: Kernel,
+        real: Realization,
+        internal: OrderedSet[str],
+        renames: dict[str, str] | None = None,
     ) -> None:
         self.kernel = kernel
         self.real = real
+        self.renames = dict(renames or {})
         self.defs: dict[str, tuple[Any, sympy.Expr]] = {}
         self.dtypes: dict[Any, tuple[str, Any]] = {}
         self.partials: dict[str, Partial] = {}
@@ -313,9 +322,13 @@ class Lowering:
 
 
 def lower(
-    name: str, kernel: Kernel, real: Realization, internal: OrderedSet[str]
+    name: str,
+    kernel: Kernel,
+    real: Realization,
+    internal: OrderedSet[str],
+    renames: dict[str, str] | None = None,
 ) -> Program:
-    return Lowering(name, kernel, real, internal).run()
+    return Lowering(name, kernel, real, internal, renames).run()
 
 
 __all__ = ["Leaf", "Lowering", "Partial", "lower"]

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
 
@@ -22,13 +22,22 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config, ir, metrics
 from ..dependencies import MemoryDep
-from ..scheduler import BaseSchedulerNode, FusedSchedulerNode, Scheduler, SchedulerNode
+from ..scheduler import (
+    BaseSchedulerNode,
+    FusedSchedulerNode,
+    MixOrderReduction,
+    Scheduler,
+    SchedulerNode,
+)
 from ..virtualized import V
 from .lower import lower
 from .realization import Realization, realize, split_chunk
 from .structure import Kernel, Member
 from .triton_emit import Emitter
 
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 log = logging.getLogger(__name__)
 WINDOW = 4  # how far ahead in the schedule a partner may be
@@ -41,17 +50,91 @@ class Plan:
     internal: OrderedSet[str]
     members: list[Member]
     min_programs: int = 1
+    # lowering-split partial buffer -> its finalize's output, which the tree's
+    # own finalize produces instead (the partial buffer is never materialized)
+    renames: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class ScheduleTreeFusedNode(FusedSchedulerNode):
+    """`members` are emitted by the tree kernel; `absorbed` are the finalizes
+    of lowering-split members, whose outputs the tree's wrapper finalize writes."""
+
     def __init__(
-        self, scheduler: Scheduler, snodes: list[BaseSchedulerNode], plan: Plan
+        self,
+        scheduler: Scheduler,
+        members: list[BaseSchedulerNode],
+        absorbed: list[SchedulerNode],
+        plan: Plan,
     ) -> None:
-        super().__init__(scheduler, snodes)
+        super().__init__(scheduler, members + absorbed)
+        self.members = members
+        self.absorbed = absorbed
         self.plan = plan
 
     def codegen_schedule_tree(self, backend: Any) -> None:
         codegen_tree_node(self, backend)
+
+
+def _members(node: BaseSchedulerNode) -> list[BaseSchedulerNode]:
+    if isinstance(node, ScheduleTreeFusedNode):
+        return list(node.members)
+    return list(node.get_nodes())
+
+
+def _absorbed(node: BaseSchedulerNode) -> list[SchedulerNode]:
+    return list(node.absorbed) if isinstance(node, ScheduleTreeFusedNode) else []
+
+
+def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
+    """The second-stage reduction over a lowering-split partial, when the tree
+    can take it over: it is the partial's only user, reads nothing else, and
+    is a plain same-type reduction into a fixed/flexible buffer."""
+    if (
+        not isinstance(snode, SchedulerNode)
+        or not isinstance(snode.node, ir.ComputedBuffer)
+        or not MixOrderReduction.is_split_reduction(snode)
+        or len(snode.get_outputs()) != 1
+    ):
+        return None
+    out = snode.get_outputs()[0]
+    users = [u for u in out.users if not u.is_weak]
+    if len(users) != 1:
+        return None
+    f = users[0].node
+    if (
+        not isinstance(f, SchedulerNode)
+        or not isinstance(f.node, ir.ComputedBuffer)
+        or f.node._split_size is not None
+        or f.node.get_reduction_type() != snode.node.get_reduction_type()
+        or len(f.get_outputs()) != 1
+        or type(f.node.layout) not in (ir.FixedLayout, ir.FlexibleLayout)
+        or OrderedSet(d.name for d in f.read_writes.reads)
+        != OrderedSet([out.get_name()])
+    ):
+        return None
+    return f
+
+
+def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
+    """cancel_reduction_split() in place; returns the exact undo (the body is
+    reverted, and the body cache on the buffer is cleared so a later recompute
+    sees the split data again)."""
+    saved = (
+        snode._body,
+        snode._sizes,
+        snode.group,
+        snode.read_writes,
+        snode.unmet_dependencies,
+    )
+    snode.cancel_reduction_split()
+
+    def restore() -> None:
+        snode._body, snode._sizes, snode.group = saved[:3]
+        snode.read_writes, snode.unmet_dependencies = saved[3:]
+        snode.clear_read_writes_dependent_caches()
+        snode.node.get_default_sizes_body.clear_cache(snode.node)  # type: ignore[union-attr]
+
+    return restore
 
 
 def _backend_is_triton(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
@@ -117,6 +200,7 @@ def plan_kernel(
     split: dict[tuple[str, sympy.Symbol], int] | None = None,
     partial_over: dict[str, sympy.Symbol] | None = None,
     min_programs: int = 1,
+    renames: dict[str, str] | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> dry-run lowering + emission."""
     members = [Member.from_scheduler_node(s) for s in snodes]
@@ -126,16 +210,20 @@ def plan_kernel(
     kernel = Kernel(members, split, partial_over)
     if kernel.error:
         return None, kernel.error
+    renames = dict(renames or {})
+    for m in members:
+        if m.write_bufs & OrderedSet(renames) and m.name not in kernel.partial_over:
+            return None, f"{m.name}: lowering-split member is not a split partial"
     reals = realize(kernel, min_programs)
     if not reals:
         return None, f"no feasible realization with >= {min_programs} programs"
     real = reals[0]
     internal = _internal_buffers(scheduler, snodes)
-    plan = Plan(kernel, real, internal, members, min_programs)
+    plan = Plan(kernel, real, internal, members, min_programs, renames)
     count = metrics.generated_kernel_count
     try:
         with V.graph.set_current_device(snodes[0].get_device()):
-            prog = lower("dry_run", kernel, real, internal)
+            prog = lower("dry_run", kernel, real, internal, renames)
             Emitter(prog, snodes, real.configs).source()
     except NotImplementedError as e:
         return None, str(e)
@@ -151,26 +239,27 @@ def _programs_alone(
         if isinstance(node, ScheduleTreeFusedNode):
             cache[id(node)] = node.plan.real.programs
         else:
-            plan, _ = plan_kernel(scheduler, list(node.get_nodes()))
+            plan, _ = plan_kernel(scheduler, _members(node))
             cache[id(node)] = plan.real.programs if plan else 1 << 30
     return cache[id(node)]
 
 
+_SPLITTABLE = ("sum", "max", "min", "prod")
+
+
 def _split_candidates(
-    members: list[Member],
+    members: list[Member], min_programs: int = 1
 ) -> list[tuple[dict[tuple[str, sympy.Symbol], int], dict[str, sympy.Symbol]]]:
     """Split moves to try: a reduction member's reduce var, chunked so one
-    program streams ~schedule_tree_split_bytes, becomes (chunks, rows) with the
-    chunks on the grid and a finalize outside the kernel."""
+    program streams ~schedule_tree_split_bytes (fewer rows if that would not
+    give min_programs chunks), becomes (chunks, rows) with the chunks on the
+    grid and a finalize outside the kernel. Every reduction member that
+    reduces over the same atoms writes a partial."""
     out = []
     sv = V.graph.sizevars
     Kernel(members)  # unify, so atoms are comparable across members
     for m in members:
-        if (
-            not m.is_reduction
-            or m.rtype not in ("sum", "max", "min", "prod")
-            or m.snode is None
-        ):
+        if not m.is_reduction or m.rtype not in _SPLITTABLE or m.snode is None:
             continue
         parallel_elsewhere = OrderedSet(
             a for o in members if o is not m for a in o.parallel
@@ -184,17 +273,50 @@ def _split_candidates(
             default=4,
         )
         for v in m.reduce_vars:
-            if (
-                v not in m.var_digits
-                or not OrderedSet(m.atoms_of(v)) & parallel_elsewhere
-            ):
+            atoms = OrderedSet(m.atoms_of(v)) if v in m.var_digits else OrderedSet()
+            if not atoms & parallel_elsewhere:
                 continue
             others = sympy.Mul(*[m.ranges[u] for u in m.vars if u != v])
+            rows = sv.optimization_hint(m.ranges[v])
             chunk = split_chunk(itemsize, others)
-            if sv.optimization_hint(m.ranges[v]) < 2 * chunk:
+            while chunk > 16 and rows < min_programs * chunk:
+                chunk //= 2
+            if rows < 2 * chunk:
                 continue
-            out.append(({(m.name, v): chunk}, {m.name: v}))
+            partial = {
+                o.name: u
+                for o in members
+                if o.is_reduction
+                for u in o.reduce_vars
+                if u in o.var_digits and atoms & OrderedSet(o.atoms_of(u))
+            }
+            if (
+                all(o.rtype in _SPLITTABLE for o in members if o.name in partial)
+                and (({(m.name, v): chunk}, partial)) not in out
+            ):
+                out.append(({(m.name, v): chunk}, partial))
     return out
+
+
+def _plan_with_split(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    min_programs: int,
+    renames: dict[str, str],
+) -> tuple[Plan | None, str]:
+    plan, why = plan_kernel(
+        scheduler, snodes, min_programs=min_programs, renames=renames
+    )
+    if plan is None:
+        members = [Member.from_scheduler_node(s) for s in snodes]
+        for split, partial in _split_candidates(members, min_programs):
+            plan, why2 = plan_kernel(
+                scheduler, snodes, split, partial, min_programs, renames
+            )
+            if plan is not None:
+                break
+            why += f"; split {split}: {why2}"
+    return plan, why
 
 
 def try_fuse(
@@ -202,31 +324,85 @@ def try_fuse(
     a: BaseSchedulerNode,
     b: BaseSchedulerNode,
     cache: dict[int, int],
-) -> Plan | None:
-    snodes = list(a.get_nodes()) + list(b.get_nodes())
+    finalizes: dict[BaseSchedulerNode, SchedulerNode] | None = None,
+) -> tuple[Plan, list[SchedulerNode]] | None:
+    """Plan a + b. Members that lowering split are first tried as their
+    original unsplit reductions (their finalizes absorbed, the tree's split
+    move re-splitting them); if that fails they are restored and tried as-is.
+    A split partial never fuses with its own finalize."""
+    members = _members(a) + _members(b)
+    absorbed = _absorbed(a) + _absorbed(b)
+    finalizes = finalizes or {}
+    member_names = OrderedSet(s.get_name() for s in members)
+    pending: list[tuple[BaseSchedulerNode, SchedulerNode]] = []
+    for s in members:
+        f = finalizes.get(s)
+        if f is None or f in absorbed:
+            continue
+        if f.get_name() in member_names:
+            return None
+        container = scheduler.name_to_fused_node.get(f.get_name())
+        if type(container) not in (SchedulerNode, FusedSchedulerNode):
+            continue
+        if any(f.get_name() in m.ancestors for m in members):
+            return None
+        pending.append((s, f))
     min_programs = min(
         config.triton.schedule_tree_min_programs,
         max(_programs_alone(scheduler, a, cache), _programs_alone(scheduler, b, cache)),
     )
-    plan, why = plan_kernel(scheduler, snodes, min_programs=min_programs)
-    if plan is None:
-        members = [Member.from_scheduler_node(s) for s in snodes]
-        for split, partial in _split_candidates(members):
-            plan, why2 = plan_kernel(scheduler, snodes, split, partial, min_programs)
-            if plan is not None:
-                break
-            why += f"; split {split}: {why2}"
+    renames = {
+        next(iter(f.read_writes.reads)).name: f.get_outputs()[0].get_name()
+        for f in absorbed
+    }
+    why = ""
+    if pending:
+        restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
+        trial = dict(renames)
+        for s, f in pending:
+            trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
+        plan, why = _plan_with_split(scheduler, members, min_programs, trial)
+        if plan is not None:
+            return plan, absorbed + [f for _, f in pending]
+        for r in restores:
+            r()
+        why = f"unsplit: {why}; split: "
+    plan, why2 = _plan_with_split(scheduler, members, min_programs, renames)
     if plan is None:
         log.debug(
-            "schedule_tree: %s + %s rejected: %s", a.get_name(), b.get_name(), why
+            "schedule_tree: %s + %s rejected: %s%s",
+            a.get_name(),
+            b.get_name(),
+            why,
+            why2,
         )
-    return plan
+        return None
+    return plan, absorbed
+
+
+def _drop_from_container(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode], f: SchedulerNode
+) -> list[BaseSchedulerNode]:
+    """Remove an absorbed finalize from the schedule; whatever the regular
+    fuser had fused it with stays, as a smaller node."""
+    container = scheduler.name_to_fused_node[f.get_name()]
+    i = nodes.index(container)
+    rest = [s for s in container.get_nodes() if s is not f]
+    if not rest:
+        return nodes[:i] + nodes[i + 1 :]
+    node = rest[0] if len(rest) == 1 else FusedSchedulerNode(scheduler, rest)
+    for s in rest:
+        scheduler.name_to_fused_node[s.get_name()] = node
+    scheduler.node_to_stream[node] = scheduler.get_node_stream(container)
+    scheduler.node_to_mempool[node] = scheduler.node_to_mempool.get(container)
+    return nodes[:i] + [node] + nodes[i + 1 :]
 
 
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
     cache: dict[int, int] = {}
+    finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     fused_any = False
     changed = True
     while changed:
@@ -250,11 +426,12 @@ def fuse_post_pass(
                     continue
                 if scheduler.will_fusion_create_cycle(a, b):
                     continue
-                plan = try_fuse(scheduler, a, b, cache)
-                if plan is None:
+                result = try_fuse(scheduler, a, b, cache, finalizes)
+                if result is None:
                     continue
+                plan, absorbed = result
                 node3 = ScheduleTreeFusedNode(
-                    scheduler, list(a.get_nodes()) + list(b.get_nodes()), plan
+                    scheduler, _members(a) + _members(b), absorbed, plan
                 )
                 log.debug(
                     "schedule_tree: fused %s + %s:\n%s",
@@ -262,12 +439,15 @@ def fuse_post_pass(
                     b.get_name(),
                     plan.kernel.show(),
                 )
+                nodes = [n for n in nodes if n is not a and n is not b]
+                for f in absorbed:
+                    if f not in _absorbed(a) and f not in _absorbed(b):
+                        nodes = _drop_from_container(scheduler, nodes, f)
                 scheduler.name_to_fused_node.update(
                     {n.get_name(): node3 for n in node3.get_nodes()}
                 )
                 scheduler.node_to_stream[node3] = scheduler.get_node_stream(a)
                 scheduler.node_to_mempool[node3] = scheduler.node_to_mempool.get(a)
-                nodes = [n for n in nodes if n is not a and n is not b]
                 nodes.insert(i, node3)
                 fused_any = changed = True
                 break
@@ -285,7 +465,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
 
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
-    snodes = list(node.get_nodes())
+    snodes = list(node.members)
     # realization is a pure function of the tree; recompute it on the current bodies
     plan, why = plan_kernel(
         node.scheduler,
@@ -293,6 +473,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.plan.kernel.split,
         _partial_vars(node.plan),
         node.plan.min_programs,
+        node.plan.renames,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -301,15 +482,16 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         plan.kernel,
         plan.real,
         plan.internal,
+        plan.renames,
     )
     log.debug("schedule_tree program:\n%s", prog)
     emitter = Emitter(prog, snodes, plan.real.configs)
     src_code = emitter.source()
     kernel = emitter.k
-    kernel.removed_buffers |= OrderedSet(plan.internal)
+    kernel.removed_buffers |= OrderedSet(plan.internal) | OrderedSet(plan.renames)
     kernel_name = backend.define_kernel(src_code, snodes, kernel)
     kernel.kernel_name = kernel_name
-    partial_bufs = OrderedSet(prog.partials)
+    partial_bufs = OrderedSet(p.src for p in prog.partials.values())
     with V.set_kernel_handler(kernel):
         for snode in snodes:
             if not (snode.get_buffer_names() & partial_bufs):

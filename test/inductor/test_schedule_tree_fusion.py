@@ -182,21 +182,21 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
         )
-        # main tree kernel + the lowering's split finalize
-        cfn = self._check(t6_rms_col, args, 1, 2, dynamic_dim0=dynamic)
+        # one tree kernel: the lowering's split finalize is absorbed
+        cfn = self._check(t6_rms_col, args, 1, 1, dynamic_dim0=dynamic)
         if dynamic:
             alt = (args[0][:16000], args[1])  # not a multiple of the row chunk
             self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
 
     def test_t6_softmax_col(self):
         x = torch.randn(32768, 768, device=GPU_TYPE)
-        self._check(t6_softmax_col, (x,), 1, 2)
+        self._check(t6_softmax_col, (x,), 1, 1)
 
     def test_t6_rownorm_col(self):
         x = (
             torch.rand(32768, 768, device=GPU_TYPE) + 0.5
         )  # keep row sums away from zero
-        self._check(t6_rownorm_col, (x,), 1, 2)
+        self._check(t6_rownorm_col, (x,), 1, 1)
 
     @inductor_config.patch(split_reductions=False)
     @parametrize("dynamic", [False, True])
@@ -213,6 +213,44 @@ class TestScheduleTreeFusion(TestCase):
             for n in (16000, 100):  # ragged, and fewer rows than one chunk
                 alt = (args[0][:n], args[1])
                 self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    @parametrize("rows", [32768, 30001])
+    def test_t6_presplit_column_sum(self, rows):
+        # the lowering split the column sum (partial + finalize): the tree takes
+        # the partial back as the unsplit reduction, absorbs the finalize and
+        # re-splits with its own chunk, so the row stat is computed once and
+        # nothing is loaded under a second mask
+        args = (
+            torch.randn(rows, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, codes = run_and_get_code(torch.compile(t6_rms_col), *args)
+        self.assertEqual(len(kernel_names(codes)), 3, kernel_names(codes))
+        torch._dynamo.reset()
+        cfn = torch.compile(t6_rms_col, fullgraph=True)
+        out, codes = run_and_get_code(cfn, *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), 1, names)
+        self.assertTrue(names[0].startswith("triton_sch_"), names)
+        src = codes[0][codes[0].index("def triton_sch_") :]
+        src = src[: src.index("\n\n\n")]
+        loads = re.findall(r"tl\.load\((in_ptr\d+ \+ \([^)]*\))", src)
+        self.assertEqual(len(loads), len(set(loads)), loads)
+        self.assertEqual(src.count("libdevice.rsqrt"), 1)
+        self.assertNotIn("mask & tmp", src)
+        self.assertIn(".sum(dim=0)", codes[0])
+        self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
+
+    def test_split_partial_never_fuses_with_finalize(self):
+        # colstat -> row: the only partner the split partial could take is its
+        # own finalize (the row kernel depends on the finalize), so the tree
+        # must leave today's three kernels alone
+        def fn(x):
+            return (x / x.sum(0, keepdim=True)).sum(1)
+
+        args = (torch.rand(32768, 768, device=GPU_TYPE) + 0.5,)
+        self._check(fn, args, 0, 3)
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
