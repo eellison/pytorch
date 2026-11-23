@@ -55,6 +55,55 @@ class Plan:
     renames: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
+@dataclasses.dataclass
+class ShadowRecord:
+    """One codegen decision in replace/take_all mode, for offline analysis."""
+
+    nodes: list[str]
+    status: str  # "tree" | "tree_fused" (post-pass fusion) | "fallback"
+    why: str = ""
+    kernel_name: str = ""
+    tree: str = ""
+    dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    programs: int = 0
+
+
+shadow_log: list[ShadowRecord] = []
+
+
+def _shadow_tree_record(
+    snodes: list[BaseSchedulerNode], plan: Plan, kernel_name: str, status: str
+) -> ShadowRecord:
+    real = plan.real
+    return ShadowRecord(
+        [s.get_name() for s in snodes],
+        status,
+        kernel_name=kernel_name,
+        tree=plan.kernel.show(),
+        dims=[
+            {
+                "name": d.name,
+                "extent": str(d.extent),
+                "kind": d.kind,
+                "blocked": d.blocked,
+                "axis": d.axis,
+                "contiguous": d.contiguous,
+            }
+            for d in real.dims
+        ],
+        configs=[
+            {
+                "blocks": dict(c.blocks),
+                "num_warps": c.num_warps,
+                "num_stages": c.num_stages,
+            }
+            for c in real.configs
+        ],
+        programs=real.programs,
+    )
+
+
 class ScheduleTreeFusedNode(FusedSchedulerNode):
     """`members` are emitted by the tree kernel; `absorbed` are the finalizes
     of lowering-split members, whose outputs the tree's wrapper finalize writes."""
@@ -150,25 +199,29 @@ def _backend_is_triton(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
     return isinstance(backend, TritonScheduling)
 
 
-def _eligible(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
+def _ineligible(scheduler: Scheduler, node: BaseSchedulerNode) -> str | None:
     if type(node) not in (SchedulerNode, FusedSchedulerNode, ScheduleTreeFusedNode):
-        return False
+        return f"node type {type(node).__name__}"
     if not _backend_is_triton(scheduler, node):
-        return False
+        return "not a triton gpu node"
     for snode in node.get_nodes():
         if not isinstance(snode, SchedulerNode) or not isinstance(
             snode.node, ir.ComputedBuffer
         ):
-            return False
+            return f"{snode.get_name()}: not a ComputedBuffer"
         if snode.has_aliasing_or_mutation() or snode.node.get_mutation_names():
-            return False
+            return f"{snode.get_name()}: aliasing or mutation"
         if not all(isinstance(d, MemoryDep) for d in snode.read_writes.reads):
-            return False
+            return f"{snode.get_name()}: non-MemoryDep read"
         body = snode._body
         exprs = list(body.var_ranges.values()) + list(body.indexing_exprs.values())
         if free_unbacked_symbols(exprs):
-            return False
-    return True
+            return f"{snode.get_name()}: unbacked symbols"
+    return None
+
+
+def _eligible(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
+    return _ineligible(scheduler, node) is None
 
 
 def _shares_data(a: BaseSchedulerNode, b: BaseSchedulerNode) -> bool:
@@ -402,6 +455,7 @@ def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
     cache: dict[int, int] = {}
+    take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     fused_any = False
     changed = True
@@ -414,7 +468,7 @@ def fuse_post_pass(
                 b = nodes[j]
                 if (
                     not _eligible(scheduler, b)
-                    or a.group == b.group
+                    or (a.group == b.group and not take_all)
                     or not _shares_data(a, b)
                 ):
                     continue
@@ -477,6 +531,34 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
+    _emit(snodes, plan, backend, "tree_fused")
+
+
+def codegen_node_via_tree(
+    scheduler: Scheduler, node: BaseSchedulerNode, backend: Any
+) -> bool:
+    """replace/take_all: emit a regular (fused) node through the tree, keeping
+    its grouping. False means the caller falls back to the regular codegen."""
+    from ..codegen.cuda_combined_scheduling import CUDACombinedScheduling
+
+    if isinstance(backend, CUDACombinedScheduling):
+        backend = backend._triton_scheduling
+    snodes = list(node.get_nodes())
+    names = [s.get_name() for s in snodes]
+    why = _ineligible(scheduler, node)
+    plan = None
+    if why is None:
+        plan, why = plan_kernel(scheduler, snodes)
+    if plan is None:
+        shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
+        return False
+    _emit(snodes, plan, backend)
+    return True
+
+
+def _emit(
+    snodes: list[BaseSchedulerNode], plan: Plan, backend: Any, status: str = "tree"
+) -> None:
     prog = lower(
         str(torch._inductor.utils.Placeholder.KERNEL_NAME),
         plan.kernel,
@@ -491,6 +573,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     kernel.removed_buffers |= OrderedSet(plan.internal) | OrderedSet(plan.renames)
     kernel_name = backend.define_kernel(src_code, snodes, kernel)
     kernel.kernel_name = kernel_name
+    shadow_log.append(_shadow_tree_record(snodes, plan, kernel_name, status))
     partial_bufs = OrderedSet(p.src for p in prog.partials.values())
     with V.set_kernel_handler(kernel):
         for snode in snodes:
@@ -517,6 +600,8 @@ def _partial_vars(plan: Plan) -> dict[str, sympy.Symbol]:
 __all__ = [
     "Plan",
     "ScheduleTreeFusedNode",
+    "ShadowRecord",
+    "codegen_node_via_tree",
     "codegen_tree_node",
     "fuse_post_pass",
     "plan_kernel",
