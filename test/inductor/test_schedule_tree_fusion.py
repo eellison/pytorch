@@ -318,6 +318,50 @@ class TestScheduleTreeFusion(TestCase):
         w = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(blockwise_weight_quant, (w,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
 
+    def test_seq_and_tile_reduce(self):
+        # one member reduces a2 (tile) under the a1 loop, the other reduces a1
+        # and a2: the a1 accumulator must not span the a2 axis, or the lanes
+        # past a2's extent carry garbage into a broadcast store
+        def f(t):
+            return t.sum(2), t.sum((1, 2))
+
+        t = torch.randn(1000, 128, 169, device=GPU_TYPE)
+        self._check(f, (t,), 1, 1, tol=dict(rtol=1e-3, atol=1e-1))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_post_pass_rejects_intermediate_dependency(self):
+        # a and a*c share buf0 and have the same group, but a*c depends on a
+        # through the matmul: fusing them would put the matmul both before
+        # and after the kernel
+        def f(x, w):
+            a = torch.sin(x)
+            c = torch.cos(a @ w)
+            return a * c
+
+        args = (
+            torch.randn(256, 256, device=GPU_TYPE),
+            torch.randn(256, 256, device=GPU_TYPE),
+        )
+        out = torch.compile(f, fullgraph=True)(*args)
+        self.assertEqual(out, f(*args), rtol=1e-3, atol=1e-2)
+
+    @inductor_config.patch(
+        {
+            "triton.schedule_tree_mode": "replace",
+            "triton.mix_order_reduction": True,
+            "triton.cooperative_reductions": False,
+        }
+    )
+    def test_replace_skips_ops_removed_by_mix_order_reduction(self):
+        # the mix-order kernel folds the column sum's second stage into its
+        # wrapper epilogue and marks that op removed; the tree must not emit it
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        out = torch.compile(f, fullgraph=True)(x)
+        self._close(out, f(x), dict(rtol=1e-3, atol=1e-2))
+
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             args = (
@@ -596,6 +640,31 @@ class TestScheduleTreeLegality(TestCase):
         self.assertEqual(len(k.grid), 1)
         self.assertEqual(k.sizes[k.grid[0]], 256)
         self.assertEqual(list(k.by_name["op0"].bounded), [d0])
+
+    def test_grid_y_z_capped(self):
+        # the stride-1 atom takes program_id(0); the 100352 rows land on
+        # program_id(1), which the launch API caps at 65535 programs
+        from torch._inductor.schedule_tree.realization import _programs_per_dim, realize
+
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 100352), (d1, 128)],
+                    [],
+                    [("x", 128 * d0 + d1)],
+                    [("y", 128 * d0 + d1)],
+                )
+            ]
+        )
+        self.assertIsNone(k.error, k.error)
+        reals = realize(k)
+        self.assertTrue(reals)
+        for r in reals:
+            for c in r.configs:
+                self.assertTrue(
+                    all(n <= 65535 for n in _programs_per_dim(r.dims, c)[1:])
+                )
 
 
 class TestLoopIR(TestCase):

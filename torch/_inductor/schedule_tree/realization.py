@@ -26,7 +26,7 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
-from ..runtime.runtime_utils import next_power_of_2
+from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
 from ..virtualized import V
 from .loopir import Dim
 from .structure import (
@@ -152,7 +152,13 @@ def realize(
             spans = [
                 [a for a in grid if grid_blocked[a]] + list(path) for _, path in paths
             ]
-            cfgs = _configs(dims, spans, max_configs, live)
+            cfgs = [
+                c
+                for c in _configs(dims, spans, max_configs, live)
+                if _grid_fits(dims, c)
+            ]
+            if not cfgs:
+                continue
             programs = max(_programs(dims, c) for c in cfgs)
             if programs < min_programs:
                 continue
@@ -234,14 +240,23 @@ def _elems(spans: list[list[str]], blocks: dict[str, int]) -> int:
     return max((math.prod(blocks.get(a, 1) for a in span) for span in spans), default=1)
 
 
-def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
-    programs = 1
+def _programs_per_dim(dims: list[Dim], cfg: LaunchConfig) -> list[int]:
+    out = []
     for d in dims:
         if d.kind != "grid":
             continue
         n = _hint(d.extent)
-        programs *= -(-n // cfg.blocks[d.name]) if d.blocked else n
-    return programs
+        out.append(-(-n // cfg.blocks[d.name]) if d.blocked else n)
+    return out
+
+
+def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
+    return math.prod(_programs_per_dim(dims, cfg))
+
+
+def _grid_fits(dims: list[Dim], cfg: LaunchConfig) -> bool:
+    """program_id(1) and program_id(2) are capped by the launch API."""
+    return all(n <= get_max_y_grid() for n in _programs_per_dim(dims, cfg)[1:])
 
 
 BLOCKS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)

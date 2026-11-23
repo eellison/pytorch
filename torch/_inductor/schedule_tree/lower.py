@@ -258,8 +258,10 @@ class _Recorder(DefaultHandler):
             )
             self.region.append(Reduce(rtype, dtype, value, tile, out))
             value = out
+        done = list(tile)
         for lp in seq:  # innermost first; the rest of the member runs after that loop
-            value = self.fold_across(lp, rtype, dtype, value)
+            value = self.fold_across(lp, rtype, dtype, value, done)
+            done.append(lp.dim)
         if n_out == 1:
             self.lw.dtypes[value] = (rtype, dtype)
         return value
@@ -272,11 +274,14 @@ class _Recorder(DefaultHandler):
             identity = identity[0]
         return self.lw.op(self.region, "where", (mask, value, identity), {})
 
-    def fold_across(self, lp: Loop, rtype: str, dtype: Any, value: Any) -> Any:
-        """Accumulate `value` across `lp` as an explicit iter arg: a full-tile
-        identity splat before the loop, a Fold in the body yielded back, and the
-        reduction over the loop axis of the result after the loop. Recording
-        continues in the loop's parent region."""
+    def fold_across(
+        self, lp: Loop, rtype: str, dtype: Any, value: Any, done: list[Dim]
+    ) -> Any:
+        """Accumulate `value` across `lp` as an explicit iter arg: an identity
+        splat before the loop over the dims the value still spans (not the
+        `done` dims it was already reduced over), a Fold in the body yielded
+        back, and the reduction over the loop axis of the result after the
+        loop. Recording continues in the loop's parent region."""
         prog = self.lw.prog
         acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
         inside = self.loops[: self.loops.index(lp) + 1]
@@ -284,6 +289,7 @@ class _Recorder(DefaultHandler):
             d
             for d in prog.dims
             if d.axis is not None
+            and not any(d is x for x in done)
             and (d.kind != "seq" or any(d is l.dim for l in inside))
         ]
         value = self.identity_outside(self.mask_for(dims), rtype, acc_dtype, value)

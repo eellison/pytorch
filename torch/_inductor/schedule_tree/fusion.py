@@ -235,6 +235,25 @@ def _shares_data(a: BaseSchedulerNode, b: BaseSchedulerNode) -> bool:
     return bool(reads_a & reads_b)
 
 
+def _has_intermediate(
+    scheduler: Scheduler,
+    a: BaseSchedulerNode,
+    b: BaseSchedulerNode,
+    absorbable: OrderedSet[str],
+) -> bool:
+    """b depends on a through a node outside the pair; fusing them would put
+    that node both before and after the kernel (the regular fuser's
+    'intermediate nodes between node1 & node2' check). Split finalizes the
+    tree absorbs into the kernel are not intermediates."""
+    names = a.get_operation_names()
+    outside = b.ancestors - names - b.get_operation_names() - absorbable
+    return any(
+        bool(scheduler.name_to_fused_node[n].ancestors & names)
+        for n in outside
+        if n in scheduler.name_to_fused_node
+    )
+
+
 def _internal_buffers(
     scheduler: Scheduler, snodes: list[BaseSchedulerNode]
 ) -> OrderedSet[str]:
@@ -478,7 +497,12 @@ def fuse_post_pass(
                     continue
                 if scheduler.node_to_mempool.get(a) != scheduler.node_to_mempool.get(b):
                     continue
-                if scheduler.will_fusion_create_cycle(a, b):
+                absorbable = OrderedSet(
+                    f.get_name() for s in _members(a) if (f := finalizes.get(s))
+                )
+                if scheduler.will_fusion_create_cycle(a, b) or _has_intermediate(
+                    scheduler, a, b, absorbable
+                ):
                     continue
                 result = try_fuse(scheduler, a, b, cache, finalizes)
                 if result is None:
@@ -543,7 +567,10 @@ def codegen_node_via_tree(
 
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
-    snodes = list(node.get_nodes())
+    # ops the mix-order reduction codegen already folded into another kernel
+    snodes = [s for s in node.get_nodes() if s.get_name() not in scheduler.removed_ops]
+    if not snodes:
+        return True
     names = [s.get_name() for s in snodes]
     why = _ineligible(scheduler, node)
     plan = None
