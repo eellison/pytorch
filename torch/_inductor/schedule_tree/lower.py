@@ -3,15 +3,18 @@
 Lowering walks the tree and runs every member body once under a recording
 ops handler. The only decisions made here are structural: which buffers stay
 in registers, where a reduction's result lives (tile reduce vs. carried across
-a sequential loop), split-reduction partials, which extra masks a bounded var
-needs, and how a read of a produced buffer at other coordinates is served
-(the producer is pointwise: it is recomputed at the consumer's coordinates,
-using the slot decomposition legality proved).
+a sequential loop), split-reduction partials, the masks (one i1 value per dim
+per region for its tail and bounds, and-ed onto the memory ops that index
+that dim; `ops.masked` predicates are folded into the same values), and how a
+read of a produced buffer at other coordinates is served (the producer is
+pointwise: it is recomputed at the consumer's coordinates, using the slot
+decomposition legality proved).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -29,7 +32,6 @@ from .loopir import (
     Fold,
     Load,
     Loop,
-    Masked,
     Op,
     Param,
     Partial,
@@ -80,6 +82,16 @@ class Leaf:
 
 
 _MULTI_OUTPUT = dict.fromkeys(MULTI_OUTPUT_REDUCTIONS, 2)
+_CMP = {
+    "lt": lambda a, b: sympy.Lt(a, b),
+    "gt": lambda a, b: sympy.Lt(b, a),
+    "le": lambda a, b: sympy.Le(a, b),
+    "ge": lambda a, b: sympy.Le(b, a),
+}
+
+
+def _is_pow2(n: sympy.Expr) -> bool:
+    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
 
 
 class _Recorder(DefaultHandler):
@@ -88,6 +100,7 @@ class _Recorder(DefaultHandler):
     ) -> None:
         self.lw, self.leaf, self.loops, self.region = lw, leaf, loops, region
         self.recomputing = 0
+        self.pred: Any = None  # conjunction of the enclosing ops.masked predicates
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if name in (
@@ -99,26 +112,76 @@ class _Recorder(DefaultHandler):
             "load_seed",
         ):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
-        out = self.lw.prog.value()
-        self.lw.note_syms(*args)
-        self.region.append(Op(name, args, kwargs, out))
-        return out
+        return self.lw.op(self.region, name, args, kwargs)
+
+    # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
+
+    def _scope(self) -> list[list[Any]]:
+        regions = [self.lw.prog.body] + [lp.body for lp in self.loops]
+        at = next(i for i, r in enumerate(regions) if r is self.region)
+        return regions[: at + 1]
+
+    def cse(self, key: tuple[Any, ...], make: Any) -> Any:
+        cache = self.lw.cache
+        for r in reversed(self._scope()):
+            if (id(r), key) in cache:
+                return cache[(id(r), key)]
+        v = cache[(id(self.region), key)] = make()
+        return v
+
+    def conj(self, preds: list[Any]) -> Any:
+        m = None
+        for p in filter(None, preds):
+            make = functools.partial(self.lw.op, self.region, "and_", (m, p))
+            m = p if m is None else self.cse(("and", m, p), make)
+        return m
+
+    def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
+        return self.conj([self.lw.dim_mask[d] for d in dims] + list(extra))
+
+    def index_dims(self, index: sympy.Expr) -> list[Dim]:
+        return [d for d in self.lw.prog.dims if d.sym in index.free_symbols]
+
+    def scope_dims(self) -> list[Dim]:
+        return [
+            d
+            for d in self.lw.prog.dims
+            if d.kind != "seq" or any(d is lp.dim for lp in self.loops)
+        ]
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
-        saved, self.region = self.region, []
-        result = body()
-        sub, self.region = self.region, saved
-        out = self.lw.prog.value()
-        self.region.append(Masked(mask, sub, result, other, out))
-        return out
+        """ops.masked lowered away: loads inside take the predicate on their
+        mask, the result is where(pred, result, other). A predicate the active
+        dim bounds already imply is dropped altogether; a result that is itself
+        a load made here takes `other` directly."""
+        if self.lw.implied(mask, self.scope_dims()):
+            return body()
+        saved, self.pred = self.pred, self.conj([self.pred, mask])
+        start = len(self.region)
+        try:
+            result = body()
+        finally:
+            self.pred = saved
+        for st in self.region[start:]:
+            if isinstance(st, Load) and st.out is result:
+                st.other = other
+                return result
+        return self.lw.op(self.region, "where", (mask, result, other), {})
 
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
         if name not in lw.defs:
-            out = lw.prog.value()
-            lw.note_syms(index)
-            self.region.append(Load(lw.param(name, "in"), index, out))
-            return out
+            buf = lw.param(name, "in")
+            mask = self.mask_for(self.index_dims(index), self.pred)
+
+            def make() -> Any:
+                lw.note_syms(index)
+                other = 0.0 if buf.dtype.is_floating_point else 0
+                out = lw.prog.value()
+                self.region.append(Load(buf, index, mask, other, out))
+                return out
+
+            return self.cse(("load", buf, index, mask), make)
         value, store_index = lw.defs[name]
         if V.graph.sizevars.statically_known_equals(store_index, index):
             return value
@@ -175,7 +238,8 @@ class _Recorder(DefaultHandler):
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index)
-        self.region.append(Store(buf, index, value, mode))
+        mask = self.mask_for(self.index_dims(index))
+        self.region.append(Store(buf, index, value, mask, mode))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value)
@@ -188,6 +252,7 @@ class _Recorder(DefaultHandler):
         if n_out > 1 and seq:
             raise NotImplementedError(f"schedule_tree: {rtype} carried across a loop")
         if tile:
+            value = self.identity_outside(self.mask_for(tile), rtype, src_dtype, value)
             out = (
                 tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
             )
@@ -198,6 +263,14 @@ class _Recorder(DefaultHandler):
         if n_out == 1:
             self.lw.dtypes[value] = (rtype, dtype)
         return value
+
+    def identity_outside(self, mask: Any, rtype: str, dtype: Any, value: Any) -> Any:
+        if mask is None:
+            return value
+        identity = ir.Reduction.default_accumulator(rtype, dtype)
+        if isinstance(identity, (tuple, list)):
+            identity = identity[0]
+        return self.lw.op(self.region, "where", (mask, value, identity), {})
 
     def fold_across(self, lp: Loop, rtype: str, dtype: Any, value: Any) -> Any:
         """Accumulate `value` across `lp` as an explicit iter arg: a full-tile
@@ -213,6 +286,7 @@ class _Recorder(DefaultHandler):
             if d.axis is not None
             and (d.kind != "seq" or any(d is l.dim for l in inside))
         ]
+        value = self.identity_outside(self.mask_for(dims), rtype, acc_dtype, value)
         init, acc, out, res, red = (prog.value() for _ in range(5))
         identity = ir.Reduction.default_accumulator(rtype, acc_dtype)
         parent = self.lw.parent_region[lp]
@@ -252,7 +326,61 @@ class Lowering:
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
         self.parent_region: dict[Loop, list[Any]] = {}
+        self.dim_mask: dict[
+            Dim, Any
+        ] = {}  # per dim: its tail/bounds predicate, or None
+        self.cache: dict[tuple[Any, ...], Any] = {}  # (id(region), key) -> Value
+        self.expr_of: dict[Any, sympy.Expr] = {}  # index_expr / constant Values
+        self.pred_of: dict[Any, Any] = {}  # comparisons of those, as sympy relations
         self.prog = Program(name, real.dims)
+
+    def op(
+        self, region: list[Any], name: str, args: tuple[Any, ...], kwargs: Any = None
+    ) -> Any:
+        out = self.prog.value()
+        self.note_syms(*args)
+        region.append(Op(name, args, kwargs or {}, out))
+        if name in ("index_expr", "constant"):
+            self.expr_of[out] = sympy.sympify(args[0])
+        elif name in _CMP and all(a in self.expr_of for a in args):
+            self.pred_of[out] = _CMP[name](self.expr_of[args[0]], self.expr_of[args[1]])
+        elif name == "and_" and all(a in self.pred_of for a in args):
+            self.pred_of[out] = sympy.And(self.pred_of[args[0]], self.pred_of[args[1]])
+        return out
+
+    def implied(self, pred: Any, dims: list[Dim]) -> bool:
+        """Is `pred` (an i1 Value) entailed by the tails and bounds of `dims`?"""
+        rel = self.pred_of.get(pred)
+        if rel is None:
+            return False
+        known = [sympy.Lt(d.sym, d.extent) for d in dims] + [
+            b for d in dims for b in d.bounds
+        ]
+        eq = V.graph.sizevars.statically_known_equals
+        return all(
+            any(
+                type(r) is type(k) and eq(r.lhs, k.lhs) and eq(r.rhs, k.rhs)
+                for k in known
+            )
+            for r in (rel.args if isinstance(rel, sympy.And) else [rel])
+        )
+
+    def define_mask(self, d: Dim, region: list[Any]) -> None:
+        """Tiles are pow2 blocks, so only a non-pow2 extent has a tail; scalar
+        grid dims never do. Bounds come from vars whose range the dims overrun."""
+        preds = [] if _is_pow2(d.extent) else [sympy.Lt(d.sym, d.extent)]
+        if d.kind == "grid" and not d.blocked:
+            preds = []
+        m = None
+        for b in preds + d.bounds:
+            lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
+            if b.rhs.is_number:
+                rhs = self.op(region, "constant", (int(b.rhs), torch.int32))
+            else:
+                rhs = self.op(region, "index_expr", (b.rhs, torch.int32))
+            v = self.op(region, "lt", (lhs, rhs))
+            m = v if m is None else self.op(region, "and_", (m, v))
+        self.dim_mask[d] = m
 
     def param(self, name: str, role: str) -> Param:
         p = self.params.get(name)
@@ -289,6 +417,11 @@ class Lowering:
         return self.leaves[m.name]
 
     def run(self) -> Program:
+        for m in self.kernel.members:
+            self.bound(self.leaf(m))
+        for d in self.prog.dims:
+            if d.kind != "seq":
+                self.define_mask(d, self.prog.body)
         self._walk(self.kernel.root, self.prog.body, [])
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
@@ -305,6 +438,7 @@ class Lowering:
                     lp = Loop(dim)
                     region.append(lp)
                     self.parent_region[lp] = region
+                    self.define_mask(dim, lp.body)
                     self._walk(ch.children, lp.body, loops + [lp])
                 else:  # tile atoms add a tensor axis, not a loop
                     self._walk(ch.children, region, loops)
@@ -313,9 +447,8 @@ class Lowering:
             else:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
-    def _leaf(self, leaf: Leaf, region: list[Any], loops: list[Loop]) -> None:
-        exprs = leaf.exprs()
-        for (var, rng, dims), expr in zip(leaf.vars, exprs):
+    def bound(self, leaf: Leaf) -> None:
+        for (var, rng, dims), expr in zip(leaf.vars, leaf.exprs()):
             stride = sympy.Mul(*[d.extent for d in dims])
             if not V.graph.sizevars.statically_known_equals(stride, rng):
                 bound = sympy.Lt(expr, rng)
@@ -326,6 +459,9 @@ class Lowering:
                     )
                 if bound not in inner[-1].bounds:
                     inner[-1].bounds.append(bound)
+
+    def _leaf(self, leaf: Leaf, region: list[Any], loops: list[Loop]) -> None:
+        exprs = leaf.exprs()
         n = leaf.member.n_iter
         with V.set_ops_handler(_Recorder(self, leaf, loops, region)):
             leaf.member.body(exprs[:n], exprs[n:])

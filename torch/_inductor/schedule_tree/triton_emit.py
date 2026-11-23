@@ -2,11 +2,13 @@
 over Inductor's TritonKernel.
 
 Reused from TritonKernel as-is: the ops handler (TritonKernelOverrides via
-CSEProxy), CSE, KernelArgs, `indexing()`, `load()`/`store()`, printers,
-imports, meta construction helpers. Owned here: range-tree construction from
-Dims, dim definitions and masks, sequential loops with carried accumulators,
-tile reductions, masked regions, region-scoped code buffers + CSE caches, the
-heuristics decorator and the kernel call.
+CSEProxy), CSE, KernelArgs, `indexing()` (pointer expression and broadcast
+only: the Adapter reports every range tree's mask as constant, so no mask is
+ever inferred), printers, imports, meta construction helpers. Owned here:
+range-tree construction from Dims, dim definitions, loads and stores with the
+program's explicit mask operand, sequential loops with iter args, tile
+reductions, region-scoped code buffers + CSE caches, the heuristics decorator
+and the kernel call.
 """
 
 from __future__ import annotations
@@ -20,24 +22,29 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.value_ranges import ValueRanges
 
 from .. import config, ir
-from ..codegen.common import ArgName, ConstexprArg, SizeArg
+from ..codegen.common import ArgName, ConstexprArg, DeferredLine, SizeArg
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
-from ..codegen.triton import TritonKernel
+from ..codegen.triton import TritonKernel, TritonSymbols
 from ..codegen.triton_utils import (
     config_of,
     equal_1_arg_indices,
     signature_to_meta,
     triton_meta_device_props,
 )
-from ..utils import IndentedBuffer, Placeholder, ScopedDict, triton_type
+from ..utils import (
+    DelayReplaceLine,
+    IndentedBuffer,
+    Placeholder,
+    ScopedDict,
+    triton_type,
+)
 from ..virtualized import V
 from .loopir import (
     Dim,
     Fold,
     Load,
     Loop,
-    Masked,
     Op,
     Param,
     Partial,
@@ -65,10 +72,6 @@ _GRID_PREFIXES = ("x", "y", "z")
 _INNER_PREFIXES = ("r0_", "r1_", "r2_", "r3_")
 
 
-def _is_pow2(n: sympy.Expr) -> bool:
-    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
-
-
 def assign_prefixes(prog: Program) -> dict[Dim, str]:
     grid = [d for d in prog.dims if d.kind == "grid"]
     inner = [d for d in prog.dims if d.kind != "grid"]
@@ -93,9 +96,6 @@ class Adapter(TritonKernel):
         self.active: OrderedSet[str] = (
             OrderedSet()
         )  # prefixes of dims live in the current region
-        self.const_mask: OrderedSet[str] = (
-            OrderedSet()
-        )  # prefixes whose mask is provably all-true
         tiling = {prefixes[d]: d.extent for d in prog.dims}
         numel = sympy.Mul(*[d.extent for d in prog.grid])
         rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
@@ -145,7 +145,7 @@ class Adapter(TritonKernel):
         return [t for t in self.range_trees if t.prefix in self.active]
 
     def _has_constant_mask(self, tree):
-        return tree.prefix in self.const_mask
+        return True  # masks are explicit operands; none is inferred from an index
 
     def codegen_kernel(self, name=None):
         raise AssertionError("schedule_tree kernels are emitted by Emitter")
@@ -166,6 +166,7 @@ class Emitter:
         self.configs = configs
         self.val: dict[Any, Any] = {}
         self.entry: dict[Dim, Any] = {}
+        self.index_var: dict[sympy.Symbol, Any] = {}  # dim symbol -> its index tile
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
             Param, tuple[str, str, int]
@@ -191,9 +192,12 @@ class Emitter:
                 e = tree.lookup(sympy.S.One, d.extent)
                 e.set_name(e.name)
                 self.entry[d], self.sub[d.sym] = e, e.symbol()
-            k.const_mask = OrderedSet(
-                self.prefix[d] for d in p.dims if self._const_mask(d)
-            )
+                self.index_var[d.sym] = k.create_cse_var(
+                    e.name,
+                    ValueRanges.unknown(),
+                    k.get_index_dtype_as_torch_dtype(),
+                    self.tile_shape([d]),
+                )
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             for prm in p.params:
                 self.declare(prm)
@@ -235,8 +239,6 @@ class Emitter:
                     f = folds.get(y)
                     if f is not None and f.acc is arg and n_uses[arg] == 1:
                         self.inplace.add(y)
-                self.plan_loops(s.body, n_uses)
-            elif isinstance(s, Masked):
                 self.plan_loops(s.body, n_uses)
 
     def _wrap(self, body: str) -> str:
@@ -389,15 +391,17 @@ class Emitter:
 
     # ---------------------------------------------------------------- dims / masks
 
-    def _const_mask(self, d: Dim) -> bool:
-        if d.bounds:
-            return False
-        return (d.kind == "grid" and not d.blocked) or _is_pow2(d.extent)
-
     def idx(self, expr: Any) -> str:
         return self.k.kexpr(
             self.k.rename_indexing(sympy.sympify(expr).xreplace(self.sub))
         )
+
+    def tile_shape(self, dims: list[Dim]) -> tuple[str, ...]:
+        shape = ["1"] * self.k.triton_tensor_ndim()
+        for d in dims:
+            if d.axis is not None:
+                shape[d.axis] = self.block_name(d)
+        return tuple(shape)
 
     def shape_idx(self, d: Dim) -> str:
         ndim = self.k.triton_tensor_ndim()
@@ -426,21 +430,6 @@ class Emitter:
                 f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}"
             )
         code.writeline(f"{e.name} = {p}index")
-        if p not in self.k.const_mask:
-            terms = [] if _is_pow2(d.extent) else [f"({p}index < {self.idx(d.extent)})"]
-            terms += [f"(({self.idx(b.lhs)}) < ({self.idx(b.rhs)}))" for b in d.bounds]
-            code.writeline(f"{p}mask = {' & '.join(terms)}")
-
-    def live_masks(self, dims: list[Dim]) -> list[str]:
-        k = self.k
-        return [
-            f"{self.prefix[d]}mask"
-            for d in dims
-            if self.prefix[d] in k.active and self.prefix[d] not in k.const_mask
-        ]
-
-    def active_dims(self) -> list[Dim]:
-        return [d for d in self.p.dims if self.prefix[d] in self.k.active]
 
     # ---------------------------------------------------------------- statements
 
@@ -457,12 +446,9 @@ class Emitter:
             k.loads = k.compute = k.stores = code
             k.cse._cache = cache
             if isinstance(s, Op):
-                self.val[s.out] = getattr(V.ops, s.name)(
-                    *[self.arg(a) for a in s.args],
-                    **{kk: self.arg(v) for kk, v in s.kwargs.items()},
-                )
+                self.op(s)
             elif isinstance(s, Load):
-                self.val[s.out] = V.ops.load(s.buf.name, s.index.xreplace(self.sub))
+                self.load(code, s)
             elif isinstance(s, Store):
                 self.store(code, s)
             elif isinstance(s, Splat):
@@ -471,17 +457,78 @@ class Emitter:
                 self.reduce(code, s)
             elif isinstance(s, Fold):
                 self.fold(code, s)
-            elif isinstance(s, Masked):
-                self.masked(code, s, cache)
             elif isinstance(s, Loop):
                 self.loop(code, s, cache)
             else:
                 raise AssertionError(f"unknown statement {s!r}")
 
+    def op(self, s: Op) -> None:
+        args = [self.arg(a) for a in s.args]
+        if s.name == "index_expr" and s.args[0] in self.index_var:
+            self.val[s.out] = self.index_var[s.args[0]]  # the dim's own index tile
+            return
+        if s.name == "where" and not isinstance(s.args[2], Value):
+            args[2] = V.ops.constant(
+                args[2], args[1].dtype
+            )  # scalar other, typed by the value
+        kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items()}
+        self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
+
+    def load(self, code: IndentedBuffer, s: Load) -> None:
+        """TritonKernel.load minus its mask inference: the program's mask is the
+        operand, `other` is the program's. Eviction policy follows TritonKernel:
+        evict_last for broadcast or uncoalesced loads, else evict_first unless
+        the buffer is loaded again later in the kernel."""
+        k, name = self.k, s.buf.name
+        ptr = k.args.input(name)
+        k.num_load += 1
+        counts = k._load_counts
+        counts[name] += 1
+        dtype = V.graph.get_dtype(name)
+        index = s.index.xreplace(self.sub)
+        mask = None if s.mask is None else self.val[s.mask]
+        indexing = k.indexing(index, override_mask=mask, block_ptr=False)
+        other = f", other={constant_repr(s.other)}" if mask is not None else ""
+        coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
+        make_line: Any = lambda line: line  # noqa: E731
+        if k.is_broadcasted(index) or not coalesced:
+            ep = ", eviction_policy='evict_last'"
+        elif k.inside_reduction:
+            expected, rindex = counts[name], indexing.has_rindex()
+
+            def decide_later() -> str:
+                if counts[name] > expected and rindex:
+                    return "evict_last"
+                return "evict_first"
+
+            ep = ", eviction_policy='<EP>'"
+            make_line = lambda line: DelayReplaceLine("<EP>", decide_later, line)  # noqa: E731
+        else:
+            ep = ""
+        line = (
+            f"tl.load({ptr} + ({indexing.index_str}), {indexing.mask_str}{ep}{other})"
+        )
+        shape = indexing.expand_shape or TritonSymbols.get_block_shape(indexing.index)
+        shape = k._broadcast_shape_with_masks(shape, indexing.mask_vars)
+        if (
+            dtype in (torch.float16, torch.bfloat16)
+            and config.triton.codegen_upcast_to_fp32
+        ):
+            line, dtype = line + ".to(tl.float32)", torch.float32
+        if dtype == torch.bool and torch.version.hip is None:
+            line += ".to(tl.int1)"
+        k._handle_pdl_before_access(code, name)
+        v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
+        k._handle_pdl_after_load(code, v)
+        if v.use_count > 1:
+            counts[name] -= 1  # a CSE hit is not another load
+        v.mask_vars = indexing.mask_vars
+        self.val[s.out] = v
+
     def store(self, code: IndentedBuffer, s: Store) -> None:
         k, v = self.k, self.val[s.value]
         # A store is as dense as its value: hide dims the value does not vary
-        # along so TritonKernel.store does not broadcast the pointer to the tile.
+        # along so indexing() does not broadcast the pointer to the tile.
         saved = k.active
         k.active = OrderedSet(
             self.prefix[d]
@@ -491,14 +538,23 @@ class Emitter:
         )
         try:
             index = s.index.xreplace(self.sub)
+            mask = None if s.mask is None else self.val[s.mask]
             if s.buf.role == "workspace":
                 ptr, _, off = self.workspace[s.buf]
-                indexing = k.indexing(index + off, dense_indexing=True, block_ptr=False)
-                code.writeline(
-                    f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})"
-                )
+                index = index + off
             else:
-                V.ops.store(s.buf.name, index, v, s.mode)
+                ptr = k.args.output(s.buf.name)
+                k.num_store += 1
+                k.store_buffer_names.add(s.buf.name)
+            indexing = k.indexing(
+                index, dense_indexing=True, override_mask=mask, block_ptr=False
+            )
+            line = f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})"
+            if s.buf.role == "workspace":
+                code.writeline(line)
+            else:
+                k._handle_pdl_before_access(code, s.buf.name, consider_reads=True)
+                code.writeline(DeferredLine(s.buf.name, line))
         finally:
             k.active = saved
 
@@ -510,18 +566,7 @@ class Emitter:
     def reduce(self, code: IndentedBuffer, s: Reduce) -> None:
         k = self.k
         v = self._upcast(self.val[s.value])
-        shape, masks = [str(x) for x in v.shape], self.live_masks(s.dims)
-        default = ir.Reduction.default_accumulator(s.rtype, v.dtype)
-        if masks:
-            for d in s.dims:
-                shape[d.axis] = self.block_name(d)
-            dflt = default[0] if isinstance(default, (tuple, list)) else default
-            v = k.cse.generate(
-                code,
-                f"tl.where({' & '.join(masks)}, {v}, {constant_repr(dflt)})",
-                dtype=v.dtype,
-                shape=tuple(shape),
-            )
+        shape = [str(x) for x in v.shape]
         if s.rtype == "online_softmax_reduce":
             if len(s.dims) != 1:
                 raise NotImplementedError(
@@ -552,10 +597,7 @@ class Emitter:
         self.val[s.out] = v if v.dtype == s.dtype else V.ops.to_dtype(v, s.dtype)
 
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
-        k = self.k
-        shape = ["1"] * k.triton_tensor_ndim()
-        for d in s.dims:
-            shape[d.axis] = self.block_name(d)
+        k, shape = self.k, self.tile_shape(s.dims)
         expr = f"tl.full([{', '.join(shape)}], {constant_repr(s.value)}, {triton_type(s.dtype)})"
         name = self.acc_name.get(s.out)
         if name is None:
@@ -571,15 +613,6 @@ class Emitter:
     def fold(self, code: IndentedBuffer, s: Fold) -> None:
         k = self.k
         acc, v = self.val[s.acc], self._upcast(self.val[s.value])
-        masks = self.live_masks(self.active_dims())
-        if masks:
-            default = ir.Reduction.default_accumulator(s.rtype, v.dtype)
-            v = k.cse.generate(
-                code,
-                f"tl.where({' & '.join(masks)}, {v}, {constant_repr(default)})",
-                dtype=v.dtype,
-                shape=tuple(k.dense_size_list()),
-            )
         expr = _COMBINE[s.rtype](acc, v)
         if s.out in self.inplace:
             code.writeline(f"{acc} = {expr}")
@@ -587,26 +620,6 @@ class Emitter:
             return
         shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
-
-    def masked(self, code: IndentedBuffer, s: Masked, cache: Any) -> None:
-        k = self.k
-        mask = self.arg(s.mask)
-        with k.mask_loads(mask, value=None) as new_mask:
-            self.region(code, s.body, cache)
-            result = self.val[s.result]
-        k.loads = k.compute = k.stores = code
-        other = s.other
-        if result.bounds.is_bool:
-            other = bool(other)
-        other_var = k.cse.generate(
-            code,
-            f"tl.full({result}.shape, {constant_repr(other)}, {result}.dtype)",
-            dtype=result.dtype,
-            shape=result.shape,
-        )
-        ret = V.ops.where(new_mask, result, other_var)
-        ret.mask_vars.discard(new_mask)
-        self.val[s.out] = ret
 
     def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:
         k, d = self.k, lp.dim

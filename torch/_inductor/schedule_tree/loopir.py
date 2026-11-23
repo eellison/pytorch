@@ -2,11 +2,12 @@
 
 A Program is a signature (ordered params), dims and a statement list.
 Structure (grid dims, tile dims, scf.for-like sequential loops with explicit
-iter args / yields / results, tile reductions, masked regions) is explicit;
-elementwise math stays opaque (`Op` = one ops-handler call), so a backend
-emitter hands it to its existing ops handler unchanged. Nothing here names a
-backend: block names, program ids and mask variables are the emitter's
-business.
+iter args / yields / results, tile reductions) is explicit; elementwise math
+stays opaque (`Op` = one ops-handler call), so a backend emitter hands it to
+its existing ops handler unchanged. Masks are ordinary i1 Values: a Load or
+Store names the predicate it runs under (None = every lane), and nothing is
+masked implicitly. Nothing here names a backend: block names and program ids
+are the emitter's business.
 """
 
 from __future__ import annotations
@@ -78,9 +79,11 @@ class Op:
 
 
 @dataclasses.dataclass(eq=False)
-class Load:
+class Load:  # masked-off lanes do not access memory and read `other`
     buf: Param
     index: sympy.Expr
+    mask: Value | None
+    other: Any
     out: Value
 
 
@@ -89,6 +92,7 @@ class Store:
     buf: Param
     index: sympy.Expr
     value: Value
+    mask: Value | None
     mode: Any = None
 
 
@@ -101,7 +105,7 @@ class Splat:  # a constant tile spanning `dims` (size 1 on the others)
 
 
 @dataclasses.dataclass(eq=False)
-class Reduce:  # over tile axes; result keeps dims (size 1 on reduced axes)
+class Reduce:  # over tile axes, every lane; result keeps dims (size 1 on reduced axes)
     rtype: str
     dtype: Any
     value: Value
@@ -110,19 +114,10 @@ class Reduce:  # over tile axes; result keeps dims (size 1 on reduced axes)
 
 
 @dataclasses.dataclass(eq=False)
-class Fold:  # out = combine_rtype(acc, value); lanes outside the dims' bounds contribute the identity
+class Fold:  # out = combine_rtype(acc, value), every lane
     rtype: str
     acc: Value
     value: Value
-    out: Value
-
-
-@dataclasses.dataclass(eq=False)
-class Masked:  # ops.masked: region evaluated under mask, else `other`
-    mask: Any
-    body: list[Any]
-    result: Value
-    other: Any
     out: Value
 
 
@@ -189,14 +184,12 @@ def uses(stmts: list[Any]) -> Counter[Value]:
     for s in stmts:
         if isinstance(s, Op):
             n.update(walk((s.args, tuple(s.kwargs.values()))))
-        elif isinstance(s, (Store, Reduce)):
+        elif isinstance(s, (Load, Store)):
+            n.update(walk([s.mask] + ([s.value] if isinstance(s, Store) else [])))
+        elif isinstance(s, Reduce):
             n[s.value] += 1
         elif isinstance(s, Fold):
             n.update((s.acc, s.value))
-        elif isinstance(s, Masked):
-            n.update(walk(s.mask))
-            n += uses(s.body)
-            n[s.result] += 1
         elif isinstance(s, Loop):
             n.update(s.inits)
             n += uses(s.body)
@@ -216,19 +209,17 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         elif isinstance(s, Op):
             lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))})")
         elif isinstance(s, Load):
-            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]")
+            m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
+            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}")
         elif isinstance(s, Store):
-            lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}")
+            m = "" if s.mask is None else f", mask={s.mask}"
+            lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")
         elif isinstance(s, Splat):
             lines.append(f"{pad}{s.out} = splat({s.value}, {s.dtype}, dims {s.dims})")
         elif isinstance(s, Reduce):
             lines.append(f"{pad}{s.out} = {s.rtype}({s.value}, tile axes {s.dims})")
         elif isinstance(s, Fold):
             lines.append(f"{pad}{s.out} = fold {s.rtype}({s.acc}, {s.value})")
-        elif isinstance(s, Masked):
-            lines.append(f"{pad}{s.out} = masked({s.mask}, other={s.other}):")
-            _print(s.body, lines, depth + 1)
-            lines.append(f"{pad}  -> {s.result}")
 
 
 __all__ = [
@@ -236,7 +227,6 @@ __all__ = [
     "Fold",
     "Load",
     "Loop",
-    "Masked",
     "Op",
     "Param",
     "Partial",

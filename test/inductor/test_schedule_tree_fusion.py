@@ -279,7 +279,7 @@ class TestScheduleTreeFusion(TestCase):
         src = src[: src.index("\n\n\n")]
         self.assertIn("for r0_offset in range(", src)
         self.assertEqual(src.count("= tl.full([R0_BLOCK, R1_BLOCK], 0, tl.float32)"), 2)
-        self.assertIn("< (8191)", src)
+        self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
         # both dw finalizes (absorbed from the lowering's split) in one launch
         self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
         self.assertEqual(codes[0].count(".sum(dim=0)"), 0)
@@ -615,7 +615,7 @@ class TestLoopIR(TestCase):
             seq, iter_args=[v[1]], inits=[v[0]], yields=[v[5]], results=[v[6]]
         )
         lp.body = [
-            loopir.Load(x, 256 * seq.sym + 32768 * g.sym + tile.sym, v[2]),
+            loopir.Load(x, 256 * seq.sym + 32768 * g.sym + tile.sym, None, 0.0, v[2]),
             loopir.Op("constant", (0.9, torch.float32), {}, v[3]),
             loopir.Op("mul", (v[1], v[3]), {}, v[4]),
             loopir.Op("add", (v[4], v[2]), {}, v[5]),
@@ -624,7 +624,7 @@ class TestLoopIR(TestCase):
             loopir.Splat(0.0, torch.float32, [tile], v[0]),
             lp,
             loopir.Reduce("sum", torch.float32, v[6], [seq], v[7]),
-            loopir.Store(y, 256 * g.sym + tile.sym, v[7]),
+            loopir.Store(y, 256 * g.sym + tile.sym, v[7], None),
         ]
         self.assertExpectedInline(
             str(prog),
