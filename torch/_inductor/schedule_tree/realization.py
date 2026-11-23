@@ -153,7 +153,7 @@ def realize(
                 [a for a in grid if grid_blocked[a]] + list(path) for _, path in paths
             ]
             cfgs = _configs(dims, spans, max_configs, live)
-            programs = _programs(dims, cfgs[0])
+            programs = max(_programs(dims, c) for c in cfgs)
             if programs < min_programs:
                 continue
             n_contig_tile = sum(
@@ -162,8 +162,8 @@ def realize(
             n_seq = sum(1 for a in inner if mode[a] == "seq")
             # the smallest config bounds the register pressure autotuning can
             # fall back to; the largest bounds the work per step it can reach
-            step = _elems(spans, cfgs[0].blocks)
-            big = _elems(spans, cfgs[-1].blocks)
+            step = min(_elems(spans, c.blocks) for c in cfgs)
+            big = max(_elems(spans, c.blocks) for c in cfgs)
             pressure = max(0, step * live - REG_BUDGET_ELEMS)
             cost = (
                 passes,
@@ -244,33 +244,26 @@ def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
     return programs
 
 
-def _block_candidates(base: int, lo: int, live: int) -> list[int]:
-    """Up to three blocks, ascending: the largest that keep `live` tiles of
-    base * block elements within the register budget, preferring blocks with
-    at least MIN_TILE elements per step."""
-    fits = [
-        b
-        for b in (128, 64, 32, 16, 8, 4, 2, 1)
-        if b >= lo and base * b <= MAX_TILE_PER_STEP
-    ]
-    small = [b for b in fits if base * b * live <= REG_BUDGET_ELEMS]
-    cands = [b for b in small if base * b >= MIN_TILE]
-    cands += [b for b in small if base * b < MIN_TILE]
-    if not cands:
-        cands = fits[-1:] if fits else [max(1, MAX_TILE_PER_STEP // base)]
-    return sorted(cands[:3])
+BLOCKS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 
 
 def _configs(
     dims: list[Dim], spans: list[list[str]], max_configs: int, live: int
 ) -> list[LaunchConfig]:
+    """Blocks for the tunable dims (seq and blocked grid), chosen jointly:
+    every pow2 combination whose step fits MAX_TILE_PER_STEP, ranked by
+    register pressure of `live` full tiles, then by reaching MIN_TILE elements
+    per step, then by the smallest such step, then by balance between the
+    dims. Best combinations first, each with its warp/stage variants."""
     fixed = {d.name: next_power_of_2(int(d.extent)) for d in dims if d.kind == "tile"}
-    base = _elems(spans, fixed)
     tunable = [d for d in dims if d.kind == "seq" or (d.kind == "grid" and d.blocked)]
-    options = [
-        _block_candidates(base, 16 if d.contiguous else 2, live) for d in tunable
-    ]
-    cfgs: list[LaunchConfig] = []
+    options = []
+    for d in tunable:
+        lo = 16 if d.contiguous else 2
+        cap = next_power_of_2(int(d.extent)) if d.extent.is_Integer else BLOCKS[-1]
+        cands = [b for b in BLOCKS if lo <= b <= cap]
+        options.append(cands or [min(lo, cap)])
+    ranked = []
     for choice in itertools.product(*options) if options else [()]:
         blocks = dict(fixed)
         for d, b in zip(tunable, choice):
@@ -278,6 +271,13 @@ def _configs(
         elems = _elems(spans, blocks)
         if elems > MAX_TILE_PER_STEP:
             continue
+        pressure = max(0, elems * live - REG_BUDGET_ELEMS)
+        balance = max(choice) // min(choice) if choice else 1
+        ranked.append((pressure, max(0, MIN_TILE - elems), elems, balance, blocks))
+    ranked.sort(key=lambda t: t[:4])
+    stages = [1, 2] if any(d.kind == "seq" for d in dims) else [1]
+    cfgs: list[LaunchConfig] = []
+    for _, _, elems, _, blocks in ranked:
         warps = (
             [8, 16]
             if elems >= MAX_TILE_PER_STEP
@@ -288,19 +288,17 @@ def _configs(
         # fewer warps than the live tiles need would spill for certain
         need = next_power_of_2(-(-elems * live // REGS_PER_WARP))
         warps = sorted(OrderedSet(min(16, max(w, need)) for w in warps))
-        stages = [1, 2] if any(d.kind == "seq" for d in dims) else [1]
         for w in warps:
             for s in stages:
                 cfgs.append(LaunchConfig(blocks, w, s))
+        if len(cfgs) >= max_configs:
+            break
     if not cfgs:
         blocks = dict(fixed)
         for d in tunable:
             blocks[d.name] = 16 if d.contiguous else 4
         cfgs = [LaunchConfig(blocks, 4, 1)]
-    if len(cfgs) > max_configs:
-        step = len(cfgs) / max_configs
-        cfgs = [cfgs[int(i * step)] for i in range(max_configs)]
-    return cfgs
+    return cfgs[:max_configs]
 
 
 def split_chunk(itemsize: int, row_elems: sympy.Expr) -> int:

@@ -366,11 +366,19 @@ class Lowering:
         )
 
     def define_mask(self, d: Dim, region: list[Any]) -> None:
-        """Tiles are pow2 blocks, so only a non-pow2 extent has a tail; scalar
-        grid dims never do. Bounds come from vars whose range the dims overrun."""
-        preds = [] if _is_pow2(d.extent) else [sympy.Lt(d.sym, d.extent)]
+        """A tile's block is next_pow2(extent), so only a non-pow2 extent has a
+        tail; a seq or blocked grid dim has one unless every config's block
+        divides the extent; scalar grid dims never do. Bounds come from vars
+        whose range the dims overrun."""
         if d.kind == "grid" and not d.blocked:
-            preds = []
+            tail = False
+        elif d.kind == "tile":
+            tail = not _is_pow2(d.extent)
+        else:
+            tail = not d.extent.is_Integer or any(
+                int(d.extent) % c.blocks[d.name] for c in self.real.configs
+            )
+        preds = [sympy.Lt(d.sym, d.extent)] if tail else []
         m = None
         for b in preds + d.bounds:
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
