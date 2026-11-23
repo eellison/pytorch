@@ -255,7 +255,8 @@ class TestScheduleTreeFusion(TestCase):
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks, a loop over the rows of a chunk with the dw column
-        # partials carried, 96-wide tile; the two split finalizes stay.
+        # partials carried, 96-wide tile; the lowering's split finalizes are
+        # absorbed and the two bf16 casts of the dw sums stay.
         bf = torch.bfloat16
         args = (
             torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
@@ -278,6 +279,9 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("for r0_offset in range(", src)
         self.assertEqual(src.count("= tl.full([R0_BLOCK, R1_BLOCK], 0, tl.float32)"), 2)
         self.assertIn("< (8191)", src)
+        # both dw finalizes (absorbed from the lowering's split) in one launch
+        self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
+        self.assertEqual(codes[0].count(".sum(dim=0)"), 0)
         self._close(out, ref, dict(rtol=2e-2, atol=2e-2))
 
     def test_q1_mxfp4_pack(self):

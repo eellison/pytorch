@@ -35,6 +35,7 @@ from .loopir import Carry, Dim, Load, Loop, Masked, Op, Program, Reduce, Store
 
 
 if TYPE_CHECKING:
+    from .lower import Partial
     from .realization import LaunchConfig
 
 
@@ -287,29 +288,55 @@ class Emitter:
         """The cross-program half of a split reduction: reduce the per-program
         partials in the wrapper (as the mix-order path does)."""
         wrapper = V.graph.wrapper_code
+        sv = wrapper.codegen_python_sizevar
+        # same-shaped partials sit back to back in one pooled workspace:
+        # reduce them with a single launch
+        groups: list[list[Partial]] = []
         for buf, part in self.p.partials.items():
             if buf in V.graph.removed_buffers:
                 continue
-            _, outer, off = self.workspace[part.ws]
-            parts = wrapper.codegen_python_sizevar(part.parts)
-            numel = wrapper.codegen_python_sizevar(part.numel)
-            op = {"max": "amax", "min": "amin"}.get(part.rtype, part.rtype)
-            end = wrapper.codegen_python_sizevar(off + part.parts * part.numel)
-            reduced = f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"
-            buffer = V.graph.get_buffer(buf)
-            shape = [
-                wrapper.codegen_python_sizevar(s) for s in buffer.get_layout().size
-            ]
-            reduced += f".view([{', '.join(shape)}])"
-            if part.dtype != part.ws_dtype:
-                reduced += f".to({part.dtype})"
-            spec = buffer.get_output_spec()
-            if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
-                raise NotImplementedError(
-                    f"schedule_tree: partial output spec {type(spec).__name__}"
+            g = groups[-1] if groups else None
+            if g is not None:
+                prev = g[-1]
+                _, outer0, off0 = self.workspace[prev.ws]
+                _, outer1, off1 = self.workspace[part.ws]
+                same = (
+                    outer0 == outer1
+                    and off1 == off0 + prev.parts * prev.numel
+                    and (prev.parts, prev.numel, prev.rtype)
+                    == (part.parts, part.numel, part.rtype)
                 )
-            wrapper.writeline(f"{buf} = {reduced}")
-            wrapper.allocated.add(buf)
+                if same:
+                    g.append(part)
+                    continue
+            groups.append([part])
+        for gi, g in enumerate(groups):
+            first = g[0]
+            _, outer, off = self.workspace[first.ws]
+            parts, numel = sv(first.parts), sv(first.numel)
+            op = {"max": "amax", "min": "amin"}.get(first.rtype, first.rtype)
+            end = sv(off + len(g) * first.parts * first.numel)
+            if len(g) == 1:
+                results = [f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"]
+            else:
+                red = f"{outer}_{op}{gi}"
+                wrapper.writeline(
+                    f"{red} = {outer}[{off}:{end}].view({len(g)}, {parts}, {numel}).{op}(dim=1)"
+                )
+                results = [f"{red}[{i}]" for i in range(len(g))]
+            for part, reduced in zip(g, results):
+                buffer = V.graph.get_buffer(part.buf)
+                shape = [sv(s) for s in buffer.get_layout().size]
+                reduced += f".view([{', '.join(shape)}])"
+                if part.dtype != part.ws_dtype:
+                    reduced += f".to({part.dtype})"
+                spec = buffer.get_output_spec()
+                if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
+                    raise NotImplementedError(
+                        f"schedule_tree: partial output spec {type(spec).__name__}"
+                    )
+                wrapper.writeline(f"{part.buf} = {reduced}")
+                wrapper.allocated.add(part.buf)
 
     # ---------------------------------------------------------------- dims / masks
 
