@@ -2,13 +2,20 @@
 over Inductor's TritonKernel.
 
 Reused from TritonKernel as-is: the ops handler (TritonKernelOverrides via
-CSEProxy), CSE, KernelArgs, `indexing()` (pointer expression and broadcast
-only: the Adapter reports every range tree's mask as constant, so no mask is
-ever inferred), printers, imports, meta construction helpers. Owned here:
-range-tree construction from Dims, dim definitions, loads and stores with the
-program's explicit mask operand, sequential loops with iter args, tile
-reductions, region-scoped code buffers + CSE caches, the heuristics decorator
-and the kernel call.
+CSEProxy), CSE, KernelArgs, range-tree entries (`tree.lookup`, so index
+expressions simplify and print exactly as Inductor's), `indexing()` (pointer
+expression and broadcast; the program's mask is passed as the override),
+printers, imports, meta construction helpers. Owned here: loads and stores
+with the program's explicit mask operand, sequential loops with iter args,
+tile reductions, region-scoped code buffers + CSE caches.
+
+Two emission modes follow the realization. Inductor's realization: the
+Adapter is TritonKernel with Inductor's tiling and features, so its range
+trees, prologue, loop headers, heuristics decorator (pointwise / reduction /
+persistent_reduction with the same size_hints, reduction_hint, inductor_meta)
+and kernel call are Inductor's own. The tree's realization: range trees come
+from the LoopIR dims, the prologue and loops are written here, and the
+kernel takes the schedule_tree decorator with the realization's configs.
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ import sympy
 import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._triton import get_triton_version
 
 from .. import config, ir
 from ..codegen.common import ArgName, ConstexprArg, DeferredLine, SizeArg
@@ -43,8 +51,10 @@ from ..virtualized import V
 from .loopir import (
     Dim,
     Fold,
+    Index,
     Load,
     Loop,
+    Mask,
     Op,
     Param,
     Partial,
@@ -58,8 +68,7 @@ from .loopir import (
 
 
 if TYPE_CHECKING:
-    from .realization import LaunchConfig
-
+    from .realization import Realization
 
 _REDUCE_FN = {"sum": "tl.sum", "max": "tl.max", "min": "tl.min", "prod": "tl.prod"}
 _COMBINE = {
@@ -85,31 +94,44 @@ def assign_prefixes(prog: Program) -> dict[Dim, str]:
 
 
 class Adapter(TritonKernel):
-    """TritonKernel whose range trees come from LoopIR dims and whose loop
-    structure, masks and code buffers are driven by the Emitter."""
+    """TritonKernel whose body is written by the Emitter. With Inductor's
+    realization it is built exactly as Inductor builds it (tiling, features,
+    kernel kwargs); otherwise its range trees come from the LoopIR dims."""
 
-    def __init__(
-        self, prog: Program, nodes: list[Any], prefixes: dict[Dim, str]
-    ) -> None:
+    def __init__(self, prog: Program, nodes: list[Any], real: Realization) -> None:
         self.prog = prog
-        self.prefixes = prefixes
-        self.active: OrderedSet[str] = (
-            OrderedSet()
-        )  # prefixes of dims live in the current region
-        tiling = {prefixes[d]: d.extent for d in prog.dims}
-        numel = sympy.Mul(*[d.extent for d in prog.grid])
-        rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
-        features = SIMDKernelFeatures(list(nodes), numel, rnumel)
-        super().__init__(
-            tiling,
-            features=features,
-            override_persistent_reduction=True,
-            override_cooperative_reduction=False,
+        self.real = real
+        self.parity = real.inductor is not None
+        self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
+        self.entry_code = IndentedBuffer()  # index entries of non-loop dims
+        self.region_code: IndentedBuffer | None = None  # the region being emitted
+        if self.parity:
+            self.prefixes = {d: d.name for d in prog.dims}
+            super().__init__(real.inductor.tiling, **real.inductor.kernel_kwargs)
+        else:
+            self.prefixes = assign_prefixes(prog)
+            tiling = {self.prefixes[d]: d.extent for d in prog.dims}
+            numel = sympy.Mul(*[d.extent for d in prog.grid])
+            rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
+            features = SIMDKernelFeatures(list(nodes), numel, rnumel)
+            super().__init__(
+                tiling,
+                features=features,
+                override_persistent_reduction=True,
+                override_cooperative_reduction=False,
+            )
+        self.loop_prefixes = OrderedSet(
+            self.prefixes[d] for d in prog.dims if d.kind == "seq"
         )
+        self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
 
     def construct_range_trees(
         self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim
     ):
+        if self.parity:
+            return super().construct_range_trees(
+                pid_cache, inside_reduction, is_reduction, numels, no_x_dim
+            )
         trees, grid = [], 0
         for i, d in enumerate(self.prog.dims):
             is_grid = d.kind == "grid"
@@ -131,43 +153,61 @@ class Adapter(TritonKernel):
             grid += is_grid
         return trees
 
-    # The prologue, loops and per-entry assignments are emitted by Emitter.
+    # With the tree's realization the prologue and loops are the Emitter's.
     def codegen_range_tree(self):
-        pass
+        if self.parity:
+            super().codegen_range_tree()
 
     def codegen_reduction_numels(self, buffer):
-        pass
+        if self.parity:
+            super().codegen_reduction_numels(buffer)
 
     def codegen_iteration_ranges_entry(self, entry):
-        pass
+        # loop-dim entries belong in the loop body, the rest before the body
+        inside = entry.prefix in self.loop_prefixes and self.region_code is not None
+        code = self.region_code if inside else self.entry_code
+        code.writeline(f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}")
 
     def active_range_trees(self):
         return [t for t in self.range_trees if t.prefix in self.active]
 
     def _has_constant_mask(self, tree):
-        return True  # masks are explicit operands; none is inferred from an index
+        if self.parity:
+            return super()._has_constant_mask(tree)
+        return not self.tails.get(tree.prefix, False)
+
+    def codegen_body(self):
+        pass  # the body is already in self.body
 
     def codegen_kernel(self, name=None):
-        raise AssertionError("schedule_tree kernels are emitted by Emitter")
+        if not self.parity:
+            raise AssertionError("tree-realized kernels are wrapped by Emitter")
+        return super().codegen_kernel(name)
 
 
 class Emitter:
-    """Walks a Program and drives the Adapter: defines dims and masks, emits
-    loops with carried accumulators, tile reductions and masked regions through
-    TritonKernel's ops handler, then wraps the body with the heuristics
-    decorator and emits the wrapper-side call (and the split finalize)."""
+    """Walks a Program and drives the Adapter: binds index entries and masks,
+    emits loops with carried accumulators, tile reductions and masked regions
+    through TritonKernel's ops handler, then either hands the body to
+    TritonKernel.codegen_kernel (Inductor's realization) or wraps it with the
+    schedule_tree decorator, and emits the wrapper-side call."""
 
     def __init__(
-        self, prog: Program, nodes: list[Any], configs: list[LaunchConfig]
+        self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
     ) -> None:
         self.p = prog
-        self.prefix = assign_prefixes(prog)
-        self.k = Adapter(prog, nodes, self.prefix)
-        self.configs = configs
+        self.nodes = list(nodes)
+        self.real = real
+        self.inplace = inplace  # decide in-place updates (codegen, not planning)
+        self.k = Adapter(prog, nodes, real)
+        self.prefix = self.k.prefixes
+        self.configs = real.configs
+        self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.val: dict[Any, Any] = {}
-        self.entry: dict[Dim, Any] = {}
-        self.index_var: dict[sympy.Symbol, Any] = {}  # dim symbol -> its index tile
+        self.entry: dict[Index, Any] = {}
+        self.index_var: dict[sympy.Symbol, Any] = {}  # index symbol -> its tile
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
+        self.pure_masks: OrderedSet[Value] = OrderedSet()  # dim masks and their and_s
         self.workspace: dict[
             Param, tuple[str, str, int]
         ] = {}  # workspace param -> (ptr arg, outer name, element offset)
@@ -176,7 +216,7 @@ class Emitter:
         # slot's yield and the iter arg's only use is written in place
         self.acc_name: dict[Value, str] = {}
         self.nacc = 0
-        self.inplace: OrderedSet[Value] = OrderedSet()
+        self.inplace_folds: OrderedSet[Value] = OrderedSet()
 
     # ---------------------------------------------------------------- kernel
 
@@ -188,33 +228,49 @@ class Emitter:
     def source(self) -> str:
         k, p = self.k, self.p
         with k:
-            for d, tree in zip(p.dims, k.range_trees):
-                e = tree.lookup(sympy.S.One, d.extent)
-                e.set_name(e.name)
-                self.entry[d], self.sub[d.sym] = e, e.symbol()
-                self.index_var[d.sym] = k.create_cse_var(
+            if self.inplace:
+                for n in self.nodes:
+                    n.decide_inplace_update()
+            for ix in p.indices:
+                e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
+                self.entry[ix], self.sub[ix.sym] = e, e.symbol()
+                self.index_var[ix.sym] = k.create_cse_var(
                     e.name,
                     ValueRanges.unknown(),
                     k.get_index_dtype_as_torch_dtype(),
-                    self.tile_shape([d]),
+                    self.tile_shape([ix.dim]),
                 )
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
+            k.num_reduction = p.n_reductions
+            k.must_keep_buffers |= p.materialized
             for prm in p.params:
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
+            if not k.parity:
+                for d in p.dims:
+                    if d.kind != "seq":
+                        self.define_dim(k.entry_code, d)
+            for ix in p.indices:
+                if ix.dim.kind != "seq":
+                    self.entry[ix].codegen()
             code = IndentedBuffer()
-            for d in p.dims:
-                if d.kind != "seq":
-                    self.define_dim(code, d)
             self.region(code, p.body, {})
-            body = code.getvalue()
-        return self._wrap(body)
+            k.region_code = None
+        # kernel-local buffers were removed on exit; the signature follows
+        with V.set_kernel_handler(k):
+            if k.parity:
+                k.active = OrderedSet(self.prefix.values())
+                k.body.splice(k.entry_code)
+                k.body.splice(code)
+                return k.codegen_kernel()
+            k.entry_code.splice(code)
+            return self._wrap(k.entry_code.getvalue())
 
     def declare(self, prm: Param) -> None:
         k = self.k
         if prm.role == "in":
             k.args.input(prm.name)
-        elif prm.role == "out":
+        elif prm.role in ("out", "inout"):  # codespell:ignore inout
             k.args.output(prm.name)
         elif prm.role == "workspace":
             # same-dtype workspaces share one allocation, at element offsets
@@ -238,7 +294,7 @@ class Emitter:
                         self.acc_name[init] = name
                     f = folds.get(y)
                     if f is not None and f.acc is arg and n_uses[arg] == 1:
-                        self.inplace.add(y)
+                        self.inplace_folds.add(y)
                 self.plan_loops(s.body, n_uses)
 
     def _wrap(self, body: str) -> str:
@@ -306,11 +362,20 @@ class Emitter:
             f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):"
         )
         with src.indent():
+            # static numels keep same-shaped kernels from sharing one source
+            for d in p.grid:
+                if d.extent.is_Integer:
+                    src.writeline(f"{self.prefix[d]}numel = {int(d.extent)}")
             src.splice(body)
         return src.getvalue()
 
     def call_kernel(self, name: str) -> None:
         k = self.k
+        if k.parity:
+            k.call_kernel(name, deallocate_ws=False)
+            self.finalize_partials()
+            k.deallocate_workspaces()
+            return
         wrapper = V.graph.wrapper_code
         wrapper.write_triton_header_once()
         _, call_args, _, arg_types = k.args.python_argdefs()
@@ -410,7 +475,9 @@ class Emitter:
         )
 
     def define_dim(self, code: IndentedBuffer, d: Dim) -> None:
-        p, e, ndim = self.prefix[d], self.entry[d], self.k.triton_tensor_ndim()
+        """The tree's realization: the dim's index tile (Inductor's prologue
+        and loop headers do this with its realization)."""
+        p, ndim = self.prefix[d], self.k.triton_tensor_ndim()
         block = self.block_name(d)
         if d.kind == "grid":
             g = self.p.grid.index(d)
@@ -429,7 +496,17 @@ class Emitter:
             code.writeline(
                 f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}"
             )
-        code.writeline(f"{e.name} = {p}index")
+
+    def mask(self, code: IndentedBuffer, s: Mask) -> None:
+        d, k = s.dim, self.k
+        tree = self.tree_of[d]
+        if not k.parity:  # Inductor's headers already defined {p}mask
+            p = self.prefix[d]
+            code.writeline(f"{p}mask = {p}index < {self.idx(d.extent)}")
+        self.val[s.out] = k.create_cse_var(
+            tree.mask_name(), ValueRanges.unknown(), torch.bool, self.tile_shape([d])
+        )
+        self.pure_masks.add(s.out)
 
     # ---------------------------------------------------------------- statements
 
@@ -441,36 +518,61 @@ class Emitter:
         return self.val.get(a, a)
 
     def region(self, code: IndentedBuffer, stmts: list[Any], cache: Any) -> None:
+        """TritonKernel's layout per loop body: index entries and masks, then
+        loads, compute, stores; a nested loop flushes what precedes it. A load
+        under a computed predicate stays in compute order."""
         k = self.k
+        header, loads, compute, stores = (IndentedBuffer() for _ in range(4))
+
+        def flush() -> None:
+            for b in (header, loads, compute, stores):
+                code.splice(b)
+                b.clear()
+
         for s in stmts:
-            k.loads = k.compute = k.stores = code
+            k.region_code, k.loads, k.compute, k.stores = header, loads, compute, stores
             k.cse._cache = cache
             if isinstance(s, Op):
                 self.op(s)
             elif isinstance(s, Load):
-                self.load(code, s)
+                pure = s.mask is None or s.mask in self.pure_masks
+                self.load(loads if pure else compute, s)
             elif isinstance(s, Store):
-                self.store(code, s)
+                self.store(stores, s)
+            elif isinstance(s, Mask):
+                self.mask(header, s)
             elif isinstance(s, Splat):
-                self.splat(code, s)
+                self.splat(compute, s)
             elif isinstance(s, Reduce):
-                self.reduce(code, s)
+                self.reduce(compute, s)
             elif isinstance(s, Fold):
-                self.fold(code, s)
+                self.fold(compute, s)
             elif isinstance(s, Loop):
+                flush()
                 self.loop(code, s, cache)
             else:
                 raise AssertionError(f"unknown statement {s!r}")
+        flush()
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
         if s.name == "index_expr" and s.args[0] in self.index_var:
-            self.val[s.out] = self.index_var[s.args[0]]  # the dim's own index tile
+            self.val[s.out] = self.index_var[s.args[0]]  # the index's own tile
             return
         if s.name == "where" and not isinstance(s.args[2], Value):
             args[2] = V.ops.constant(
                 args[2], args[1].dtype
             )  # scalar other, typed by the value
+        if s.name == "and_" and all(a in self.pure_masks for a in s.args):
+            # TritonKernel spells a conjunction of range-tree masks inline
+            a, b = args
+            names = OrderedSet(str(a).split(" & ")) | OrderedSet(str(b).split(" & "))
+            shape = tuple(x if str(x) != "1" else y for x, y in zip(a.shape, b.shape))
+            self.val[s.out] = self.k.create_cse_var(
+                " & ".join(sorted(names)), ValueRanges.unknown(), torch.bool, shape
+            )
+            self.pure_masks.add(s.out)
+            return
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items()}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
 
@@ -488,13 +590,20 @@ class Emitter:
         index = s.index.xreplace(self.sub)
         mask = None if s.mask is None else self.val[s.mask]
         indexing = k.indexing(index, override_mask=mask, block_ptr=False)
-        other = f", other={constant_repr(s.other)}" if mask is not None else ""
+        rindex = indexing.has_rindex()
+        # as TritonKernel: `other` only when a reduction index or a predicate
+        # beyond the range trees' own masks is involved
+        other = ""
+        if indexing.has_mask() and (rindex or s.mask not in self.pure_masks):
+            other = f", other={constant_repr(s.other)}"
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
         make_line: Any = lambda line: line  # noqa: E731
         if k.is_broadcasted(index) or not coalesced:
             ep = ", eviction_policy='evict_last'"
-        elif k.inside_reduction:
-            expected, rindex = counts[name], indexing.has_rindex()
+        elif k.inside_reduction and (
+            k.persistent_reduction or k.range_trees[-1].is_loop or k.loop_prefixes
+        ):
+            expected = counts[name]
 
             def decide_later() -> str:
                 if counts[name] > expected and rindex:
@@ -530,15 +639,25 @@ class Emitter:
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
         saved = k.active
-        k.active = OrderedSet(
-            self.prefix[d]
+        spans = OrderedSet(
+            d
             for d in self.p.dims
-            if self.prefix[d] in saved
-            and (d.axis is None or str(v.shape[d.axis]) != "1")
+            if d.axis is not None and str(v.shape[d.axis]) != "1"
+        )
+        k.active = OrderedSet(
+            self.prefix[d] for d in self.p.dims if self.prefix[d] in saved and (d.axis is None or d in spans)
         )
         try:
             index = s.index.xreplace(self.sub)
             mask = None if s.mask is None else self.val[s.mask]
+            # the lowering masks every dim the value spans; a value spanning a
+            # masked dim its mask does not cover would store garbage lanes
+            if mask is None:
+                for d in spans - OrderedSet(self.p.index_dims(s.index)):
+                    if self.real.tails[d.name] or d.bounds:
+                        raise NotImplementedError(
+                            f"schedule_tree: unmasked store spans {d}"
+                        )
             if s.buf.role == "workspace":
                 ptr, _, off = self.workspace[s.buf]
                 index = index + off
@@ -614,7 +733,7 @@ class Emitter:
         k = self.k
         acc, v = self.val[s.acc], self._upcast(self.val[s.value])
         expr = _COMBINE[s.rtype](acc, v)
-        if s.out in self.inplace:
+        if s.out in self.inplace_folds:
             code.writeline(f"{acc} = {expr}")
             self.val[s.out] = acc
             return
@@ -623,7 +742,7 @@ class Emitter:
 
     def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:
         k, d = self.k, lp.dim
-        p, block = self.prefix[d], self.block_name(d)
+        p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
         for arg, init in zip(lp.iter_args, lp.inits):
             name, v = self.acc_name[arg], self.val[init]
             if str(v) != name:
@@ -631,15 +750,30 @@ class Emitter:
                 v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
             self.val[arg] = v
         k.active.add(p)
-        code.writeline(f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):")
+        if k.parity:
+            stages = ""
+            if torch.version.hip and get_triton_version() > (3, 2):
+                stages = ", num_stages = 2"
+            code.writeline(f"for {p}offset in tl.range(0, {p}numel, {block}{stages}):")
+        else:
+            code.writeline(f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):")
         with code.indent():
-            self.define_dim(code, d)
+            k.region_code = code
+            if k.parity:
+                k.iteration_ranges_codegen_header(tree, code)
+                if d is [x for x in self.p.dims if x.kind == "seq"][-1]:
+                    k.codegen_reduction_indices(code)
+            else:
+                self.define_dim(code, d)
+            for ix in self.p.indices:
+                if ix.dim is d:
+                    self.entry[ix].codegen()
             self.region(code, lp.body, ScopedDict(cache))
-            k.loads = k.compute = k.stores = code
             for arg, y in zip(lp.iter_args, lp.yields):
                 if str(self.val[y]) != str(self.val[arg]):
                     code.writeline(f"{self.val[arg]} = {self.val[y]}")
         k.active.discard(p)
+        tree.cache_clear()  # entries are re-emitted in a sibling loop
         k.cse._cache = cache
         for arg, r in zip(lp.iter_args, lp.results):
             self.val[r] = self.val[arg]

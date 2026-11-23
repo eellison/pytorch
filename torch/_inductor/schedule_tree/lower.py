@@ -1,14 +1,17 @@
 """Schedule tree + member LoopBodys -> loopir.Program.
 
 Lowering walks the tree and runs every member body once under a recording
-ops handler. The only decisions made here are structural: which buffers stay
-in registers, where a reduction's result lives (tile reduce vs. carried across
-a sequential loop), split-reduction partials, the masks (one i1 value per dim
+ops handler. The only decisions made here are structural: where a
+reduction's result lives (tile reduce vs. carried across a sequential loop),
+split-reduction partials, the masks (one i1 value per dim
 per region for its tail and bounds, and-ed onto the memory ops that index
-that dim; `ops.masked` predicates are folded into the same values), and how a
-read of a produced buffer at other coordinates is served (the producer is
-pointwise: it is recomputed at the consumer's coordinates, using the slot
-decomposition legality proved).
+that dim or whose value spans it; `ops.masked` predicates are folded into the
+same values), and how a read of a produced buffer is served: a value defined
+in an enclosing region is reused, one defined in a sibling region (an earlier
+reduction loop) is re-loaded (the buffer is marked must-keep), and a read at
+other coordinates recomputes the pointwise producer there, using the slot
+decomposition legality proved. Every produced buffer is stored; Inductor's
+kernel-exit pass drops the stores of buffers no later kernel reads.
 """
 
 from __future__ import annotations
@@ -30,8 +33,10 @@ from ..virtualized import V
 from .loopir import (
     Dim,
     Fold,
+    Index,
     Load,
     Loop,
+    Mask,
     Op,
     Param,
     Partial,
@@ -57,10 +62,10 @@ if TYPE_CHECKING:
 class Leaf:
     member: Member
     vars: list[
-        tuple[sympy.Symbol, sympy.Expr, list[Dim]]
-    ]  # (var, range, dims outer..inner)
-    partial_over: Dim | None = (
-        None  # grid dim this member nominally reduces: write a partial
+        tuple[sympy.Symbol, sympy.Expr, list[Index]]
+    ]  # (var, range, index slots outer..inner)
+    partial_over: Index | None = (
+        None  # grid slot this member nominally reduces: write a partial
     )
 
     @property
@@ -69,14 +74,19 @@ class Leaf:
 
     @property
     def reduced(self) -> list[Dim]:
-        return [d for _, _, dims in self.vars[self.member.n_iter :] for d in dims]
+        out: list[Dim] = []
+        for _, _, ixs in self.vars[self.member.n_iter :]:
+            for ix in ixs:
+                if not any(ix.dim is d for d in out):
+                    out.append(ix.dim)
+        return out
 
     def exprs(self) -> list[sympy.Expr]:
         out = []
-        for _, _, dims in self.vars:
+        for _, _, ixs in self.vars:
             expr, stride = sympy.S.Zero, sympy.S.One
-            for d in reversed(dims):
-                expr, stride = expr + d.sym * stride, stride * d.extent
+            for ix in reversed(ixs):
+                expr, stride = expr + ix.sym * stride, stride * ix.length
             out.append(expr)
         return out
 
@@ -88,10 +98,6 @@ _CMP = {
     "le": lambda a, b: sympy.Le(a, b),
     "ge": lambda a, b: sympy.Le(b, a),
 }
-
-
-def _is_pow2(n: sympy.Expr) -> bool:
-    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
 
 
 class _Recorder(DefaultHandler):
@@ -140,7 +146,7 @@ class _Recorder(DefaultHandler):
         return self.conj([self.lw.dim_mask[d] for d in dims] + list(extra))
 
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
-        return [d for d in self.lw.prog.dims if d.sym in index.free_symbols]
+        return self.lw.prog.index_dims(index)
 
     def scope_dims(self) -> list[Dim]:
         return [
@@ -170,7 +176,13 @@ class _Recorder(DefaultHandler):
 
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
-        if name not in lw.defs:
+        defined = lw.defs.get(name)
+        if defined is not None and not any(defined[2] is r for r in self._scope()):
+            # defined in a sibling region (an earlier loop): the buffer is
+            # complete by now, so keep it and read it back
+            lw.materialized.add(name)
+            defined = None
+        if defined is None:
             buf = lw.param(name, "in")
             mask = self.mask_for(self.index_dims(index), self.pred)
 
@@ -179,10 +191,11 @@ class _Recorder(DefaultHandler):
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
                 self.region.append(Load(buf, index, mask, other, out))
+                lw.span[out] = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
                 return out
 
             return self.cse(("load", buf, index, mask), make)
-        value, store_index = lw.defs[name]
+        value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
             return value
         key = (name, index)
@@ -217,46 +230,57 @@ class _Recorder(DefaultHandler):
             self.lw.recompute_value = value
             return
         lw = self.lw
-        lw.defs[name] = (value, index)
-        if name in lw.internal:
-            return
+        lw.defs[name] = (value, index, self.region)
         if mode is not None:
             raise NotImplementedError(f"schedule_tree: store mode {mode}")
         if (hi := self.leaf.partial_over) is not None:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
-            numel = sympy.Mul(*[r for _, r, dims in ivars if hi not in dims])
+            numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
             rtype, _ = lw.dtypes[value]
             out = lw.renames.get(name, name)
             dtype = V.graph.get_dtype(out)
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.extent, numel])
+            ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.length, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, name, ws, rtype, dtype)
             buf, index = ws, index + numel * hi.sym
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index)
-        mask = self.mask_for(self.index_dims(index))
+        # lanes along a dim the value spans but the index does not all write
+        # one address: only the lanes inside that dim may
+        dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
+        mask = self.mask_for([d for d in lw.prog.dims if d in dims])
         self.region.append(Store(buf, index, value, mask, mode))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value)
 
     def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
+        # one reduction per (member, type, value), as TritonKernel's
+        # reduction_cache (members reduce different dims, so per member)
+        key = ("reduction", self.leaf.name, rtype, dtype, src_dtype, value)
+        return self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
+
+    def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
         prog, reduced = self.lw.prog, self.leaf.reduced
         n_out = _MULTI_OUTPUT.get(rtype, 1)
         tile = [d for d in reduced if d.kind == "tile"]
         seq = [lp for lp in reversed(self.loops) if lp.dim in reduced]
         if n_out > 1 and seq:
             raise NotImplementedError(f"schedule_tree: {rtype} carried across a loop")
+        self.lw.prog.n_reductions += 1
         if tile:
             value = self.identity_outside(self.mask_for(tile), rtype, src_dtype, value)
             out = (
                 tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
             )
             self.region.append(Reduce(rtype, dtype, value, tile, out))
+            left = self.lw.span_of(value) - OrderedSet(tile)
+            for o in out if n_out > 1 else (out,):
+                self.lw.span[o] = left
             value = out
         done = list(tile)
         for lp in seq:  # innermost first; the rest of the member runs after that loop
@@ -303,6 +327,10 @@ class _Recorder(DefaultHandler):
         lp.inits.append(init)
         lp.yields.append(out)
         lp.results.append(res)
+        span = self.lw.span
+        span[init] = span[acc] = OrderedSet(dims)
+        span[out] = span[res] = span[acc] | self.lw.span_of(value)
+        span[red] = span[res] - OrderedSet([lp.dim])
         self.region = parent
         parent.append(Reduce(rtype, dtype, res, [lp.dim], red))
         return red
@@ -317,14 +345,15 @@ class Lowering:
         name: str,
         kernel: Kernel,
         real: Realization,
-        internal: OrderedSet[str],
         renames: dict[str, str] | None = None,
     ) -> None:
         self.kernel = kernel
         self.real = real
-        self.internal = OrderedSet(internal)
         self.renames = dict(renames or {})
-        self.defs: dict[str, tuple[Any, sympy.Expr]] = {}
+        # buffer -> (value, store index, region it was stored in)
+        self.defs: dict[str, tuple[Any, sympy.Expr, list[Any]]] = {}
+        self.materialized: OrderedSet[str] = OrderedSet()
+        self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.dtypes: dict[Any, tuple[str, Any]] = {}
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
@@ -338,7 +367,10 @@ class Lowering:
         self.cache: dict[tuple[Any, ...], Any] = {}  # (id(region), key) -> Value
         self.expr_of: dict[Any, sympy.Expr] = {}  # index_expr / constant Values
         self.pred_of: dict[Any, Any] = {}  # comparisons of those, as sympy relations
-        self.prog = Program(name, real.dims)
+        self.prog = Program(name, real.dims, indices=list(real.indices.values()))
+
+    def span_of(self, v: Any) -> OrderedSet[Dim]:
+        return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
 
     def op(
         self, region: list[Any], name: str, args: tuple[Any, ...], kwargs: Any = None
@@ -346,6 +378,13 @@ class Lowering:
         out = self.prog.value()
         self.note_syms(*args)
         region.append(Op(name, args, kwargs or {}, out))
+        span: OrderedSet[Dim] = OrderedSet()
+        for a in args:
+            if isinstance(a, sympy.Expr):
+                span |= OrderedSet(self.prog.index_dims(a))
+            else:
+                span |= self.span_of(a)
+        self.span[out] = span
         if name in ("index_expr", "constant"):
             self.expr_of[out] = sympy.sympify(args[0])
         elif name in _CMP and all(a in self.expr_of for a in args):
@@ -359,9 +398,11 @@ class Lowering:
         rel = self.pred_of.get(pred)
         if rel is None:
             return False
-        known = [sympy.Lt(d.sym, d.extent) for d in dims] + [
-            b for d in dims for b in d.bounds
-        ]
+        known = [
+            sympy.Lt(ix.sym, ix.length)
+            for ix in self.prog.indices
+            if any(ix.dim is d for d in dims)
+        ] + [b for d in dims for b in d.bounds]
         eq = V.graph.sizevars.statically_known_equals
         return all(
             any(
@@ -372,21 +413,14 @@ class Lowering:
         )
 
     def define_mask(self, d: Dim, region: list[Any]) -> None:
-        """A tile's block is next_pow2(extent), so only a non-pow2 extent has a
-        tail; a seq or blocked grid dim has one unless every config's block
-        divides the extent; scalar grid dims never do. Bounds come from vars
-        whose range the dims overrun."""
-        if d.kind == "grid" and not d.blocked:
-            tail = False
-        elif d.kind == "tile":
-            tail = not _is_pow2(d.extent)
-        else:
-            tail = not d.extent.is_Integer or any(
-                int(d.extent) % c.blocks[d.name] for c in self.real.configs
-            )
-        preds = [sympy.Lt(d.sym, d.extent)] if tail else []
+        """The dim's tail (the realization says whether lanes past the extent
+        exist) and-ed with its bounds (vars whose range the dims overrun)."""
         m = None
-        for b in preds + d.bounds:
+        if self.real.tails[d.name]:
+            m = self.prog.value()
+            region.append(Mask(d, m))
+            self.span[m] = OrderedSet([d])
+        for b in d.bounds:
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
             if b.rhs.is_number:
                 rhs = self.op(region, "constant", (int(b.rhs), torch.int32))
@@ -422,11 +456,11 @@ class Lowering:
         if m.name not in self.leaves:
             partial = self.kernel.partial_over.get(m.name)
             vars_ = [
-                (v, m.ranges[v], [self.real.atom_dim[a] for a in m.atoms_of(v)])
+                (v, m.ranges[v], [self.real.indices[a] for a in m.atoms_of(v)])
                 for v in m.vars
             ]
             self.leaves[m.name] = Leaf(
-                m, vars_, self.real.atom_dim[partial] if partial else None
+                m, vars_, self.real.indices[partial] if partial else None
             )
         return self.leaves[m.name]
 
@@ -437,17 +471,18 @@ class Lowering:
             if d.kind != "seq":
                 self.define_mask(d, self.prog.body)
         self._walk(self.kernel.root, self.prog.body, [])
+        self.prog.materialized = self.materialized
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
-        dim_syms = OrderedSet(d.sym for d in self.prog.dims)
-        for s in sorted(self.syms - dim_syms, key=str):
+        index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
+        for s in sorted(self.syms - index_syms, key=str):
             self.prog.params.append(Param(str(s), "size", sym=s))
         return self.prog
 
     def _walk(self, children: list[Any], region: list[Any], loops: list[Loop]) -> None:
         for ch in children:
             if isinstance(ch, TreeLoop):
-                dim = self.real.atom_dim[ch.atom]
+                dim = self.real.indices[ch.atom].dim
                 if dim.kind == "seq":
                     lp = Loop(dim)
                     region.append(lp)
@@ -462,11 +497,11 @@ class Lowering:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
     def bound(self, leaf: Leaf) -> None:
-        for (var, rng, dims), expr in zip(leaf.vars, leaf.exprs()):
-            stride = sympy.Mul(*[d.extent for d in dims])
+        for (var, rng, ixs), expr in zip(leaf.vars, leaf.exprs()):
+            stride = sympy.Mul(*[ix.length for ix in ixs])
             if not V.graph.sizevars.statically_known_equals(stride, rng):
                 bound = sympy.Lt(expr, rng)
-                inner = [d for d in dims if d.kind != "grid"]
+                inner = [ix.dim for ix in ixs if ix.dim.kind != "grid"]
                 if not inner:
                     raise NotImplementedError(
                         f"{leaf.name}: bound {bound} on a grid-only var"
@@ -502,12 +537,12 @@ class Lowering:
             raise NotImplementedError(
                 f"schedule_tree: no decomposition for {c.name} reading {buf}[{index}]"
             )
-        atom_dim = self.real.atom_dim
+        indices = self.real.indices
 
         def slot(atom: str) -> sympy.Expr:
             off, parts, div, mod = decomp.get(atom, (0, [], 1, None))
             flat = sympy.Integer(off) + sum(
-                (k * atom_dim[a].sym for a, k in parts), sympy.S.Zero
+                (k * indices[a].sym for a, k in parts), sympy.S.Zero
             )
             return flat if mod is None else ModularIndexing(flat, div, mod)
 
@@ -533,10 +568,9 @@ def lower(
     name: str,
     kernel: Kernel,
     real: Realization,
-    internal: OrderedSet[str],
     renames: dict[str, str] | None = None,
 ) -> Program:
-    return Lowering(name, kernel, real, internal, renames).run()
+    return Lowering(name, kernel, real, renames).run()
 
 
 __all__ = ["Leaf", "Lowering", "lower"]

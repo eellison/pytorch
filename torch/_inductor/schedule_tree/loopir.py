@@ -18,6 +18,8 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
+from torch.utils._ordered_set import OrderedSet
+
 
 if TYPE_CHECKING:
     import torch
@@ -37,10 +39,31 @@ class Dim:
 
     def __post_init__(self) -> None:
         self.extent = sympy.sympify(self.extent)
-        self.sym = sympy.Symbol(f"d_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
         return f"{self.name}[{self.extent}]"
+
+
+@dataclasses.dataclass(eq=False)
+class Index:
+    """A loop index carved out of a dim: (dim // divisor) % length. Indices
+    are the symbols the program's index expressions are written in; several
+    indices can share one dim (Inductor's x0 = xindex % 128, x1 = xindex // 128)."""
+
+    name: str
+    dim: Dim
+    divisor: sympy.Expr = sympy.S.One
+    length: sympy.Expr | None = None  # None: the whole dim
+
+    def __post_init__(self) -> None:
+        self.divisor = sympy.sympify(self.divisor)
+        self.length = self.dim.extent if self.length is None else sympy.sympify(self.length)
+        self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
+
+    def __repr__(self) -> str:
+        if self.divisor == 1 and self.length == self.dim.extent:
+            return f"{self.name}={self.dim.name}"
+        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -97,6 +120,12 @@ class Store:
 
 
 @dataclasses.dataclass(eq=False)
+class Mask:  # i1 tile: the lanes of `dim` inside its extent (its tail predicate)
+    dim: Dim
+    out: Value
+
+
+@dataclasses.dataclass(eq=False)
 class Splat:  # a constant tile spanning `dims` (size 1 on the others)
     value: Any
     dtype: torch.dtype
@@ -148,8 +177,12 @@ class Program:
     name: str
     dims: list[Dim]
     params: list[Param] = dataclasses.field(default_factory=list)
+    indices: list[Index] = dataclasses.field(default_factory=list)
     body: list[Any] = dataclasses.field(default_factory=list)
     partials: dict[str, Partial] = dataclasses.field(default_factory=dict)
+    # kernel-local buffers read back from a sibling region: stored after all
+    materialized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    n_reductions: int = 0  # ops.reduction calls (TritonKernel.num_reduction)
     _n: int = 0
 
     def value(self) -> Value:
@@ -160,8 +193,16 @@ class Program:
     def grid(self) -> list[Dim]:
         return [d for d in self.dims if d.kind == "grid"]
 
+    def index_dims(self, expr: sympy.Expr) -> list[Dim]:
+        """Dims of the indices an expression uses, in program dim order."""
+        syms = expr.free_symbols
+        used = OrderedSet(i.dim for i in self.indices if i.sym in syms)
+        return [d for d in self.dims if d in used]
+
     def __str__(self) -> str:
         lines = [f"program {self.name} grid {self.grid} dims {self.dims}"]
+        if any(repr(i) != f"{i.name}={i.dim.name}" for i in self.indices):
+            lines.append(f"  indices {self.indices}")
         lines += [f"  {p.describe()}" for p in self.params]
         for d in self.dims:
             for b in d.bounds:
@@ -214,6 +255,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         elif isinstance(s, Store):
             m = "" if s.mask is None else f", mask={s.mask}"
             lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")
+        elif isinstance(s, Mask):
+            lines.append(f"{pad}{s.out} = mask {s.dim}")
         elif isinstance(s, Splat):
             lines.append(f"{pad}{s.out} = splat({s.value}, {s.dtype}, dims {s.dims})")
         elif isinstance(s, Reduce):
@@ -225,8 +268,10 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
 __all__ = [
     "Dim",
     "Fold",
+    "Index",
     "Load",
     "Loop",
+    "Mask",
     "Op",
     "Param",
     "Partial",

@@ -16,7 +16,6 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
-import torch
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
@@ -29,15 +28,18 @@ from ..scheduler import (
     Scheduler,
     SchedulerNode,
 )
+from ..utils import Placeholder
 from ..virtualized import V
 from .lower import lower
-from .realization import Realization, realize, split_chunk
+from .realization import Realization, realize, realize_inductor, split_chunk
 from .structure import Kernel, Member
 from .triton_emit import Emitter
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from ..codegen.triton import TritonScheduling
 
 log = logging.getLogger(__name__)
 WINDOW = 4  # how far ahead in the schedule a partner may be
@@ -47,12 +49,13 @@ WINDOW = 4  # how far ahead in the schedule a partner may be
 class Plan:
     kernel: Kernel
     real: Realization
-    internal: OrderedSet[str]
     members: list[Member]
     min_programs: int = 1
     # lowering-split partial buffer -> its finalize's output, which the tree's
     # own finalize produces instead (the partial buffer is never materialized)
     renames: dict[str, str] = dataclasses.field(default_factory=dict)
+    emitter: Emitter | None = None  # the planning emission, reused at codegen
+    src: str = ""
 
 
 @dataclasses.dataclass
@@ -63,6 +66,7 @@ class ShadowRecord:
     status: str  # "tree" | "tree_fused" (post-pass fusion) | "fallback"
     why: str = ""
     kernel_name: str = ""
+    realizer: str = ""  # "inductor" | "tree"
     tree: str = ""
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -80,6 +84,7 @@ def _shadow_tree_record(
         [s.get_name() for s in snodes],
         status,
         kernel_name=kernel_name,
+        realizer="inductor" if real.inductor is not None else "tree",
         tree=plan.kernel.show(),
         dims=[
             {
@@ -186,23 +191,25 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
     return restore
 
 
-def _backend_is_triton(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
+def _triton_backend(
+    scheduler: Scheduler, node: BaseSchedulerNode
+) -> TritonScheduling | None:
     from ..codegen.cuda_combined_scheduling import CUDACombinedScheduling
     from ..codegen.triton import TritonScheduling
 
     device = node.get_device()
     if device is None or not node.is_gpu():
-        return False
+        return None
     backend = scheduler.get_backend(device)
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
-    return isinstance(backend, TritonScheduling)
+    return backend if isinstance(backend, TritonScheduling) else None
 
 
 def _ineligible(scheduler: Scheduler, node: BaseSchedulerNode) -> str | None:
     if type(node) not in (SchedulerNode, FusedSchedulerNode, ScheduleTreeFusedNode):
         return f"node type {type(node).__name__}"
-    if not _backend_is_triton(scheduler, node):
+    if _triton_backend(scheduler, node) is None:
         return "not a triton gpu node"
     for snode in node.get_nodes():
         if not isinstance(snode, SchedulerNode) or not isinstance(
@@ -254,31 +261,27 @@ def _has_intermediate(
     )
 
 
-def _internal_buffers(
-    scheduler: Scheduler, snodes: list[BaseSchedulerNode]
-) -> OrderedSet[str]:
-    names = OrderedSet(s.get_name() for s in snodes)
-    out: OrderedSet[str] = OrderedSet()
-    for s in snodes:
-        for buf in s.get_buffer_names():
-            if scheduler.can_buffer_be_removed_through_fusion(buf, names):
-                out.add(buf)
-    return out
-
-
 def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
-    split: dict[tuple[str, sympy.Symbol], int] | None = None,
+    split: dict[tuple[str, sympy.Symbol], Any] | None = None,
     partial_over: dict[str, sympy.Symbol] | None = None,
     min_programs: int = 1,
     renames: dict[str, str] | None = None,
+    codegen: bool = False,
 ) -> tuple[Plan | None, str]:
-    """Structure -> legality -> realization -> dry-run lowering + emission."""
+    """Structure -> legality -> realization -> lowering + emission (kept for
+    codegen). An Inductor-shaped kernel takes Inductor's realization, refining
+    atoms its tiling splits; anything else the tree's own."""
+    backend = _triton_backend(scheduler, snodes[0])
+    if codegen and backend is not None:
+        for s in snodes:
+            backend._prepare_loop_body(s._body)
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
             return None, f"{m.name}: {m.bad}"
+    split = dict(split or {})
     kernel = Kernel(members, split, partial_over)
     if kernel.error:
         return None, kernel.error
@@ -286,21 +289,33 @@ def plan_kernel(
     for m in members:
         if m.write_bufs & OrderedSet(renames) and m.name not in kernel.partial_over:
             return None, f"{m.name}: lowering-split member is not a split partial"
-    reals = realize(kernel, min_programs)
-    if not reals:
-        return None, f"no feasible realization with >= {min_programs} programs"
-    real = reals[0]
-    internal = _internal_buffers(scheduler, snodes)
-    plan = Plan(kernel, real, internal, members, min_programs, renames)
     count = metrics.generated_kernel_count
     try:
         with V.graph.set_current_device(snodes[0].get_device()):
-            prog = lower("dry_run", kernel, real, internal, renames)
-            Emitter(prog, snodes, real.configs).source()
+            real: Realization | None = None
+            if backend is not None:
+                for _ in range(4):
+                    res = realize_inductor(kernel, snodes, backend)
+                    if not isinstance(res, dict):
+                        real = res
+                        break
+                    split.update(res)
+                    kernel = Kernel(members, split, partial_over)
+                    if kernel.error:
+                        return None, kernel.error
+            if real is None:
+                reals = realize(kernel, min_programs)
+                if not reals:
+                    return None, f"no feasible realization with >= {min_programs} programs"
+                real = reals[0]
+            prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
+            emitter = Emitter(prog, snodes, real, inplace=codegen)
+            src = emitter.source()
     except NotImplementedError as e:
         return None, str(e)
     finally:
         metrics.generated_kernel_count = count
+    plan = Plan(kernel, real, members, min_programs, renames, emitter, src)
     return plan, ""
 
 
@@ -552,6 +567,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         _partial_vars(node.plan),
         node.plan.min_programs,
         node.plan.renames,
+        codegen=True,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -575,7 +591,7 @@ def codegen_node_via_tree(
     why = _ineligible(scheduler, node)
     plan = None
     if why is None:
-        plan, why = plan_kernel(scheduler, snodes)
+        plan, why = plan_kernel(scheduler, snodes, codegen=True)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False
@@ -586,19 +602,14 @@ def codegen_node_via_tree(
 def _emit(
     snodes: list[BaseSchedulerNode], plan: Plan, backend: Any, status: str = "tree"
 ) -> None:
-    prog = lower(
-        str(torch._inductor.utils.Placeholder.KERNEL_NAME),
-        plan.kernel,
-        plan.real,
-        plan.internal,
-        plan.renames,
-    )
+    emitter = plan.emitter
+    if emitter is None:
+        raise AssertionError("schedule_tree: plan was not emitted")
+    prog = emitter.p
     log.debug("schedule_tree program:\n%s", prog)
-    emitter = Emitter(prog, snodes, plan.real.configs)
-    src_code = emitter.source()
     kernel = emitter.k
-    kernel.removed_buffers |= OrderedSet(plan.internal) | OrderedSet(plan.renames)
-    kernel_name = backend.define_kernel(src_code, snodes, kernel)
+    kernel.removed_buffers |= OrderedSet(plan.renames)
+    kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
     shadow_log.append(_shadow_tree_record(snodes, plan, kernel_name, status))
     partial_bufs = OrderedSet(p.src for p in prog.partials.values())

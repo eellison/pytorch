@@ -1,10 +1,19 @@
-"""Realization of a schedule tree: grid / tile / seq per dim, launch configs, cost.
+"""Realization of a schedule tree: dims, index slots per atom, launch configs.
 
-A pure function of the tree, recomputed whenever the tree changes and frozen
-only at codegen. Enumerates, per grid atom, scalar (one index per program) or
-blocked (a tensor axis of XBLOCK indices), and per inner atom tile or seq,
-under the constraints: tiles need a static extent; one program's tiles fit a
-register budget; a reduction over a seq atom carries an accumulator over the
+Two realizers. A kernel Inductor could have produced (one grid level, at
+most one reduction level, every member at the root or under the whole
+reduction path) takes Inductor's own realization: its node schedule, its
+tiling (select_tiling), its range trees as dims, its persistent/looped and
+mask decisions, so the lowering reproduces Inductor's kernel. Atoms map
+into those dims as index slots (x0 = xindex % 128, x1 = xindex // 128);
+a tiling boundary inside an atom is a refine request on that atom.
+
+Everything else goes through the tree's own realizer: a pure function of
+the tree, recomputed whenever the tree changes and frozen only at codegen.
+Enumerates, per grid atom, scalar (one index per program) or blocked (a
+tensor axis of XBLOCK indices), and per inner atom tile or seq, under the
+constraints: tiles need a static extent; one program's tiles fit a register
+budget; a reduction over a seq atom carries an accumulator over the
 parallel atoms nested inside it, so those are tiles; multi-output reductions
 (online softmax) only reduce tiles; the stride-1 atom of a large access must
 not be a scalar grid atom (coalescing); at least `min_programs` programs.
@@ -19,23 +28,35 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
+from ..codegen.simd_kernel_features import (
+    DisableReduction,
+    EnableReduction,
+    SIMDKernelFeatures,
+)
 from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
+from ..tiling_utils import analyze_memory_coalescing_for_nodes
+from ..utils import sympy_product
 from ..virtualized import V
-from .loopir import Dim
+from .loopir import Dim, Index
 from .structure import (
     contiguous_atom,
     Kernel,
     Leaf,
+    Loop,
     min_strides,
     MULTI_OUTPUT_REDUCTIONS,
 )
+
+
+if TYPE_CHECKING:
+    from ..codegen.triton import TritonScheduling
 
 
 MAX_TILE_PER_STEP = 16384  # elements per iteration of the innermost loop
@@ -54,12 +75,23 @@ class LaunchConfig:
 
 
 @dataclasses.dataclass
+class InductorPlan:
+    """What the emitter hands TritonKernel to be the kernel Inductor builds."""
+
+    tiling: dict[str, sympy.Expr]
+    kernel_kwargs: dict[str, Any]  # features, tiling_scores, overrides
+    persistent: bool
+
+
+@dataclasses.dataclass
 class Realization:
     dims: list[Dim]
-    atom_dim: dict[str, Dim]
+    indices: dict[str, Index]  # atom -> its index slot
     configs: list[LaunchConfig]
     programs: int  # hint, for the config with the most programs
     cost: tuple[Any, ...]
+    tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
+    inductor: InductorPlan | None = None
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -71,6 +103,188 @@ def _itemsize(buf: str) -> int:
         return V.graph.get_dtype(buf).itemsize
     except Exception:
         return 4
+
+
+def _is_pow2(n: sympy.Expr) -> bool:
+    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
+
+
+# ---------------------------------------------------------------- Inductor's realization
+
+
+def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
+    """(grid atoms, reduce atoms in loop order) when every reduction member
+    reduces the same atoms under one loop path and every pointwise member is
+    at the root (parallel == grid) or under that whole path; None otherwise."""
+    if kernel.partial_over:
+        return None
+    grid = OrderedSet(kernel.grid)
+    paths = kernel.paths()
+    red: list[str] | None = None
+    for m, path in paths:
+        if m.is_reduction:
+            if red is None:
+                red = list(path)
+            if OrderedSet(m.reduced) != OrderedSet(red) or OrderedSet(path) != OrderedSet(
+                red
+            ):
+                return None
+    reds = OrderedSet(red or [])
+    for m, path in paths:
+        if OrderedSet(m.loop_atoms) - grid - reds:
+            return None
+        if not m.is_reduction:
+            inside = OrderedSet(path) == reds and reds
+            if OrderedSet(m.parallel) != (grid | reds if inside else grid):
+                return None
+            if path and not inside:
+                return None
+    return list(kernel.grid), list(red or [])
+
+
+def _inductor_tree(kernel: Kernel, node_schedule: list[Any], red: list[str]) -> list[Any]:
+    """Inductor's node schedule as a tree: one Loop(red...) per reduction
+    loop (Disable/EnableReduction delimit them), outside nodes at the root."""
+    by = kernel.by_name
+    root: list[Any] = []
+    leaves: list[Any] | None = None
+    for entry in node_schedule:
+        if entry is DisableReduction or entry is EnableReduction:
+            leaves = None
+            continue
+        m = by[entry.get_name()]
+        if red and OrderedSet(red) <= OrderedSet(m.loop_atoms):
+            if leaves is None:
+                loop = Loop(red[0])
+                root.append(loop)
+                tail = loop
+                for a in red[1:]:
+                    tail.children.append(Loop(a))
+                    tail = tail.children[-1]
+                leaves = tail.children
+            leaves.append(Leaf(m))
+        else:
+            root.append(Leaf(m))
+    return root
+
+
+Slots = dict[str, tuple[str, sympy.Expr, sympy.Expr]]
+Split = dict[tuple[str, sympy.Symbol], sympy.Expr]
+
+
+def _slots(
+    kernel: Kernel, atoms: list[str], trees: list[Any]
+) -> tuple[Slots | None, Split | None]:
+    """Fill `trees` (outer to inner) from the innermost atom: atom -> (prefix,
+    divisor, length). A tree boundary inside an atom yields the split seed
+    {(member, var): place} that refines it instead; (None, None) when the
+    atoms do not fill the trees."""
+    sv = V.graph.sizevars
+    out: Slots = {}
+    i = len(atoms) - 1
+    for tree in reversed(trees):
+        need, divisor = sv.simplify(tree.numel), sympy.S.One
+        while not sv.statically_known_equals(need, 1):
+            if i < 0:
+                return None, None
+            a, size = atoms[i], kernel.sizes[atoms[i]]
+            if sv.statically_known_multiple_of(need, size):
+                out[a] = (tree.prefix, divisor, size)
+                divisor, need, i = divisor * size, sv.simplify(need / size), i - 1
+            elif sv.statically_known_multiple_of(size, need):
+                for m in kernel.members:
+                    for v, ds in m.var_digits.items():
+                        for p, _ in ds:
+                            if m.digit_atom[(v, p)] == a:
+                                return None, {(m.name, v): sv.simplify(p * need)}
+                return None, None
+            else:
+                return None, None
+    return (out, None) if i < 0 else (None, None)
+
+
+def realize_inductor(
+    kernel: Kernel, snodes: list[Any], backend: TritonScheduling
+) -> Realization | Split | None:
+    """Inductor's realization of an Inductor-shaped kernel, or the split seed
+    that refines an atom a tiling boundary falls inside, or None (not
+    Inductor-shaped, or a kernel kind the tree does not emit)."""
+    from ..codegen.triton import TritonKernel
+
+    sv = V.graph.sizevars
+    shape = inductor_shape(kernel)
+    if shape is None:
+        return None
+    grid, red = shape
+    numel = sympy_product(kernel.sizes[a] for a in grid)
+    rnumel = sympy_product(kernel.sizes[a] for a in red)
+    _, (gnumel, grnumel) = max(snodes, key=lambda s: int(s.is_reduction())).group
+    if not (
+        sv.statically_known_equals(numel, gnumel)
+        and sv.statically_known_equals(rnumel, grnumel)
+    ):
+        return None
+    try:
+        node_schedule = backend.generate_node_schedule(snodes, numel, rnumel)
+    except NotImplementedError:
+        return None
+    natural = kernel.root
+    kernel.replan(kernel.grid, _inductor_tree(kernel, node_schedule, red))
+    if kernel.error:
+        kernel.replan(kernel.grid, natural)
+        return None
+    coalesce = (
+        analyze_memory_coalescing_for_nodes(snodes)
+        if config.triton.coalesce_tiling_analysis
+        else None
+    )
+    tiling, scores = backend.get_tiling_and_scores(node_schedule, numel, rnumel, coalesce)
+    features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
+    kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
+    kernel_type = backend.kernel_type
+    kernel_type.apply_feature_required_overrides(features, kwargs)
+    kwargs = V.choices.triton_kernel_kwargs(kernel_type, features, [tiling], kwargs)
+    if not issubclass(kernel_type, TritonKernel) or kwargs.get("fixed_config"):
+        return None
+    probe = kernel_type(tiling, **kwargs)
+    if probe.cooperative_reduction or probe.mix_order_reduction or probe.no_x_dim:
+        return None
+    pw_trees = [t for t in probe.range_trees if not t.is_reduction]
+    r_trees = [t for t in probe.range_trees if t.is_reduction]
+    slots, split = _slots(kernel, grid, pw_trees)
+    if slots is None:
+        return split
+    if red:
+        r_slots, split = _slots(kernel, red, r_trees)
+        if r_slots is None:
+            return split
+        slots.update(r_slots)
+    dims: dict[str, Dim] = {}
+    tails: dict[str, bool] = {}
+    for tree in probe.range_trees:
+        if tree.is_reduction and not red:
+            continue
+        kind = "grid" if not tree.is_reduction else "tile" if probe.persistent_reduction else "seq"
+        dims[tree.prefix] = Dim(tree.prefix, tree.numel, kind, axis=tree.tensor_dim)
+        tails[tree.prefix] = not probe._has_constant_mask(tree)
+    # Inductor's entry order: per range tree, innermost slot first
+    indices: dict[str, Index] = {}
+    for tree in probe.range_trees:
+        for a, (prefix, divisor, length) in sorted(
+            slots.items(), key=lambda kv: _hint(kv[1][1])
+        ):
+            if prefix == tree.prefix:
+                indices[a] = Index(a, dims[prefix], divisor, length)
+    programs = math.prod(_hint(t.numel) for t in pw_trees)
+    kwargs.update(
+        override_persistent_reduction=probe.persistent_reduction,
+        override_cooperative_reduction=False,
+    )
+    plan = InductorPlan(tiling, kwargs, probe.persistent_reduction)
+    return Realization(list(dims.values()), indices, [], programs, (), tails, plan)
+
+
+# ---------------------------------------------------------------- the tree's realizer
 
 
 def realize(
@@ -179,8 +393,28 @@ def realize(
                 n_seq,
                 step,
             )
-            out.append(Realization(dims, atom_dim, cfgs, programs, cost))
+            indices = {a: Index(a, d) for a, d in atom_dim.items()}
+            out.append(
+                Realization(dims, indices, cfgs, programs, cost, _tails(dims, cfgs))
+            )
     out.sort(key=lambda r: r.cost)
+    return out
+
+
+def _tails(dims: list[Dim], cfgs: list[LaunchConfig]) -> dict[str, bool]:
+    """A tile's block is next_pow2(extent), so only a non-pow2 extent has a
+    tail; a seq or blocked grid dim has one unless every config's block
+    divides the extent; scalar grid dims never do."""
+    out = {}
+    for d in dims:
+        if d.kind == "grid" and not d.blocked:
+            out[d.name] = False
+        elif d.kind == "tile":
+            out[d.name] = not _is_pow2(d.extent)
+        else:
+            out[d.name] = not d.extent.is_Integer or any(
+                int(d.extent) % c.blocks[d.name] for c in cfgs
+            )
     return out
 
 
@@ -324,4 +558,12 @@ def split_chunk(itemsize: int, row_elems: sympy.Expr) -> int:
     return max(16, min(256, 1 << max(0, int(math.log2(max(rows, 1))))))
 
 
-__all__ = ["LaunchConfig", "Realization", "realize", "split_chunk"]
+__all__ = [
+    "InductorPlan",
+    "LaunchConfig",
+    "Realization",
+    "inductor_shape",
+    "realize",
+    "realize_inductor",
+    "split_chunk",
+]

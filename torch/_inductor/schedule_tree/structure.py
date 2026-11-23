@@ -652,17 +652,20 @@ class Kernel:
             common &= OrderedSet(m.parallel)
         self.replan([a for a in self.members[0].parallel if a in common])
 
-    def replan(self, grid: list[str]) -> None:
-        """Place every member under `grid` and verify legality (tests use this
-        to force a grid other than the natural one)."""
+    def replan(self, grid: list[str], root: list[Any] | None = None) -> None:
+        """Place every member under `grid` (or take the placement `root`) and
+        verify legality."""
         self.grid = list(grid)
         self.root = []
         self.edge_decomp = {}
         self.error = None
-        for m in self.members:
-            self.error = self._insert(m)
-            if self.error:
-                return
+        if root is not None:
+            self.root = root
+        else:
+            for m in self.members:
+                self.error = self._insert(m)
+                if self.error:
+                    return
         self.error = self._verify()
 
     @property
