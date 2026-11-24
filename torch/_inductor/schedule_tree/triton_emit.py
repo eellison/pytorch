@@ -44,7 +44,6 @@ from ..utils import (
     triton_type,
 )
 from ..virtualized import V
-from .structure import FINALIZE_OPS
 from .loopir import (
     Dim,
     Fold,
@@ -63,6 +62,7 @@ from .loopir import (
     Value,
     values,
 )
+from .structure import FINALIZE_OPS
 
 
 if TYPE_CHECKING:
@@ -148,7 +148,14 @@ class Env:
         return (self.parent.chain() if self.parent else []) + [self]
 
     def flush(self) -> None:
-        bufs = (self.combine, self.header, self.loads, self.compute, self.stores, self.post)
+        bufs = (
+            self.combine,
+            self.header,
+            self.loads,
+            self.compute,
+            self.stores,
+            self.post,
+        )
         for b in bufs:
             self.code.splice(b)
             b.clear()
@@ -441,7 +448,9 @@ class Emitter:
         for s in stmts:
             if isinstance(s, Loop):
                 self.loop_results.update(s.results)
-                folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
+                folds = {
+                    o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)
+                }
                 for arg, init, y in zip(s.iter_args, s.inits, s.yields):
                     name = f"_acc{self.nacc}"
                     self.nacc += 1
@@ -705,7 +714,9 @@ class Emitter:
         v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
         k._handle_pdl_after_load(code, v)
         if v.use_count > 1:
-            counts[name] -= 1  # a CSE hit is not another load
+            # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
+            counts[name] -= 1
+            k.num_load -= 1
         v.mask_vars = indexing.mask_vars
         self.val[s.out] = v
 
@@ -770,8 +781,14 @@ class Emitter:
         k = self.k
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         outs = values(s.out)
-        dts = tuple(s.dtype) if isinstance(s.dtype, (tuple, list)) else (s.dtype,) * len(outs)
-        out_dtypes = [torch.float32 if d in (torch.float16, torch.bfloat16) else d for d in dts]
+        dts = (
+            tuple(s.dtype)
+            if isinstance(s.dtype, (tuple, list))
+            else (s.dtype,) * len(outs)
+        )
+        out_dtypes = [
+            torch.float32 if d in (torch.float16, torch.bfloat16) else d for d in dts
+        ]
         whole = not any(v in self.loop_results for v in values(s.value))
         arg = s.rtype in ARG_REDUCTION_TYPES
         if arg and whole and vals[1].shape != vals[0].shape:
@@ -784,10 +801,14 @@ class Emitter:
         for d in dims:
             last = d is dims[-1]
             # TritonKernel's final_reduction casts the result inline
-            dtype = out_dtypes[0] if (last and d.kind == "tile") or len(outs) > 1 else None
+            dtype = (
+                out_dtypes[0] if (last and d.kind == "tile") or len(outs) > 1 else None
+            )
             out = None
             if arg and last:
-                shape = tuple("1" if i == d.axis else x for i, x in enumerate(vals[0].shape))
+                shape = tuple(
+                    "1" if i == d.axis else x for i, x in enumerate(vals[0].shape)
+                )
                 out = tuple(k.cse.newvar(dtype=dt, shape=shape) for dt in out_dtypes)
             res = k.reduce_tile(
                 code, s.rtype, vals[0].dtype, tuple(vals), dtype, d.axis, out, whole
@@ -799,7 +820,11 @@ class Emitter:
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
         outs = values(s.out)
-        dts = tuple(s.dtype) if isinstance(s.dtype, (tuple, list)) else (s.dtype,) * len(outs)
+        dts = (
+            tuple(s.dtype)
+            if isinstance(s.dtype, (tuple, list))
+            else (s.dtype,) * len(outs)
+        )
         for out, val, dt in zip(outs, values(s.value), dts):
             expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
             name = self.acc_name.get(out)
@@ -807,7 +832,9 @@ class Emitter:
                 self.val[out] = k.cse.generate(code, expr, dtype=dt, shape=tuple(shape))
             else:
                 code.writeline(f"{name} = {expr}")
-                self.val[out] = k.create_cse_var(name, ValueRanges.unknown(), dt, tuple(shape))
+                self.val[out] = k.create_cse_var(
+                    name, ValueRanges.unknown(), dt, tuple(shape)
+                )
 
     def fold(self, env: Env, code: IndentedBuffer, s: Fold) -> None:
         """TritonKernel.fold rebinds the accumulators in place, which is what
@@ -832,7 +859,9 @@ class Emitter:
                 self.val[o] = r
             return
         if len(accs) != 1:
-            raise NotImplementedError("schedule_tree: a tuple fold read outside its loop")
+            raise NotImplementedError(
+                "schedule_tree: a tuple fold read outside its loop"
+            )
         (acc,), (v,) = accs, vals
         expr = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)
         shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
