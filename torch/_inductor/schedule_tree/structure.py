@@ -252,6 +252,19 @@ _SUPPORTED_REDUCTIONS = (
     "argmax_with_value",
     "argmin_with_value",
 )
+# Cross-program combine of a grid-reduced level, as the torch op the wrapper
+# finalize applies to the per-program partials. A reduction can be split across
+# programs iff RTYPES says its combine is commutative and this table spells
+# it; tuple rtypes (welford, online softmax) wait for their own finalize.
+FINALIZE_OPS = {"sum": "sum", "prod": "prod", "max": "amax", "min": "amin"}
+
+
+def splittable(rtype: str | None) -> bool:
+    from .loopir import RTYPES
+
+    return rtype in FINALIZE_OPS and RTYPES[rtype].commutative
+
+
 # the tree's own realizer keeps these tile-reduced (see realize())
 MULTI_OUTPUT_REDUCTIONS = (
     "online_softmax_reduce",
@@ -310,7 +323,8 @@ class Member:
         self.digit_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
         self.bounded: OrderedSet[sympy.Symbol] = OrderedSet()
         self.parallel: list[str] = []
-        self.reduced: list[str] = []
+        self.reduced: list[str] = []  # reduced in the kernel (loops / tiles)
+        self.grid_reduced: list[str] = []  # reduce levels placed across programs
         self.reads: dict[str, OrderedSet[str]] = {}
         self.writes: dict[str, OrderedSet[str]] = {}
 
@@ -625,23 +639,26 @@ class Kernel:
         self,
         members: list[Member],
         split: dict[tuple[str, sympy.Symbol], int] | None = None,
-        partial_over: dict[str, sympy.Symbol] | None = None,
+        grid_reduced: dict[str, sympy.Symbol] | None = None,
     ) -> None:
-        """`split` seeds a place in a member var (the split move); `partial_over`
-        names, per member, a reduce var whose outermost digit becomes a grid
-        atom: the member writes one partial per program instead of reducing it."""
+        """`split` seeds a place in a member var (the split move: the var is
+        cut into (chunks, within-chunk) atoms); `grid_reduced` names, per
+        member, a reduce var whose outermost atom is a reduce level placed
+        across programs: the member writes one partial per program and the
+        level is finalized after the kernel (`finalize`, per atom; only the
+        wrapper finalize exists today). An atom is a grid atom iff every
+        member is parallel along it or grid-reduces it."""
         self.cmp = Cmp()
         self.error: str | None = None
         self.split = dict(split or {})
         self.sizes = unify(members, self.cmp, self.split)
         self.members = _topo(members)
-        self.partial_over: dict[
-            str, str
-        ] = {}  # member name -> reduced atom moved to the grid
-        for name_, v in (partial_over or {}).items():
+        self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
+        levels: dict[str, str] = {}  # member name -> grid-reduced atom
+        for name_, v in (grid_reduced or {}).items():
             m = next(x for x in members if x.name == name_)
             if v in m.var_digits:
-                self.partial_over[name_] = m.atoms_of(v)[0]
+                levels[name_] = m.atoms_of(v)[0]
         # (consumer, buf) -> (producer, {read index: slot decomposition}); filled by _verify
         self.edge_decomp: dict[
             tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]
@@ -661,17 +678,26 @@ class Kernel:
             self.grid: list[str] = []
             self.root: list[Any] = []
             return
-        for name_, atom in self.partial_over.items():
+        for name_, atom in levels.items():
             m = self.by_name[name_]
             if atom not in m.reduced:
                 self.error = f"{name_} does not reduce {atom}"
                 return
             m.reduced.remove(atom)
-            m.parallel.append(atom)
-        common = OrderedSet(self.members[0].parallel)
+            m.grid_reduced.append(atom)
+            self.finalize[atom] = "wrapper"
+        # a grid level is shared: every member reducing that atom splits it
+        # the same way (its split is one atom), so it can join the grid
+        for name_, atom in levels.items():
+            for m in self.members:
+                if atom not in m.parallel and atom not in m.grid_reduced:
+                    self.error = f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                    return
+        common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
         for m in self.members[1:]:
-            common &= OrderedSet(m.parallel)
-        self.replan([a for a in self.members[0].parallel if a in common])
+            common &= OrderedSet(m.parallel + m.grid_reduced)
+        first = self.members[0]
+        self.replan([a for a in first.parallel + first.grid_reduced if a in common])
 
     def replan(self, grid: list[str], root: list[Any] | None = None) -> None:
         """Place every member under `grid` (or take the placement `root`) and
@@ -781,6 +807,10 @@ class Kernel:
             for pn, buf in self.producers(c).items():
                 if pos[pn] > pos[c.name]:
                     return f"{c.name} placed before its producer {pn}"
+                if by[pn].grid_reduced:
+                    # the partials are combined after the kernel: there is no
+                    # finished value of buf for an in-kernel reader
+                    return f"{pn} is finalized after the kernel: {c.name} cannot read {buf} in it"
                 common = []
                 for x, y in zip(path[pn], path[c.name]):
                     if x is not y:
@@ -793,18 +823,30 @@ class Kernel:
                 self.edge_decomp[(c.name, buf)] = (by[pn], decomps)
         return None
 
-    def show(self) -> str:
-        lines = [f"grid {self.grid} sizes {dict(sorted(self.sizes.items()))}"]
+    def show(self, real: Any = None) -> str:
+        """The placement tree; with a realization, each loop atom is marked
+        tile or seq as realized."""
+        head = f"grid {self.grid}"
+        if self.finalize:
+            head += f" finalize {self.finalize}"
+        lines = [f"{head} sizes {dict(sorted(self.sizes.items()))}"]
+        for (name, var), chunk in self.split.items():
+            m = self.by_name[name]
+            atoms = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
+            lines.append(f"split {name}.{var} -> ({atoms})")
 
         def walk(t: Any, d: int) -> None:
             if isinstance(t, Leaf):
                 m = t.member
-                lines.append(
-                    "  " * d
-                    + f"{m.name} ({m.rtype or 'pw'}; par={m.parallel} red={m.reduced})"
-                )
+                s = f"{m.name} ({m.rtype or 'pw'}; par={m.parallel} red={m.reduced}"
+                if m.grid_reduced:
+                    s += f" red@grid={m.grid_reduced}"
+                lines.append("  " * d + s + ")")
             else:
-                lines.append("  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]:")
+                kind = ""
+                if real is not None and t.atom in real.indices:
+                    kind = f" ({real.indices[t.atom].dim.kind})"
+                lines.append("  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:")
                 for ch in t.children:
                     walk(ch, d + 1)
 

@@ -129,7 +129,7 @@ def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
     """(grid atoms, reduce atoms in loop order) when every reduction member
     reduces the same atoms under one loop path and every pointwise member is
     at the root (parallel == grid) or under that whole path; None otherwise."""
-    if kernel.partial_over:
+    if any(m.grid_reduced for m in kernel.members):
         return None
     grid = OrderedSet(kernel.grid)
     paths = kernel.paths()

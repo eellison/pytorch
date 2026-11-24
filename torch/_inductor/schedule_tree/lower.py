@@ -67,7 +67,7 @@ class Leaf:
         tuple[sympy.Symbol, sympy.Expr, list[Index]]
     ]  # (var, range, index slots outer..inner)
     partial_over: Index | None = (
-        None  # grid slot this member nominally reduces: write a partial
+        None  # the member's grid-reduced level: it writes a partial per program
     )
 
     @property
@@ -590,7 +590,7 @@ class Lowering:
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
-            partial = self.kernel.partial_over.get(m.name)
+            partial = m.grid_reduced[0] if m.grid_reduced else None
             vars_ = [
                 (v, m.ranges[v], [self.real.indices[a] for a in m.atoms_of(v)])
                 for v in m.vars

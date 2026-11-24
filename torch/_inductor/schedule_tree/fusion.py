@@ -32,7 +32,7 @@ from ..utils import Placeholder
 from ..virtualized import V
 from .lower import lower
 from .realization import Realization, realize, realize_inductor, split_chunk
-from .structure import Kernel, Member
+from .structure import Kernel, Member, splittable
 from .triton_emit import Emitter
 
 
@@ -273,7 +273,7 @@ def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     split: dict[tuple[str, sympy.Symbol], Any] | None = None,
-    partial_over: dict[str, sympy.Symbol] | None = None,
+    grid_reduced: dict[str, sympy.Symbol] | None = None,
     min_programs: int = 1,
     renames: dict[str, str] | None = None,
     codegen: bool = False,
@@ -295,12 +295,12 @@ def plan_kernel(
         if m.bad:
             return None, f"{m.name}: {m.bad}"
     split = dict(split or {})
-    kernel = Kernel(members, split, partial_over)
+    kernel = Kernel(members, split, grid_reduced)
     if kernel.error:
         return None, kernel.error
     renames = dict(renames or {})
     for m in members:
-        if m.write_bufs & OrderedSet(renames) and m.name not in kernel.partial_over:
+        if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
             return None, f"{m.name}: lowering-split member is not a split partial"
     count = metrics.generated_kernel_count
     try:
@@ -314,7 +314,7 @@ def plan_kernel(
                         real = res
                         break
                     split.update(res)
-                    kernel = Kernel(members, split, partial_over)
+                    kernel = Kernel(members, split, grid_reduced)
                     if kernel.error:
                         return None, kernel.error
                 else:
@@ -352,22 +352,21 @@ def _programs_alone(
     return cache[id(node)]
 
 
-_SPLITTABLE = ("sum", "max", "min", "prod")
-
-
 def _split_candidates(
     members: list[Member], min_programs: int = 1
 ) -> list[tuple[dict[tuple[str, sympy.Symbol], int], dict[str, sympy.Symbol]]]:
     """Split moves to try: a reduction member's reduce var, chunked so one
     program streams ~schedule_tree_split_bytes (fewer rows if that would not
-    give min_programs chunks), becomes (chunks, rows) with the chunks on the
-    grid and a finalize outside the kernel. Every reduction member that
-    reduces over the same atoms writes a partial."""
+    give min_programs chunks), becomes (chunks, rows) with the chunks a
+    grid-reduced level finalized outside the kernel. Every reduction member
+    that reduces over the same atoms grid-reduces the chunk atom too. The
+    chunk size is a structural input chosen here, before unify, and searched
+    by the driver (one candidate per reduce var)."""
     out = []
     sv = V.graph.sizevars
     Kernel(members)  # unify, so atoms are comparable across members
     for m in members:
-        if not m.is_reduction or m.rtype not in _SPLITTABLE or m.snode is None:
+        if not splittable(m.rtype) or m.snode is None:
             continue
         parallel_elsewhere = OrderedSet(
             a for o in members if o is not m for a in o.parallel
@@ -391,7 +390,7 @@ def _split_candidates(
                 chunk //= 2
             if rows < 2 * chunk:
                 continue
-            partial = {
+            levels = {
                 o.name: u
                 for o in members
                 if o.is_reduction
@@ -399,10 +398,10 @@ def _split_candidates(
                 if u in o.var_digits and atoms & OrderedSet(o.atoms_of(u))
             }
             if (
-                all(o.rtype in _SPLITTABLE for o in members if o.name in partial)
-                and (({(m.name, v): chunk}, partial)) not in out
+                all(splittable(o.rtype) for o in members if o.name in levels)
+                and (({(m.name, v): chunk}, levels)) not in out
             ):
-                out.append(({(m.name, v): chunk}, partial))
+                out.append(({(m.name, v): chunk}, levels))
     return out
 
 
@@ -417,9 +416,9 @@ def _plan_with_split(
     )
     if plan is None:
         members = [Member.from_scheduler_node(s) for s in snodes]
-        for split, partial in _split_candidates(members, min_programs):
+        for split, levels in _split_candidates(members, min_programs):
             plan, why2 = plan_kernel(
-                scheduler, snodes, split, partial, min_programs, renames
+                scheduler, snodes, split, levels, min_programs, renames
             )
             if plan is not None:
                 break
@@ -585,7 +584,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.scheduler,
         snodes,
         node.plan.kernel.split,
-        _partial_vars(node.plan),
+        _grid_reduced_vars(node.plan),
         node.plan.min_programs,
         node.plan.renames,
         codegen=True,
@@ -650,13 +649,15 @@ def _emit(
     backend.free_buffers_in_scheduler()
 
 
-def _partial_vars(plan: Plan) -> dict[str, sympy.Symbol]:
+def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
+    """The plan's grid levels as plan_kernel takes them: member -> the var
+    whose outermost atom is grid-reduced."""
     out = {}
-    for name, atom in plan.kernel.partial_over.items():
-        m = plan.kernel.by_name[name]
-        for v in m.reduce_vars + m.iter_vars:
-            if atom in m.atoms_of(v):
-                out[name] = v
+    for m in plan.kernel.members:
+        for atom in m.grid_reduced:
+            for v in m.reduce_vars + m.iter_vars:
+                if atom in m.atoms_of(v):
+                    out[m.name] = v
     return out
 
 

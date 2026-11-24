@@ -44,6 +44,7 @@ from ..utils import (
     triton_type,
 )
 from ..virtualized import V
+from .structure import FINALIZE_OPS
 from .loopir import (
     Dim,
     Fold,
@@ -486,7 +487,7 @@ class Emitter:
             first = g[0]
             _, outer, off = self.workspace[first.ws]
             parts, numel = (sv(x) for x in first.ws.shape)
-            op = {"max": "amax", "min": "amin"}.get(first.rtype, first.rtype)
+            op = FINALIZE_OPS[first.rtype]
             end = sv(off + len(g) * sympy.Mul(*first.ws.shape))
             if len(g) == 1:
                 results = [f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"]

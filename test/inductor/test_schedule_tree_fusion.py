@@ -712,7 +712,7 @@ class TestScheduleTreeLegality(TestCase):
                     ),
                 ],
                 split={("op1", d1): 64},
-                partial_over={"op1": d1},
+                grid_reduced={"op1": d1},
             )
         self.assertIsNone(k.error, k.error)
         chunks = FloorDiv(rows + 63, 64)
@@ -723,7 +723,17 @@ class TestScheduleTreeLegality(TestCase):
             v = d0 if name == "op0" else d1
             self.assertEqual(list(m.bounded), [v])
             self.assertEqual(m.var_digits[v], [(1, 64), (64, 64 * chunks)])
-        self.assertEqual(k.partial_over, {"op1": k.grid[0]})
+        self.assertEqual(k.by_name["op1"].grid_reduced, [k.grid[0]])
+        self.assertEqual(k.finalize, {k.grid[0]: "wrapper"})
+        if rows == 30001:
+            self.assertExpectedInline(k.show(), """\
+grid ['a1'] finalize {'a1': 'wrapper'} sizes {'a0': 64, 'a1': 469, 'a2': 768}
+split op1.d1 -> (a1[469], a0[64])
+  loop a0[64]:
+    loop a2[768]:
+      op0 (sum; par=['a1', 'a0'] red=['a2'])
+    loop a2[768]:
+      op1 (sum; par=['a2'] red=['a0'] red@grid=['a1'])""")
 
     def test_dynamic_ceil_split(self):
         # rows [s] against the lowering's 256-way split with a ceil block B
