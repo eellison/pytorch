@@ -133,7 +133,9 @@ class _Recorder(DefaultHandler):
         at = next(i for i, r in enumerate(regions) if r is self.region)
         return regions[: at + 1]
 
-    def cse(self, key: tuple[Any, ...], make: Any, region: list[Any] | None = None) -> Any:
+    def cse(
+        self, key: tuple[Any, ...], make: Any, region: list[Any] | None = None
+    ) -> Any:
         cache = self.lw.cache
         for r in reversed(self._scope()):
             if (id(r), key) in cache:
@@ -196,7 +198,8 @@ class _Recorder(DefaultHandler):
             # a load invariant in every enclosing loop is issued before the
             # outermost one (TritonKernel lifts such loads to the body)
             region, at = self.region, None
-            if self.loops and not any(d.kind == "seq" for d in span):
+            invariant = not any(d.kind == "seq" for d in span) and self.pred is None
+            if self.loops and invariant:  # a computed predicate lives in the loop
                 region = lw.parent_region[self.loops[0]]
                 at = next(i for i, s in enumerate(region) if s is self.loops[0])
 

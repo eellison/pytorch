@@ -215,7 +215,8 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     rules: collections.Counter[str] = collections.Counter()
     semantic = []
     hunks = _hunks(b0, b1)
-    if hunks and sorted(l for m, _ in hunks for l in m) == sorted(
+    blind = lambda lines: sorted(_SSA.sub("v", l) for l in lines)  # noqa: E731
+    if hunks and blind(l for m, _ in hunks for l in m) == blind(
         l for _, p in hunks for l in p
     ):
         hunks, rules["reorder"] = [], 1  # the same statements in another order

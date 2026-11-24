@@ -418,6 +418,24 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
         self.assertTrue(all(r.realizer == "inductor" for r in fusion.shadow_log))
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "replace"})
+    def test_masked_load_under_loop_not_hoisted(self):
+        # the per-channel scale is read under the cat's predicate c >= 60,
+        # computed in the reduction loop: loop-invariant address, but the
+        # load must stay in the loop (Inductor never lifts a tmp-masked load)
+        def f(a, b, s, t):
+            c = torch.cat([a, b * s[None, :, None, None] + t[None, :, None, None]], 1)
+            return c, c.float().mean((2, 3))
+
+        a = torch.randn(4, 60, 40, 40, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 60, 40, 40, device=GPU_TYPE, dtype=torch.bfloat16)
+        s = torch.randn(60, device=GPU_TYPE, dtype=torch.bfloat16)
+        t = torch.randn(60, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        out = torch.compile(f, fullgraph=True)(a, b, s, t)
+        self._close(out, f(a, b, s, t), dict(rtol=1e-2, atol=1e-1))
+        self.assertTrue(all(r.realizer == "inductor" for r in fusion.shadow_log))
+
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             args = (
