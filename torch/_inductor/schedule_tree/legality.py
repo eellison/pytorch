@@ -131,7 +131,7 @@ def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     numel = sympy.S.One
     for s, size, atom in slots:
         if not cmp.eq(s, numel):
-            return f"write not dense at atom {atom} (stride {s}, expected {numel})"
+            return f"write not dense at loop var {atom} (stride {s}, expected {numel})"
         numel = cmp.sv.simplify(numel * size)
     return w0, slots
 

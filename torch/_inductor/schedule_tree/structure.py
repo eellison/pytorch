@@ -552,7 +552,7 @@ def unify(
 
     def name(a: Any) -> str:
         if a not in names:
-            names[a] = f"a{len(names)}"
+            names[a] = f"l{len(names)}"  # loop vars: the kernel's shared loop dims
         return names[a]
 
     for m in members:
@@ -691,7 +691,9 @@ class Kernel:
         for name_, atom in levels.items():
             for m in self.members:
                 if atom not in m.parallel and atom not in m.grid_reduced:
-                    self.error = f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                    self.error = (
+                        f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                    )
                     return
         common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
         for m in self.members[1:]:
@@ -824,16 +826,17 @@ class Kernel:
         return None
 
     def show(self, real: Any = None) -> str:
-        """The placement tree; with a realization, each loop atom is marked
-        tile or seq as realized."""
-        head = f"grid {self.grid}"
+        """The placement tree over the kernel's loop vars (l0, l1, ...; a
+        node var is a product of loop vars); with a realization, each loop
+        var is marked tile or seq as realized."""
+        head = f"loop vars {dict(sorted(self.sizes.items()))} grid {self.grid}"
         if self.finalize:
             head += f" finalize {self.finalize}"
-        lines = [f"{head} sizes {dict(sorted(self.sizes.items()))}"]
-        for (name, var), chunk in self.split.items():
+        lines = [head]
+        for name, var in self.split:
             m = self.by_name[name]
-            atoms = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
-            lines.append(f"split {name}.{var} -> ({atoms})")
+            lvs = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
+            lines.append(f"split node var {name}.{var} -> ({lvs})")
 
         def walk(t: Any, d: int) -> None:
             if isinstance(t, Leaf):
@@ -846,7 +849,9 @@ class Kernel:
                 kind = ""
                 if real is not None and t.atom in real.indices:
                     kind = f" ({real.indices[t.atom].dim.kind})"
-                lines.append("  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:")
+                lines.append(
+                    "  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:"
+                )
                 for ch in t.children:
                     walk(ch, d + 1)
 

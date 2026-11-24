@@ -770,13 +770,13 @@ class TestScheduleTreeLegality(TestCase):
             self.assertExpectedInline(
                 k.show(),
                 """\
-grid ['a1'] finalize {'a1': 'wrapper'} sizes {'a0': 64, 'a1': 469, 'a2': 768}
-split op1.d1 -> (a1[469], a0[64])
-  loop a0[64]:
-    loop a2[768]:
-      op0 (sum; par=['a1', 'a0'] red=['a2'])
-    loop a2[768]:
-      op1 (sum; par=['a2'] red=['a0'] red@grid=['a1'])""",
+loop vars {'l0': 64, 'l1': 469, 'l2': 768} grid ['l1'] finalize {'l1': 'wrapper'}
+split node var op1.d1 -> (l1[469], l0[64])
+  loop l0[64]:
+    loop l2[768]:
+      op0 (sum; par=['l1', 'l0'] red=['l2'])
+    loop l2[768]:
+      op1 (sum; par=['l2'] red=['l0'] red@grid=['l1'])""",
             )
 
     def test_dynamic_ceil_split(self):
