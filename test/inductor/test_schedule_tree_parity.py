@@ -137,6 +137,8 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
 
 def _canon_pointers(s: str) -> str:
     """Evaluate every `ptr + (EXPR)` pointer expression (balanced parens)."""
+    # a broadcast around the address is shape plumbing, not arithmetic
+    s = re.sub(r"tl\.broadcast_to\((.+?), \[[^\]]*\]\)", r"\1", s)
     out, i = [], 0
     while True:
         j = s.find(" + (", i)
@@ -206,9 +208,7 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     semantic = []
     hunks = _hunks(b0, b1)
     blind = lambda lines: sorted(_SSA.sub("v", l) for l in lines)  # noqa: E731
-    if hunks and blind(l for m, _ in hunks for l in m) == blind(
-        l for _, p in hunks for l in p
-    ):
+    if hunks and blind(b0) == blind(b1):
         hunks, rules["reorder"] = [], 1  # the same statements in another order
     for minus, plus in hunks:
         for name, rule in RULES.items():
