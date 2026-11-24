@@ -386,6 +386,12 @@ class Emitter:
             cfg = {self.block_name(d): c.blocks[d.name] for d in tunable}
             cfg.update(num_warps=c.num_warps, num_stages=c.num_stages)
             cfgs.append(cfg)
+        inductor_meta = {
+            **inductor_meta,
+            "tiling_scores": {
+                self.prefix[d]: self.real.scores.get(d.name, 0) for d in self.p.dims
+            },
+        }
         return f"""
             @triton_heuristics.schedule_tree(
                 configs={cfgs!r},

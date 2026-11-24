@@ -54,7 +54,7 @@ from .structure import (
     min_strides,
     MULTI_OUTPUT_REDUCTIONS,
 )
-from .tiling import tiling_mismatch
+from .tiling import score_dims, select_tiling, tiling_mismatch
 
 
 if TYPE_CHECKING:
@@ -101,6 +101,7 @@ class Realization:
     cost: tuple[Any, ...]
     tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
     inductor: InductorPlan | None = None
+    scores: dict[str, int] = dataclasses.field(default_factory=dict)  # dim -> bytes coalesced
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -286,25 +287,20 @@ def realize_inductor(
         if config.triton.coalesce_tiling_analysis
         else None
     )
-    tiling, scores = backend.get_tiling_and_scores(
-        node_schedule, numel, rnumel, coalesce
-    )
-    mismatch = None
-    if coalesce is not None:
-        try:
-            mismatch = tiling_mismatch(
-                kernel,
-                grid,
-                red,
-                node_schedule,
-                numel,
-                rnumel,
-                tiling,
-                scores,
-                coalesce.norm_read_writes,
-            )
-        except Exception as e:  # the shadow must not break codegen
-            mismatch = f"{type(e).__name__}: {e}"
+    # the tiling is selected from the tree's normalized accesses (F);
+    # Inductor's own selection (E) stays as the shadow it is compared with
+    theirs = backend.get_tiling_and_scores(node_schedule, numel, rnumel, coalesce)
+    if coalesce is None:
+        tiling, scores = theirs
+        mismatch = None
+    else:
+        selected = select_tiling(kernel, grid, red, node_schedule, numel, rnumel)
+        if selected is None:
+            return None, "Inductor's var split does not cut at the atoms"
+        (tiling, scores), norm = selected
+        mismatch = tiling_mismatch(
+            kernel, (tiling, scores), norm, theirs, coalesce.norm_read_writes, grid, red
+        )
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
@@ -474,6 +470,7 @@ def realize(
             dims, atom_dim = _make_dims(
                 kernel, grid, grid_blocked, inner, mode, strides, contiguous
             )
+            score = score_dims(kernel, dims, atom_dim)
             # a tensor spans the blocked grid dims plus the dims of one path
             spans = [
                 [a for a in grid if grid_blocked[a]] + list(path) for _, path in paths
@@ -497,7 +494,11 @@ def realize(
             step = min(_elems(spans, c.blocks) for c in cfgs)
             big = max(_elems(spans, c.blocks) for c in cfgs)
             pressure = max(0, step * live - REG_BUDGET_ELEMS)
+            # coalescing first (Inductor's tiling score), then the realizer's
+            # own terms: passes over external bytes, register pressure, work
+            # per step
             cost = (
+                -score.value,
                 passes,
                 pressure,
                 max(0, MIN_TILE - big),
@@ -507,7 +508,15 @@ def realize(
             )
             indices = {a: Index(a, d) for a, d in atom_dim.items()}
             out.append(
-                Realization(dims, indices, cfgs, programs, cost, _tails(dims, cfgs))
+                Realization(
+                    dims,
+                    indices,
+                    cfgs,
+                    programs,
+                    cost,
+                    _tails(dims, cfgs),
+                    scores=score.by_dim,
+                )
             )
     out.sort(key=lambda r: r.cost)
     return out
