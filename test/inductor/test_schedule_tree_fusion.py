@@ -156,7 +156,9 @@ class TestScheduleTreeFusion(TestCase):
         out, codes = run_and_get_code(cfn, *args)
         names = kernel_names(codes)
         self.assertEqual(len(names), n_total, names)
-        tree = OrderedSet(r.kernel_name for r in fusion.shadow_log if r.status != "fallback")
+        tree = OrderedSet(
+            r.kernel_name for r in fusion.shadow_log if r.status != "fallback"
+        )
         self.assertEqual(sum(n in tree for n in names), n_tree, (names, tree))
         self._close(out, ref, tol)
         return cfn
@@ -364,6 +366,28 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(32768, 768, device=GPU_TYPE)
         out = torch.compile(f, fullgraph=True)(x)
         self._close(out, f(x), dict(rtol=1e-3, atol=1e-2))
+
+    @inductor_config.patch(
+        {
+            "triton.schedule_tree_mode": "replace",
+            "triton.cooperative_reductions": True,
+        }
+    )
+    def test_replace_declines_to_inductor_codegen(self):
+        # an Inductor-grouped node the parity realization does not emit (a
+        # cooperative reduction) goes to Inductor's codegen, never to the
+        # tree's own realizer
+        def f(x):
+            return x.sum(-1)
+
+        x = torch.randn(4, 1 << 20, device=GPU_TYPE)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
+        self.assertEqual(out, f(x), rtol=1e-3, atol=1e-2)
+        self.assertEqual([r.status for r in fusion.shadow_log], ["fallback"])
+        self.assertIn("cooperative", fusion.shadow_log[0].why)
+        self.assertTrue(any("cooperative_reduction(" in c for c in codes), codes)
+        self.assertFalse(any("schedule_tree(" in c for c in codes))
 
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
@@ -688,7 +712,9 @@ class TestLoopIR(TestCase):
             seq, iter_args=[v[1]], inits=[v[0]], yields=[v[5]], results=[v[6]]
         )
         lp.body = [
-            loopir.Load(x, 256 * iseq.sym + 32768 * ig.sym + itile.sym, None, 0.0, v[2]),
+            loopir.Load(
+                x, 256 * iseq.sym + 32768 * ig.sym + itile.sym, None, 0.0, v[2]
+            ),
             loopir.Op("constant", (0.9, torch.float32), {}, v[3]),
             loopir.Op("mul", (v[1], v[3]), {}, v[4]),
             loopir.Op("add", (v[4], v[2]), {}, v[5]),

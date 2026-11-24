@@ -269,10 +269,15 @@ def plan_kernel(
     min_programs: int = 1,
     renames: dict[str, str] | None = None,
     codegen: bool = False,
+    inductor_only: bool = False,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). An Inductor-shaped kernel takes Inductor's realization, refining
-    atoms its tiling splits; anything else the tree's own."""
+    atoms its tiling splits. `inductor_only` (an Inductor-grouped node in
+    replace mode) declines anything else, so the node goes to Inductor's
+    codegen; kernels the post-pass created take the tree's own realizer.
+    Phase-1 scaffolding: the two realizers converge on one once the
+    generalized tiling score reproduces Inductor's choice (PARITY_DESIGN.md)."""
     backend = _triton_backend(scheduler, snodes[0])
     if codegen and backend is not None:
         for s in snodes:
@@ -293,9 +298,10 @@ def plan_kernel(
     try:
         with V.graph.set_current_device(snodes[0].get_device()):
             real: Realization | None = None
+            why = "no triton backend"
             if backend is not None:
                 for _ in range(4):
-                    res = realize_inductor(kernel, snodes, backend)
+                    res, why = realize_inductor(kernel, snodes, backend)
                     if not isinstance(res, dict):
                         real = res
                         break
@@ -303,6 +309,10 @@ def plan_kernel(
                     kernel = Kernel(members, split, partial_over)
                     if kernel.error:
                         return None, kernel.error
+                else:
+                    why = "tiling boundaries did not settle after 4 refinements"
+            if real is None and inductor_only:
+                return None, f"inductor realization: {why}"
             if real is None:
                 reals = realize(kernel, min_programs)
                 if not reals:
@@ -591,7 +601,7 @@ def codegen_node_via_tree(
     why = _ineligible(scheduler, node)
     plan = None
     if why is None:
-        plan, why = plan_kernel(scheduler, snodes, codegen=True)
+        plan, why = plan_kernel(scheduler, snodes, codegen=True, inductor_only=True)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False

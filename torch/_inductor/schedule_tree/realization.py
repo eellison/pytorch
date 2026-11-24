@@ -205,16 +205,16 @@ def _slots(
 
 def realize_inductor(
     kernel: Kernel, snodes: list[Any], backend: TritonScheduling
-) -> Realization | Split | None:
+) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
-    that refines an atom a tiling boundary falls inside, or None (not
-    Inductor-shaped, or a kernel kind the tree does not emit)."""
+    that refines an atom a tiling boundary falls inside, or (None, reason)
+    when the tree does not emit this kernel as Inductor's."""
     from ..codegen.triton import TritonKernel
 
     sv = V.graph.sizevars
     shape = inductor_shape(kernel)
     if shape is None:
-        return None
+        return None, "not Inductor-shaped"
     grid, red = shape
     numel = sympy_product(kernel.sizes[a] for a in grid)
     rnumel = sympy_product(kernel.sizes[a] for a in red)
@@ -223,16 +223,17 @@ def realize_inductor(
         sv.statically_known_equals(numel, gnumel)
         and sv.statically_known_equals(rnumel, grnumel)
     ):
-        return None
+        return None, f"grid ({numel}, {rnumel}) != group ({gnumel}, {grnumel})"
     try:
         node_schedule = backend.generate_node_schedule(snodes, numel, rnumel)
-    except NotImplementedError:
-        return None
+    except NotImplementedError as e:
+        return None, f"node schedule: {e}"
     natural = kernel.root
     kernel.replan(kernel.grid, _inductor_tree(kernel, node_schedule, red))
     if kernel.error:
+        why = kernel.error
         kernel.replan(kernel.grid, natural)
-        return None
+        return None, f"illegal on Inductor's loop structure: {why}"
     coalesce = (
         analyze_memory_coalescing_for_nodes(snodes)
         if config.triton.coalesce_tiling_analysis
@@ -244,20 +245,24 @@ def realize_inductor(
     kernel_type = backend.kernel_type
     kernel_type.apply_feature_required_overrides(features, kwargs)
     kwargs = V.choices.triton_kernel_kwargs(kernel_type, features, [tiling], kwargs)
-    if not issubclass(kernel_type, TritonKernel) or kwargs.get("fixed_config"):
-        return None
+    if not issubclass(kernel_type, TritonKernel):
+        return None, f"kernel type {kernel_type.__name__}"
+    if kwargs.get("fixed_config"):
+        return None, "fixed config"
     probe = kernel_type(tiling, **kwargs)
-    if probe.cooperative_reduction or probe.mix_order_reduction or probe.no_x_dim:
-        return None
+    if probe.cooperative_reduction:
+        return None, "cooperative reduction"
+    if probe.mix_order_reduction or probe.no_x_dim:
+        return None, "mix-order / no_x_dim kernel"
     pw_trees = [t for t in probe.range_trees if not t.is_reduction]
     r_trees = [t for t in probe.range_trees if t.is_reduction]
     slots, split = _slots(kernel, grid, pw_trees)
     if slots is None:
-        return split
+        return split, f"tiling {tiling} does not fit the grid atoms"
     if red:
         r_slots, split = _slots(kernel, red, r_trees)
         if r_slots is None:
-            return split
+            return split, f"tiling {tiling} does not fit the reduce atoms"
         slots.update(r_slots)
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
@@ -281,7 +286,7 @@ def realize_inductor(
         override_cooperative_reduction=False,
     )
     plan = InductorPlan(tiling, kwargs, probe.persistent_reduction)
-    return Realization(list(dims.values()), indices, [], programs, (), tails, plan)
+    return Realization(list(dims.values()), indices, [], programs, (), tails, plan), ""
 
 
 # ---------------------------------------------------------------- the tree's realizer
