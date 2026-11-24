@@ -319,7 +319,12 @@ class _Recorder(DefaultHandler):
             exp = self._default("exp", (self._default("sub", (value, vmax), {}),), {})
             return vmax, self.reduction(dtype, src_dtype, "sum", exp)
         if tile:
-            value = self.identity_outside(self.mask_for(tile), rtype, src_dtype, value)
+            # as TritonKernel.reduction: the mask of every dim the member
+            # iterates (the grid's too) and the load predicate keep the lanes
+            # outside its range at the identity
+            mine = OrderedSet(ix.dim for _, _, slots in self.leaf.vars for ix in slots)
+            mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
+            value = self.identity_outside(mask, rtype, src_dtype, value)
             out = (
                 tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
             )
@@ -338,12 +343,15 @@ class _Recorder(DefaultHandler):
         return value
 
     def identity_outside(self, mask: Any, rtype: str, dtype: Any, value: Any) -> Any:
+        """where(mask, value, identity) as TritonKernel.reduction spells it;
+        the source dtype rides along for the identity's integer width."""
         if mask is None:
             return value
-        identity = ir.Reduction.default_accumulator(rtype, dtype)
+        identity = ir.Reduction.default_value(rtype, dtype)
         if isinstance(identity, (tuple, list)):
             identity = identity[0]
-        return self.lw.op(self.region, "where", (mask, value, identity), {})
+        args = (mask, value, identity)
+        return self.lw.op(self.region, "where", args, {"src_dtype": dtype})
 
     def fold_across(
         self, lp: Loop, rtype: str, dtype: Any, value: Any, done: list[Dim]

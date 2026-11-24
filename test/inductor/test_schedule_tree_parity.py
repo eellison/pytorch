@@ -30,11 +30,19 @@ from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 _SSA = re.compile(r"\b_?(?:tmp|acc)\d+\b")
 _ENTRY = re.compile(r"^(?P<name>[xyz]\d+|r\d+_\d+) = (?P<rhs>.+)$")
 _INDEX_NAMES = ("xindex", "yindex", "zindex", "r0_index", "r1_index", "rindex")
-_SAMPLES = (
-    {"xindex": 7, "yindex": 3, "zindex": 2, "r0_index": 5, "r1_index": 1},
-    {"xindex": 1000, "yindex": 17, "zindex": 1, "r0_index": 999, "r1_index": 6},
-    {"xindex": 54321, "yindex": 101, "zindex": 5, "r0_index": 4096, "r1_index": 13},
+# small, mid and large points (up to 2**31): a term with a large divisor or
+# modulus must change the value at some point
+_POINTS = (  # (xindex, yindex, zindex, r0_index, r1_index)
+    (7, 3, 2, 5, 1),
+    (1000, 17, 1, 999, 6),
+    (54321, 101, 5, 4096, 13),
+    (2**31 - 7, 2**20 + 3, 65537, 2**24 + 11, 4099),
+    (3 * 65536 + 5, 2**31 - 1, 7, 2**31 - 13, 2**16 + 1),
+    (2**26 + 1, 2**17 - 1, 2**30, 1, 2**31 - 1),
+    (2**21 + 7, 2**21 - 7, 2**15 + 1, 2**27 + 9, 2**12 + 1),
 )
+_SAMPLES = tuple(dict(zip(_INDEX_NAMES[:5], pt)) for pt in _POINTS)
+_KS = (131, 65539, 2**31 - 99, 1048583, 7, 2**24 + 13, 2**30 + 1)
 
 
 def _eval_index(expr: str) -> str | None:
@@ -43,10 +51,14 @@ def _eval_index(expr: str) -> str | None:
     if not names <= set(_INDEX_NAMES) | {n for n in names if re.fullmatch(r"ks\d+", n)}:
         return None
     vals = []
-    for pt in _SAMPLES:
+    for k, pt in enumerate(_SAMPLES):
         env = dict(pt, rindex=pt["r0_index"])
         env.update(
-            {n: 97 + i for i, n in enumerate(sorted(names)) if n.startswith("ks")}
+            {
+                n: _KS[k] + 7 * i
+                for i, n in enumerate(sorted(names))
+                if n.startswith("ks")
+            }
         )
         try:
             vals.append(int(eval(expr, {"__builtins__": {}}, env)))
@@ -65,10 +77,21 @@ def _sorted_names(names: list[str]) -> list[str]:
     return sorted(names, key=_name_key)
 
 
-def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
-    """(decorator + signature, body lines) with kernel names, hashes, index
-    entries, SSA names, broadcast aliases and reduce-resize spellings
-    normalized. The decorator/meta and the signature stay verbatim."""
+_OPS = re.compile(
+    r"\b(tl\.load|tl\.store|tl\.atomic_\w+|tl\.(?:sum|max|min|prod|reduce|"
+    r"associative_scan|cumsum|cumprod)|triton_helpers\.(?:max2|min2|any|prod|"
+    r"\w*welford\w*|online_softmax_reduce|argmax|argmin|\w*reduce\w*|"
+    r"\w*scan\w*))(?:_strict)?\("
+)
+
+
+def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
+    """(decorator + signature + raw op counts, body lines, grid-mask wheres
+    dropped) with kernel names, hashes, index entries, SSA names, broadcast
+    aliases and reduce-resize spellings normalized. The decorator/meta and
+    the signature stay verbatim; the counts of loads, stores, atomics and
+    reductions in the raw text are part of the head, so no canonicalization
+    can merge two of them away."""
     start = src.find("@triton_heuristics")
     jit = src.find("@triton.jit", start)
     head = src[start:jit]
@@ -79,6 +102,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
         r"def triton_\w+\(", "def K(", rest[: rest.find("\n", rest.find("def "))]
     )
     body = rest[rest.find("\n", rest.find("def ")) + 1 :]
+    ops = collections.Counter(m.group(1) for m in _OPS.finditer(body))
+    sig += f"\n# ops {sorted(ops.items())}"
+    grid_wheres = 0
     lines = [l.rstrip() for l in body.splitlines() if l.strip()]
     entries: dict[str, str] = {}
     alias: dict[str, str] = {}
@@ -101,17 +127,19 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
         if ma:
             alias[ma.group(1)] = ma.group(2)
             continue
-        mc = re.match(r"^(\w+) = (tl\.full\(\[(?:1, )*1\], [^,]+, tl\.\w+\))$", s)
+        mc = re.match(r"^(\w+) = tl\.full\(\[(?:1, )*1\], ([^,]+), tl\.\w+\)$", s)
         if mc:  # scalar constants are inlined, so an extra one shifts no names
             alias[mc.group(1)] = mc.group(2)
             continue
         # lanes outside the grid masks are never stored nor reduced over, so a
-        # where on them alone is a no-op
+        # where on them alone is a no-op; dropping it is the counted rule
+        # grid_mask_where when only one side has it
         mw = re.match(
             r"^(\w+) = tl\.where\(((?:[xyz]mask(?: & )?)+), (\w+), [^,]+\)$", s
         )
         if mw:
             alias[mw.group(1)] = mw.group(3)
+            grid_wheres += 1
             continue
         md = re.match(r"^(\w+) = (.+)$", s)
         if md and md.group(2) in defs:  # textual CSE
@@ -147,7 +175,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
         return names.setdefault(m.group(0), f"v{len(names)}")
 
     out = [_SSA.sub(ren, l) for l in out]
-    return head + sig, out
+    return head + sig, out, grid_wheres
 
 
 def _canon_pointers(s: str) -> str:
@@ -193,16 +221,7 @@ def canonicalize_wrapper(code: str) -> list[str]:
     ]
 
 
-# ---------------------------------------------------------------- rules
-
-
-def _rule_reorder(minus: list[str], plus: list[str]) -> bool:
-    return sorted(minus) == sorted(plus)
-
-
-RULES = {
-    "reorder": _rule_reorder,
-}
+# ---------------------------------------------------------------- classification
 
 
 def _hunks(a: list[str], b: list[str]) -> list[tuple[list[str], list[str]]]:
@@ -215,23 +234,16 @@ def _hunks(a: list[str], b: list[str]) -> list[tuple[list[str], list[str]]]:
 
 
 def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
-    """{'head': bool (decorator+signature identical), 'rules': Counter,
-    'semantic': [(minus, plus), ...]}"""
-    h0, b0 = canonicalize_kernel(inductor_src)
-    h1, b1 = canonicalize_kernel(tree_src)
+    """{'head': bool (decorator, signature and raw op counts identical),
+    'rules': Counter (canonicalizations applied to one side only),
+    'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
+    remaining hunk is semantic."""
+    h0, b0, w0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
-    semantic = []
-    hunks = _hunks(b0, b1)
-    blind = lambda lines: sorted(_SSA.sub("v", l) for l in lines)  # noqa: E731
-    if hunks and blind(b0) == blind(b1):
-        hunks, rules["reorder"] = [], 1  # the same statements in another order
-    for minus, plus in hunks:
-        for name, rule in RULES.items():
-            if rule(minus, plus):
-                rules[name] += 1
-                break
-        else:
-            semantic.append((minus, plus))
+    if w0 != w1:
+        rules["grid_mask_where"] = abs(w0 - w1)
+    semantic = list(_hunks(b0, b1))
     if h0 != h1:
         a, b = h0.splitlines(), h1.splitlines()
         semantic.append(([l for l in a if l not in b], [l for l in b if l not in a]))
@@ -314,6 +326,75 @@ def _fixtures():
             (r(512, 6144, device=d), r(6144, device=d), r(6144, device=d)),
         ),
     }
+
+
+_STORE = "tl.store(out_ptr0 + (xindex), tmp0, xmask)"
+
+
+def _kernel(*body: str) -> str:
+    head = "@triton_heuristics.pointwise(size_hints={'x': 1024})\n@triton.jit\n"
+    sig = "def triton_poi_fused_0(in_ptr0, out_ptr0, xnumel, XBLOCK : tl.constexpr):\n"
+    pre = "    xindex = xoffset + tl.arange(0, XBLOCK)[:]\n"
+    pre += "    xmask = xindex < xnumel\n"
+    return head + sig + pre + "".join(f"    {l}\n" for l in body)
+
+
+class TestParityClassifier(TestCase):
+    """The classifier's leniency is bounded: these differences stay visible."""
+
+    def test_large_divisor_visible(self):
+        a = _kernel("tmp0 = tl.load(in_ptr0 + (xindex // 65536), xmask)", _STORE)
+        b = _kernel("tmp0 = tl.load(in_ptr0 + (0), xmask)", _STORE)
+        c = _kernel("tmp0 = tl.load(in_ptr0 + (xindex // 1048576), xmask)", _STORE)
+        self.assertTrue(classify(a, b)["semantic"])
+        self.assertTrue(classify(a, c)["semantic"])
+        self.assertFalse(classify(a, a)["semantic"])
+
+    def test_duplicate_load_visible(self):
+        two = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp2 = tmp0 + tmp1",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        one = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tmp0 + tmp0",
+            "tl.store(out_ptr0 + (xindex), tmp1, xmask)",
+        )
+        r = classify(two, one)
+        self.assertFalse(r["head"])
+        self.assertTrue(r["semantic"])
+
+    def test_grid_mask_where_is_a_counted_rule(self):
+        a = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tl.where(xmask, tmp0, 0)",
+            "tl.store(out_ptr0 + (xindex), tmp1, xmask)",
+        )
+        b = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        r = classify(a, b)
+        self.assertEqual(dict(r["rules"]), {"grid_mask_where": 1})
+        self.assertFalse(r["semantic"])
+        self.assertEqual(dict(classify(a, a)["rules"]), {})
+
+    def test_reorder_is_semantic(self):
+        a = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp2 = tmp0 + tmp1",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        b = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp2 = tmp1 + tmp0",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        self.assertTrue(classify(a, b)["semantic"])
 
 
 @unittest.skipUnless(HAS_GPU and IS_H100, "H100 parity fixtures")

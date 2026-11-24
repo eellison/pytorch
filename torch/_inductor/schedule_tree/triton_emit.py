@@ -76,6 +76,20 @@ _GRID_PREFIXES = ("x", "y", "z")
 _INNER_PREFIXES = ("r0_", "r1_", "r2_", "r3_")
 
 
+def _identity_for(constant: Any, src_dtype: torch.dtype, dtype: torch.dtype) -> Any:
+    """TritonKernel.reduction's update_constant_dtype: an integer identity at
+    the source dtype's limit moves to the value dtype's limit."""
+    if src_dtype.is_floating_point or src_dtype == torch.bool:
+        return constant
+    if src_dtype == dtype or constant == 0:
+        return constant
+    if constant == torch.iinfo(src_dtype).max:
+        return torch.iinfo(dtype).max
+    if constant == torch.iinfo(src_dtype).min:
+        return torch.iinfo(dtype).min
+    return constant
+
+
 def assign_prefixes(prog: Program) -> dict[Dim, str]:
     grid = [d for d in prog.dims if d.kind == "grid"]
     inner = [d for d in prog.dims if d.kind != "grid"]
@@ -585,8 +599,15 @@ class Emitter:
                     dtype=v.dtype,
                     shape=v.shape,
                 )
-            else:  # a reduction identity, typed by the value
-                args[2] = V.ops.constant(args[2], v.dtype)
+            else:  # a reduction identity, inline as TritonKernel.reduction
+                c = _identity_for(args[2], s.kwargs["src_dtype"], v.dtype)
+                self.val[s.out] = self.k.cse.generate(
+                    self.k.compute,
+                    f"tl.where({args[0]}, {v}, {constant_repr(c)})",
+                    dtype=v.dtype,
+                    shape=v.shape,
+                )
+                return
         env = self.k.env
         if (
             s.name == "and_"
