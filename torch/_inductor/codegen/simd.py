@@ -137,6 +137,11 @@ class Env:
     # entries spelled at this level: a loop tree's entry is spelled once per
     # body segment, a non-loop tree's once per kernel (its root env)
     emitted: OrderedSet[Any] = dataclasses.field(default_factory=OrderedSet)
+    # the masked region's predicate and `other` (ops.masked, via mask_loads)
+    pred: Any = None
+    pred_other: Any = None
+    # per range tree, whether its mask is constant (shared with segments)
+    constant: dict[int, bool] = dataclasses.field(default_factory=dict)
 
     def segment(self) -> Env:
         """The next body segment: a level over this one that shares its
@@ -152,6 +157,9 @@ class Env:
             post_loop_store=self.post_loop_store,
             cse=self.cse,
             roots=self.roots,
+            pred=self.pred,
+            pred_other=self.pred_other,
+            constant=self.constant,
         )
 
     def emit_entry(self, entry: IterationRangesEntry) -> None:

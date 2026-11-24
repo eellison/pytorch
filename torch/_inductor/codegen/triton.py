@@ -3524,6 +3524,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     post_loop_store = _env_field("post_loop_store")
     cse = _env_field("cse")
     range_trees = _env_field("roots")
+    _load_mask = _env_field("pred")
+    _load_other = _env_field("pred_other")
 
     def open_segment(self) -> None:
         """Start the next body segment: a level over the current env whose CSE
@@ -8382,10 +8384,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def filter_masks(self, mask_vars: OrderedSet[str]) -> None:
         for tree in self.range_trees:
-            if self._has_constant_mask(tree):
+            if self.constant_mask(tree):
                 mask_vars.discard(tree.mask_name())
 
         mask_vars.discard("None")
+
+    def constant_mask(self, tree: IterationRangesRoot) -> bool:
+        """Whether the tree's mask is constant, decided once per kernel by
+        _has_constant_mask and kept on the env."""
+        constant = self.env.constant
+        key = id(tree)
+        if key not in constant:
+            constant[key] = self._has_constant_mask(tree)
+        return constant[key]
 
     @cache_on_self
     def get_reduction_prefixes(self) -> list[str]:
