@@ -5628,6 +5628,104 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # the reduction() branches that follow.
         return not isinstance(value, tuple) and self.use_scalar_accumulators
 
+    def splat(
+        self, buffer, rtype: str, src_dtype: torch.dtype, shape: Sequence[str], prefix
+    ) -> tuple[CSEVariable, ...]:
+        """Accumulator init: one tl.full per component, named after the result var."""
+        default = ir.Reduction.default_accumulator(rtype, src_dtype)
+        if isinstance(default, tuple):
+            raise NotImplementedError(f"splat: {rtype}")
+        acc_dtype, acc_type = upcast_acc_dtype(src_dtype), triton_acc_type(src_dtype)
+        acc = self.cse.namedvar(f"_{prefix}", dtype=acc_dtype, shape=tuple(shape))
+        shape_str, init = f"[{', '.join(shape)}]", constant_repr(default)
+        buffer.writeline(f"{acc} = tl.full({shape_str}, {init}, {acc_type})")
+        return (acc,)
+
+    def fold(
+        self,
+        buffer,
+        rtype: str,
+        src_dtype: torch.dtype,
+        accs: tuple[CSEVariable, ...],
+        values: tuple[Any, ...],
+        mask: str | None,
+    ) -> tuple[CSEVariable, ...]:
+        """One loop-carried combine step; rebinds the accumulators in place.
+        A mask keeps the accumulator where the tile is out of range."""
+        if len(accs) != 1:
+            raise NotImplementedError(f"fold: {rtype}")
+        (acc,), (value,) = accs, values
+        new = ir.get_reduction_combine_fn(rtype, src_dtype)(acc, value)
+        if mask:
+            new = TritonKernelOverrides.where(mask, new, acc)
+        buffer.writeline(f"{acc} = {new}")
+        return accs
+
+    def reduce_tile(
+        self,
+        buffer,
+        rtype: str,
+        src_dtype: torch.dtype,
+        values: tuple[CSEVariable, ...],
+        dtype: torch.dtype | None = None,
+        axis: int | None = None,
+        out: tuple[CSEVariable, ...] | None = None,
+    ) -> tuple[CSEVariable, ...]:
+        """Cross-lane combine over `axis` (default: the kernel's reduction dim),
+        resized back to the tile shape and cast to `dtype` when given. With
+        `out`, assigns into those variables instead of generating fresh ones."""
+        if len(values) != 1:
+            raise NotImplementedError(f"reduce_tile: {rtype}")
+        (value,) = values
+        if axis is None:
+            axis = self.triton_tensor_ndim() - self.num_reduction_dims
+        rblock = self._strict_reduction_rblock()
+        strict = rblock is not None and rtype in ("sum", "prod")
+        fn = get_triton_reduction_function(rtype)
+        if strict and rtype == "prod":
+            # Strict prod carries reduction_ordering via a dedicated helper;
+            # the default triton_helpers.prod stays portable on Triton builds
+            # that lack the keyword.
+            fn = "triton_helpers.prod_inner_tree"
+
+        value = self.reduction_collapse_dims(buffer, value, value.dtype)
+        shape: Any
+        if rtype == "dot":
+            # Native matmul is a special case because accumulator shape is fixed to (Y,X)
+            is_bmm = len(self.dense_size_list()) == 4
+            if value.shape is None:
+                raise AssertionError("value.shape must not be None")
+            if is_bmm:
+                expr = f"{value}[None,:,:,None]"  # (Y,X) to (Z=1,Y,X,R=1)
+                shape = [1, *value.shape, 1]
+            else:
+                expr = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
+                shape = [*value.shape, 1]
+        else:
+            ordering = (
+                ", reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
+                if strict
+                else ""
+            )
+            call = f"{fn}({value}, {axis}{ordering})"
+            expr, shape = self.reduction_resize_and_shape(call, value.shape)
+
+        if dtype is not None:
+            expr = f"{expr}.to({self.dtype_to_str(dtype)})"
+        else:
+            dtype = value.dtype
+        if strict and self.persistent_reduction and not self.features.has_strict_multirow_reduction():
+            # The persistent tile reduce is the loop's single step: the identity
+            # leads so its order matches the looped accumulator.
+            identity = constant_repr(ir.Reduction.default_value(rtype, src_dtype))
+            expr = f"{identity} {'*' if rtype == 'prod' else '+'} ({expr})"
+
+        if out is None:
+            return (self.cse.generate(buffer, expr, dtype=dtype, shape=shape),)
+        (var,) = out
+        buffer.splice(f"{var} = {expr}")
+        return out
+
     def reduction(
         self,
         dtype: torch.dtype,
@@ -5677,9 +5775,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and reduction_type in ("sum", "prod")
         )
         strict_reduction_loop = strict_reduction and not self.persistent_reduction
-        # Combiner for the persistent strict path: "+" for sum, "*" for prod
-        # (identity 0.0 / 1.0 comes from `default`); the loop uses combine_fn.
-        strict_op = "*" if reduction_type == "prod" else "+"
 
         # When we do native matmtul codegen,
         # we don't want to keep the R0_BLOCK/R1_BLOCK in the accumulator.
@@ -5738,64 +5833,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         dim = self.triton_tensor_ndim() - self.num_reduction_dims
         root_op: str
-
-        def final_reduction(
-            buffer,
-            value: CSEVariable,
-            result_type: torch.dtype | None,
-        ) -> tuple[str, torch.dtype | None, BlockShapeType]:
-            """
-            Helper to generate a reduction call, e.g. tl.sum.
-            """
-            triton_reduction_fn = get_triton_reduction_function(reduction_type)
-            if strict_reduction and reduction_type == "prod":
-                # Strict prod carries reduction_ordering via a dedicated helper;
-                # the default triton_helpers.prod stays portable on Triton builds
-                # that lack the keyword.
-                triton_reduction_fn = "triton_helpers.prod_inner_tree"
-
-            value = self.reduction_collapse_dims(buffer, value, dtype)
-            if reduction_type == "dot":
-                # Native matmul is a special case because accumulator shape is fixed to (Y,X)
-                is_bmm = len(self.dense_size_list()) == 4
-                if value.shape is None:
-                    raise AssertionError("value.shape must not be None")
-                if is_bmm:
-                    result = f"{value}[None,:,:,None]"  # (Y,X) to (Z=1,Y,X,R=1)
-                    shape = [1, *value.shape, 1]
-                else:
-                    result = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
-                    shape = [*value.shape, 1]
-            else:
-                reduction_ordering = (
-                    ", reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
-                    if strict_reduction
-                    else ""
-                )
-                result, shape = self.reduction_resize_and_shape(  # type: ignore[assignment]
-                    f"{triton_reduction_fn}({value}, {dim}{reduction_ordering})",
-                    value.shape,
-                )
-
-            if result_type is not None:
-                result = f"{result}.to({self.dtype_to_str(result_type)})"
-            else:
-                result_type = value.dtype
-
-            return result, result_type, shape
-
-        def final_reduction_define(
-            buffer,
-            result_var: CSEVariable,
-            value: CSEVariable,
-            result_type: torch.dtype | None,
-        ) -> None:
-            """
-            Generate a reduction and assign it to an existing variable.
-            """
-            # pyrefly: ignore [bad-assignment]
-            value, _, _ = final_reduction(buffer, value, result_type)
-            buffer.splice(f"{result_var} = {value}")
 
         def final_argreduce(
             buffer, result_var, value, index, result_kind="index", whole_tile=False
@@ -6031,28 +6068,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     raise AssertionError(
                         f"expected CSEVariable, got {type(masked_value)}"
                     )
-                _result, _dtype, _shape = final_reduction(
-                    self.compute, masked_value, masked_value.dtype
-                )
-                if (
-                    strict_reduction
-                    and not self.features.has_strict_multirow_reduction()
-                ):
-                    zero = constant_repr(cast(Any, default))
-                    _result = f"{zero} {strict_op} ({_result})"
-                result_var = self.cse.generate(
-                    self.compute, _result, dtype=_dtype, shape=_shape
+                masked = (masked_value,)
+                (result_var,) = self.reduce_tile(
+                    self.compute, reduction_type, src_dtype, masked, masked_value.dtype
                 )
         else:
             result_prefix = (
                 cast(Any, result_var)[0]
                 if reduction_type in arg_with_value_reduction_types
                 else result_var
-            )
-            accumulator = self.cse.namedvar(
-                f"_{result_prefix}",
-                dtype=torch_acc_type,
-                shape=tuple(self.dense_size_list()),
             )
             default = ir.Reduction.default_accumulator(reduction_type, src_dtype)
             default = self._map_tuple_or_scalar(constant_repr, default)
@@ -6068,7 +6092,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
             if scalar_loop or scalar_argreduce or scalar_online_softmax:
                 self.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
-            scalar_size_str = f"[{', '.join(self.dense_size_list()[:dim])}]"
+            scalar_size = self.dense_size_list()[:dim]
+            scalar_size_str = f"[{', '.join(scalar_size)}]"
             if not isinstance(default, tuple):
                 if reduction_type == "dot":
                     dense_sizes = self.dense_size_list()
@@ -6076,29 +6101,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         raise AssertionError(
                             f"expected at least 3 dense sizes, got {len(dense_sizes)}"
                         )
-                    xy_sizes_only = [
-                        size for size in dense_sizes if "X" in size or "Y" in size
-                    ]
-                    accumulator.shape = tuple(xy_sizes_only)
-                    dense_size_str = f"[{', '.join(xy_sizes_only)}]"
-                    self.body.writeline(
-                        f"{accumulator} = tl.full({dense_size_str}, {default}, {acc_type})"
-                    )
+                    acc_shape = [s for s in dense_sizes if "X" in s or "Y" in s]
                 elif strict_reduction_loop or scalar_loop:
-                    accumulator.shape = tuple(result_shape)
-                    result_size_str = f"[{', '.join(result_shape)}]"
-                    self.body.writeline(
-                        f"{accumulator} = tl.full({result_size_str}, {default}, {acc_type})"
-                    )
+                    acc_shape = result_shape
                 elif scalar_argreduce:
-                    accumulator.shape = tuple(self.dense_size_list()[:dim])
-                    self.body.writeline(
-                        f"{accumulator} = tl.full({scalar_size_str}, {default}, {acc_type})"
-                    )
+                    acc_shape = scalar_size
                 else:
-                    self.body.writeline(
-                        f"{accumulator} = tl.full({self.dense_size_str()}, {default}, {acc_type})"
-                    )
+                    acc_shape = self.dense_size_list()
+                (accumulator,) = self.splat(
+                    self.body, reduction_type, src_dtype, acc_shape, result_prefix
+                )
 
             if reduction_type in arg_reduction_types:
                 accumulator_index = f"_{result_prefix}_index"
@@ -6257,36 +6269,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     dtype,
                 )
             elif strict_reduction_loop or scalar_loop:
-                combine_fn = ir.get_reduction_combine_fn(reduction_type, src_dtype)
                 masked = self.cse.generate(
                     self.compute,
                     where_cond(value, cast(str, default)),
                     dtype=value.dtype,
                     shape=value.shape,
                 )
-                chunk_expr, chunk_dtype, chunk_shape = final_reduction(
-                    self.compute, masked, None
-                )
                 # tl.sum widens sub-32-bit ints; keep the loop-carried type.
-                chunk = self.cse.generate(
-                    self.compute,
-                    f"({chunk_expr}).to({acc_type})",
-                    dtype=chunk_dtype,
-                    shape=chunk_shape,
+                chunk = self.reduce_tile(
+                    self.compute, reduction_type, src_dtype, (masked,), torch_acc_type
                 )
-                self.compute.writeline(
-                    f"{accumulator} = {combine_fn(accumulator, chunk)}"
-                )
+                self.fold(self.compute, reduction_type, src_dtype, (accumulator,), chunk, None)
                 self.post_loop_combine.writeline(f"{result_var} = {accumulator}")
             else:
-                combine_fn = ir.get_reduction_combine_fn(reduction_type, src_dtype)
-                updated = combine_fn(accumulator, value)
-                if reduction_type == "dot":
-                    self.compute.writeline(f"{accumulator} = {updated}")
-                else:
-                    self.compute.writeline(
-                        f"{accumulator} = {where_cond(updated, accumulator)}"
-                    )
+                mask = None if reduction_type == "dot" else (cond or None)
+                self.fold(self.compute, reduction_type, src_dtype, (accumulator,), (value,), mask)
 
                 if src_dtype == torch.bool:
                     # This is only really used for aten.any. It changes the
@@ -6302,12 +6299,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         shape=accumulator.shape,
                     )
 
-                final_reduction_define(
-                    self.post_loop_combine,
-                    cast(CSEVariable, result_var),
-                    accumulator,
-                    None,
-                )
+                post, out = self.post_loop_combine, (cast(CSEVariable, result_var),)
+                self.reduce_tile(post, reduction_type, src_dtype, (accumulator,), out=out)
 
         if self.cooperative_reduction:
             default = ir.Reduction.default_accumulator(reduction_type, src_dtype)
@@ -6412,9 +6405,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peers = self.codegen_cooperative_reduction_peer_combine(
                     cast(CSEVariable, result_var), upcast_acc_dtype(src_dtype), default
                 )
-                final_reduction_define(
-                    self.post_loop_store, cast(CSEVariable, result_var), peers, None
-                )
+                post, out = self.post_loop_store, (cast(CSEVariable, result_var),)
+                self.reduce_tile(post, reduction_type, src_dtype, (peers,), out=out)
             exit_stack.close()
 
         self.cse.reduction_cache[cache_key] = cast(Any, result_var)
