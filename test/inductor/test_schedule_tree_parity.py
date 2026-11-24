@@ -115,7 +115,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
             alias[mb.group(1)] = " & ".join(sorted(mb.group(2).split(" & ")))
             continue
         s = re.sub(
-            r"(tl\.(?:load|store)\(.*?, )([\w ]*&[\w &]*)(,|\))",
+            r"(tl\.(?:load|store|where)\(.*?, |tl\.where\()([\w ]*&[\w &]*)(,|\))",
             lambda mm: mm.group(1)
             + " & ".join(sorted(mm.group(2).split(" & ")))
             + mm.group(3),

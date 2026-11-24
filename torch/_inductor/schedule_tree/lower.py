@@ -92,27 +92,48 @@ class Leaf:
 
 
 _MULTI_OUTPUT = dict.fromkeys(MULTI_OUTPUT_REDUCTIONS, 2)
-_CMP = {
-    "lt": lambda a, b: sympy.Lt(a, b),
-    "gt": lambda a, b: sympy.Lt(b, a),
-    "le": lambda a, b: sympy.Le(a, b),
-    "ge": lambda a, b: sympy.Le(b, a),
-}
+
+
+@dataclasses.dataclass(eq=False)
+class Region:
+    """One nesting level of the program: the top or a loop body. A Value is
+    defined in one region and visible from it and the regions nested in it."""
+
+    stmts: list[Any]  # prog.body or Loop.body
+    parent: Region | None
+    loop: Loop | None  # the loop this region is the body of
+    dims: list[Dim]  # bound at this level
+
+    def chain(self) -> list[Region]:
+        return (self.parent.chain() if self.parent else []) + [self]
+
+    @property
+    def active(self) -> list[Dim]:
+        return [d for r in self.chain() for d in r.dims]
+
+    @property
+    def loops(self) -> list[Loop]:
+        return [r.loop for r in self.chain() if r.loop is not None]
+
+    def before(self, child: Region, stmt: Any) -> None:
+        """Insert `stmt` ahead of the loop whose body is `child` (a region
+        nested in this one)."""
+        at = next(i for i, s in enumerate(self.stmts) if s is child.loop)
+        self.stmts.insert(at, stmt)
 
 
 class _Recorder(DefaultHandler):
     def __init__(
-        self,
-        lw: Lowering,
-        leaf: Leaf,
-        loops: list[Loop],
-        region: list[Any],
-        in_reduction: bool,
+        self, lw: Lowering, leaf: Leaf, region: Region, in_reduction: bool
     ) -> None:
-        self.lw, self.leaf, self.loops, self.region = lw, leaf, loops, region
+        self.lw, self.leaf, self.region = lw, leaf, region
         self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
         self.pred: Any = None  # conjunction of the enclosing ops.masked predicates
+
+    @property
+    def loops(self) -> list[Loop]:
+        return self.region.loops
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if name in (
@@ -128,19 +149,12 @@ class _Recorder(DefaultHandler):
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
 
-    def _scope(self) -> list[list[Any]]:
-        regions = [self.lw.prog.body] + [lp.body for lp in self.loops]
-        at = next(i for i, r in enumerate(regions) if r is self.region)
-        return regions[: at + 1]
-
-    def cse(
-        self, key: tuple[Any, ...], make: Any, region: list[Any] | None = None
-    ) -> Any:
+    def cse(self, key: tuple[Any, ...], make: Any, region: Region | None = None) -> Any:
         cache = self.lw.cache
-        for r in reversed(self._scope()):
-            if (id(r), key) in cache:
-                return cache[(id(r), key)]
-        v = cache[(id(region if region is not None else self.region), key)] = make()
+        for r in reversed(self.region.chain()):
+            if (r, key) in cache:
+                return cache[(r, key)]
+        v = cache[(region or self.region, key)] = make()
         return v
 
     def conj(self, preds: list[Any]) -> Any:
@@ -156,27 +170,17 @@ class _Recorder(DefaultHandler):
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
 
-    def scope_dims(self) -> list[Dim]:
-        return [
-            d
-            for d in self.lw.prog.dims
-            if d.kind != "seq" or any(d is lp.dim for lp in self.loops)
-        ]
-
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
         """ops.masked lowered away: loads inside take the predicate on their
-        mask, the result is where(pred, result, other). A predicate the active
-        dim bounds already imply is dropped altogether; a result that is itself
-        a load made here takes `other` directly."""
-        if self.lw.implied(mask, self.scope_dims()):
-            return body()
+        mask, the result is where(pred, result, other); a result that is
+        itself a load made here takes `other` directly (TritonKernel.masked)."""
         saved, self.pred = self.pred, self.conj([self.pred, mask])
-        start = len(self.region)
+        start = len(self.region.stmts)
         try:
             result = body()
         finally:
             self.pred = saved
-        for st in self.region[start:]:
+        for st in self.region.stmts[start:]:
             if isinstance(st, Load) and st.out is result:
                 st.other = other
                 return result
@@ -186,7 +190,7 @@ class _Recorder(DefaultHandler):
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
         defined = lw.defs.get(name)
-        if defined is not None and not any(defined[2] is r for r in self._scope()):
+        if defined is not None and defined[2] not in self.region.chain():
             # defined in a sibling region (an earlier loop): the buffer is
             # complete by now, so keep it and read it back
             lw.materialized.add(name)
@@ -195,24 +199,26 @@ class _Recorder(DefaultHandler):
             buf = lw.param(name, "in")
             mask = self.mask_for(self.index_dims(index), self.pred)
             span = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
-            # a load invariant in every enclosing loop is issued before the
-            # outermost one (TritonKernel lifts such loads to the body)
-            region, at = self.region, None
-            invariant = not any(d.kind == "seq" for d in span) and self.pred is None
-            if self.loops and invariant:  # a computed predicate lives in the loop
-                region = lw.parent_region[self.loops[0]]
-                at = next(i for i, s in enumerate(region) if s is self.loops[0])
+            # issued in the outermost region that binds its address and mask
+            # (TritonKernel lifts loop-invariant loads to the body); a computed
+            # predicate is bound where it was computed
+            region = self.region
+            if self.pred is None:
+                while region.parent is not None and region.loop.dim not in span:
+                    region = region.parent
 
             def make() -> Any:
                 lw.note_syms(index)
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
                 ld = Load(buf, index, mask, other, out, self.in_reduction)
-                if at is None:
-                    region.append(ld)
+                if region is self.region:
+                    region.stmts.append(ld)
                 else:
-                    region.insert(at, ld)
+                    inner = next(r for r in self.region.chain() if r.parent is region)
+                    region.before(inner, ld)
                 lw.span[out] = span
+                lw.region_of[id(out)] = region
                 return out
 
             return self.cse(("load", buf, index, mask), make, region)
@@ -281,7 +287,7 @@ class _Recorder(DefaultHandler):
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
-        self.region.append(Store(buf, index, value, mask, mode, reduction))
+        self.region.stmts.append(Store(buf, index, value, mask, mode, reduction))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value, reduction=True)
@@ -295,8 +301,9 @@ class _Recorder(DefaultHandler):
         key = ("reduction", dims, rtype, dtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
         # a result carried across a loop is defined after it: the member
-        # continues there (a cache hit must move as the miss did)
-        self.region = self.lw.result_region.get(id(out), self.region)
+        # continues in the region that defines it (cache hit or miss alike)
+        first = out[0] if isinstance(out, tuple) else out
+        self.region = self.lw.region_of.get(id(first), self.region)
         return out
 
     def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
@@ -316,10 +323,11 @@ class _Recorder(DefaultHandler):
             out = (
                 tuple(prog.value() for _ in range(n_out)) if n_out > 1 else prog.value()
             )
-            self.region.append(Reduce(rtype, dtype, value, tile, out))
+            self.region.stmts.append(Reduce(rtype, dtype, value, tile, out))
             left = self.lw.span_of(value) - OrderedSet(tile)
             for o in out if n_out > 1 else (out,):
                 self.lw.span[o] = left
+                self.lw.region_of[id(o)] = self.region
             value = out
         done = list(tile)
         for lp in seq:  # innermost first; the rest of the member runs after that loop
@@ -327,7 +335,6 @@ class _Recorder(DefaultHandler):
             done.append(lp.dim)
         if n_out == 1:
             self.lw.dtypes[value] = (rtype, dtype)
-        self.lw.result_region[id(value)] = self.region
         return value
 
     def identity_outside(self, mask: Any, rtype: str, dtype: Any, value: Any) -> Any:
@@ -348,7 +355,8 @@ class _Recorder(DefaultHandler):
         loop. Recording continues in the loop's parent region."""
         prog = self.lw.prog
         acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-        inside = self.loops[: self.loops.index(lp) + 1]
+        body = next(r for r in self.region.chain() if r.loop is lp)
+        inside = body.loops
         dims = [
             d
             for d in prog.dims
@@ -361,20 +369,25 @@ class _Recorder(DefaultHandler):
         mask = self.mask_for(dims)
         init, acc, out, res, red = (prog.value() for _ in range(5))
         identity = ir.Reduction.default_accumulator(rtype, acc_dtype)
-        parent = self.lw.parent_region[lp]
-        at = next(i for i, s in enumerate(parent) if s is lp)
-        parent.insert(at, Splat(identity, acc_dtype, dims, init))
-        self.region.append(Fold(rtype, acc, value, out, mask))
+        parent = body.parent
+        if parent is None:
+            raise AssertionError("a loop body has a parent region")
+        parent.before(body, Splat(identity, acc_dtype, dims, init))
+        self.region.stmts.append(Fold(rtype, acc, value, out, mask))
         lp.iter_args.append(acc)
         lp.inits.append(init)
         lp.yields.append(out)
         lp.results.append(res)
-        span = self.lw.span
+        span, where = self.lw.span, self.lw.region_of
         span[init] = span[acc] = OrderedSet(dims)
-        span[out] = span[res] = span[acc] | self.lw.span_of(value) | self.lw.span_of(mask)
+        span[out] = span[res] = (
+            span[acc] | self.lw.span_of(value) | self.lw.span_of(mask)
+        )
         span[red] = span[res] - OrderedSet([lp.dim])
+        where[id(init)] = where[id(res)] = where[id(red)] = parent
+        where[id(acc)] = where[id(out)] = body
         self.region = parent
-        parent.append(Reduce(rtype, dtype, res, [lp.dim], red))
+        parent.stmts.append(Reduce(rtype, dtype, res, [lp.dim], red))
         return red
 
 
@@ -393,9 +406,9 @@ class Lowering:
         self.real = real
         self.renames = dict(renames or {})
         # buffer -> (value, store index, region it was stored in)
-        self.defs: dict[str, tuple[Any, sympy.Expr, list[Any]]] = {}
+        self.defs: dict[str, tuple[Any, sympy.Expr, Region]] = {}
         self.materialized: OrderedSet[str] = OrderedSet()
-        self.result_region: dict[int, list[Any]] = {}  # id(reduction result) -> region
+        self.region_of: dict[int, Region] = {}  # id(Value) -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.dtypes: dict[Any, tuple[str, Any]] = {}
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
@@ -403,24 +416,22 @@ class Lowering:
         self.leaves: dict[str, Leaf] = {}
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
-        self.parent_region: dict[Loop, list[Any]] = {}
         self.dim_mask: dict[
             Dim, Any
         ] = {}  # per dim: its tail/bounds predicate, or None
-        self.cache: dict[tuple[Any, ...], Any] = {}  # (id(region), key) -> Value
-        self.expr_of: dict[Any, sympy.Expr] = {}  # index_expr / constant Values
-        self.pred_of: dict[Any, Any] = {}  # comparisons of those, as sympy relations
+        self.cache: dict[tuple[Any, ...], Any] = {}  # (region, key) -> Value
         self.prog = Program(name, real.dims, indices=list(real.indices.values()))
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
 
     def op(
-        self, region: list[Any], name: str, args: tuple[Any, ...], kwargs: Any = None
+        self, region: Region, name: str, args: tuple[Any, ...], kwargs: Any = None
     ) -> Any:
         out = self.prog.value()
         self.note_syms(*args)
-        region.append(Op(name, args, kwargs or {}, out))
+        region.stmts.append(Op(name, args, kwargs or {}, out))
+        self.region_of[id(out)] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:
             if isinstance(a, sympy.Expr):
@@ -428,41 +439,17 @@ class Lowering:
             else:
                 span |= self.span_of(a)
         self.span[out] = span
-        if name in ("index_expr", "constant"):
-            self.expr_of[out] = sympy.sympify(args[0])
-        elif name in _CMP and all(a in self.expr_of for a in args):
-            self.pred_of[out] = _CMP[name](self.expr_of[args[0]], self.expr_of[args[1]])
-        elif name == "and_" and all(a in self.pred_of for a in args):
-            self.pred_of[out] = sympy.And(self.pred_of[args[0]], self.pred_of[args[1]])
         return out
 
-    def implied(self, pred: Any, dims: list[Dim]) -> bool:
-        """Is `pred` (an i1 Value) entailed by the tails and bounds of `dims`?"""
-        rel = self.pred_of.get(pred)
-        if rel is None:
-            return False
-        known = [
-            sympy.Lt(ix.sym, ix.length)
-            for ix in self.prog.indices
-            if any(ix.dim is d for d in dims)
-        ] + [b for d in dims for b in d.bounds]
-        eq = V.graph.sizevars.statically_known_equals
-        return all(
-            any(
-                type(r) is type(k) and eq(r.lhs, k.lhs) and eq(r.rhs, k.rhs)
-                for k in known
-            )
-            for r in (rel.args if isinstance(rel, sympy.And) else [rel])
-        )
-
-    def define_mask(self, d: Dim, region: list[Any]) -> None:
+    def define_mask(self, d: Dim, region: Region) -> None:
         """The dim's tail (the realization says whether lanes past the extent
         exist) and-ed with its bounds (vars whose range the dims overrun)."""
         m = None
         if self.real.tails[d.name]:
             m = self.prog.value()
-            region.append(Mask(d, m))
+            region.stmts.append(Mask(d, m))
             self.span[m] = OrderedSet([d])
+            self.region_of[id(m)] = region
         for b in d.bounds:
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
             if b.rhs.is_number:
@@ -510,10 +497,12 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
-        for d in self.prog.dims:
-            if d.kind != "seq":
-                self.define_mask(d, self.prog.body)
-        self._walk(self.kernel.root, self.prog.body, [], False)
+        root = Region(
+            self.prog.body, None, None, [d for d in self.prog.dims if d.kind != "seq"]
+        )
+        for d in root.dims:
+            self.define_mask(d, root)
+        self._walk(self.kernel.root, root, False)
         self.prog.materialized = self.materialized
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
@@ -522,29 +511,27 @@ class Lowering:
             self.prog.params.append(Param(str(s), "size", sym=s))
         return self.prog
 
-    def _walk(
-        self,
-        children: list[Any],
-        region: list[Any],
-        loops: list[Loop],
-        in_reduction: bool,
-    ) -> None:
+    def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim = self.real.indices[ch.atom].dim
-                if dim.kind == "seq" and loops and loops[-1].dim is dim:
+                if (
+                    dim.kind == "seq"
+                    and region.loop is not None
+                    and region.loop.dim is dim
+                ):
                     # another slot of the loop already open: no new loop
-                    self._walk(ch.children, region, loops, True)
+                    self._walk(ch.children, region, True)
                 elif dim.kind == "seq":
                     lp = Loop(dim)
-                    region.append(lp)
-                    self.parent_region[lp] = region
-                    self.define_mask(dim, lp.body)
-                    self._walk(ch.children, lp.body, loops + [lp], True)
+                    region.stmts.append(lp)
+                    body = Region(lp.body, region, lp, [dim])
+                    self.define_mask(dim, body)
+                    self._walk(ch.children, body, True)
                 else:  # tile atoms add a tensor axis, not a loop
-                    self._walk(ch.children, region, loops, True)
+                    self._walk(ch.children, region, True)
             elif isinstance(ch, TreeLeaf):
-                self._leaf(self.leaf(ch.member), region, loops, in_reduction)
+                self._leaf(self.leaf(ch.member), region, in_reduction)
             else:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
@@ -561,12 +548,10 @@ class Lowering:
                 if bound not in inner[-1].bounds:
                     inner[-1].bounds.append(bound)
 
-    def _leaf(
-        self, leaf: Leaf, region: list[Any], loops: list[Loop], in_reduction: bool
-    ) -> None:
+    def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
         exprs = leaf.exprs()
         n = leaf.member.n_iter
-        with V.set_ops_handler(_Recorder(self, leaf, loops, region, in_reduction)):
+        with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
             leaf.member.body(exprs[:n], exprs[n:])
 
     def recompute_exprs(
