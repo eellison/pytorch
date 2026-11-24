@@ -389,6 +389,22 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any("cooperative_reduction(" in c for c in codes), codes)
         self.assertFalse(any("schedule_tree(" in c for c in codes))
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "replace"})
+    def test_two_reduce_atoms_one_loop(self):
+        # w[p1] keeps the reduction ranges [32, 169]: two reduce atoms in one
+        # r0_ dim, which must be a single flattened loop (the demucs #003 and
+        # squeezenet #001 kernels of the sweep)
+        def f(t, w):
+            return (t * w[None, :, None]).sum((1, 2))
+
+        t = torch.randn(1000, 32, 169, device=GPU_TYPE)
+        w = torch.randn(32, device=GPU_TYPE)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(f, fullgraph=True), t, w)
+        self.assertEqual(out, f(t, w), rtol=1e-3, atol=1e-1)
+        self.assertEqual([r.realizer for r in fusion.shadow_log], ["inductor"])
+        self.assertEqual(sum(c.count("for r0_offset") for c in codes), 1, codes)
+
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             args = (

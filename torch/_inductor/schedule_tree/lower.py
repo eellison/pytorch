@@ -483,7 +483,10 @@ class Lowering:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim = self.real.indices[ch.atom].dim
-                if dim.kind == "seq":
+                if dim.kind == "seq" and loops and loops[-1].dim is dim:
+                    # another slot of the loop already open: no new loop
+                    self._walk(ch.children, region, loops)
+                elif dim.kind == "seq":
                     lp = Loop(dim)
                     region.append(lp)
                     self.parent_region[lp] = region
