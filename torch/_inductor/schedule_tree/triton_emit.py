@@ -204,7 +204,6 @@ class Emitter:
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}
-        self.index_var: dict[sympy.Symbol, Any] = {}  # index symbol -> its tile
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.pure_masks: OrderedSet[Value] = OrderedSet()  # dim masks and their and_s
         self.workspace: dict[
@@ -233,12 +232,6 @@ class Emitter:
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
-                self.index_var[ix.sym] = k.create_cse_var(
-                    e.name,
-                    ValueRanges.unknown(),
-                    k.get_index_dtype_as_torch_dtype(),
-                    self.tile_shape([ix.dim]),
-                )
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= p.materialized
@@ -521,10 +514,10 @@ class Emitter:
         loads, compute, stores; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
         k = self.k
-        header, loads, compute, stores = (IndentedBuffer() for _ in range(4))
+        header, loads, compute, stores, post = (IndentedBuffer() for _ in range(5))
 
         def flush() -> None:
-            for b in (header, loads, compute, stores):
+            for b in (header, loads, compute, stores, post):
                 code.splice(b)
                 b.clear()
 
@@ -537,7 +530,13 @@ class Emitter:
                 pure = s.mask is None or s.mask in self.pure_masks
                 self.load(loads if pure else compute, s)
             elif isinstance(s, Store):
-                self.store(stores, s)
+                # TritonKernel's post_loop_store: a reduction node's store comes
+                # last in a persistent kernel and right after the post-loop
+                # reduces (before the outside nodes) in a looped one
+                buf = stores
+                if s.reduction and k.parity:
+                    buf = post if k.persistent_reduction else header
+                self.store(buf, s)
             elif isinstance(s, Mask):
                 self.mask(header, s)
             elif isinstance(s, Splat):
@@ -558,13 +557,17 @@ class Emitter:
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
-        if s.name == "index_expr" and s.args[0] in self.index_var:
-            self.val[s.out] = self.index_var[s.args[0]]  # the index's own tile
-            return
         if s.name == "where" and not isinstance(s.args[2], Value):
-            args[2] = V.ops.constant(
-                args[2], args[1].dtype
-            )  # scalar other, typed by the value
+            v = args[1]
+            if s.kwargs.get("full"):  # ops.masked's other, as TritonKernel.masked
+                args[2] = self.k.cse.generate(
+                    self.k.compute,
+                    f"tl.full({v}.shape, {constant_repr(args[2])}, {v}.dtype)",
+                    dtype=v.dtype,
+                    shape=v.shape,
+                )
+            else:  # a reduction identity, typed by the value
+                args[2] = V.ops.constant(args[2], v.dtype)
         if s.name == "and_" and all(a in self.pure_masks for a in s.args):
             # TritonKernel spells a conjunction of range-tree masks inline
             a, b = args
@@ -575,7 +578,7 @@ class Emitter:
             )
             self.pure_masks.add(s.out)
             return
-        kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items()}
+        kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
 
     def load(self, code: IndentedBuffer, s: Load) -> None:
@@ -591,6 +594,18 @@ class Emitter:
         dtype = V.graph.get_dtype(name)
         index = s.index.xreplace(self.sub)
         mask = None if s.mask is None else self.val[s.mask]
+        saved = k.active
+        # as TritonKernel: outside nodes see only the grid trees; loads of the
+        # reduction (hoisted ones included) see every tree
+        kinds = ("grid",) if not s.in_reduction else ("grid", "seq", "tile")
+        k.active = OrderedSet(self.prefix[d] for d in self.p.dims if d.kind in kinds)
+        try:
+            self._load(code, s, ptr, name, dtype, index, mask, counts)
+        finally:
+            k.active = saved
+
+    def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
+        k = self.k
         indexing = k.indexing(index, override_mask=mask, block_ptr=False)
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
@@ -630,6 +645,10 @@ class Emitter:
             line, dtype = line + ".to(tl.float32)", torch.float32
         if dtype == torch.bool and torch.version.hip is None:
             line += ".to(tl.int1)"
+        if name in self.p.materialized:
+            # read-after-write of a buffer stored earlier in this kernel
+            # (TritonKernel's invalidated_stores barrier)
+            code.writeline(DeferredLine(name, "tl.debug_barrier()"))
         k._handle_pdl_before_access(code, name)
         v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
         k._handle_pdl_after_load(code, v)
@@ -676,6 +695,9 @@ class Emitter:
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:
+                if s.buf.name in k.args.inplace_buffers and k.is_broadcasted(index):
+                    # triton#1615: a broadcast load may see a later in-place store
+                    code.writeline(DeferredLine(s.buf.name, "tl.debug_barrier()"))
                 k._handle_pdl_before_access(code, s.buf.name, consider_reads=True)
                 code.writeline(DeferredLine(s.buf.name, line))
         finally:

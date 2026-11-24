@@ -133,12 +133,12 @@ class _Recorder(DefaultHandler):
         at = next(i for i, r in enumerate(regions) if r is self.region)
         return regions[: at + 1]
 
-    def cse(self, key: tuple[Any, ...], make: Any) -> Any:
+    def cse(self, key: tuple[Any, ...], make: Any, region: list[Any] | None = None) -> Any:
         cache = self.lw.cache
         for r in reversed(self._scope()):
             if (id(r), key) in cache:
                 return cache[(id(r), key)]
-        v = cache[(id(self.region), key)] = make()
+        v = cache[(id(region if region is not None else self.region), key)] = make()
         return v
 
     def conj(self, preds: list[Any]) -> Any:
@@ -178,7 +178,8 @@ class _Recorder(DefaultHandler):
             if isinstance(st, Load) and st.out is result:
                 st.other = other
                 return result
-        return self.lw.op(self.region, "where", (mask, result, other), {})
+        # `other` spelled as a full tile of the result's shape (TritonKernel.masked)
+        return self.lw.op(self.region, "where", (mask, result, other), {"full": True})
 
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
@@ -191,18 +192,27 @@ class _Recorder(DefaultHandler):
         if defined is None:
             buf = lw.param(name, "in")
             mask = self.mask_for(self.index_dims(index), self.pred)
+            span = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
+            # a load invariant in every enclosing loop is issued before the
+            # outermost one (TritonKernel lifts such loads to the body)
+            region, at = self.region, None
+            if self.loops and not any(d.kind == "seq" for d in span):
+                region = lw.parent_region[self.loops[0]]
+                at = next(i for i, s in enumerate(region) if s is self.loops[0])
 
             def make() -> Any:
                 lw.note_syms(index)
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
-                self.region.append(
-                    Load(buf, index, mask, other, out, self.in_reduction)
-                )
-                lw.span[out] = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
+                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                if at is None:
+                    region.append(ld)
+                else:
+                    region.insert(at, ld)
+                lw.span[out] = span
                 return out
 
-            return self.cse(("load", buf, index, mask), make)
+            return self.cse(("load", buf, index, mask), make, region)
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
             return value
@@ -233,7 +243,14 @@ class _Recorder(DefaultHandler):
         lw.recomputed[key] = value
         return value
 
-    def store(self, name: str, index: sympy.Expr, value: Any, mode: Any = None) -> None:
+    def store(
+        self,
+        name: str,
+        index: sympy.Expr,
+        value: Any,
+        mode: Any = None,
+        reduction: bool = False,
+    ) -> None:
         if self.recomputing:
             self.lw.recompute_value = value
             return
@@ -261,10 +278,10 @@ class _Recorder(DefaultHandler):
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
-        self.region.append(Store(buf, index, value, mask, mode))
+        self.region.append(Store(buf, index, value, mask, mode, reduction))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
-        self.store(name, index, value)
+        self.store(name, index, value, reduction=True)
 
     def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
         # one reduction per (type, value, reduced dims), as TritonKernel's
@@ -273,7 +290,11 @@ class _Recorder(DefaultHandler):
         self.lw.prog.n_reductions += 1
         dims = tuple(id(d) for d in self.leaf.reduced)
         key = ("reduction", dims, rtype, dtype, src_dtype, value)
-        return self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
+        out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
+        # a result carried across a loop is defined after it: the member
+        # continues there (a cache hit must move as the miss did)
+        self.region = self.lw.result_region.get(id(out), self.region)
+        return out
 
     def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
         prog, reduced = self.lw.prog, self.leaf.reduced
@@ -303,6 +324,7 @@ class _Recorder(DefaultHandler):
             done.append(lp.dim)
         if n_out == 1:
             self.lw.dtypes[value] = (rtype, dtype)
+        self.lw.result_region[id(value)] = self.region
         return value
 
     def identity_outside(self, mask: Any, rtype: str, dtype: Any, value: Any) -> Any:
@@ -368,6 +390,7 @@ class Lowering:
         # buffer -> (value, store index, region it was stored in)
         self.defs: dict[str, tuple[Any, sympy.Expr, list[Any]]] = {}
         self.materialized: OrderedSet[str] = OrderedSet()
+        self.result_region: dict[int, list[Any]] = {}  # id(reduction result) -> region
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.dtypes: dict[Any, tuple[str, Any]] = {}
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}

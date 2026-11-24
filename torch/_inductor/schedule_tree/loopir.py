@@ -120,6 +120,7 @@ class Store:
     value: Value
     mask: Value | None
     mode: Any = None
+    reduction: bool = False  # a reduction node's own store (ops.store_reduction)
 
 
 @dataclasses.dataclass(eq=False)

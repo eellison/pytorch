@@ -108,14 +108,23 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
             or (md and "tl.load(" in md.group(2) and "tmp" not in md.group(2))
         ):
             defs.setdefault(md.group(2), md.group(1)) if md else None
+        s = _canon_pointers(s)
+        # conjunction temporaries are spelled inline and sorted, as Inductor's
+        mb = re.match(r"^(\w+) = (\w+(?: & \w+)+)$", s)
+        if mb:
+            alias[mb.group(1)] = " & ".join(sorted(mb.group(2).split(" & ")))
+            continue
         s = re.sub(
-            r"\+ \((.+?)\)(, |\))",
-            lambda mm: "+ ("
-            + (_eval_index(mm.group(1)) or mm.group(1))
-            + ")"
-            + mm.group(2),
+            r"(tl\.(?:load|store)\(.*?, )([\w ]*&[\w &]*)(,|\))",
+            lambda mm: mm.group(1)
+            + " & ".join(sorted(mm.group(2).split(" & ")))
+            + mm.group(3),
             s,
         )
+        s = re.sub(r"tl\.where\(((?:[xyz]mask & )+)", "tl.where(", s)
+        s = re.sub(r"(tl\.where\([\w &]*?) & [xyz]mask(?=[, &])", r"\1", s)
+        s = re.sub(r"tl\.full\(\[(?:1, )*1\], ([^,]+), tl\.\w+\)", r"\1", s)
+        s = re.sub(r"(?<![\w.])0\.0(?![\w.])", "0", s)
         out.append((len(l) - len(l.lstrip())) // 4 * "    " + s)
     names: dict[str, str] = {}
 
@@ -124,6 +133,25 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
 
     out = [_SSA.sub(ren, l) for l in out]
     return head + sig, out
+
+
+def _canon_pointers(s: str) -> str:
+    """Evaluate every `ptr + (EXPR)` pointer expression (balanced parens)."""
+    out, i = [], 0
+    while True:
+        j = s.find(" + (", i)
+        if j < 0:
+            out.append(s[i:])
+            return "".join(out)
+        k, depth = j + 3, 0
+        while k < len(s):
+            depth += {"(": 1, ")": -1}.get(s[k], 0)
+            if depth == 0:
+                break
+            k += 1
+        expr = s[j + 4 : k]
+        out.append(s[i : j + 4] + (_eval_index(expr) or expr))
+        i = k
 
 
 def _subst(s: str, table: dict[str, str]) -> str:
@@ -160,10 +188,7 @@ def _rule_where_add_order(minus: list[str], plus: list[str]) -> bool:
     a = "\n".join(minus) + "\n"
     b = "\n".join(plus) + "\n"
     ma = re.search(r"(\w+) = (\w+) \+ (\w+)\n\2 = tl\.where\((.+?), \1, \2\)", a)
-    mb = re.search(
-        r"(\w+) = tl\.where\((.+?), (\w+), tl\.full\(\[[^\]]*\], 0(?:\.0)?, [^)]+\)\)\n(\w+) = \4 \+ \1",
-        b,
-    )
+    mb = re.search(r"(\w+) = tl\.where\((.+?), (\w+), 0\)\n(\w+) = \4 \+ \1", b)
     return bool(ma and mb and ma.group(4) == mb.group(2))
 
 
@@ -189,7 +214,12 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     h1, b1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     semantic = []
-    for minus, plus in _hunks(b0, b1):
+    hunks = _hunks(b0, b1)
+    if hunks and sorted(l for m, _ in hunks for l in m) == sorted(
+        l for _, p in hunks for l in p
+    ):
+        hunks, rules["reorder"] = [], 1  # the same statements in another order
+    for minus, plus in hunks:
         for name, rule in RULES.items():
             if rule(minus, plus):
                 rules[name] += 1

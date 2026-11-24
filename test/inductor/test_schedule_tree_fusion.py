@@ -405,6 +405,19 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([r.realizer for r in fusion.shadow_log], ["inductor"])
         self.assertEqual(sum(c.count("for r0_offset") for c in codes), 1, codes)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "replace"})
+    def test_same_reduction_in_two_members(self):
+        # two ops compute the same looped sum: the second hits the reduction
+        # cache and must continue after the loop, where the result lives
+        def f(x):
+            return x.float().sum(0), x.to(torch.float32).sum(0) + 1
+
+        x = torch.randn(4096, 384, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        out = torch.compile(f, fullgraph=True)(x)
+        self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
+        self.assertTrue(all(r.realizer == "inductor" for r in fusion.shadow_log))
+
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             args = (
