@@ -57,7 +57,9 @@ class Index:
 
     def __post_init__(self) -> None:
         self.divisor = sympy.sympify(self.divisor)
-        self.length = self.dim.extent if self.length is None else sympy.sympify(self.length)
+        self.length = (
+            self.dim.extent if self.length is None else sympy.sympify(self.length)
+        )
         self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
@@ -108,6 +110,7 @@ class Load:  # masked-off lanes do not access memory and read `other`
     mask: Value | None
     other: Any
     out: Value
+    in_reduction: bool = True  # issued inside a reduction's iteration space
 
 
 @dataclasses.dataclass(eq=False)

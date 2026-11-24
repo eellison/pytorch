@@ -316,7 +316,10 @@ def plan_kernel(
             if real is None:
                 reals = realize(kernel, min_programs)
                 if not reals:
-                    return None, f"no feasible realization with >= {min_programs} programs"
+                    return (
+                        None,
+                        f"no feasible realization with >= {min_programs} programs",
+                    )
                 real = reals[0]
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
@@ -630,6 +633,10 @@ def _emit(
     backend.codegen_comment(snodes, kernel_name)
     with V.graph.wrapper_code.kernel_profile_scope(kernel_name, snodes):
         emitter.call_kernel(kernel_name)
+    if config.nan_asserts:
+        kernel.codegen_nan_check()
+    if config.warn_mix_layout:
+        kernel.warn_mix_layout(kernel_name)
     V.graph.removed_buffers |= kernel.removed_buffers
     V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
     backend.free_buffers_in_scheduler()

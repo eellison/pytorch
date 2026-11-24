@@ -33,7 +33,7 @@ from .. import config, ir
 from ..codegen.common import ArgName, ConstexprArg, DeferredLine, SizeArg
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
-from ..codegen.triton import TritonKernel, TritonSymbols
+from ..codegen.triton import get_triton_reduction_function, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import (
     config_of,
     equal_1_arg_indices,
@@ -70,7 +70,6 @@ from .loopir import (
 if TYPE_CHECKING:
     from .realization import Realization
 
-_REDUCE_FN = {"sum": "tl.sum", "max": "tl.max", "min": "tl.min", "prod": "tl.prod"}
 _COMBINE = {
     "sum": lambda a, b: f"{a} + {b}",
     "prod": lambda a, b: f"{a} * {b}",
@@ -278,7 +277,7 @@ class Emitter:
                 sympy.Mul(*prm.shape), False, dtype=prm.dtype
             )
         elif prm.role == "size":
-            k.args.size(prm.sym)
+            pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
             raise NotImplementedError(f"schedule_tree: {prm.role} param {prm.name}")
 
@@ -544,7 +543,10 @@ class Emitter:
             elif isinstance(s, Splat):
                 self.splat(compute, s)
             elif isinstance(s, Reduce):
-                self.reduce(compute, s)
+                # a loop's result is reduced right after the loop (TritonKernel's
+                # post-loop combine), before this region's loads
+                seq = all(d.kind == "seq" for d in s.dims)
+                self.reduce(header if seq else compute, s)
             elif isinstance(s, Fold):
                 self.fold(compute, s)
             elif isinstance(s, Loop):
@@ -600,8 +602,10 @@ class Emitter:
         make_line: Any = lambda line: line  # noqa: E731
         if k.is_broadcasted(index) or not coalesced:
             ep = ", eviction_policy='evict_last'"
-        elif k.inside_reduction and (
-            k.persistent_reduction or k.range_trees[-1].is_loop or k.loop_prefixes
+        elif (
+            s.in_reduction
+            and k.inside_reduction
+            and (k.persistent_reduction or k.range_trees[-1].is_loop or k.loop_prefixes)
         ):
             expected = counts[name]
 
@@ -640,12 +644,12 @@ class Emitter:
         # along so indexing() does not broadcast the pointer to the tile.
         saved = k.active
         spans = OrderedSet(
-            d
-            for d in self.p.dims
-            if d.axis is not None and str(v.shape[d.axis]) != "1"
+            d for d in self.p.dims if d.axis is not None and str(v.shape[d.axis]) != "1"
         )
         k.active = OrderedSet(
-            self.prefix[d] for d in self.p.dims if self.prefix[d] in saved and (d.axis is None or d in spans)
+            self.prefix[d]
+            for d in self.p.dims
+            if self.prefix[d] in saved and (d.axis is None or d in spans)
         )
         try:
             index = s.index.xreplace(self.sub)
@@ -685,6 +689,11 @@ class Emitter:
     def reduce(self, code: IndentedBuffer, s: Reduce) -> None:
         k = self.k
         v = self._upcast(self.val[s.value])
+        # as TritonKernel.reduction: a small-float reduction is computed and
+        # returned in float32; the store converts
+        out_dtype = s.dtype
+        if out_dtype in (torch.float16, torch.bfloat16):
+            out_dtype = torch.float32
         shape = [str(x) for x in v.shape]
         if s.rtype == "online_softmax_reduce":
             if len(s.dims) != 1:
@@ -705,15 +714,21 @@ class Emitter:
             code.writeline(f"{sm} = tl.expand_dims({sm}, {d.axis})")
             self.val[s.out[0]], self.val[s.out[1]] = mx, sm
             return
-        for d in sorted(s.dims, key=lambda d: -d.axis):
+        dims = sorted(s.dims, key=lambda d: -d.axis)
+        for d in dims:
             shape[d.axis] = "1"
-            v = k.cse.generate(
-                code,
-                f"{_REDUCE_FN[s.rtype]}({v}, {d.axis}, keep_dims=True)",
-                dtype=v.dtype,
-                shape=tuple(shape),
-            )
-        self.val[s.out] = v if v.dtype == s.dtype else V.ops.to_dtype(v, s.dtype)
+            # TritonKernel's spelling: reduce the axis away, then re-expand
+            expr = f"{get_triton_reduction_function(s.rtype)}({v}, {d.axis})"
+            if k.parity and k.num_reduction_dims == 1 and d.axis == len(shape) - 1:
+                expr = k.reduction_resize(expr)
+            else:
+                expr = f"tl.expand_dims({expr}, {d.axis})"
+            dtype = v.dtype
+            if d is dims[-1] and d.kind == "tile":
+                # TritonKernel's final_reduction casts the result inline
+                expr, dtype = f"{expr}.to({triton_type(out_dtype)})", out_dtype
+            v = k.cse.generate(code, expr, dtype=dtype, shape=tuple(shape))
+        self.val[s.out] = v if v.dtype == out_dtype else V.ops.to_dtype(v, out_dtype)
 
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)

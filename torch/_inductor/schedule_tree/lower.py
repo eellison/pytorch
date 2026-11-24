@@ -102,9 +102,15 @@ _CMP = {
 
 class _Recorder(DefaultHandler):
     def __init__(
-        self, lw: Lowering, leaf: Leaf, loops: list[Loop], region: list[Any]
+        self,
+        lw: Lowering,
+        leaf: Leaf,
+        loops: list[Loop],
+        region: list[Any],
+        in_reduction: bool,
     ) -> None:
         self.lw, self.leaf, self.loops, self.region = lw, leaf, loops, region
+        self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
         self.pred: Any = None  # conjunction of the enclosing ops.masked predicates
 
@@ -190,7 +196,9 @@ class _Recorder(DefaultHandler):
                 lw.note_syms(index)
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
-                self.region.append(Load(buf, index, mask, other, out))
+                self.region.append(
+                    Load(buf, index, mask, other, out, self.in_reduction)
+                )
                 lw.span[out] = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
                 return out
 
@@ -259,9 +267,12 @@ class _Recorder(DefaultHandler):
         self.store(name, index, value)
 
     def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
-        # one reduction per (member, type, value), as TritonKernel's
-        # reduction_cache (members reduce different dims, so per member)
-        key = ("reduction", self.leaf.name, rtype, dtype, src_dtype, value)
+        # one reduction per (type, value, reduced dims), as TritonKernel's
+        # reduction_cache across nodes; counted per call, as CSEProxy.reduction
+        # counts num_reduction
+        self.lw.prog.n_reductions += 1
+        dims = tuple(id(d) for d in self.leaf.reduced)
+        key = ("reduction", dims, rtype, dtype, src_dtype, value)
         return self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
 
     def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
@@ -271,7 +282,11 @@ class _Recorder(DefaultHandler):
         seq = [lp for lp in reversed(self.loops) if lp.dim in reduced]
         if n_out > 1 and seq:
             raise NotImplementedError(f"schedule_tree: {rtype} carried across a loop")
-        self.lw.prog.n_reductions += 1
+        if rtype == "online_softmax_reduce":
+            # all rows are in registers: TritonKernel's two-pass fallback
+            vmax = self.reduction(dtype, src_dtype, "fmax", value)
+            exp = self._default("exp", (self._default("sub", (value, vmax), {}),), {})
+            return vmax, self.reduction(dtype, src_dtype, "sum", exp)
         if tile:
             value = self.identity_outside(self.mask_for(tile), rtype, src_dtype, value)
             out = (
@@ -470,7 +485,7 @@ class Lowering:
         for d in self.prog.dims:
             if d.kind != "seq":
                 self.define_mask(d, self.prog.body)
-        self._walk(self.kernel.root, self.prog.body, [])
+        self._walk(self.kernel.root, self.prog.body, [], False)
         self.prog.materialized = self.materialized
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
@@ -479,23 +494,29 @@ class Lowering:
             self.prog.params.append(Param(str(s), "size", sym=s))
         return self.prog
 
-    def _walk(self, children: list[Any], region: list[Any], loops: list[Loop]) -> None:
+    def _walk(
+        self,
+        children: list[Any],
+        region: list[Any],
+        loops: list[Loop],
+        in_reduction: bool,
+    ) -> None:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim = self.real.indices[ch.atom].dim
                 if dim.kind == "seq" and loops and loops[-1].dim is dim:
                     # another slot of the loop already open: no new loop
-                    self._walk(ch.children, region, loops)
+                    self._walk(ch.children, region, loops, True)
                 elif dim.kind == "seq":
                     lp = Loop(dim)
                     region.append(lp)
                     self.parent_region[lp] = region
                     self.define_mask(dim, lp.body)
-                    self._walk(ch.children, lp.body, loops + [lp])
+                    self._walk(ch.children, lp.body, loops + [lp], True)
                 else:  # tile atoms add a tensor axis, not a loop
-                    self._walk(ch.children, region, loops)
+                    self._walk(ch.children, region, loops, True)
             elif isinstance(ch, TreeLeaf):
-                self._leaf(self.leaf(ch.member), region, loops)
+                self._leaf(self.leaf(ch.member), region, loops, in_reduction)
             else:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
@@ -512,10 +533,12 @@ class Lowering:
                 if bound not in inner[-1].bounds:
                     inner[-1].bounds.append(bound)
 
-    def _leaf(self, leaf: Leaf, region: list[Any], loops: list[Loop]) -> None:
+    def _leaf(
+        self, leaf: Leaf, region: list[Any], loops: list[Loop], in_reduction: bool
+    ) -> None:
         exprs = leaf.exprs()
         n = leaf.member.n_iter
-        with V.set_ops_handler(_Recorder(self, leaf, loops, region)):
+        with V.set_ops_handler(_Recorder(self, leaf, loops, region, in_reduction)):
             leaf.member.body(exprs[:n], exprs[n:])
 
     def recompute_exprs(

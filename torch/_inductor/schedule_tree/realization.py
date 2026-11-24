@@ -125,9 +125,9 @@ def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
         if m.is_reduction:
             if red is None:
                 red = list(path)
-            if OrderedSet(m.reduced) != OrderedSet(red) or OrderedSet(path) != OrderedSet(
-                red
-            ):
+            if OrderedSet(m.reduced) != OrderedSet(red) or OrderedSet(
+                path
+            ) != OrderedSet(red):
                 return None
     reds = OrderedSet(red or [])
     for m, path in paths:
@@ -142,7 +142,9 @@ def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
     return list(kernel.grid), list(red or [])
 
 
-def _inductor_tree(kernel: Kernel, node_schedule: list[Any], red: list[str]) -> list[Any]:
+def _inductor_tree(
+    kernel: Kernel, node_schedule: list[Any], red: list[str]
+) -> list[Any]:
     """Inductor's node schedule as a tree: one Loop(red...) per reduction
     loop (Disable/EnableReduction delimit them), outside nodes at the root."""
     by = kernel.by_name
@@ -239,7 +241,9 @@ def realize_inductor(
         if config.triton.coalesce_tiling_analysis
         else None
     )
-    tiling, scores = backend.get_tiling_and_scores(node_schedule, numel, rnumel, coalesce)
+    tiling, scores = backend.get_tiling_and_scores(
+        node_schedule, numel, rnumel, coalesce
+    )
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
@@ -249,6 +253,8 @@ def realize_inductor(
         return None, f"kernel type {kernel_type.__name__}"
     if kwargs.get("fixed_config"):
         return None, "fixed config"
+    if config.triton.multi_kernel or config.multi_kernel_hints:
+        return None, "multi-kernel"
     probe = kernel_type(tiling, **kwargs)
     if probe.cooperative_reduction:
         return None, "cooperative reduction"
@@ -269,7 +275,13 @@ def realize_inductor(
     for tree in probe.range_trees:
         if tree.is_reduction and not red:
             continue
-        kind = "grid" if not tree.is_reduction else "tile" if probe.persistent_reduction else "seq"
+        kind = (
+            "grid"
+            if not tree.is_reduction
+            else "tile"
+            if probe.persistent_reduction
+            else "seq"
+        )
         dims[tree.prefix] = Dim(tree.prefix, tree.numel, kind, axis=tree.tensor_dim)
         tails[tree.prefix] = not probe._has_constant_mask(tree)
     # Inductor's entry order: per range tree, innermost slot first
