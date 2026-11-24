@@ -289,6 +289,13 @@ def _fixtures():
             (r(1000, 512, device=d, dtype=torch.float16),),
         ),
         "red_outer": (lambda y: y.sum(0), (r(64, 8192, device=d),)),
+        # the (32*p0)//2048 case: Inductor's suggested split tiles y by 64
+        "red_suggested_split": (
+            lambda p: p.clone(memory_format=torch.contiguous_format)
+            .view(-1, 32)
+            .amax(1),
+            (r(2048, 4096, device=d, dtype=torch.bfloat16).permute(1, 0),),
+        ),
         "red_two_atoms": (
             lambda t, w: (t * w[None, :, None]).sum((1, 2)),
             (r(1000, 32, 169, device=d), r(32, device=d)),
@@ -336,7 +343,10 @@ class TestScheduleTreeParity(TestCase):
             out,
             {k[1]: k for k in KERNELS},
             codes,
-            [(s.status, s.realizer, s.why) for s in fusion.shadow_log],
+            [
+                (s.status, s.realizer, s.why, s.tiling_mismatch)
+                for s in fusion.shadow_log
+            ],
         )
 
     def _parity(self, fn, args, allowed=(), dynamic=False, expect_fallback=None):
@@ -350,6 +360,9 @@ class TestScheduleTreeParity(TestCase):
             )
         else:
             self.assertTrue(all(s[1] == "inductor" for s in shadow), shadow)
+            # the tiling selected from the tree's normalized accesses is
+            # Inductor's (PARITY_DESIGN 2.5)
+            self.assertEqual([s[3] for s in shadow], [None] * len(shadow))
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
         for nodes, (_, _, s0) in k0.items():
             res = classify(s0, k1[nodes][2])

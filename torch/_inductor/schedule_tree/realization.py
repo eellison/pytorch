@@ -54,6 +54,7 @@ from .structure import (
     min_strides,
     MULTI_OUTPUT_REDUCTIONS,
 )
+from .tiling import tiling_mismatch
 
 
 if TYPE_CHECKING:
@@ -85,6 +86,10 @@ class InductorPlan:
     # the tree's own placement differed from Inductor's node schedule
     # (Phase-1 shadow for the placement rule that will replace it)
     placement_mismatch: bool = False
+    # the tiling selected from the tree's normalized accesses (tiling.py)
+    # differed from Inductor's: how (shadow for (F), the tiling that will
+    # replace the node-schedule oracle)
+    tiling_mismatch: str | None = None
 
 
 @dataclasses.dataclass
@@ -284,6 +289,14 @@ def realize_inductor(
     tiling, scores = backend.get_tiling_and_scores(
         node_schedule, numel, rnumel, coalesce
     )
+    mismatch = None
+    if coalesce is not None:
+        try:
+            mismatch = tiling_mismatch(
+                kernel, grid, red, node_schedule, numel, rnumel, tiling, scores
+            )
+        except Exception as e:  # the shadow must not break codegen
+            mismatch = f"{type(e).__name__}: {e}"
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
@@ -371,7 +384,7 @@ def realize_inductor(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
     )
-    plan = InductorPlan(tiling, kwargs, persistent, placement_mismatch)
+    plan = InductorPlan(tiling, kwargs, persistent, placement_mismatch, mismatch)
     return Realization(list(dims.values()), indices, [], programs, (), tails, plan), ""
 
 

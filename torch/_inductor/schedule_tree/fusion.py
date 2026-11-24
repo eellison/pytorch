@@ -68,6 +68,7 @@ class ShadowRecord:
     kernel_name: str = ""
     realizer: str = ""  # "inductor" | "tree"
     placement_mismatch: bool = False  # tree placement != Inductor's node schedule
+    tiling_mismatch: str | None = None  # tree-derived tiling != Inductor's: how
     tree: str = ""
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -87,6 +88,7 @@ def _shadow_tree_record(
         kernel_name=kernel_name,
         realizer="inductor" if real.inductor is not None else "tree",
         placement_mismatch=bool(real.inductor and real.inductor.placement_mismatch),
+        tiling_mismatch=real.inductor.tiling_mismatch if real.inductor else None,
         tree=plan.kernel.show(),
         dims=[
             {
