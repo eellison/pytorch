@@ -55,6 +55,16 @@ def _eval_index(expr: str) -> str | None:
     return "idx" + str(tuple(vals))
 
 
+def _name_key(name: str) -> list[Any]:
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
+
+
+def _sorted_names(names: list[str]) -> list[str]:
+    """Sorted by definition order: a CSE name's number, not its spelling
+    (`tmp9` precedes `tmp11`)."""
+    return sorted(names, key=_name_key)
+
+
 def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
     """(decorator + signature, body lines) with kernel names, hashes, index
     entries, SSA names, broadcast aliases and reduce-resize spellings
@@ -72,10 +82,15 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
     lines = [l.rstrip() for l in body.splitlines() if l.strip()]
     entries: dict[str, str] = {}
     alias: dict[str, str] = {}
-    defs: dict[str, str] = {}
+    defs: dict[str, tuple[str, int]] = {}  # rhs -> (name, indent of its block)
     out = []
     for l in lines:
         s = l.strip()
+        indent = len(l) - len(l.lstrip())
+        # a definition is visible in its block and the blocks nested in it,
+        # not in a sibling loop body
+        for rhs in [k for k, (_, d) in defs.items() if d > indent]:
+            del defs[rhs]
         m = _ENTRY.match(s)
         if m and _eval_index(_subst(m.group("rhs"), entries)) is not None:
             entries[m.group("name")] = "(" + _subst(m.group("rhs"), entries) + ")"
@@ -100,24 +115,24 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str]]:
             continue
         md = re.match(r"^(\w+) = (.+)$", s)
         if md and md.group(2) in defs:  # textual CSE
-            alias[md.group(1)] = defs[md.group(2)]
+            alias[md.group(1)] = defs[md.group(2)][0]
             continue
         if (
             md
             and "tl.load(" not in md.group(2)
             or (md and "tl.load(" in md.group(2) and "tmp" not in md.group(2))
         ):
-            defs.setdefault(md.group(2), md.group(1)) if md else None
+            defs.setdefault(md.group(2), (md.group(1), indent)) if md else None
         s = _canon_pointers(s)
         # conjunction temporaries are spelled inline and sorted, as Inductor's
         mb = re.match(r"^(\w+) = (\w+(?: & \w+)+)$", s)
         if mb:
-            alias[mb.group(1)] = " & ".join(sorted(mb.group(2).split(" & ")))
+            alias[mb.group(1)] = " & ".join(_sorted_names(mb.group(2).split(" & ")))
             continue
         s = re.sub(
             r"(tl\.(?:load|store|where)\(.*?, |tl\.where\()([\w ]*&[\w &]*)(,|\))",
             lambda mm: mm.group(1)
-            + " & ".join(sorted(mm.group(2).split(" & ")))
+            + " & ".join(_sorted_names(mm.group(2).split(" & ")))
             + mm.group(3),
             s,
         )
