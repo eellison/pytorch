@@ -27,6 +27,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import ModularIndexing
 
 from .. import ir
+from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
 from ..utils import sympy_subs
 from ..virtualized import V
@@ -218,6 +219,7 @@ class _Recorder(DefaultHandler):
                     inner = next(r for r in self.region.chain() if r.parent is region)
                     region.before(inner, ld)
                 lw.span[out] = span
+                out.dims, out.dtype = lw.ordered(span), buf.dtype
                 lw.region_of[id(out)] = region
                 return out
 
@@ -330,8 +332,10 @@ class _Recorder(DefaultHandler):
             )
             self.region.stmts.append(Reduce(rtype, dtype, value, tile, out))
             left = self.lw.span_of(value) - OrderedSet(tile)
-            for o in out if n_out > 1 else (out,):
+            dtypes = dtype if isinstance(dtype, (tuple, list)) else (dtype,) * n_out
+            for o, dt in zip(out if n_out > 1 else (out,), dtypes):
                 self.lw.span[o] = left
+                o.dims, o.dtype = self.lw.ordered(left), dt
                 self.lw.region_of[id(o)] = self.region
             value = out
         done = list(tile)
@@ -351,7 +355,7 @@ class _Recorder(DefaultHandler):
         if isinstance(identity, (tuple, list)):
             identity = identity[0]
         args = (mask, value, identity)
-        return self.lw.op(self.region, "where", args, {"src_dtype": dtype})
+        return self.lw.op(self.region, "where", args, {"identity_dtype": dtype})
 
     def fold_across(
         self, lp: Loop, rtype: str, dtype: Any, value: Any, done: list[Dim]
@@ -392,6 +396,9 @@ class _Recorder(DefaultHandler):
             span[acc] | self.lw.span_of(value) | self.lw.span_of(mask)
         )
         span[red] = span[res] - OrderedSet([lp.dim])
+        for v in (init, acc, out, res, red):
+            v.dims, v.dtype = self.lw.ordered(span[v]), acc_dtype
+        red.dtype = dtype
         where[id(init)] = where[id(res)] = where[id(red)] = parent
         where[id(acc)] = where[id(out)] = body
         self.region = parent
@@ -433,6 +440,11 @@ class Lowering:
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
 
+    def ordered(self, span: OrderedSet[Dim]) -> tuple[Dim, ...]:
+        """A span as a Value's dims: the tile axes it varies along, in program
+        dim order; a per-program scalar dim (no axis) is implicit."""
+        return tuple(d for d in self.prog.dims if d in span and d.axis is not None)
+
     def op(
         self, region: Region, name: str, args: tuple[Any, ...], kwargs: Any = None
     ) -> Any:
@@ -447,7 +459,21 @@ class Lowering:
             else:
                 span |= self.span_of(a)
         self.span[out] = span
+        out.dims = tuple(d for d in self.prog.dims if d in span)
+        out.dtype = self.op_dtype(name, args, kwargs or {})
         return out
+
+    def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
+        """The op's result dtype by Inductor's propagation rules; the IR's
+        own markers are not op arguments."""
+        rule = getattr(DtypePropagationOpsHandler(), name, None)
+        if rule is None:
+            return None
+        kw = {k: v for k, v in kwargs.items() if k not in ("full", "identity_dtype")}
+        try:
+            return rule(*args, **kw)
+        except (TypeError, AttributeError, KeyError):
+            return None
 
     def define_mask(self, d: Dim, region: Region) -> None:
         """The dim's tail (the realization says whether lanes past the extent
@@ -455,8 +481,10 @@ class Lowering:
         m = None
         if self.real.tails[d.name]:
             m = self.prog.value()
-            region.stmts.append(Mask(d, m))
+            pred = sympy.Lt(sympy.Symbol(d.name, integer=True), d.extent)
+            region.stmts.append(Mask(d, m, pred))
             self.span[m] = OrderedSet([d])
+            m.dims, m.dtype = (d,), torch.bool
             self.region_of[id(m)] = region
         for b in d.bounds:
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))

@@ -70,6 +70,8 @@ class ShadowRecord:
     placement_mismatch: bool = False  # tree placement != Inductor's node schedule
     tiling_mismatch: str | None = None  # tree-derived tiling != Inductor's: how
     tree: str = ""
+    program: Any = None  # the LoopIR Program (tests run loopir.verify on it)
+    tails: dict[str, bool] = dataclasses.field(default_factory=dict)
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     programs: int = 0
@@ -90,6 +92,8 @@ def _shadow_tree_record(
         placement_mismatch=bool(real.inductor and real.inductor.placement_mismatch),
         tiling_mismatch=real.inductor.tiling_mismatch if real.inductor else None,
         tree=plan.kernel.show(),
+        program=plan.emitter.p if plan.emitter is not None else None,
+        tails=dict(real.tails),
         dims=[
             {
                 "name": d.name,

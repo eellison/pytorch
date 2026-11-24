@@ -577,7 +577,7 @@ class Emitter:
             elif isinstance(s, Reduce):
                 # a loop's result is reduced right after the loop (TritonKernel's
                 # post-loop combine), before this region's loads
-                seq = all(d.kind == "seq" for d in s.dims)
+                seq = all(d.kind == "seq" for d in s.axes)
                 self.reduce(env.header if seq else k.compute, s)
             elif isinstance(s, Fold):
                 self.fold(k.compute, s)
@@ -600,7 +600,7 @@ class Emitter:
                     shape=v.shape,
                 )
             else:  # a reduction identity, inline as TritonKernel.reduction
-                c = _identity_for(args[2], s.kwargs["src_dtype"], v.dtype)
+                c = _identity_for(args[2], s.kwargs["identity_dtype"], v.dtype)
                 self.val[s.out] = self.k.cse.generate(
                     self.k.compute,
                     f"tl.where({args[0]}, {v}, {constant_repr(c)})",
@@ -763,11 +763,11 @@ class Emitter:
             out_dtype = torch.float32
         shape = [str(x) for x in v.shape]
         if s.rtype == "online_softmax_reduce":
-            if len(s.dims) != 1:
+            if len(s.axes) != 1:
                 raise NotImplementedError(
                     "schedule_tree: online softmax over several tile axes"
                 )
-            d = s.dims[0]
+            d = s.axes[0]
             out_shape = list(shape)
             out_shape[d.axis] = "1"
             mx = k.cse.newvar(dtype=v.dtype, shape=tuple(out_shape))
@@ -781,7 +781,7 @@ class Emitter:
             code.writeline(f"{sm} = tl.expand_dims({sm}, {d.axis})")
             self.val[s.out[0]], self.val[s.out[1]] = mx, sm
             return
-        dims = sorted(s.dims, key=lambda d: -d.axis)
+        dims = sorted(s.axes, key=lambda d: -d.axis)
         for d in dims:
             shape[d.axis] = "1"
             # TritonKernel's spelling: reduce the axis away, then re-expand

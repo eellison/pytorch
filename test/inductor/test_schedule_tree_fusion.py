@@ -160,6 +160,9 @@ class TestScheduleTreeFusion(TestCase):
             r.kernel_name for r in fusion.shadow_log if r.status != "fallback"
         )
         self.assertEqual(sum(n in tree for n in names), n_tree, (names, tree))
+        for r in fusion.shadow_log:
+            if r.program is not None:
+                self.assertEqual(loopir.verify(r.program), [], r.kernel_name)
         self._close(out, ref, tol)
         return cfn
 
@@ -742,6 +745,87 @@ class TestScheduleTreeLegality(TestCase):
 
 
 class TestLoopIR(TestCase):
+    def test_rtypes_match_inductor(self):
+        from torch._inductor import ir
+
+        for name, rt in loopir.RTYPES.items():
+            ident = ir.Reduction.default_accumulator(name, torch.float32)
+            n = len(ident) if isinstance(ident, (tuple, list)) else 1
+            if name.endswith("_with_value"):
+                n = 2  # ir gives the value component's identity; the index is -1
+            self.assertEqual(rt.arity, n, name)
+            self.assertEqual(rt.identity(torch.float32), ident, name)
+        self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.float16), torch.float32)
+        self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.int8), torch.int32)
+
+    def test_loop_has_tail(self):
+        sv = SizeVarAllocator(ShapeEnv())
+        d = loopir.Dim("r", 96, "seq", axis=0)
+        self.assertTrue(loopir.Loop(d).has_tail(sv))  # step unknown: conservative
+        self.assertFalse(loopir.Loop(d).has_tail(sv, step=32))
+        self.assertTrue(loopir.Loop(d).has_tail(sv, step=64))
+        self.assertFalse(loopir.Loop(d, lo=32, hi=96, step=64).has_tail(sv))
+        self.assertFalse(loopir.Loop(d, step=32).has_tail(sv))
+
+    def test_verify_catches_carry_and_tail_errors(self):
+        sv = SizeVarAllocator(ShapeEnv())
+        seq = loopir.Dim("a1", 96, "seq", axis=0)
+        tile = loopir.Dim("a2", 256, "tile", axis=1)
+        prog = loopir.Program("p", [seq, tile])
+        init, acc, v, out, res, red = (prog.value() for _ in range(6))
+        init.dims = acc.dims = out.dims = res.dims = (tile,)
+        v.dims = (seq, tile)
+        red.dims = ()
+        for x in (init, acc, v, out, res, red):
+            x.dtype = torch.float32
+        lp = loopir.Loop(seq, [acc], [init], [], [out], [res])
+        lp.body = [loopir.Fold("sum", acc, v, out)]  # no mask: an unguarded fold
+        prog.body = [
+            loopir.Splat(0.0, torch.float32, [tile], init),
+            lp,
+            loopir.Reduce("sum", torch.float32, res, [tile], red),
+        ]
+        undefined = ["fold sum: %3 used before its definition"]
+        self.assertEqual(loopir.verify(prog), undefined)
+        v.dims = (tile,)
+        prog.body.insert(0, loopir.Op("constant", (1.0, torch.float32), {}, v))
+        self.assertEqual(loopir.verify(prog), [])
+        # a tailed loop (step unknown) needs a guard on a yield spanning its dim
+        out.dims = (seq, tile)
+        problems = loopir.verify(prog, sv)
+        self.assertTrue(any("dims" in p for p in problems), problems)
+        acc.dims = init.dims = res.dims = (seq, tile)
+        problems = loopir.verify(prog, sv)
+        self.assertEqual(problems, ["loop a1[96]: %4 has no tail guard"])
+        lp.body[0].mask = prog.value()
+        lp.body[0].mask.dtype = torch.bool
+        prog.body.insert(0, loopir.Mask(seq, lp.body[0].mask))
+        self.assertEqual(loopir.verify(prog, sv), [])
+
+    def test_loop_map_and_index_offset(self):
+        d = loopir.Dim("a0", 64, "seq", axis=0)
+        self.assertEqual(repr(loopir.Index("x0", d)), "x0=a0")
+        self.assertEqual(repr(loopir.Index("x1", d, 8, 4)), "x1=(a0//8)%4")
+        self.assertEqual(repr(loopir.Index("x2", d, offset=32)), "x2=a0+32")
+        lp = loopir.Loop(d, step=16, map=(-1, 48))
+        self.assertIn("map (-1, 48)", str(loopir.Program("p", [d], body=[lp])))
+        with self.assertRaises(ValueError):
+            loopir.Loop(d, map=(2, 0))
+
+    def test_tuple_statements_print(self):
+        tile = loopir.Dim("a2", 256, "tile", axis=0)
+        prog = loopir.Program("p", [tile])
+        v = [prog.value() for _ in range(7)]
+        f32x3 = (torch.float32,) * 3
+        acc, out = (v[0], v[1], v[2]), (v[3], v[4], v[5])
+        prog.body = [
+            loopir.Splat((0.0, 0.0, 0.0), f32x3, [tile], acc),
+            loopir.Reduce("welford_combine", f32x3, acc, [tile], out),
+        ]
+        self.assertEqual(loopir.verify(prog), [])
+        line = "%4, %5, %6 = welford_combine(%1, %2, %3, tile axes [a2[256]])"
+        self.assertIn(line, str(prog))
+
     def test_general_recurrence_is_expressible(self):
         # an EMA across the sequential dim: loop state that is not a reduction
         # fold (no Fold, no identity), carried as an explicit iter arg

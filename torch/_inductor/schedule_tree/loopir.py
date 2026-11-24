@@ -18,11 +18,12 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
-    import torch
+    from ..sizevars import SizeVarAllocator
 
 
 @dataclasses.dataclass(eq=False)
@@ -46,26 +47,33 @@ class Dim:
 
 @dataclasses.dataclass(eq=False)
 class Index:
-    """A loop index carved out of a dim: (dim // divisor) % length. Indices
-    are the symbols the program's index expressions are written in; several
-    indices can share one dim (Inductor's x0 = xindex % 128, x1 = xindex // 128)."""
+    """A loop index carved out of a dim: ((dim // divisor) % length) + offset.
+    Indices are the symbols the program's index expressions are written in;
+    several indices can share one dim (Inductor's x0 = xindex % 128,
+    x1 = xindex // 128). `offset` is a per-slot constant for a sub-range (a
+    peeled tail, a phase's slice); which block the dim's index visits at
+    counter k is the Loop's map, not the slot's."""
 
     name: str
     dim: Dim
     divisor: sympy.Expr = sympy.S.One
     length: sympy.Expr | None = None  # None: the whole dim
+    offset: sympy.Expr = sympy.S.Zero
 
     def __post_init__(self) -> None:
         self.divisor = sympy.sympify(self.divisor)
         self.length = (
             self.dim.extent if self.length is None else sympy.sympify(self.length)
         )
+        self.offset = sympy.sympify(self.offset)
         self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
         if self.divisor == 1 and self.length == self.dim.extent:
-            return f"{self.name}={self.dim.name}"
-        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
+            s = f"{self.name}={self.dim.name}"
+        else:
+            s = f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
+        return s if self.offset == 0 else f"{s}+{self.offset}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -89,10 +97,20 @@ class Param:
 
 @dataclasses.dataclass(eq=False)
 class Value:
+    """An SSA value: its dtype and the dims it varies along (its span). Both
+    are set by the lowering; verify() checks every use against them."""
+
     id: int
+    dtype: torch.dtype | None = None
+    dims: tuple[Dim, ...] = ()
 
     def __repr__(self) -> str:
         return f"%{self.id}"
+
+
+def values(x: Any) -> tuple[Value, ...]:
+    """The Values of a scalar-or-tuple statement operand."""
+    return tuple(x) if isinstance(x, (tuple, list)) else (x,)
 
 
 @dataclasses.dataclass(eq=False)
@@ -124,41 +142,64 @@ class Store:
 
 
 @dataclasses.dataclass(eq=False)
-class Mask:  # i1 tile: the lanes of `dim` inside its extent (its tail predicate)
+class Mask:
+    """i1 tile: the lanes of `dim` inside its extent (its tail predicate).
+    `pred` is the relation the lanes satisfy, over the symbol named after the
+    dim (the dim's own index), for passes that reason about masks."""
+
     dim: Dim
     out: Value
+    pred: Any = None
 
 
 @dataclasses.dataclass(eq=False)
-class Splat:  # a constant tile spanning `dims` (size 1 on the others)
+class Splat:
+    """A constant tile spanning `dims` (size 1 on the others). `value`, `dtype`
+    and `out` are tuples for a tuple accumulator (one per component)."""
+
     value: Any
-    dtype: torch.dtype
+    dtype: Any
     dims: list[Dim]
-    out: Value
+    out: Any
 
 
 @dataclasses.dataclass(eq=False)
-class Reduce:  # over tile axes, every lane; result keeps dims (size 1 on reduced axes)
+class Reduce:
+    """Cross-lane combine over `axes`, every lane; `axes` is a subset of the
+    value's dims and the result keeps the others (size 1 on the reduced
+    axes). `value`, `dtype` and `out` are tuples for a tuple rtype."""
+
     rtype: str
     dtype: Any
-    value: Value
-    dims: list[Dim]
-    out: Value
+    value: Any
+    axes: list[Dim]
+    out: Any
 
 
 @dataclasses.dataclass(eq=False)
-class Fold:  # out = combine_rtype(acc, value) on the lanes of `mask`, acc elsewhere
+class Fold:
+    """Lane-wise out = combine_rtype(acc, value) on the lanes of `mask`, acc
+    elsewhere. `acc`, `value` and `out` are tuples for a tuple rtype."""
+
     rtype: str
-    acc: Value
-    value: Value
-    out: Value
+    acc: Any
+    value: Any
+    out: Any
     mask: Value | None = None
 
 
 @dataclasses.dataclass(eq=False)
 class Loop:
     """loop dim iter(%arg = %init, ...) -> %result, ...: body ends with
-    yield; results are defined after the loop."""
+    yield; results are defined after the loop. The counter ascends over
+    [lo, hi) by step (scf.for); bounds default to the dim's whole extent
+    stepped by the emitter's block. Which block the dim's index visits at
+    counter k is `map` = (coef, base): index = base + coef*k + lane, default
+    (1, 0). A reversed loop is (-1, base) with base ceil-aligned,
+    step*ceil((hi-lo)/step) - step, so the partial block comes first and the
+    one-sided `index < hi` mask covers it. The rewrite that sets a map owns
+    the legality check for the carries it reorders; verify() is silent on
+    order."""
 
     dim: Dim
     iter_args: list[Value] = dataclasses.field(default_factory=list)
@@ -166,6 +207,92 @@ class Loop:
     body: list[Any] = dataclasses.field(default_factory=list)
     yields: list[Value] = dataclasses.field(default_factory=list)
     results: list[Value] = dataclasses.field(default_factory=list)
+    lo: sympy.Expr = sympy.S.Zero
+    hi: sympy.Expr | None = None  # None: the dim's extent
+    step: sympy.Expr | None = None  # None: the emitter's block for the dim
+    map: tuple[int, sympy.Expr] = (1, sympy.S.Zero)  # (coef in {+1, -1}, base)
+    stages: int | None = None  # pipelining depth; None: the backend's rule
+
+    def __post_init__(self) -> None:
+        if self.map[0] not in (1, -1):
+            raise ValueError(f"Loop map coef must be +1 or -1, got {self.map[0]}")
+
+    def bounds(self) -> tuple[sympy.Expr, sympy.Expr]:
+        hi = self.dim.extent if self.hi is None else self.hi
+        return sympy.sympify(self.lo), sympy.sympify(hi)
+
+    def has_tail(self, sv: SizeVarAllocator, step: sympy.Expr | None = None) -> bool:
+        """Lanes past the trip count exist in some iteration: derived, never
+        stored, and conservative: an unknown or unprovable step counts as
+        tailed. The emitter's constant-mask rule is the same test."""
+        step = self.step if step is None else step
+        if step is None:
+            return True
+        lo, hi = self.bounds()
+        return not sv.statically_known_multiple_of(hi - lo, step)
+
+
+@dataclasses.dataclass(frozen=True)
+class RType:
+    arity: int
+    commutative: bool  # order of combination is free (up to float rounding)
+    acc_dtypes: Any  # (src dtype) -> accumulator dtype(s)
+
+    def identity(self, dtype: torch.dtype) -> Any:
+        from ..ir import Reduction
+
+        return Reduction.default_accumulator(self.name, dtype)
+
+    name: str = ""
+
+
+def _acc_upcast(dtype: torch.dtype) -> torch.dtype:
+    """The accumulator dtype of a reduction over `dtype`: Inductor's default
+    Triton policy (upcast_acc_dtype), stated here without a backend query."""
+    if dtype.is_floating_point and dtype.itemsize <= 2:
+        return torch.float32
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        if dtype.is_signed and dtype.itemsize <= 4:
+            return torch.int32
+    return dtype
+
+
+def _value_index(dtype: torch.dtype) -> tuple[torch.dtype, torch.dtype]:
+    return _acc_upcast(dtype), torch.int64
+
+
+def _welford(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+    return (torch.float32,) * 3
+
+
+def _softmax(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+    return (_acc_upcast(dtype),) * 2
+
+
+def _rtype(name: str, arity: int, commutative: bool, acc_dtypes: Any) -> RType:
+    return RType(arity, commutative, acc_dtypes, name)
+
+
+# rtype -> arity, commutativity, accumulator dtype rule; identities come from
+# ir.Reduction.default_accumulator (a unit test pins the arities against it)
+RTYPES: dict[str, RType] = {
+    "sum": _rtype("sum", 1, True, _acc_upcast),
+    "prod": _rtype("prod", 1, True, _acc_upcast),
+    "dot": _rtype("dot", 1, True, _acc_upcast),
+    "xor_sum": _rtype("xor_sum", 1, True, _acc_upcast),
+    "any": _rtype("any", 1, True, lambda d: torch.bool),
+    "max": _rtype("max", 1, True, _acc_upcast),
+    "min": _rtype("min", 1, True, _acc_upcast),
+    "fmax": _rtype("fmax", 1, True, _acc_upcast),
+    # the lower index wins a tie: the combine is not commutative
+    "argmax": _rtype("argmax", 1, False, lambda d: torch.int64),
+    "argmin": _rtype("argmin", 1, False, lambda d: torch.int64),
+    "argmax_with_value": _rtype("argmax_with_value", 2, False, _value_index),
+    "argmin_with_value": _rtype("argmin_with_value", 2, False, _value_index),
+    "welford_reduce": _rtype("welford_reduce", 3, True, _welford),
+    "welford_combine": _rtype("welford_combine", 3, True, _welford),
+    "online_softmax_reduce": _rtype("online_softmax_reduce", 2, True, _softmax),
+}
 
 
 @dataclasses.dataclass(eq=False)
@@ -233,14 +360,101 @@ def uses(stmts: list[Any]) -> Counter[Value]:
         elif isinstance(s, (Load, Store)):
             n.update(walk([s.mask] + ([s.value] if isinstance(s, Store) else [])))
         elif isinstance(s, Reduce):
-            n[s.value] += 1
+            n.update(values(s.value))
         elif isinstance(s, Fold):
-            n.update((s.acc, s.value) + ((s.mask,) if s.mask is not None else ()))
+            n.update(values(s.acc) + values(s.value))
+            if s.mask is not None:
+                n[s.mask] += 1
         elif isinstance(s, Loop):
             n.update(s.inits)
             n += uses(s.body)
             n.update(s.yields)
     return n
+
+
+def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
+    """The IR's rules as checks; returns the violations (empty when sound).
+    Every use after its def along the region chain; Loop arities and carry
+    dims equal across inits / iter args / yields; Reduce axes inside the
+    value's dims; masks are i1; tail-guarded yields when the loop has a
+    tail (with `sv`)."""
+    problems: list[str] = []
+    defined: OrderedSet[Value] = OrderedSet()
+
+    def defs(s: Any) -> tuple[Value, ...]:
+        if isinstance(s, (Op, Load, Mask)):
+            return (s.out,)
+        if isinstance(s, (Splat, Reduce, Fold)):
+            return values(s.out)
+        if isinstance(s, Loop):
+            return tuple(s.results)
+        return ()
+
+    def check_use(v: Any, where: str) -> None:
+        if isinstance(v, Value) and v not in defined:
+            problems.append(f"{where}: {v} used before its definition")
+
+    def dims_of(v: Value) -> tuple[Dim, ...]:
+        return tuple(v.dims)
+
+    def walk(stmts: list[Any], loops: list[Loop]) -> None:
+        for s in stmts:
+            if isinstance(s, Op):
+                for a in s.args:
+                    check_use(a, s.name)
+            elif isinstance(s, Load):
+                check_use(s.mask, f"load {s.buf}")
+                if s.mask is not None and s.mask.dtype not in (None, torch.bool):
+                    problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
+            elif isinstance(s, Store):
+                check_use(s.value, f"store {s.buf}")
+                check_use(s.mask, f"store {s.buf}")
+            elif isinstance(s, Splat):
+                if len(values(s.out)) != len(values(s.value)):
+                    problems.append(f"splat {s.out}: {len(values(s.value))} values")
+            elif isinstance(s, Reduce):
+                for v in values(s.value):
+                    check_use(v, f"{s.rtype}")
+                    missing = [d for d in s.axes if v.dims and d not in v.dims]
+                    if missing:
+                        problems.append(f"{s.rtype} {s.out}: axes {missing} not in {v}")
+                rt = RTYPES.get(s.rtype)
+                if rt is not None and len(values(s.out)) != rt.arity:
+                    problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
+            elif isinstance(s, Fold):
+                for v in values(s.acc) + values(s.value):
+                    check_use(v, f"fold {s.rtype}")
+                check_use(s.mask, f"fold {s.rtype}")
+                rt = RTYPES.get(s.rtype)
+                if rt is not None and len(values(s.out)) != rt.arity:
+                    problems.append(f"fold {s.rtype} {s.out}: arity {rt.arity}")
+            elif isinstance(s, Loop):
+                n = len(s.iter_args)
+                if not (len(s.inits) == len(s.yields) == len(s.results) == n):
+                    problems.append(f"loop {s.dim}: carry arity mismatch")
+                for i, init in zip(s.iter_args, s.inits):
+                    check_use(init, f"loop {s.dim} init")
+                    if i.dims and init.dims and dims_of(i) != dims_of(init):
+                        problems.append(f"loop {s.dim}: {i} dims != init {init} dims")
+                folds = {values(f.out)[0]: f for f in s.body if isinstance(f, Fold)}
+                defined.update(s.iter_args)
+                walk(s.body, loops + [s])
+                for i, y in zip(s.iter_args, s.yields):
+                    check_use(y, f"loop {s.dim} yield")
+                    if i.dims and y.dims and dims_of(i) != dims_of(y):
+                        problems.append(f"loop {s.dim}: yield {y} dims != {i} dims")
+                    if sv is not None and s.has_tail(sv) and s.dim in y.dims:
+                        f = folds.get(y)
+                        if f is None or f.mask is None:
+                            problems.append(f"loop {s.dim}: {y} has no tail guard")
+            defined.update(defs(s))
+
+    walk(prog.body, [])
+    return problems
+
+
+def _outs(x: Any) -> str:
+    return ", ".join(map(str, values(x)))
 
 
 def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
@@ -249,7 +463,13 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         if isinstance(s, Loop):
             iters = ", ".join(f"{a} = {i}" for a, i in zip(s.iter_args, s.inits))
             res = ", ".join(map(str, s.results))
-            lines.append(f"{pad}loop {s.dim} iter({iters}) -> {res}:")
+            rng = ""
+            if s.lo != 0 or s.hi is not None or s.step is not None:
+                lo, hi = s.bounds()
+                rng = f" [{lo}, {hi}) step {s.step}"
+            if s.map != (1, 0):
+                rng += f" map {s.map}"
+            lines.append(f"{pad}loop {s.dim}{rng} iter({iters}) -> {res}:")
             _print(s.body, lines, depth + 1)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
         elif isinstance(s, Op):
@@ -263,15 +483,19 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         elif isinstance(s, Mask):
             lines.append(f"{pad}{s.out} = mask {s.dim}")
         elif isinstance(s, Splat):
-            lines.append(f"{pad}{s.out} = splat({s.value}, {s.dtype}, dims {s.dims})")
+            o = _outs(s.out)
+            lines.append(f"{pad}{o} = splat({s.value}, {s.dtype}, dims {s.dims})")
         elif isinstance(s, Reduce):
-            lines.append(f"{pad}{s.out} = {s.rtype}({s.value}, tile axes {s.dims})")
+            o, v = _outs(s.out), _outs(s.value)
+            lines.append(f"{pad}{o} = {s.rtype}({v}, tile axes {s.axes})")
         elif isinstance(s, Fold):
             m = "" if s.mask is None else f", mask={s.mask}"
-            lines.append(f"{pad}{s.out} = fold {s.rtype}({s.acc}, {s.value}{m})")
+            o, a, v = _outs(s.out), _outs(s.acc), _outs(s.value)
+            lines.append(f"{pad}{o} = fold {s.rtype}({a}, {v}{m})")
 
 
 __all__ = [
+    "RTYPES",
     "Dim",
     "Fold",
     "Index",
@@ -287,4 +511,6 @@ __all__ = [
     "Store",
     "Value",
     "uses",
+    "values",
+    "verify",
 ]
