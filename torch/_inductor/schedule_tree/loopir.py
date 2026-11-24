@@ -387,9 +387,15 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     Every use after its def along the region chain; Loop arities and carry
     dims equal across inits / iter args / yields; Reduce axes inside the
     value's dims; masks are i1; tail-guarded yields when the loop has a
-    tail (with `sv`)."""
+    tail (with `sv`); a Mask of a loop dim inside that loop; and the segment
+    rule: a region is cut into segments at each Loop, and an op made in
+    segment k is not used in segment k+1 (Inductor invalidates its CSE when
+    a loop closes), except loads (its outside_loop_vars), masks and values
+    computed from indices and constants alone (range-tree names)."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
+    made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
+    crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
 
     def defs(s: Any) -> tuple[Value, ...]:
         if isinstance(s, (Op, Load, Mask)):
@@ -400,19 +406,35 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
             return tuple(s.results)
         return ()
 
+    segs: dict[int, int] = {}  # id(stmts) -> segment being walked
+
     def check_use(v: Any, where: str) -> None:
         if isinstance(v, Value) and v not in defined:
             problems.append(f"{where}: {v} used before its definition")
+        elif isinstance(v, Value) and v in made and v not in crossing:
+            sid, k = made[v]
+            if sid in segs and segs[sid] != k:
+                problems.append(f"{where}: {v} made in segment {k} is used in segment {segs[sid]}")
 
     def dims_of(v: Value) -> tuple[Dim, ...]:
         return tuple(v.dims)
 
     def walk(stmts: list[Any], loops: list[Loop]) -> None:
+        sid = id(stmts)
+        segs[sid] = 0
         for s in stmts:
             if isinstance(s, Op):
                 for a in s.args:
                     check_use(a, s.name)
+                vals = [a for a in s.args if isinstance(a, Value)]
+                if all(a in crossing for a in vals):
+                    crossing.add(s.out)  # computed from indices and constants
+            elif isinstance(s, Mask):
+                crossing.add(s.out)
+                if s.dim.kind == "seq" and not any(lp.dim is s.dim for lp in loops):
+                    problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
+                crossing.add(s.out)  # issued outside a loop it survives the loop
                 check_use(s.mask, f"load {s.buf}")
                 if s.mask is not None and s.mask.dtype not in (None, torch.bool):
                     problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
@@ -449,6 +471,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 folds = {values(f.out)[0]: f for f in s.body if isinstance(f, Fold)}
                 defined.update(s.iter_args)
                 walk(s.body, loops + [s])
+                segs[sid] += 1
+                crossing.update(s.results)
                 for i, y in zip(s.iter_args, s.yields):
                     check_use(y, f"loop {s.dim} yield")
                     if i.dims and y.dims and dims_of(i) != dims_of(y):
@@ -458,6 +482,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                         if f is None or f.mask is None:
                             problems.append(f"loop {s.dim}: {y} has no tail guard")
             defined.update(defs(s))
+            for v in defs(s):
+                made[v] = (sid, segs[sid])
+        del segs[sid]
 
     walk(prog.body, [])
     return problems

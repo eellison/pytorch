@@ -17,7 +17,6 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -48,12 +47,7 @@ from .loopir import (
     Splat,
     Store,
 )
-from .structure import (
-    Kernel,
-    Leaf as TreeLeaf,
-    Loop as TreeLoop,
-    Member,
-)
+from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member
 
 
 if TYPE_CHECKING:
@@ -159,8 +153,7 @@ class _Recorder(DefaultHandler):
     def conj(self, preds: list[Any]) -> Any:
         m = None
         for p in filter(None, preds):
-            make = functools.partial(self.lw.op, self.region, "and_", (m, p))
-            m = p if m is None else self.cse(("and", m, p), make)
+            m = p if m is None else self.lw.op(self.region, "and_", (m, p))
         return m
 
     def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
@@ -174,6 +167,7 @@ class _Recorder(DefaultHandler):
         mask, the result is where(pred, result, other); a result that is
         itself a load made here takes `other` directly (TritonKernel.masked)."""
         saved, self.pred = self.pred, self.conj([self.pred, mask])
+        pred = self.pred
         start = len(self.region.stmts)
         try:
             result = body()
@@ -183,6 +177,12 @@ class _Recorder(DefaultHandler):
             if isinstance(st, Load) and st.out is result:
                 st.other = other
                 return result
+        # a load issued earlier under this very predicate (a CSE hit from
+        # another member's masked body) already reads `other` off the mask,
+        # as TritonKernel.masked returns such a load directly
+        ld = self.lw.load_stmt.get(result)
+        if ld is not None and self.lw.load_pred.get(result) is pred and ld.other == other:
+            return result
         # `other` spelled as a full tile of the result's shape (TritonKernel.masked)
         return self.lw.op(self.region, "where", (mask, result, other), {"full": True})
 
@@ -211,6 +211,7 @@ class _Recorder(DefaultHandler):
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
                 ld = Load(buf, index, mask, other, out, self.in_reduction)
+                lw.load_stmt[out], lw.load_pred[out] = ld, self.pred
                 if region is self.region:
                     region.stmts.append(ld)
                 else:
@@ -295,12 +296,13 @@ class _Recorder(DefaultHandler):
         self.store(name, index, value, reduction=True)
 
     def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
-        # one reduction per (type, value, reduced dims), as TritonKernel's
-        # reduction_cache across nodes; counted per call, as CSEProxy.reduction
-        # counts num_reduction
+        # one reduction per (source dtype, type, value, reduced dims), as
+        # TritonKernel's reduction_cache across nodes (the output dtype is not
+        # part of its key: torch.max's values and indices nodes share one);
+        # counted per call, as CSEProxy.reduction counts num_reduction
         self.lw.prog.n_reductions += 1
         dims = tuple(id(d) for d in self.leaf.reduced)
-        key = ("reduction", dims, rtype, dtype, src_dtype, value)
+        key = ("reduction", dims, rtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
         # a result carried across a loop is defined after it: the member
         # continues in the region that defines it (cache hit or miss alike)
@@ -336,7 +338,9 @@ class _Recorder(DefaultHandler):
             return mean, m2, rnumel
         levels: list[Any] = (["tile"] if tile else []) + seq
         if rtype == "welford_reduce" and len(levels) > 1:
-            raise NotImplementedError("schedule_tree: welford across tile and loop levels")
+            raise NotImplementedError(
+                "schedule_tree: welford across tile and loop levels"
+            )
         arg = rtype in ARG_REDUCTION_TYPES
         if arg:
             idx_dtype = self.lw.real.index_dtype
@@ -347,14 +351,28 @@ class _Recorder(DefaultHandler):
                 (value,) = vals
                 rvars = self.leaf.exprs()[self.leaf.member.n_iter :]
                 if len(rvars) != 1:
-                    raise AssertionError(f"{rtype}: {len(rvars)} reduced vars, no logical index")
+                    raise AssertionError(
+                        f"{rtype}: {len(rvars)} reduced vars, no logical index"
+                    )
                 lane = self._default("index_expr", (rvars[0], idx_dtype), {})
             vals, acc = (value, lane), _acc_upcast(src_dtype)
-            kinds = {"index": (idx_dtype,), "value": (acc,), "value_and_index": (acc, idx_dtype)}
+            kinds = {
+                "index": (idx_dtype,),
+                "value": (acc,),
+                "value_and_index": (acc, idx_dtype),
+            }
             out_dtypes, mid_dtypes = kinds[_argreduce_kind(rtype)], (acc, idx_dtype)
-            mid_rtype = "argmax_with_value" if rtype.startswith("argmax") else "argmin_with_value"
+            mid_rtype = (
+                "argmax_with_value"
+                if rtype.startswith("argmax")
+                else "argmin_with_value"
+            )
         elif rt.arity > 1:
-            out_dtypes = tuple(dtype) if isinstance(dtype, (tuple, list)) else (dtype,) * rt.arity
+            out_dtypes = (
+                tuple(dtype)
+                if isinstance(dtype, (tuple, list))
+                else (dtype,) * rt.arity
+            )
         else:
             out_dtypes = (dtype,)
         done: list[Dim] = []
@@ -366,14 +384,23 @@ class _Recorder(DefaultHandler):
                 # as TritonKernel.reduction: the mask of every dim the member
                 # iterates (the grid's too) and the load predicate keep the lanes
                 # outside its range at the identity; a lane index stays unmasked
-                mine = OrderedSet(ix.dim for _, _, slots in self.leaf.vars for ix in slots)
+                mine = OrderedSet(
+                    ix.dim for _, _, slots in self.leaf.vars for ix in slots
+                )
                 mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
                 idents = ir.Reduction.default_value(rtype, src_dtype)
-                idents = tuple(idents) if isinstance(idents, (tuple, list)) else (idents,)
-                masked = [self.identity_outside(mask, src_dtype, v, c) for v, c in zip(vals, idents)]
+                idents = (
+                    tuple(idents) if isinstance(idents, (tuple, list)) else (idents,)
+                )
+                masked = [
+                    self.identity_outside(mask, src_dtype, v, c)
+                    for v, c in zip(vals, idents)
+                ]
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(Reduce(lrt, _one(ldt), _one(vals), tile, _one(outs)))
+                self.region.stmts.append(
+                    Reduce(lrt, _one(ldt), _one(vals), tile, _one(outs))
+                )
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
@@ -443,7 +470,9 @@ class _Recorder(DefaultHandler):
         parent = body.parent
         if parent is None:
             raise AssertionError("a loop body has a parent region")
-        inits, accs, outs, ress = (tuple(prog.value() for _ in range(n)) for _ in range(4))
+        inits, accs, outs, ress = (
+            tuple(prog.value() for _ in range(n)) for _ in range(4)
+        )
         reds = tuple(prog.value() for _ in out_dtypes)
         parent.before(body, Splat(_one(idents), _one(accd), dims, _one(inits)))
         self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
@@ -467,7 +496,9 @@ class _Recorder(DefaultHandler):
             red.dims, red.dtype = self.lw.ordered(span[red]), dt
             where[id(red)] = parent
         self.region = parent
-        parent.stmts.append(Reduce(rtype, _one(out_dtypes), _one(ress), [lp.dim], _one(reds)))
+        parent.stmts.append(
+            Reduce(rtype, _one(out_dtypes), _one(ress), [lp.dim], _one(reds))
+        )
         return reds
 
 
@@ -504,7 +535,17 @@ class Lowering:
         self.dim_mask: dict[
             Dim, Any
         ] = {}  # per dim: its tail/bounds predicate, or None
-        self.cache: dict[tuple[Any, ...], Any] = {}  # (region, key) -> Value
+        # loads and reductions: (region, key) -> Value, visible from the region
+        # and the regions nested in it (a load issued outside a loop stays
+        # valid after it, Inductor's outside_loop_vars)
+        self.cache: dict[tuple[Any, ...], Any] = {}
+        # ops: (region, segment, key) -> Value; a region is cut into segments
+        # at each Loop and an op made in segment k is visible in segment k and
+        # the loops nested in it only (Inductor invalidates every other CSE
+        # entry when a loop closes)
+        self.op_cache: dict[tuple[Any, ...], Any] = {}
+        self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
+        self.load_pred: dict[Any, Any] = {}  # load value -> ops.masked predicate at issue
         self.prog = Program(name, real.dims, indices=list(real.indices.values()))
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
@@ -515,12 +556,45 @@ class Lowering:
         dim order; a per-program scalar dim (no axis) is implicit."""
         return tuple(d for d in self.prog.dims if d in span and d.axis is not None)
 
+    @staticmethod
+    def segment(region: Region, before: Region | None = None) -> int:
+        """Index of the segment a statement appended to `region` sits in (the
+        number of its loops so far), or of one inserted ahead of the loop whose
+        body is `before`."""
+        n = 0
+        for s in region.stmts:
+            if before is not None and s is before.loop:
+                break
+            if isinstance(s, Loop):
+                n += 1
+        return n
+
+    def visible(self, region: Region) -> list[tuple[Region, int]]:
+        """(region, segment) pairs an op recorded in `region` may reuse: the
+        region's current segment and, per ancestor, the segment holding the
+        chain's loop."""
+        chain = region.chain()
+        return [(r, self.segment(r, c)) for r, c in zip(chain, chain[1:] + [None])]
+
     def op(
         self, region: Region, name: str, args: tuple[Any, ...], kwargs: Any = None
     ) -> Any:
+        kwargs = kwargs or {}
+        key: Any = ("op", name, args, tuple(sorted(kwargs.items())))
+        try:
+            hash(key)
+        except TypeError:
+            key = None
+        if key is not None:
+            for r, seg in reversed(self.visible(region)):
+                hit = self.op_cache.get((r, seg, key))
+                if hit is not None:
+                    return hit
         out = self.prog.value()
         self.note_syms(*args)
-        region.stmts.append(Op(name, args, kwargs or {}, out))
+        region.stmts.append(Op(name, args, kwargs, out))
+        if key is not None:
+            self.op_cache[(region, self.segment(region), key)] = out
         self.region_of[id(out)] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:

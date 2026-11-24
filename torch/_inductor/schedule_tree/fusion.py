@@ -75,19 +75,27 @@ class ShadowRecord:
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     programs: int = 0
+    # lowering at codegen reproduced the fusion-time program text (None: the
+    # kernel was lowered once)
+    idempotent: bool | None = None
 
 
 shadow_log: list[ShadowRecord] = []
 
 
 def _shadow_tree_record(
-    snodes: list[BaseSchedulerNode], plan: Plan, kernel_name: str, status: str
+    snodes: list[BaseSchedulerNode],
+    plan: Plan,
+    kernel_name: str,
+    status: str,
+    idempotent: bool | None = None,
 ) -> ShadowRecord:
     real = plan.real
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
         kernel_name=kernel_name,
+        idempotent=idempotent,
         realizer="inductor" if real.inductor is not None else "tree",
         placement_mismatch=bool(real.inductor and real.inductor.placement_mismatch),
         tiling_mismatch=real.inductor.tiling_mismatch if real.inductor else None,
@@ -591,7 +599,9 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
-    _emit(snodes, plan, backend, "tree_fused")
+    before, after = node.plan.emitter, plan.emitter
+    same = before is not None and after is not None and str(before.p) == str(after.p)
+    _emit(snodes, plan, backend, "tree_fused", idempotent=same)
 
 
 def codegen_node_via_tree(
@@ -620,7 +630,11 @@ def codegen_node_via_tree(
 
 
 def _emit(
-    snodes: list[BaseSchedulerNode], plan: Plan, backend: Any, status: str = "tree"
+    snodes: list[BaseSchedulerNode],
+    plan: Plan,
+    backend: Any,
+    status: str = "tree",
+    idempotent: bool | None = None,
 ) -> None:
     emitter = plan.emitter
     if emitter is None:
@@ -631,7 +645,9 @@ def _emit(
     kernel.removed_buffers |= OrderedSet(plan.renames)
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
-    shadow_log.append(_shadow_tree_record(snodes, plan, kernel_name, status))
+    shadow_log.append(
+        _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
+    )
     partial_bufs = OrderedSet(p.src for p in prog.partials.values())
     with V.set_kernel_handler(kernel):
         for snode in snodes:

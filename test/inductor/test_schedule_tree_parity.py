@@ -565,10 +565,6 @@ class TestScheduleTreeParity(TestCase):
 
     @parametrize("name", list(_fixtures()))
     def test_fixture(self, name):
-        if name in ("max_with_index_looped", "min_with_index_persistent"):
-            # two members share one reduction: Inductor's reduction cache
-            # merges them by text, the tree keys on Value identity (b3b)
-            self.skipTest("record-time CSE (b3b)")
         fn, args = _fixtures()[name]
         # Inductor's welford fallback masks the first sum's value twice and
         # never reads the first copy: a dead grid-mask where

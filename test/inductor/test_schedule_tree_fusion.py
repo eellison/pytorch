@@ -163,6 +163,10 @@ class TestScheduleTreeFusion(TestCase):
         for r in fusion.shadow_log:
             if r.program is not None:
                 self.assertEqual(loopir.verify(r.program), [], r.kernel_name)
+            if r.idempotent is not None:
+                self.assertTrue(
+                    r.idempotent, f"{r.kernel_name}: lowering is not idempotent"
+                )
         self._close(out, ref, tol)
         return cfn
 
@@ -338,6 +342,20 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(6144, device=GPU_TYPE),
         )
         self._check(f, (x, w), 1, 1)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @parametrize("cols", [512, 5408])
+    def test_shared_reduction_one_carry(self, cols):
+        # values and indices of torch.max are two scheduler nodes over one
+        # reduction: record-time CSE merges their values, so the reduction
+        # cache gives them one carry, as Inductor's reduction_cache does
+        def f(x):
+            return torch.max(x, -1)
+
+        cfn = self._check(f, (torch.randn(64, cols, device=GPU_TYPE),), 1, 1)
+        _, (code,) = run_and_get_code(cfn, torch.randn(64, cols, device=GPU_TYPE))
+        self.assertEqual(code.count("maximum_with_index("), 0 if cols == 512 else 1)
+        self.assertEqual(code.count("max_with_index("), 1)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_welford_persistent(self):
@@ -726,14 +744,17 @@ class TestScheduleTreeLegality(TestCase):
         self.assertEqual(k.by_name["op1"].grid_reduced, [k.grid[0]])
         self.assertEqual(k.finalize, {k.grid[0]: "wrapper"})
         if rows == 30001:
-            self.assertExpectedInline(k.show(), """\
+            self.assertExpectedInline(
+                k.show(),
+                """\
 grid ['a1'] finalize {'a1': 'wrapper'} sizes {'a0': 64, 'a1': 469, 'a2': 768}
 split op1.d1 -> (a1[469], a0[64])
   loop a0[64]:
     loop a2[768]:
       op0 (sum; par=['a1', 'a0'] red=['a2'])
     loop a2[768]:
-      op1 (sum; par=['a2'] red=['a0'] red@grid=['a1'])""")
+      op1 (sum; par=['a2'] red=['a0'] red@grid=['a1'])""",
+            )
 
     def test_dynamic_ceil_split(self):
         # rows [s] against the lowering's 256-way split with a ceil block B
@@ -852,7 +873,12 @@ class TestLoopIR(TestCase):
         self.assertEqual(problems, ["loop a1[96]: %4 has no tail guard"])
         lp.body[0].mask = prog.value()
         lp.body[0].mask.dtype = torch.bool
+        # a loop dim's mask lives in that loop's body
         prog.body.insert(0, loopir.Mask(seq, lp.body[0].mask))
+        self.assertEqual(
+            loopir.verify(prog, sv), ["mask %7: loop dim a1[96] outside its loop"]
+        )
+        lp.body.insert(0, prog.body.pop(0))
         self.assertEqual(loopir.verify(prog, sv), [])
 
     def test_loop_map_and_index_offset(self):
