@@ -3455,6 +3455,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.env: Env = Env()
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
+        self.cse.push_scope()  # the first body segment's scope
         # Cache of values that can be reused for the prologue.
         self.prologue_cache: dict[str, str] = {}
         self.prologue: IndentedBuffer = IndentedBuffer()
@@ -7277,6 +7278,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 # Invalidate any cache entries that came from inside the loop.
                 self.cse.invalidate(self.outside_loop_vars)
                 tree.cache_clear()
+            self.cse.push_scope()  # the next body segment's scope
         else:
             self.body.splice(self.indexing_code)
             self.body.splice(self.loads)
