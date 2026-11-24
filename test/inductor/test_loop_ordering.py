@@ -2388,6 +2388,20 @@ class TestSplitIterationRanges(MockSchedulerTest):
         self.assertEqual(len(new_ranges[0]), 1)
         self.assertEqual(len(new_ranges[1]), 1)
 
+    def test_four_way_split(self):
+        """A single flat dimension splits across four groups (a 3-D pointwise
+        tiling over a reduction), and its getter reconstructs the flat index."""
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        groups = [sympy.Integer(n) for n in (2, 3, 5, 7)]
+        new_ranges, getters = SIMDKernel._split_iteration_ranges(
+            groups, [[sympy.Integer(210)], []]
+        )
+        self.assertEqual(new_ranges, [[2], [3], [5], [7]])
+        v = sympy.symbols("v0:4")
+        flat = getters[0][0](list(v))
+        self.assertEqual(sympy.expand(flat), 105 * v[0] + 35 * v[1] + 7 * v[2] + v[3])
+
     def test_two_way_split(self):
         """A single large dimension splits across two groups."""
         from torch._inductor.codegen.simd import SIMDKernel
