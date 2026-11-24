@@ -81,6 +81,9 @@ class InductorPlan:
     tiling: dict[str, sympy.Expr]
     kernel_kwargs: dict[str, Any]  # features, tiling_scores, overrides
     persistent: bool
+    # the tree's own placement differed from Inductor's node schedule
+    # (Phase-1 shadow for the placement rule that will replace it)
+    placement_mismatch: bool = False
 
 
 @dataclasses.dataclass
@@ -231,11 +234,13 @@ def realize_inductor(
     except NotImplementedError as e:
         return None, f"node schedule: {e}"
     natural = kernel.root
+    own = kernel.show()
     kernel.replan(kernel.grid, _inductor_tree(kernel, node_schedule, red))
     if kernel.error:
         why = kernel.error
         kernel.replan(kernel.grid, natural)
         return None, f"illegal on Inductor's loop structure: {why}"
+    placement_mismatch = kernel.show() != own
     coalesce = (
         analyze_memory_coalescing_for_nodes(snodes)
         if config.triton.coalesce_tiling_analysis
@@ -297,7 +302,7 @@ def realize_inductor(
         override_persistent_reduction=probe.persistent_reduction,
         override_cooperative_reduction=False,
     )
-    plan = InductorPlan(tiling, kwargs, probe.persistent_reduction)
+    plan = InductorPlan(tiling, kwargs, probe.persistent_reduction, placement_mismatch)
     return Realization(list(dims.values()), indices, [], programs, (), tails, plan), ""
 
 
