@@ -290,6 +290,15 @@ def ln(x, w, b):
     return torch.nn.functional.layer_norm(x, (x.shape[-1],), w, b)
 
 
+def t5_softmax_bwd(scores, bias_qkh, mx, s, gp):
+    b, h, q, k = 2, 8, 512, 1024
+    bias = (
+        bias_qkh.permute(2, 0, 1).unsqueeze(0).expand(b, h, q, k).reshape(b * h, q, k)
+    )
+    e = torch.exp(scores + bias - mx) / s
+    return e, (gp * e).sum(-1, keepdim=True)
+
+
 def _fixtures():
     d = GPU_TYPE
     r = torch.randn
@@ -360,6 +369,20 @@ def _fixtures():
         "min_with_index_persistent": (
             lambda y: torch.min(y, -1),
             (r(1000, 512, device=d),),
+        ),
+        # T5's position-bias softmax backward: the (q, k, heads) bias read
+        # permuted tiles the grid in two dims; the row max and sum are
+        # grid-only loads hoisted out of the k loop, and their mask is a
+        # conjunction of root masks first wanted inside the loop
+        "softmax_bwd_tiled_grid": (
+            t5_softmax_bwd,
+            (
+                r(16, 512, 1024, device=d),
+                r(512, 1024, 8, device=d),
+                r(16, 512, 1, device=d),
+                torch.rand(16, 512, 1, device=d) + 1,
+                r(16, 512, 1024, device=d),
+            ),
         ),
         "argmax_2d_logical_index": (
             lambda y: y.argmax(-1),

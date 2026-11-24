@@ -358,6 +358,29 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(code.count("max_with_index("), 1)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_hoisted_load_mask_before_loop(self):
+        # a conjunction of root masks first wanted inside the reduction loop
+        # is placed ahead of the loop, where the hoisted row-stat loads use it
+        def f(scores, bias_qkh, mx, s, gp):
+            bias = (
+                bias_qkh.permute(2, 0, 1)[None]
+                .expand(2, 8, 512, 1024)
+                .reshape(16, 512, 1024)
+            )
+            e = torch.exp(scores + bias - mx) / s
+            return e, (gp * e).sum(-1, keepdim=True)
+
+        d = GPU_TYPE
+        args = (
+            torch.randn(16, 512, 1024, device=d),
+            torch.randn(512, 1024, 8, device=d),
+            torch.randn(16, 512, 1, device=d),
+            torch.rand(16, 512, 1, device=d) + 1,
+            torch.randn(16, 512, 1024, device=d),
+        )
+        self._check(f, args, 1, 1, tol=dict(rtol=1e-3, atol=1e-2))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_welford_persistent(self):
         def f(x):
             return torch.var_mean(x, -1)

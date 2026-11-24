@@ -151,9 +151,21 @@ class _Recorder(DefaultHandler):
         return v
 
     def conj(self, preds: list[Any]) -> Any:
+        """The conjunction of masks, recorded in the deepest region that
+        defines its operands: a conjunction of root masks first wanted inside
+        a loop is placed ahead of that loop, where a hoisted load can use it
+        (the Emitter spells tree-mask conjunctions inline, so placement is
+        not text)."""
         m = None
+        chain = self.region.chain()
         for p in filter(None, preds):
-            m = p if m is None else self.lw.op(self.region, "and_", (m, p))
+            if m is None:
+                m = p
+                continue
+            depth = max(chain.index(self.lw.region_of[id(v)]) for v in (m, p))
+            region = chain[depth]
+            before = chain[depth + 1] if depth + 1 < len(chain) else None
+            m = self.lw.op(region, "and_", (m, p), before=before)
         return m
 
     def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
@@ -181,7 +193,11 @@ class _Recorder(DefaultHandler):
         # another member's masked body) already reads `other` off the mask,
         # as TritonKernel.masked returns such a load directly
         ld = self.lw.load_stmt.get(result)
-        if ld is not None and self.lw.load_pred.get(result) is pred and ld.other == other:
+        if (
+            ld is not None
+            and self.lw.load_pred.get(result) is pred
+            and ld.other == other
+        ):
             return result
         # `other` spelled as a full tile of the result's shape (TritonKernel.masked)
         return self.lw.op(self.region, "where", (mask, result, other), {"full": True})
@@ -545,7 +561,9 @@ class Lowering:
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
-        self.load_pred: dict[Any, Any] = {}  # load value -> ops.masked predicate at issue
+        self.load_pred: dict[
+            Any, Any
+        ] = {}  # load value -> ops.masked predicate at issue
         self.prog = Program(name, real.dims, indices=list(real.indices.values()))
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
@@ -577,8 +595,16 @@ class Lowering:
         return [(r, self.segment(r, c)) for r, c in zip(chain, chain[1:] + [None])]
 
     def op(
-        self, region: Region, name: str, args: tuple[Any, ...], kwargs: Any = None
+        self,
+        region: Region,
+        name: str,
+        args: tuple[Any, ...],
+        kwargs: Any = None,
+        before: Region | None = None,
     ) -> Any:
+        """Record an op in `region` (ahead of the loop whose body is `before`,
+        for an op hoisted out of the region being recorded) with record-time
+        CSE over the region chain, segment-scoped."""
         kwargs = kwargs or {}
         key: Any = ("op", name, args, tuple(sorted(kwargs.items())))
         try:
@@ -586,15 +612,19 @@ class Lowering:
         except TypeError:
             key = None
         if key is not None:
-            for r, seg in reversed(self.visible(region)):
+            for r, seg in reversed(self.visible(before or region)):
                 hit = self.op_cache.get((r, seg, key))
                 if hit is not None:
                     return hit
         out = self.prog.value()
         self.note_syms(*args)
-        region.stmts.append(Op(name, args, kwargs, out))
+        stmt = Op(name, args, kwargs, out)
+        if before is None:
+            region.stmts.append(stmt)
+        else:
+            region.before(before, stmt)
         if key is not None:
-            self.op_cache[(region, self.segment(region), key)] = out
+            self.op_cache[(region, self.segment(region, before), key)] = out
         self.region_of[id(out)] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:
