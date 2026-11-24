@@ -5,17 +5,16 @@ Reused from TritonKernel as-is: the ops handler (TritonKernelOverrides via
 CSEProxy), CSE, KernelArgs, range-tree entries (`tree.lookup`, so index
 expressions simplify and print exactly as Inductor's), `indexing()` (pointer
 expression and broadcast; the program's mask is passed as the override),
-printers, imports, meta construction helpers. Owned here: loads and stores
-with the program's explicit mask operand, sequential loops with iter args,
-tile reductions, region-scoped code buffers + CSE caches.
+the per-dim header, signature, meta and decorator helpers, printers and
+imports. Owned here: the kernel's layout (prologue per dim, loops with iter
+args, tile reductions, loads and stores with the program's explicit mask,
+Env-scoped code buffers and CSE caches) and its assembly.
 
-Two emission modes follow the realization. Inductor's realization: the
-Adapter is TritonKernel with Inductor's tiling and features, so its range
-trees, prologue, loop headers, heuristics decorator (pointwise / reduction /
-persistent_reduction with the same size_hints, reduction_hint, inductor_meta)
-and kernel call are Inductor's own. The tree's realization: range trees come
-from the LoopIR dims, the prologue and loops are written here, and the
-kernel takes the schedule_tree decorator with the realization's configs.
+The realization decides what the Adapter is built from. Inductor's
+realization gives Inductor's own numels, tensor and grid dims, features and
+kernel kwargs, so the kernel is the one Inductor emits, heuristics decorator
+included. The tree's realization gives its dims and configs, and the kernel
+takes the schedule_tree decorator.
 """
 
 from __future__ import annotations
@@ -31,21 +30,17 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
 from .. import config, ir
-from ..codegen.common import ArgName, ConstexprArg, DeferredLine, SizeArg
+from ..codegen.common import DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
 from ..codegen.triton import get_triton_reduction_function, TritonKernel, TritonSymbols
-from ..codegen.triton_utils import (
-    config_of,
-    equal_1_arg_indices,
-    signature_to_meta,
-    triton_meta_device_props,
-)
+from ..codegen.triton_utils import config_of
 from ..utils import (
     DelayReplaceLine,
     IndentedBuffer,
     Placeholder,
     ScopedDict,
+    sympy_product,
     triton_type,
 )
 from ..virtualized import V
@@ -145,9 +140,9 @@ class Env:
 
 
 class Adapter(TritonKernel):
-    """TritonKernel whose body is written by the Emitter. With Inductor's
-    realization it is built exactly as Inductor builds it (tiling, features,
-    kernel kwargs); otherwise its range trees come from the LoopIR dims."""
+    """TritonKernel hosting the ops handler, CSE, args and indexing for a
+    Program; its range trees are the Program's dims, and its prologue, body
+    and assembly are the Emitter's."""
 
     def __init__(self, prog: Program, nodes: list[Any], real: Realization) -> None:
         self.prog = prog
@@ -156,62 +151,59 @@ class Adapter(TritonKernel):
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
         self.env: Env | None = None  # the env being emitted
         self.root: Env | None = None
+        inner = [d for d in prog.dims if d.kind != "grid"]
         if self.parity:
             self.prefixes = {d: d.name for d in prog.dims}
-            super().__init__(real.inductor.tiling, **real.inductor.kernel_kwargs)
+            numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
         else:
             self.prefixes = assign_prefixes(prog)
-            tiling = {self.prefixes[d]: d.extent for d in prog.dims}
-            numel = sympy.Mul(*[d.extent for d in prog.grid])
-            rnumel = sympy.Mul(*[d.extent for d in prog.dims if d.kind != "grid"])
-            features = SIMDKernelFeatures(list(nodes), numel, rnumel)
-            super().__init__(
-                tiling,
-                features=features,
-                override_persistent_reduction=True,
-                override_cooperative_reduction=False,
-            )
+            # TritonKernel's convention: a pointwise kernel has r0_numel 1
+            numels = {self.prefixes[d]: d.extent for d in prog.dims}
+            numels.setdefault("r0_", sympy.S.One)
+            numel = sympy_product(d.extent for d in prog.grid)
+            rnumel = sympy_product(d.extent for d in inner)
+            kwargs = {
+                "features": SIMDKernelFeatures(list(nodes), numel, rnumel),
+                "override_persistent_reduction": bool(inner)
+                and all(d.kind == "tile" for d in inner),
+                "override_cooperative_reduction": False,
+            }
         self.loop_prefixes = OrderedSet(
             self.prefixes[d] for d in prog.dims if d.kind == "seq"
         )
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
+        super().__init__(numels, **kwargs)
 
     def construct_range_trees(
         self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim
     ):
-        if self.parity:
-            return super().construct_range_trees(
-                pid_cache, inside_reduction, is_reduction, numels, no_x_dim
-            )
-        trees, grid = [], 0
+        trees = []
         for i, d in enumerate(self.prog.dims):
-            is_grid = d.kind == "grid"
             prefix = self.prefixes[d]
+            grid_dim = _GRID_PREFIXES.index(prefix) if d.kind == "grid" else None
             trees.append(
                 IterationRangesRoot(
                     f"{prefix}index",
                     d.extent,
                     prefix,
-                    i,
+                    i if grid_dim is None else grid_dim,
                     self,
                     pid_cache or {},
-                    is_loop=False,
+                    is_loop=d.kind == "seq",
                     tensor_dim=d.axis,
-                    grid_dim=grid if is_grid else None,
-                    has_zdim=False,
+                    grid_dim=grid_dim,
+                    has_zdim="z" in numels,
                 )
             )
-            grid += is_grid
         return trees
 
-    # With the tree's realization the prologue and loops are the Emitter's.
+    # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
+    # constructed; here Emitter.prologue writes them, per dim, into its Env.
     def codegen_range_tree(self):
-        if self.parity:
-            super().codegen_range_tree()
+        pass
 
     def codegen_reduction_numels(self, buffer):
-        if self.parity:
-            super().codegen_reduction_numels(buffer)
+        pass
 
     def codegen_iteration_ranges_entry(self, entry):
         # an entry is defined in the env that binds its dim: a loop-dim entry
@@ -227,25 +219,14 @@ class Adapter(TritonKernel):
         return [t for t in self.range_trees if t.prefix in self.active]
 
     def _has_constant_mask(self, tree):
-        if self.parity:
-            return super()._has_constant_mask(tree)
-        return not self.tails.get(tree.prefix, False)
-
-    def codegen_body(self):
-        pass  # the body is already in self.body
-
-    def codegen_kernel(self, name=None):
-        if not self.parity:
-            raise AssertionError("tree-realized kernels are wrapped by Emitter")
-        return super().codegen_kernel(name)
+        return not self.tails[tree.prefix]
 
 
 class Emitter:
-    """Walks a Program and drives the Adapter: binds index entries and masks,
-    emits loops with carried accumulators, tile reductions and masked regions
-    through TritonKernel's ops handler, then either hands the body to
-    TritonKernel.codegen_kernel (Inductor's realization) or wraps it with the
-    schedule_tree decorator, and emits the wrapper-side call."""
+    """Walks a Program and drives the Adapter: writes the prologue per dim,
+    binds index entries and masks, emits loops with carried accumulators,
+    tile reductions and masked regions through TritonKernel's ops handler,
+    assembles the kernel around the body, and emits the wrapper-side call."""
 
     def __init__(
         self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
@@ -258,6 +239,11 @@ class Emitter:
         self.prefix = self.k.prefixes
         self.configs = real.configs
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
+        self.inner = [d for d in prog.dims if d.kind != "grid"]
+        # Inductor's flattened reduction index (rbase, roffset, rindex) is
+        # part of its kernels; nothing here reads it, and the tree's tiles
+        # may exceed Triton's tensor numel, so the tree's kernels omit it
+        self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
@@ -273,9 +259,7 @@ class Emitter:
 
     # ---------------------------------------------------------------- kernel
 
-    def block_name(self, d: Dim) -> str | None:
-        if d.kind == "grid" and not d.blocked:
-            return None
+    def block_name(self, d: Dim) -> str:
         return f"{self.prefix[d].upper()}BLOCK"
 
     def source(self) -> str:
@@ -295,9 +279,7 @@ class Emitter:
             self.plan_loops(p.body, uses(p.body))
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
             k.root = k.env = root
-            if not k.parity:
-                for d in root.dims:
-                    self.define_dim(root.header, d)
+            self.prologue(root)
             for ix in p.indices:
                 if ix.dim.kind != "seq":
                     self.entry[ix].codegen()
@@ -305,11 +287,114 @@ class Emitter:
             k.env = None
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
-            if k.parity:
-                k.active = OrderedSet(self.prefix.values())
-                k.body.splice(root.code)
-                return k.codegen_kernel()
-            return self._wrap(root.code.getvalue())
+            k.active = OrderedSet(self.prefix.values())
+            return self.assemble(root.code)
+
+    def prologue(self, env: Env) -> None:
+        """TritonKernel's prologue, per dim: rnumel and RBLOCK, each dim's
+        index and mask (a seq dim's base; its index is the loop body's), then
+        the flattened reduction index."""
+        k = self.k
+        if self.inner:
+            TritonKernel.codegen_reduction_numels(k, env.header)
+        for d in self.p.dims:
+            tree = self.tree_of[d]
+            if d.kind == "seq":
+                base = k.iteration_ranges_ranges_code(tree)
+                env.header.writeline(f"{self.prefix[d]}base = {base}")
+            else:
+                k.iteration_ranges_codegen_header(tree, env.header)
+        if not self.rflat:
+            return
+        if k.loop_prefixes:
+            bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
+            rbase = k.index_to_str(k._flatten_reduction_indices(bases))
+            env.header.splice(f"rbase = {rbase}")
+        else:
+            k.codegen_reduction_indices(env.header)
+
+    def static_numels(self, code: IndentedBuffer) -> None:
+        """TritonKernel.codegen_static_numels: a static numel is restated as
+        a constant; a persistent dim's block and a scalar grid dim's block
+        are constexprs."""
+        k, sv = self.k, V.graph.sizevars
+        for d in self.p.dims:
+            tree, block = self.tree_of[d], self.block_name(d)
+            numel = sv.simplify(tree.numel)
+            if isinstance(numel, (sympy.Integer, int)):
+                code.writeline(f"{tree.prefix}numel = {int(numel)}")
+            if tree.is_reduction and k.persistent_reduction:
+                val = k._get_persistent_reduction_block(tree.numel)
+                code.writeline(f"{block}: tl.constexpr = {val}")
+            elif d.kind == "grid" and d.axis is None:
+                code.writeline(f"{block}: tl.constexpr = 1")
+
+    def assemble(self, body: IndentedBuffer) -> str:
+        """TritonKernel.codegen_kernel around the Emitter's body."""
+        k = self.k
+        size_hints = k.size_hints()
+        argdefs, signature, mutated_args = k.kernel_signature()
+        triton_meta, inductor_meta = k.kernel_meta(argdefs, signature, mutated_args)
+        if not k.uses_tma:
+            inductor_meta.pop("tma_min_block_sizes", None)
+        k._filter_pdl(body)
+        triton_meta["configs"] = [
+            config_of(
+                signature,
+                skip_cpp_wrapper_input_tensor_alignment=True,
+                pointer_range_override=k.pointer_range_override(),
+            )
+        ]
+        k.triton_meta, k.inductor_meta = triton_meta, inductor_meta
+        code = IndentedBuffer()
+        code.splice(k.gen_common_triton_imports())
+        driver = "cpu" if V.graph.get_current_device_or_throw().type == "cpu" else "gpu"
+        code.splice(f"triton_helpers.set_driver_to_{driver}()")
+        for helper in k.helper_functions:
+            code.writeline("")
+            code.splice(helper)
+        if k.parity:
+            decorator = k.heuristics_decorator(
+                size_hints, signature, triton_meta, inductor_meta
+            )
+        else:
+            decorator = self.tree_decorator(triton_meta, inductor_meta)
+        code.splice(decorator)
+        code.writeline(
+            f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):"
+        )
+        with code.indent():
+            self.static_numels(code)
+            for old, new in k.args.aliases():
+                code.writeline(f"{old} = {new}")
+            code.splice(k._named_constant_defs)
+            code.splice(body)
+        return code.getvalue()
+
+    def tree_decorator(self, triton_meta: Any, inductor_meta: Any) -> str:
+        """The realization's configs over the blocks kernel_signature made
+        arguments (every block but a persistent dim's)."""
+        k = self.k
+        tunable = [
+            d
+            for d in self.p.dims
+            if d.axis is not None
+            and not (self.tree_of[d].is_reduction and k.persistent_reduction)
+        ]
+        cfgs = []
+        for c in self.configs:
+            cfg = {self.block_name(d): c.blocks[d.name] for d in tunable}
+            cfg.update(num_warps=c.num_warps, num_stages=c.num_stages)
+            cfgs.append(cfg)
+        return f"""
+            @triton_heuristics.schedule_tree(
+                configs={cfgs!r},
+                filename=__file__,
+                triton_meta={triton_meta!r},
+                inductor_meta={inductor_meta!r}
+            )
+            @triton.jit
+        """
 
     def declare(self, prm: Param) -> None:
         k = self.k
@@ -342,109 +427,10 @@ class Emitter:
                         self.inplace_folds.add(y)
                 self.plan_loops(s.body, n_uses)
 
-    def _wrap(self, body: str) -> str:
-        k, p = self.k, self.p
-        argdefs, _, signature, _ = k.args.python_argdefs()
-        for d in p.grid:
-            sizearg = SizeArg(f"{self.prefix[d]}numel", d.extent)
-            signature.append(sizearg)
-            argdefs.append(ArgName(sizearg.name))
-        blocks = [b for d in p.dims if (b := self.block_name(d))]
-        for b in blocks:
-            signature.append(ConstexprArg(b))
-            argdefs.append(ArgName(b, is_constexpr=True))
-        triton_meta: dict[str, Any] = {
-            "signature": signature_to_meta(
-                signature, size_dtype=k.index_dtype, argdefs=argdefs
-            ),
-            "device": triton_meta_device_props(V.graph.get_current_device_or_throw()),
-            "constants": {},
-            **k.triton_meta_common(),
-        }
-        for arg_num in equal_1_arg_indices(signature):
-            triton_meta["constants"][signature[arg_num].name] = 1
-        triton_meta["configs"] = [
-            config_of(
-                signature,
-                skip_cpp_wrapper_input_tensor_alignment=True,
-                pointer_range_override=k.pointer_range_override(),
-            )
-        ]
-        inductor_meta = {
-            "grid_type": ("Grid1D", "Grid2D", "Grid3D")[len(p.grid) - 1],
-            "kernel_name": str(Placeholder.DESCRIPTIVE_NAME),
-            "mutated_arg_names": [],
-            "optimize_mem": V.graph.is_inference or V.graph.is_backward,
-            **k.inductor_meta_per_kernel(),
-            **k.inductor_meta_common(),
-        }
-        k.triton_meta, k.inductor_meta = triton_meta, inductor_meta
-        cfgs = []
-        for c in self.configs:
-            cfg = {
-                self.block_name(d): b
-                for d in p.dims
-                for n, b in c.blocks.items()
-                if n == d.name and self.block_name(d)
-            }
-            cfg.update(num_warps=c.num_warps, num_stages=c.num_stages)
-            cfgs.append(cfg)
-        src = IndentedBuffer()
-        src.splice(TritonKernel.gen_common_triton_imports())
-        src.writeline("triton_helpers.set_driver_to_gpu()")
-        src.splice(
-            f"""
-            @triton_heuristics.schedule_tree(
-                configs={cfgs!r},
-                filename=__file__,
-                triton_meta={triton_meta!r},
-                inductor_meta={inductor_meta!r}
-            )
-            @triton.jit
-            """
-        )
-        src.writeline(
-            f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):"
-        )
-        with src.indent():
-            # static numels keep same-shaped kernels from sharing one source
-            for d in p.grid:
-                if d.extent.is_Integer:
-                    src.writeline(f"{self.prefix[d]}numel = {int(d.extent)}")
-            src.splice(body)
-        return src.getvalue()
-
     def call_kernel(self, name: str) -> None:
-        k = self.k
-        if k.parity:
-            k.call_kernel(name, deallocate_ws=False)
-            self.finalize_partials()
-            k.deallocate_workspaces()
-            return
-        wrapper = V.graph.wrapper_code
-        wrapper.write_triton_header_once()
-        _, call_args, _, arg_types = k.args.python_argdefs()
-        for d, tree in zip(self.p.dims, k.range_trees):
-            if d.kind != "grid":
-                continue
-            if isinstance(tree.numel, (sympy.Integer, sympy.Symbol)):
-                expr = tree.numel
-            else:
-                expr = wrapper.generate_numel_expr(name, tree)
-            call_args.append(expr)
-            arg_types.append(type(expr))
-        for ws in k.args.workspace_args:
-            wrapper.generate_workspace_allocation(ws)
-        wrapper.generate_kernel_call(
-            name,
-            call_args,
-            triton=True,
-            arg_types=arg_types,
-            triton_meta=k.triton_meta,
-            inductor_meta=k.inductor_meta,
-        )
+        self.k.call_kernel(name, deallocate_ws=False)
         self.finalize_partials()
-        k.deallocate_workspaces()
+        self.k.deallocate_workspaces()
 
     def finalize_partials(self) -> None:
         """The cross-program half of a split reduction: reduce the per-program
@@ -501,11 +487,6 @@ class Emitter:
 
     # ---------------------------------------------------------------- dims / masks
 
-    def idx(self, expr: Any) -> str:
-        return self.k.kexpr(
-            self.k.rename_indexing(sympy.sympify(expr).xreplace(self.sub))
-        )
-
     def tile_shape(self, dims: list[Dim]) -> tuple[str, ...]:
         shape = ["1"] * self.k.triton_tensor_ndim()
         for d in dims:
@@ -513,44 +494,15 @@ class Emitter:
                 shape[d.axis] = self.block_name(d)
         return tuple(shape)
 
-    def shape_idx(self, d: Dim) -> str:
-        ndim = self.k.triton_tensor_ndim()
-        return (
-            "[" + ", ".join(":" if i == d.axis else "None" for i in range(ndim)) + "]"
-        )
-
-    def define_dim(self, code: IndentedBuffer, d: Dim) -> None:
-        """The tree's realization: the dim's index tile (Inductor's prologue
-        and loop headers do this with its realization)."""
-        p, ndim = self.prefix[d], self.k.triton_tensor_ndim()
-        block = self.block_name(d)
-        if d.kind == "grid":
-            g = self.p.grid.index(d)
-            if block is None:
-                code.writeline(
-                    f"{p}index = tl.full([{', '.join(['1'] * ndim)}], tl.program_id({g}), tl.int32)"
-                )
-            else:
-                code.writeline(f"{p}offset = tl.program_id({g}) * {block}")
-                code.writeline(
-                    f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}"
-                )
-        elif d.kind == "tile":
-            code.writeline(f"{p}index = tl.arange(0, {block}){self.shape_idx(d)}")
-        else:
-            code.writeline(
-                f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}"
-            )
-
     def mask(self, env: Env, s: Mask) -> None:
-        """Bind the dim's mask in the env that binds the dim."""
+        """Bind the dim's mask (defined by its header) in the env that binds
+        the dim."""
         d, k = s.dim, self.k
-        tree = self.tree_of[d]
-        if not k.parity:  # Inductor's headers already defined {p}mask
-            p = self.prefix[d]
-            env.header.writeline(f"{p}mask = {p}index < {self.idx(d.extent)}")
         var = k.create_cse_var(
-            tree.mask_name(), ValueRanges.unknown(), torch.bool, self.tile_shape([d])
+            self.tree_of[d].mask_name(),
+            ValueRanges.unknown(),
+            torch.bool,
+            self.tile_shape([d]),
         )
         env.masks[d] = var
         self.val[s.out] = var
@@ -807,7 +759,7 @@ class Emitter:
             shape[d.axis] = "1"
             # TritonKernel's spelling: reduce the axis away, then re-expand
             expr = f"{get_triton_reduction_function(s.rtype)}({v}, {d.axis})"
-            if k.parity and k.num_reduction_dims == 1 and d.axis == len(shape) - 1:
+            if k.num_reduction_dims == 1 and d.axis == len(shape) - 1:
                 expr = k.reduction_resize(expr)
             else:
                 expr = f"tl.expand_dims({expr}, {d.axis})"
@@ -863,12 +815,9 @@ class Emitter:
         child = Env(env, [d], lp)
         k.active.add(p)
         self.bind(child)
-        if k.parity:
-            k.iteration_ranges_codegen_header(tree, child.header)
-            if d is [x for x in self.p.dims if x.kind == "seq"][-1]:
-                k.codegen_reduction_indices(child.header)
-        else:
-            self.define_dim(child.header, d)
+        k.iteration_ranges_codegen_header(tree, child.header)
+        if self.rflat and d is self.inner[-1]:
+            k.codegen_reduction_indices(child.header)
         for ix in self.p.indices:
             if ix.dim is d:
                 self.entry[ix].codegen()
@@ -880,17 +829,10 @@ class Emitter:
         tree.cache_clear()  # the entries of a sibling loop are its own
         env.flush()
         env.code.splice(inits)
-        if k.parity:
-            stages = ""
-            if torch.version.hip and get_triton_version() > (3, 2):
-                stages = ", num_stages = 2"
-            env.code.writeline(
-                f"for {p}offset in tl.range(0, {p}numel, {block}{stages}):"
-            )
-        else:
-            env.code.writeline(
-                f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):"
-            )
+        stages = ""
+        if torch.version.hip and get_triton_version() > (3, 2):
+            stages = ", num_stages = 2"
+        env.code.writeline(f"for {p}offset in tl.range(0, {p}numel, {block}{stages}):")
         with env.code.indent():
             env.code.splice(child.code)
         self.bind(env)

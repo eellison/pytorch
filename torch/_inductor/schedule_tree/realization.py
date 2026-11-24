@@ -40,9 +40,10 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
+from ..runtime.hints import get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
-from ..utils import sympy_product
+from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .loopir import Dim, Index
 from .structure import (
@@ -178,23 +179,23 @@ Split = dict[tuple[str, sympy.Symbol], sympy.Expr]
 
 
 def _slots(
-    kernel: Kernel, atoms: list[str], trees: list[Any]
+    kernel: Kernel, atoms: list[str], trees: list[tuple[str, sympy.Expr]]
 ) -> tuple[Slots | None, Split | None]:
-    """Fill `trees` (outer to inner) from the innermost atom: atom -> (prefix,
-    divisor, length). A tree boundary inside an atom yields the split seed
-    {(member, var): place} that refines it instead; (None, None) when the
-    atoms do not fill the trees."""
+    """Fill `trees` ((prefix, numel), outer to inner) from the innermost atom:
+    atom -> (prefix, divisor, length). A tree boundary inside an atom yields
+    the split seed {(member, var): place} that refines it instead; (None,
+    None) when the atoms do not fill the trees."""
     sv = V.graph.sizevars
     out: Slots = {}
     i = len(atoms) - 1
-    for tree in reversed(trees):
-        need, divisor = sv.simplify(tree.numel), sympy.S.One
+    for prefix, numel in reversed(trees):
+        need, divisor = sv.simplify(numel), sympy.S.One
         while not sv.statically_known_equals(need, 1):
             if i < 0:
                 return None, None
             a, size = atoms[i], kernel.sizes[atoms[i]]
             if sv.statically_known_multiple_of(need, size):
-                out[a] = (tree.prefix, divisor, size)
+                out[a] = (prefix, divisor, size)
                 divisor, need, i = divisor * size, sv.simplify(need / size), i - 1
             elif sv.statically_known_multiple_of(size, need):
                 for m in kernel.members:
@@ -208,12 +209,46 @@ def _slots(
     return (out, None) if i < 0 else (None, None)
 
 
+def _constant_mask(
+    prefix: str,
+    numel: sympy.Expr,
+    is_reduction: bool,
+    grid_dim: int | None,
+    has_zdim: bool,
+    persistent: bool,
+    optimize_mask: bool,
+    strict_rblock: int | None,
+) -> bool:
+    """TritonKernel._has_constant_mask for a kernel without a fixed config,
+    cooperative reduction or native matmul."""
+    from ..codegen.triton import constant_mask, TritonKernel
+
+    sv = V.graph.sizevars
+    if not optimize_mask:
+        return False
+    if sv.statically_known_equals(numel, 1) and not (is_reduction and persistent):
+        return True
+    if is_reduction and persistent:
+        if strict_rblock is not None:
+            max_block = strict_rblock
+        else:
+            max_block = TritonKernel._get_persistent_RBLOCK(numel)
+        # a warp mapped along a reduction axis shorter than itself would load
+        # out of bounds without the mask
+        if max_block < get_warp_size(V.graph.get_current_device_or_throw()):
+            return False
+    else:
+        max_block = TRITON_MAX_BLOCK[prefix.upper()]
+    return constant_mask(numel, max_block, grid_dim, has_zdim)
+
+
 def realize_inductor(
     kernel: Kernel, snodes: list[Any], backend: TritonScheduling
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
     when the tree does not emit this kernel as Inductor's."""
+    from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
     sv = V.graph.sizevars
@@ -260,13 +295,43 @@ def realize_inductor(
         return None, "fixed config"
     if config.triton.multi_kernel or config.multi_kernel_hints:
         return None, "multi-kernel"
-    probe = kernel_type(tiling, **kwargs)
-    if probe.cooperative_reduction:
+    if kwargs.get("mix_order_reduction"):
+        return None, "mix-order reduction"
+    if config.triton.native_matmul:
+        return None, "native matmul"
+    if config.benchmark_kernel or config.triton.proton_profiling:
+        return None, "kernel benchmark / profiling harness"
+    # TritonKernel's own decisions, without constructing one
+    inside = features.is_reduction()
+    strict_rblock = None
+    if sum(prefix_is_reduction(p) for p in tiling) == 1:
+        strict_rblock = features.strict_reduction_rblock()
+    cooperative = kwargs.get("override_cooperative_reduction")
+    if cooperative is None:
+        cooperative = (
+            inside
+            and strict_rblock is None
+            and V.choices.should_use_cooperative_reduction(
+                V.graph.get_current_device_or_throw(), numel, rnumel
+            )
+        )
+    if cooperative:
         return None, "cooperative reduction"
-    if probe.mix_order_reduction or probe.no_x_dim:
-        return None, "mix-order / no_x_dim kernel"
-    pw_trees = [t for t in probe.range_trees if not t.is_reduction]
-    r_trees = [t for t in probe.range_trees if t.is_reduction]
+    persistent = kwargs.get("override_persistent_reduction")
+    if persistent is None:
+        persistent = inside and (
+            (
+                features.contains_op("sort")
+                and TritonKernel.has_persistent_RBLOCK(rnumel)
+            )
+            or V.choices.should_use_persistent_reduction(
+                features.with_tiling_scores(scores), False
+            )
+        )
+    numels = {p: sv.simplify(n) for p, n in tiling.items()}
+    layout = range_tree_layout(numels, no_r_dim=not inside, no_x_dim=False)
+    pw_trees = [(p, numels[p]) for p, _, _ in layout if not prefix_is_reduction(p)]
+    r_trees = [(p, numels[p]) for p, _, _ in layout if prefix_is_reduction(p)]
     slots, split = _slots(kernel, grid, pw_trees)
     if slots is None:
         return split, f"tiling {tiling} does not fit the grid atoms"
@@ -277,32 +342,36 @@ def realize_inductor(
         slots.update(r_slots)
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
-    for tree in probe.range_trees:
-        if tree.is_reduction and not red:
+    for prefix, tensor_dim, grid_dim in layout:
+        is_r = prefix_is_reduction(prefix)
+        if is_r and not red:
             continue
-        kind = (
-            "grid"
-            if not tree.is_reduction
-            else "tile"
-            if probe.persistent_reduction
-            else "seq"
+        kind = "grid" if not is_r else "tile" if persistent else "seq"
+        dims[prefix] = Dim(prefix, numels[prefix], kind, axis=tensor_dim)
+        tails[prefix] = not _constant_mask(
+            prefix,
+            numels[prefix],
+            is_r,
+            grid_dim,
+            "z" in numels,
+            persistent,
+            kwargs.get("optimize_mask", True),
+            strict_rblock,
         )
-        dims[tree.prefix] = Dim(tree.prefix, tree.numel, kind, axis=tree.tensor_dim)
-        tails[tree.prefix] = not probe._has_constant_mask(tree)
     # Inductor's entry order: per range tree, innermost slot first
     indices: dict[str, Index] = {}
-    for tree in probe.range_trees:
-        for a, (prefix, divisor, length) in sorted(
+    for prefix in dims:
+        for a, (p, divisor, length) in sorted(
             slots.items(), key=lambda kv: _hint(kv[1][1])
         ):
-            if prefix == tree.prefix:
+            if p == prefix:
                 indices[a] = Index(a, dims[prefix], divisor, length)
-    programs = math.prod(_hint(t.numel) for t in pw_trees)
+    programs = math.prod(_hint(n) for _, n in pw_trees)
     kwargs.update(
-        override_persistent_reduction=probe.persistent_reduction,
+        override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
     )
-    plan = InductorPlan(tiling, kwargs, probe.persistent_reduction, placement_mismatch)
+    plan = InductorPlan(tiling, kwargs, persistent, placement_mismatch)
     return Realization(list(dims.values()), indices, [], programs, (), tails, plan), ""
 
 

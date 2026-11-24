@@ -282,7 +282,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(names[0].startswith("triton_sch_"), names)
         src = codes[0][codes[0].index("def triton_sch_") :]
         src = src[: src.index("\n\n\n")]
-        self.assertIn("for r0_offset in range(", src)
+        self.assertIn("for r0_offset in tl.range(", src)
         self.assertEqual(src.count("= tl.full([R0_BLOCK, R1_BLOCK], 0, tl.float32)"), 2)
         self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
         # both dw finalizes (absorbed from the lowering's split) in one launch

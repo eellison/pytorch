@@ -113,6 +113,33 @@ def get_max_tiles(default: int = 2) -> int:
     return max_tiles if max_tiles is not None else default
 
 
+def range_tree_layout(
+    numels: dict[str, sympy.Expr], no_r_dim: bool, no_x_dim: bool
+) -> list[tuple[str, int | None, int | None]]:
+    """(prefix, tensor_dim, grid_dim) of each range tree a kernel with these
+    numels has, in range-tree order: pointwise tensor dims are z, y, x, the
+    reduction ones follow; grid dims are x, y, z."""
+    active_prefixes = [prefix for prefix in all_prefixes if prefix in numels]
+    grid_dims = ["x", "y", "z"]
+    pointwise_tensor_dims = list(reversed(grid_dims))
+    reduction_dims = ["r0_", "r1_"]
+    if no_x_dim:
+        tensor_dims = reduction_dims
+    elif no_r_dim:
+        tensor_dims = pointwise_tensor_dims
+    else:
+        tensor_dims = pointwise_tensor_dims + reduction_dims
+    tensor_dim_map = {
+        prefix: i
+        for i, prefix in enumerate(p for p in tensor_dims if p in active_prefixes)
+    }
+    grid_dim_map = {prefix: i for i, prefix in enumerate(grid_dims)}
+    return [
+        (prefix, tensor_dim_map.get(prefix), grid_dim_map.get(prefix))
+        for prefix in active_prefixes
+    ]
+
+
 @dataclasses.dataclass
 class IterationRanges:
     """
@@ -663,36 +690,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         numels: dict[str, sympy.Expr],
         no_x_dim: bool,
     ) -> list[IterationRangesRoot]:
-        active_prefixes = OrderedSet(
-            prefix for prefix in all_prefixes if prefix in numels
-        )
         no_r_dim = not inside_reduction or not is_reduction
-
-        def filtered_index_map(seq, mask) -> dict[Any, int]:
-            return {
-                val: idx for idx, val in enumerate(val for val in seq if val in mask)
-            }
-
-        grid_dims = ["x", "y", "z"]
-        pointwise_tensor_dims = list(reversed(grid_dims))
-        reduction_dims = ["r0_", "r1_"]
-        if no_x_dim:
-            tensor_dims = reduction_dims
-        elif no_r_dim:
-            tensor_dims = pointwise_tensor_dims
-        else:
-            tensor_dims = pointwise_tensor_dims + reduction_dims
-
-        # Filter out unused tensor dims.
-        # Convert to dicts for O(1) index lookup.
-        tensor_dim_map = filtered_index_map(tensor_dims, active_prefixes)
-        grid_dim_map = filtered_index_map(grid_dims, all_prefixes)
-
+        layout = range_tree_layout(numels, no_r_dim, no_x_dim)
         range_trees = []
-        for i, prefix in enumerate(active_prefixes):
+        for i, (prefix, tensor_dim, grid_dim) in enumerate(layout):
             is_reduction = prefix_is_reduction(prefix)
-            tensor_dim = tensor_dim_map.get(prefix)
-            grid_dim = grid_dim_map.get(prefix)
             index = i if grid_dim is None else grid_dim
             range_trees.append(
                 IterationRangesRoot(
