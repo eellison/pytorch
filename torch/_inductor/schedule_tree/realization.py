@@ -101,7 +101,8 @@ class Realization:
     cost: tuple[Any, ...]
     tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
     inductor: InductorPlan | None = None
-    scores: dict[str, int] = dataclasses.field(default_factory=dict)  # dim -> bytes coalesced
+    # dim name -> bytes coalesced along it (the tree realizer's tiling_scores)
+    scores: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -294,7 +295,10 @@ def realize_inductor(
         tiling, scores = theirs
         mismatch = None
     else:
-        selected = select_tiling(kernel, grid, red, node_schedule, numel, rnumel)
+        ordered = [kernel.by_name[s.get_name()] for s in snodes]
+        selected = select_tiling(
+            kernel, grid, red, node_schedule, numel, rnumel, ordered
+        )
         if selected is None:
             return None, "Inductor's var split does not cut at the atoms"
         (tiling, scores), norm = selected

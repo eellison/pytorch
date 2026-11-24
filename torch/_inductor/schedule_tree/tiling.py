@@ -2,19 +2,23 @@
 
 Inductor tiles a fused node from `extract_normalized_read_writes`: one var set
 for all nodes (NodeSplitGetter's search over the nodes' size tuples, which
-can stop short of the finest common split) and every node's accesses
-rewritten over it (`_split_iteration_ranges` + `apply_var_mapping`: a node
-var becomes a linear combination of the group vars it has pieces in, each
-piece weighted by the sizes after it in its group and in the var). The
-tree's atoms express that rewrite directly: a group is a run of atoms, a
+can stop short of the finest common split when member boundaries interleave)
+and every node's accesses rewritten over it (`_split_iteration_ranges` +
+`apply_var_mapping`: a node var becomes a linear combination of the group
+vars it has pieces in, each piece weighted by the sizes after it in its
+group and in the var). Here the same selection rule runs over the members'
+size tuples (`_node_split`), the group split is cut at the atoms, and the
+tree's atoms express the rewrite directly: a group is a run of atoms, a
 member var is a run of atoms, and a piece is their overlap. From the
 normalized accesses, `analyze_normalized` and `compute_tiling_strategy` are
-Inductor's own.
+Inductor's own. `SIMDKernel._split_iteration_ranges` stays the compatibility
+test (PARITY.md, deferred fixes).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from collections import defaultdict
 from typing import Any, TYPE_CHECKING
 
@@ -24,13 +28,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Identity
 
 from ..dependencies import ReadWrites
-from ..tiling_utils import (
-    _FusedNodeView,
-    analyze_normalized,
-    FusedNormalizedReadsWrites,
-    NodeSplitGetter,
-    score_access,
-)
+from ..tiling_utils import analyze_normalized, FusedNormalizedReadsWrites, score_access
 from ..utils import sympy_product, sympy_subs
 from ..virtualized import V
 
@@ -40,21 +38,99 @@ if TYPE_CHECKING:
     from .structure import Kernel, Member
 
 
-def _fused_view(kernel: Kernel) -> Any:
-    """The members as Inductor's analysis sees them: the scheduler's fused
-    node when the members are exactly its nodes (its deps are a fusion-time
-    snapshot), else a view over the members' nodes."""
-    snodes = [m.snode for m in kernel.members]
-    if len(snodes) == 1:
-        return snodes[0]
-    fused = V.graph.scheduler.name_to_fused_node.get(snodes[0].get_first_name())
-    if fused is not None and list(fused.get_nodes()) == snodes:
-        return fused
-    return _FusedNodeView(
-        nodes=snodes,
-        read_writes=ReadWrites.merge_list([n.read_writes for n in snodes]),
-        group=max(snodes, key=lambda n: int(n.is_reduction())).group,
-    )
+Split = tuple[sympy.Expr, ...]
+
+
+def _member_sizes(
+    m: Member, numel: sympy.Expr, rnumel: sympy.Expr
+) -> tuple[tuple[Split, Split], bool]:
+    """A member's (pointwise, reduction) sizes as `get_pw_red_splits` sees
+    them, and whether they are a split option (a pointwise member over the
+    whole space moves its trailing vars with product rnumel to the reduction
+    part; one that cannot is only a size to be compatible with)."""
+    sv = V.graph.sizevars
+    pw = tuple(m.ranges[v] for v in m.vars[: m.n_iter])
+    red = tuple(m.ranges[v] for v in m.vars[m.n_iter :])
+    if m.is_reduction or sv.statically_known_equals(sympy_product(pw), numel):
+        return (pw, red), True
+    prod, i = sympy.S.One, len(pw) - 1
+    while i >= 0:
+        prod = prod * pw[i]
+        if prod == rnumel:
+            return (pw[:i], pw[i:]), True
+        i -= 1
+    return (pw, red), False
+
+
+def _node_split(
+    members: list[Member], numel: sympy.Expr, rnumel: sympy.Expr
+) -> tuple[Split, Split]:
+    """NodeSplitGetter.get_node_splits over the members' size tuples: each
+    member's split and, per iteration, adjacent merges of them, tried longest
+    first in node-reversed insertion order; a split is compatible when
+    _split_iteration_ranges cuts every member's sizes to it, and a finer
+    split it induces is tried in turn; a pointwise split tried once is not
+    retried (Inductor's seen_pw_splits, keyed on the pointwise part only)."""
+    from ..codegen.simd import CantSplit, SIMDKernel
+
+    group = (numel, rnumel)
+    pw_options: dict[int, OrderedSet[Split]] = defaultdict(OrderedSet)
+    red_options: dict[int, OrderedSet[Split]] = defaultdict(OrderedSet)
+    all_sizes: OrderedSet[tuple[Split, Split]] = OrderedSet()
+    for m in reversed(members):
+        (pw, red), option = _member_sizes(m, numel, rnumel)
+        if not option:
+            all_sizes.add((pw, red))
+            continue
+        pw, red = SIMDKernel.prepare_split_iteration_lengths(group, (pw, red), rnumel)
+        pw, red = tuple(pw), tuple(red)
+        pw_options[len(pw)].add(pw)
+        red_options[len(red)].add(red)
+        all_sizes.add((pw, red))
+    if len(all_sizes) == 1:
+        return next(iter(all_sizes))
+    if not pw_options:
+        return (numel,), (rnumel,)
+    seen: OrderedSet[Split] = OrderedSet()
+
+    def try_split(pw: Split, red: Split) -> tuple[Split, Split] | None:
+        if pw in seen:
+            return None
+        seen.add(pw)
+        for n_pw, n_red in all_sizes:
+            try:
+                splits, _ = SIMDKernel._split_iteration_ranges(pw + red, (n_pw, n_red))
+            except CantSplit:
+                return None
+            flat = tuple(itertools.chain.from_iterable(splits[: len(pw)]))
+            if flat != pw:
+                if out := try_split(flat, red):
+                    return out
+        return pw, red
+
+    def add_combined(options: dict[int, OrderedSet[Split]], length: int) -> None:
+        for split in list(options[length]):
+            for i in range(len(split) - 1):
+                merged = split[:i] + (sympy_product(split[i : i + 2]),) + split[i + 2 :]
+                options[len(merged)].add(merged)
+
+    max_pw, max_red = max(pw_options), max(red_options)
+    for it, total in enumerate(range(max_pw + max_red, 0, -1)):
+        for pw_len in range(total, 0, -1):
+            for pw in pw_options[pw_len]:
+                for red in red_options[total - pw_len]:
+                    if out := try_split(pw, red):
+                        return out
+        add_combined(pw_options, max_pw - it)
+        add_combined(red_options, max_red - it)
+    return (numel,), (rnumel,)
+
+
+def _inputs(members: list[Member]) -> OrderedSet[str]:
+    """Inductor's inputs: the names read by the merged deps of the members
+    (a read of a sibling's output at its write address is not one)."""
+    merged = ReadWrites.merge_list([m.snode.read_writes for m in members])
+    return OrderedSet(dep.name for dep in merged.reads)
 
 
 Groups = list[list[str]]
@@ -80,13 +156,18 @@ def _groups(atoms: list[str], sizes: dict[str, Any], split: tuple) -> Groups | N
 
 
 def normalized_read_writes(
-    kernel: Kernel, pw_atoms: list[str], red_atoms: list[str]
+    kernel: Kernel,
+    pw_atoms: list[str],
+    red_atoms: list[str],
+    members: list[Member] | None = None,
 ) -> FusedNormalizedReadsWrites | None:
-    """`extract_normalized_read_writes` of the members, with the accesses
-    rewritten from the structure; None when Inductor's split does not cut
-    at the atoms."""
-    view = _fused_view(kernel)
-    pw_split, red_split = NodeSplitGetter(view).get_node_splits()
+    """`extract_normalized_read_writes` of the members (in Inductor's node
+    order when given), with the accesses rewritten from the structure; None
+    when Inductor's split does not cut at the atoms."""
+    members = members or kernel.members
+    numel = sympy_product(kernel.sizes[a] for a in pw_atoms)
+    rnumel = sympy_product(kernel.sizes[a] for a in red_atoms)
+    pw_split, red_split = _node_split(members, numel, rnumel)
     pw_groups = _groups(pw_atoms, kernel.sizes, pw_split)
     red_groups = _groups(red_atoms, kernel.sizes, red_split)
     if pw_groups is None or red_groups is None:
@@ -114,10 +195,10 @@ def normalized_read_writes(
                 removed.add(b)
             else:
                 outputs.add(b)
-    inputs = OrderedSet(dep.name for dep in view.read_writes.reads) - removed
+    inputs = _inputs(members) - removed
     reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
     writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-    for m in kernel.members:
+    for m in members:
         subs = {}
         for v in m.vars:
             if v not in m.var_digits:
@@ -192,8 +273,7 @@ def score_dims(kernel: Kernel, dims: list[Dim], atom_dim: dict[str, Dim]) -> Dim
         for b in m.write_bufs
         if V.graph.scheduler.can_buffer_be_removed_through_fusion(b, op_names)
     )
-    inputs = OrderedSet(dep.name for dep in _fused_view(kernel).read_writes.reads)
-    inputs -= removed
+    inputs = _inputs(members) - removed
     reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
     writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
     for m in members:
@@ -242,12 +322,13 @@ def select_tiling(
     node_schedule: list[Any],
     numel: sympy.Expr,
     rnumel: sympy.Expr,
+    members: list[Member] | None = None,
 ) -> tuple[Selection, FusedNormalizedReadsWrites] | None:
     """Inductor's tiling and tiling scores, from the tree's normalized
     accesses; None when the structure cannot express Inductor's split."""
     from ..codegen.triton import TritonScheduling
 
-    norm = normalized_read_writes(kernel, pw_atoms, red_atoms)
+    norm = normalized_read_writes(kernel, pw_atoms, red_atoms, members)
     if norm is None:
         return None
     selection = TritonScheduling.compute_tiling_strategy(
