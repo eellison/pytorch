@@ -20,6 +20,7 @@ kernel takes the schedule_tree decorator with the realization's configs.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -92,6 +93,43 @@ def assign_prefixes(prog: Program) -> dict[Dim, str]:
     return out
 
 
+@dataclasses.dataclass(eq=False)
+class Env:
+    """One nesting level of the kernel body: the top level or a loop body.
+    Owns the code of that level, TritonKernel's per-body buffers (header:
+    index entries, masks and whatever precedes a loop; then loads, compute,
+    stores, post), the CSE scope over the parent's, and the dims bound here.
+    A value is defined in one env and used from it or its ancestors."""
+
+    parent: Env | None
+    dims: list[Dim]  # bound at this level
+    loop: Loop | None = None  # the loop this env is the body of
+    code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    header: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    loads: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    compute: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    stores: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    post: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    scope: Any = None  # CSE cache, scoped over the parent's
+
+    def __post_init__(self) -> None:
+        if self.scope is None:
+            self.scope = {} if self.parent is None else ScopedDict(self.parent.scope)
+
+    @property
+    def active(self) -> list[Dim]:
+        """Dims bound in this env and its ancestors."""
+        return (self.parent.active if self.parent else []) + self.dims
+
+    def chain(self) -> list[Env]:
+        return (self.parent.chain() if self.parent else []) + [self]
+
+    def flush(self) -> None:
+        for b in (self.header, self.loads, self.compute, self.stores, self.post):
+            self.code.splice(b)
+            b.clear()
+
+
 class Adapter(TritonKernel):
     """TritonKernel whose body is written by the Emitter. With Inductor's
     realization it is built exactly as Inductor builds it (tiling, features,
@@ -102,8 +140,8 @@ class Adapter(TritonKernel):
         self.real = real
         self.parity = real.inductor is not None
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
-        self.entry_code = IndentedBuffer()  # index entries of non-loop dims
-        self.region_code: IndentedBuffer | None = None  # the region being emitted
+        self.env: Env | None = None  # the env being emitted
+        self.root: Env | None = None
         if self.parity:
             self.prefixes = {d: d.name for d in prog.dims}
             super().__init__(real.inductor.tiling, **real.inductor.kernel_kwargs)
@@ -162,10 +200,14 @@ class Adapter(TritonKernel):
             super().codegen_reduction_numels(buffer)
 
     def codegen_iteration_ranges_entry(self, entry):
-        # loop-dim entries belong in the loop body, the rest before the body
-        inside = entry.prefix in self.loop_prefixes and self.region_code is not None
-        code = self.region_code if inside else self.entry_code
-        code.writeline(f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}")
+        # an entry is defined in the env that binds its dim: a loop-dim entry
+        # in the loop body, the rest at the top (before the loop that uses it)
+        if self.env is None or self.root is None:
+            raise AssertionError("entries are emitted inside an Env")
+        env = self.env if entry.prefix in self.loop_prefixes else self.root
+        env.header.writeline(
+            f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
+        )
 
     def active_range_trees(self):
         return [t for t in self.range_trees if t.prefix in self.active]
@@ -238,25 +280,23 @@ class Emitter:
             for prm in p.params:
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
+            root = Env(None, [d for d in p.dims if d.kind != "seq"])
+            k.root = k.env = root
             if not k.parity:
-                for d in p.dims:
-                    if d.kind != "seq":
-                        self.define_dim(k.entry_code, d)
+                for d in root.dims:
+                    self.define_dim(root.header, d)
             for ix in p.indices:
                 if ix.dim.kind != "seq":
                     self.entry[ix].codegen()
-            code = IndentedBuffer()
-            self.region(code, p.body, {})
-            k.region_code = None
+            self.region(root, p.body)
+            k.env = None
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             if k.parity:
                 k.active = OrderedSet(self.prefix.values())
-                k.body.splice(k.entry_code)
-                k.body.splice(code)
+                k.body.splice(root.code)
                 return k.codegen_kernel()
-            k.entry_code.splice(code)
-            return self._wrap(k.entry_code.getvalue())
+            return self._wrap(root.code.getvalue())
 
     def declare(self, prm: Param) -> None:
         k = self.k
@@ -509,51 +549,57 @@ class Emitter:
             return a.xreplace(self.sub)
         return self.val.get(a, a)
 
-    def region(self, code: IndentedBuffer, stmts: list[Any], cache: Any) -> None:
-        """TritonKernel's layout per loop body: index entries and masks, then
-        loads, compute, stores; a nested loop flushes what precedes it. A load
+    def bind(self, env: Env, ordered: bool = False) -> None:
+        """Point the kernel's buffers and CSE scope at `env`. `ordered`: every
+        statement goes to the header in program order (what precedes a loop at
+        the top level is written straight to TritonKernel's body)."""
+        k = self.k
+        k.env = env
+        k.cse._cache = env.scope
+        if ordered:
+            k.loads = k.compute = k.stores = env.header
+        else:
+            k.loads, k.compute, k.stores = env.loads, env.compute, env.stores
+
+    def region(self, env: Env, stmts: list[Any]) -> None:
+        """TritonKernel's layout per body: index entries and masks, then loads,
+        compute, stores, post; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
         k = self.k
-        header, loads, compute, stores, post = (IndentedBuffer() for _ in range(5))
-
-        def flush() -> None:
-            for b in (header, loads, compute, stores, post):
-                code.splice(b)
-                b.clear()
-
+        looped = any(d.kind == "seq" for d in self.p.dims)
+        ordered = env.parent is None and looped  # until the first loop
         for s in stmts:
-            k.region_code, k.loads, k.compute, k.stores = header, loads, compute, stores
-            k.cse._cache = cache
+            self.bind(env, ordered)
             if isinstance(s, Op):
                 self.op(s)
             elif isinstance(s, Load):
                 pure = s.mask is None or s.mask in self.pure_masks
-                self.load(loads if pure else compute, s)
+                self.load(k.loads if pure else k.compute, s)
             elif isinstance(s, Store):
                 # TritonKernel's post_loop_store: a reduction node's store comes
                 # last in a persistent kernel and right after the post-loop
                 # reduces (before the outside nodes) in a looped one
-                buf = stores
+                buf = k.stores
                 if s.reduction and k.parity:
-                    buf = post if k.persistent_reduction else header
+                    buf = env.post if k.persistent_reduction else env.header
                 self.store(buf, s)
             elif isinstance(s, Mask):
-                self.mask(header, s)
+                self.mask(env.header, s)
             elif isinstance(s, Splat):
-                self.splat(compute, s)
+                self.splat(k.compute, s)
             elif isinstance(s, Reduce):
                 # a loop's result is reduced right after the loop (TritonKernel's
                 # post-loop combine), before this region's loads
                 seq = all(d.kind == "seq" for d in s.dims)
-                self.reduce(header if seq else compute, s)
+                self.reduce(env.header if seq else k.compute, s)
             elif isinstance(s, Fold):
-                self.fold(compute, s)
+                self.fold(k.compute, s)
             elif isinstance(s, Loop):
-                flush()
-                self.loop(code, s, cache)
+                self.loop(env, s)
+                ordered = False
             else:
                 raise AssertionError(f"unknown statement {s!r}")
-        flush()
+        env.flush()
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
@@ -781,41 +827,53 @@ class Emitter:
             return
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
 
-    def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:
+    def loop(self, env: Env, lp: Loop) -> None:
+        """The loop body is built in a child env and spliced after the parent
+        flushes, so anything the body defines in the parent (an entry of a
+        top-level dim, as TritonKernel writes to its body) precedes the loop."""
         k, d = self.k, lp.dim
         p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
+        inits = IndentedBuffer()
         for arg, init in zip(lp.iter_args, lp.inits):
             name, v = self.acc_name[arg], self.val[init]
             if str(v) != name:
-                code.writeline(f"{name} = {v}")
+                inits.writeline(f"{name} = {v}")
                 v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
             self.val[arg] = v
+        child = Env(env, [d], lp)
         k.active.add(p)
+        self.bind(child)
+        if k.parity:
+            k.iteration_ranges_codegen_header(tree, child.header)
+            if d is [x for x in self.p.dims if x.kind == "seq"][-1]:
+                k.codegen_reduction_indices(child.header)
+        else:
+            self.define_dim(child.header, d)
+        for ix in self.p.indices:
+            if ix.dim is d:
+                self.entry[ix].codegen()
+        self.region(child, lp.body)
+        for arg, y in zip(lp.iter_args, lp.yields):
+            if str(self.val[y]) != str(self.val[arg]):
+                child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
+        k.active.discard(p)
+        tree.cache_clear()  # the entries of a sibling loop are its own
+        env.flush()
+        env.code.splice(inits)
         if k.parity:
             stages = ""
             if torch.version.hip and get_triton_version() > (3, 2):
                 stages = ", num_stages = 2"
-            code.writeline(f"for {p}offset in tl.range(0, {p}numel, {block}{stages}):")
+            env.code.writeline(
+                f"for {p}offset in tl.range(0, {p}numel, {block}{stages}):"
+            )
         else:
-            code.writeline(f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):")
-        with code.indent():
-            k.region_code = code
-            if k.parity:
-                k.iteration_ranges_codegen_header(tree, code)
-                if d is [x for x in self.p.dims if x.kind == "seq"][-1]:
-                    k.codegen_reduction_indices(code)
-            else:
-                self.define_dim(code, d)
-            for ix in self.p.indices:
-                if ix.dim is d:
-                    self.entry[ix].codegen()
-            self.region(code, lp.body, ScopedDict(cache))
-            for arg, y in zip(lp.iter_args, lp.yields):
-                if str(self.val[y]) != str(self.val[arg]):
-                    code.writeline(f"{self.val[arg]} = {self.val[y]}")
-        k.active.discard(p)
-        tree.cache_clear()  # entries are re-emitted in a sibling loop
-        k.cse._cache = cache
+            env.code.writeline(
+                f"for {p}offset in range(0, {self.idx(d.extent)}, {block}):"
+            )
+        with env.code.indent():
+            env.code.splice(child.code)
+        self.bind(env)
         for arg, r in zip(lp.iter_args, lp.results):
             self.val[r] = self.val[arg]
 
