@@ -111,6 +111,7 @@ class Env:
     stores: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     post: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     scope: Any = None  # CSE cache, scoped over the parent's
+    masks: dict[Dim, Any] = dataclasses.field(default_factory=dict)  # bound here
 
     def __post_init__(self) -> None:
         if self.scope is None:
@@ -120,6 +121,19 @@ class Env:
     def active(self) -> list[Dim]:
         """Dims bound in this env and its ancestors."""
         return (self.parent.active if self.parent else []) + self.dims
+
+    def mask_names(self) -> OrderedSet[str]:
+        """The range-tree masks bound in this env and its ancestors."""
+        out = self.parent.mask_names() if self.parent else OrderedSet()
+        out |= OrderedSet(str(m) for m in self.masks.values())
+        return out
+
+    def is_tree_mask(self, v: Any) -> bool:
+        """A bound mask or a conjunction of bound masks (TritonKernel's own
+        mask strings, which need no `other` and are spelled inline)."""
+        return v is not None and all(
+            n in self.mask_names() for n in str(v).split(" & ")
+        )
 
     def chain(self) -> list[Env]:
         return (self.parent.chain() if self.parent else []) + [self]
@@ -247,7 +261,6 @@ class Emitter:
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
-        self.pure_masks: OrderedSet[Value] = OrderedSet()  # dim masks and their and_s
         self.workspace: dict[
             Param, tuple[str, str, int]
         ] = {}  # workspace param -> (ptr arg, outer name, element offset)
@@ -529,16 +542,18 @@ class Emitter:
                 f"{p}index = {p}offset + tl.arange(0, {block}){self.shape_idx(d)}"
             )
 
-    def mask(self, code: IndentedBuffer, s: Mask) -> None:
+    def mask(self, env: Env, s: Mask) -> None:
+        """Bind the dim's mask in the env that binds the dim."""
         d, k = s.dim, self.k
         tree = self.tree_of[d]
         if not k.parity:  # Inductor's headers already defined {p}mask
             p = self.prefix[d]
-            code.writeline(f"{p}mask = {p}index < {self.idx(d.extent)}")
-        self.val[s.out] = k.create_cse_var(
+            env.header.writeline(f"{p}mask = {p}index < {self.idx(d.extent)}")
+        var = k.create_cse_var(
             tree.mask_name(), ValueRanges.unknown(), torch.bool, self.tile_shape([d])
         )
-        self.pure_masks.add(s.out)
+        env.masks[d] = var
+        self.val[s.out] = var
 
     # ---------------------------------------------------------------- statements
 
@@ -573,7 +588,7 @@ class Emitter:
             if isinstance(s, Op):
                 self.op(s)
             elif isinstance(s, Load):
-                pure = s.mask is None or s.mask in self.pure_masks
+                pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
                 self.load(k.loads if pure else k.compute, s)
             elif isinstance(s, Store):
                 # TritonKernel's post_loop_store: a reduction node's store comes
@@ -584,7 +599,7 @@ class Emitter:
                     buf = env.post if k.persistent_reduction else env.header
                 self.store(buf, s)
             elif isinstance(s, Mask):
-                self.mask(env.header, s)
+                self.mask(env, s)
             elif isinstance(s, Splat):
                 self.splat(k.compute, s)
             elif isinstance(s, Reduce):
@@ -614,7 +629,12 @@ class Emitter:
                 )
             else:  # a reduction identity, typed by the value
                 args[2] = V.ops.constant(args[2], v.dtype)
-        if s.name == "and_" and all(a in self.pure_masks for a in s.args):
+        env = self.k.env
+        if (
+            s.name == "and_"
+            and env is not None
+            and all(env.is_tree_mask(a) for a in args)
+        ):
             # TritonKernel spells a conjunction of range-tree masks inline
             a, b = args
             names = OrderedSet(str(a).split(" & ")) | OrderedSet(str(b).split(" & "))
@@ -622,7 +642,6 @@ class Emitter:
             self.val[s.out] = self.k.create_cse_var(
                 " & ".join(sorted(names)), ValueRanges.unknown(), torch.bool, shape
             )
-            self.pure_masks.add(s.out)
             return
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
@@ -657,7 +676,8 @@ class Emitter:
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
         other = ""
-        if indexing.has_mask() and (rindex or s.mask not in self.pure_masks):
+        tree_mask = k.env is not None and k.env.is_tree_mask(mask)
+        if indexing.has_mask() and (rindex or not tree_mask):
             other = f", other={constant_repr(s.other)}"
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
         make_line: Any = lambda line: line  # noqa: E731
