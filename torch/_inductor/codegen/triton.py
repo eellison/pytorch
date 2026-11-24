@@ -3450,6 +3450,76 @@ def _as_tuple(v: Any) -> tuple[Any, ...]:
     return v if isinstance(v, tuple) else (v,)
 
 
+def scalar_accumulators(
+    features: SIMDKernelFeatures,
+    tiling_scores: Any,
+    num_reduction_dims: int,
+    cooperative: bool,
+    combo: bool,
+) -> bool:
+    """
+    Per-row accumulators for every reduction of a large inner reduction
+    loop: each block is reduced along the reduction dim before it is folded
+    into the running state, so only the per-row state stays live. The path
+    is taken around an online softmax, whose shapes were swept; the arg and
+    plain reductions fused with it (Domino cross entropy) are scalarized
+    alongside. The size, load and full-size output limits come from that
+    sweep.
+    """
+    if (
+        not config.triton.scalar_accumulators
+        # Which signed zero wins a strict max depends on the reduction
+        # block, so strict mode keeps the single-config vector path.
+        or config.strict_signed_zero
+        or combo
+        or cooperative
+        # Nested and sub-parent reductions emit extra nodes into the grid.
+        or features.indexing_node_schedule is not features.node_schedule
+        or num_reduction_dims != 1
+        or torch.version.hip is not None
+        or V.graph.get_current_device_or_throw().type != "cuda"
+        or V.graph.sizevars.optimization_hint(features.reduction_numel) <= 4096
+        or features.get_reduction_hint(tiling_scores) != ReductionHint.INNER
+    ):
+        return False
+    online_softmax_nodes = 0
+    for node in features.reduction_nodes():
+        buf = node.node
+        # tl.reduce cannot take int1; bool-typed reductions keep the vector
+        # path, which casts after the loop.
+        if not isinstance(buf, ir.ComputedBuffer) or buf.get_dtype() == torch.bool:
+            return False
+        reduction_type = buf.get_reduction_type()
+        if reduction_type == "online_softmax_reduce":
+            online_softmax_nodes += 1
+        elif reduction_type not in ARG_REDUCTION_TYPES + PLAIN_REDUCTION_TYPES:
+            return False
+    # The sweep covered kernels with one or two online softmaxes.
+    if online_softmax_nodes not in (1, 2):
+        return False
+    nodes = OrderedSet(features.scheduler_nodes())
+    produced = OrderedSet(
+        buf.get_name() for node in nodes for buf in node.get_outputs()
+    )
+    loads = OrderedSet(
+        dep
+        for node in nodes
+        for dep in node.read_writes.reads
+        if isinstance(dep, dependencies.MemoryDep) and dep.name not in produced
+    )
+    if len(loads) > 3:
+        return False
+    sizevars = V.graph.sizevars
+    full_numel = sizevars.optimization_hint(features.numel * features.reduction_numel)
+    full_size_outputs = sum(
+        any(user.node not in nodes for user in buf.users)
+        and sizevars.optimization_hint(buf.node.get_numel()) >= full_numel
+        for node in nodes
+        for buf in node.get_outputs()
+    )
+    return full_size_outputs <= 1
+
+
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     """A class to represent a triton kernel and helpers to generate
     triton kernel programmatically
@@ -5586,70 +5656,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     @functools.cached_property
     def use_scalar_accumulators(self) -> bool:
-        """
-        Per-row accumulators for every reduction of a large inner reduction
-        loop: each block is reduced along the reduction dim before it is folded
-        into the running state, so only the per-row state stays live. The path
-        is taken around an online softmax, whose shapes were swept; the arg and
-        plain reductions fused with it (Domino cross entropy) are scalarized
-        alongside. The size, load and full-size output limits come from that
-        sweep.
-        """
-        features = self.features
-        if (
-            not config.triton.scalar_accumulators
-            # Which signed zero wins a strict max depends on the reduction
-            # block, so strict mode keeps the single-config vector path.
-            or config.strict_signed_zero
-            or self.is_combo_kernel
-            or self.cooperative_reduction
-            # Nested and sub-parent reductions emit extra nodes into the grid.
-            or features.indexing_node_schedule is not features.node_schedule
-            or self.num_reduction_dims != 1
-            or torch.version.hip is not None
-            or V.graph.get_current_device_or_throw().type != "cuda"
-            or V.graph.sizevars.optimization_hint(features.reduction_numel) <= 4096
-            or features.get_reduction_hint(self.tiling_scores) != ReductionHint.INNER
-        ):
-            return False
-        online_softmax_nodes = 0
-        for node in features.reduction_nodes():
-            buf = node.node
-            # tl.reduce cannot take int1; bool-typed reductions keep the vector
-            # path, which casts after the loop.
-            if not isinstance(buf, ir.ComputedBuffer) or buf.get_dtype() == torch.bool:
-                return False
-            reduction_type = buf.get_reduction_type()
-            if reduction_type == "online_softmax_reduce":
-                online_softmax_nodes += 1
-            elif reduction_type not in ARG_REDUCTION_TYPES + PLAIN_REDUCTION_TYPES:
-                return False
-        # The sweep covered kernels with one or two online softmaxes.
-        if online_softmax_nodes not in (1, 2):
-            return False
-        nodes = OrderedSet(features.scheduler_nodes())
-        produced = OrderedSet(
-            buf.get_name() for node in nodes for buf in node.get_outputs()
+        return scalar_accumulators(
+            self.features,
+            self.tiling_scores,
+            self.num_reduction_dims,
+            self.cooperative_reduction,
+            self.is_combo_kernel,
         )
-        loads = OrderedSet(
-            dep
-            for node in nodes
-            for dep in node.read_writes.reads
-            if isinstance(dep, dependencies.MemoryDep) and dep.name not in produced
-        )
-        if len(loads) > 3:
-            return False
-        sizevars = V.graph.sizevars
-        full_numel = sizevars.optimization_hint(
-            features.numel * features.reduction_numel
-        )
-        full_size_outputs = sum(
-            any(user.node not in nodes for user in buf.users)
-            and sizevars.optimization_hint(buf.node.get_numel()) >= full_numel
-            for node in nodes
-            for buf in node.get_outputs()
-        )
-        return full_size_outputs <= 1
 
     def use_scalar_online_softmax(
         self, value: CSEVariable | tuple[CSEVariable, ...]
@@ -5708,7 +5721,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return accs
         acc_args, val_args = ", ".join(map(str, accs)), ", ".join(map(str, values))
         if rtype in ARG_REDUCTION_TYPES:
-            fn, args = f"{_ARG_ROOT_OPS[rtype]}imum_with_index", f"{acc_args}, {val_args}"
+            fn, args = (
+                f"{_ARG_ROOT_OPS[rtype]}imum_with_index",
+                f"{acc_args}, {val_args}",
+            )
         elif rtype == "welford_reduce":
             fn, args = "welford_reduce", f"{val_args}, {acc_args}, {first}"
         elif rtype == "welford_combine":
@@ -5743,31 +5759,45 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         out: Sequence[CSEVariable | None] | None = None,
         whole_tile: bool = False,
     ) -> tuple[CSEVariable, ...]:
-        """Cross-lane combine over `axis` (default: the kernel's reduction dim),
-        resized back to the tile shape. `dtype` is the result dtype (a plain
-        rtype casts to it when given). With `out`, assigns into those
-        variables (None entries get fresh ones) instead of generating fresh
-        ones. An argreduce's values are (value, lane index);
-        `whole_tile` says they are a whole row tile rather than loop or peer
-        partials, which is when its two-pass helper pays off."""
-        if axis is None:
+        """Cross-lane combine, put back as size 1 on the reduced axis. With
+        `axis=None` the kernel's reduction block(s) are reduced at once (the
+        values are collapsed to RBLOCK first); `axis=k` reduces that one tile
+        axis. `dtype` is the result dtype (a plain rtype casts to it when
+        given). With `out`, assigns into those variables (None entries get
+        fresh ones) instead of generating fresh ones. An argreduce's values
+        are (value, lane index); `whole_tile` says they are a whole row tile
+        rather than loop or peer partials, which is when its two-pass helper
+        pays off."""
+        trailing = axis is None
+        if trailing:
             axis = self.triton_tensor_ndim() - self.num_reduction_dims
+            # a lane index spelled as a string (the persistent argreduce's
+            # broadcast index) collapses with the kernel's index dtype
+            idx = self.get_index_dtype_as_torch_dtype()
+            dtypes = [v.dtype if isinstance(v, CSEVariable) else idx for v in values]
+            values = tuple(
+                self.reduction_collapse_dims(buffer, v, d)
+                for v, d in zip(values, dtypes)
+            )
+        resize = functools.partial(self._resize, axis=axis, trailing=trailing)
         if rtype in ARG_REDUCTION_TYPES:
             value, index = values
-            return self._reduce_argreduce(buffer, rtype, value, index, axis, out, whole_tile)
+            return self._reduce_argreduce(
+                buffer, rtype, value, index, axis, out, whole_tile, resize
+            )
         if is_welford_reduction(rtype):
-            return self._reduce_welford(buffer, values, dtype, axis, out)
+            return self._reduce_welford(buffer, values, dtype, axis, out, resize)
         if rtype == "online_softmax_reduce":
-            mx, sm = (self.reduction_collapse_dims(buffer, v, dtype) for v in values)
+            mx, sm = values
             if out is None:
-                _, shape = self.reduction_resize_and_shape("_", mx.shape)
+                _, shape = resize("_", mx.shape)
                 out = (self.cse.newvar(dtype=dtype, shape=shape) for _ in values)
             rmax, rsum = out
             policy = f"{config.use_fast_math}, {config.strict_signed_zero}"
             fn = "triton_helpers.online_softmax_reduce("
             call = f"{fn}\n    {mx}, {sm}, {axis},\n    {policy})"
             lines = [f"{rmax}, {rsum} = {call}"]
-            lines += [f"{r} = {self.reduction_resize(f'{r}')}" for r in (rmax, rsum)]
+            lines += [f"{r} = {resize(f'{r}', None)[0]}" for r in (rmax, rsum)]
             buffer.splice("\n".join(lines))
             return (rmax, rsum)
         if len(values) != 1:
@@ -5782,7 +5812,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # that lack the keyword.
             fn = "triton_helpers.prod_inner_tree"
 
-        value = self.reduction_collapse_dims(buffer, value, value.dtype)
         shape: Any
         if rtype == "dot":
             # Native matmul: the accumulator shape is fixed to (Y,X)
@@ -5801,8 +5830,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if strict
                 else ""
             )
-            call = f"{fn}({value}, {axis}{ordering})"
-            expr, shape = self.reduction_resize_and_shape(call, value.shape)
+            expr, shape = resize(f"{fn}({value}, {axis}{ordering})", value.shape)
 
         if dtype is not None:
             expr = f"{expr}.to({self.dtype_to_str(dtype)})"
@@ -5821,6 +5849,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         buffer.splice(f"{var} = {expr}")
         return (var,)
 
+    def _resize(
+        self, expr: str, shape: Any, axis: int, trailing: bool
+    ) -> tuple[str, Any]:
+        """The reduced axis put back as size 1: the kernel's trailing-block
+        spelling for its own reduction block(s), tl.expand_dims for one tile
+        axis among several (a tree kernel's)."""
+        single = self.num_reduction_dims == 1 and axis == self.triton_tensor_ndim() - 1
+        if trailing or single:
+            return self.reduction_resize_and_shape(expr, shape)
+        if shape is not None:
+            shape = [*shape[:axis], 1, *shape[axis + 1 :]]
+        return f"tl.expand_dims({expr}, {axis})", shape
+
     def _argreduce_helper(self, rtype: str, whole_tile: bool) -> str:
         # The two-pass helper pays off over a whole row tile, not on the
         # tail of a loop, and only where the index alone is consumed. It is
@@ -5836,39 +5877,41 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         suffix = "_with_first_index" if two_pass else "_with_index"
         return f"{_ARG_ROOT_OPS[rtype]}{suffix}"
 
-    def _reduce_argreduce(self, buffer, rtype, value, index, axis, out, whole_tile):
+    def _reduce_argreduce(
+        self, buffer, rtype, value, index, axis, out, whole_tile, resize
+    ):
         helper = self._argreduce_helper(rtype, whole_tile)
-        value = self.reduction_collapse_dims(buffer, value, value.dtype)
         idx_dtype = self.get_index_dtype_as_torch_dtype()
         if isinstance(index, CSEVariable):
             idx_dtype = cast(torch.dtype, index.dtype)
-        index = self.reduction_collapse_dims(buffer, index, idx_dtype)
         call = f"triton_helpers.{helper}({value}, {index}, {axis})"
         kind = _argreduce_kind(rtype)
         if out is None:
-            _, shape = self.reduction_resize_and_shape("_", value.shape)
+            _, shape = resize("_", value.shape)
             dtypes = (value.dtype, idx_dtype)
-            out, kind = [self.cse.newvar(dtype=d, shape=shape) for d in dtypes], "value_and_index"
+            out, kind = (
+                [self.cse.newvar(dtype=d, shape=shape) for d in dtypes],
+                "value_and_index",
+            )
         if kind == "value_and_index":
             rv, ri = out
             lines = [f"{rv}, {ri} = {call}"]
-            lines += [f"{r} = {self.reduction_resize(f'{r}')}" for r in (rv, ri)]
+            lines += [f"{r} = {resize(f'{r}', None)[0]}" for r in (rv, ri)]
             buffer.splice("\n".join(lines))
             return (rv, ri)
         (r,) = out
         src = f"{r}_val" if kind == "value" else f"{r}_idx"
-        buffer.splice(f"{r}_val, {r}_idx = {call}\n{r} = {self.reduction_resize(src)}")
+        buffer.splice(f"{r}_val, {r}_idx = {call}\n{r} = {resize(src, None)[0]}")
         return (r,)
 
-    def _reduce_welford(self, buffer, values, dtype, axis, out):
-        vals = [self.reduction_collapse_dims(buffer, v, dtype) for v in values]
-        call = f"triton_helpers.welford({', '.join(map(str, vals))}, {axis})"
+    def _reduce_welford(self, buffer, values, dtype, axis, out, resize):
+        call = f"triton_helpers.welford({', '.join(map(str, values))}, {axis})"
         parts = []
-        for v in vals:
+        for v in values:
             shape = tuple(v.shape[:axis] + v.shape[axis + 1 :])
             parts.append(self.cse.newvar(dtype=dtype, shape=shape))
         buffer.writeline(f"{', '.join(map(str, parts))} = {call}")
-        resized = [self.reduction_resize_and_shape(p, p.shape) for p in parts]
+        resized = [resize(p, p.shape) for p in parts]
         if out is None:
             gen = self.cse.generate
             return tuple(gen(buffer, e, dtype=dtype, shape=s) for e, s in resized)
@@ -5997,7 +6040,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if cache_key in self.cse.reduction_cache:
             return self.cse.reduction_cache[cache_key]
 
-        acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
             self.features.select_index_dtype()
@@ -6111,13 +6153,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
                 vals, out = (masked_value, accumulator_index), _as_tuple(result_var)
                 self.reduce_tile(
-                    self.compute, reduction_type, src_dtype, vals, out=out, whole_tile=True
+                    self.compute,
+                    reduction_type,
+                    src_dtype,
+                    vals,
+                    out=out,
+                    whole_tile=True,
                 )
             elif reduction_type == "welford_reduce":
                 if self.cooperative_reduction:
                     # cooperative reductions require full welford for correctness
                     result_var = self._welford_loop(
-                        result_var, reduction_type, src_dtype, (value,), step_mask, dtype
+                        result_var,
+                        reduction_type,
+                        src_dtype,
+                        (value,),
+                        step_mask,
+                        dtype,
                     )
                 else:
                     # For persistent reductions, don't bother with
@@ -6218,18 +6270,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         shape=value.shape,
                     )
                     lanes = f"tl.broadcast_to({where_cond(index_var, index_max)}, {masked}.shape)"
-                    lanes = self.cse.generate(self.compute, lanes, dtype=index_dtype, shape=value.shape)
-                    chunk = self.reduce_tile(
-                        self.compute, reduction_type, src_dtype, (masked, lanes), whole_tile=True
+                    lanes = self.cse.generate(
+                        self.compute, lanes, dtype=index_dtype, shape=value.shape
                     )
-                    self.fold(self.compute, reduction_type, src_dtype, accs, chunk, None)
+                    chunk = self.reduce_tile(
+                        self.compute,
+                        reduction_type,
+                        src_dtype,
+                        (masked, lanes),
+                        whole_tile=True,
+                    )
+                    self.fold(
+                        self.compute, reduction_type, src_dtype, accs, chunk, None
+                    )
                     result_kind = _argreduce_kind(reduction_type)
                     if result_kind == "value_and_index":
                         result_value, result_index = cast(tuple[Any, Any], result_var)
-                        self.post_loop_combine.writeline(f"{result_value} = {accumulator}")
-                        self.post_loop_combine.writeline(f"{result_index} = {accumulator_index}")
+                        self.post_loop_combine.writeline(
+                            f"{result_value} = {accumulator}"
+                        )
+                        self.post_loop_combine.writeline(
+                            f"{result_index} = {accumulator_index}"
+                        )
                     else:
-                        source = accumulator if result_kind == "value" else accumulator_index
+                        source = (
+                            accumulator if result_kind == "value" else accumulator_index
+                        )
                         self.post_loop_combine.writeline(f"{result_var} = {source}")
                 else:
                     vals = (value, index_var)
@@ -6246,7 +6312,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             elif scalar_online_softmax:
                 # Per-row carry: each tile's (max, sum) folds into the [.., 1]
                 # accumulators; masked-out elements carry -inf and weight 0.
-                accs = self.splat(self.body, reduction_type, src_dtype, result_shape, result_var)
+                accs = self.splat(
+                    self.body, reduction_type, src_dtype, result_shape, result_var
+                )
                 masked = self.cse.generate(
                     self.compute,
                     where_cond(value, 'float("-inf")'),
@@ -6254,10 +6322,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     shape=value.shape,
                 )
                 weights = self.cse.generate(
-                    self.compute, where_cond("1.0", "0.0"), dtype=value.dtype, shape=value.shape
+                    self.compute,
+                    where_cond("1.0", "0.0"),
+                    dtype=value.dtype,
+                    shape=value.shape,
                 )
                 chunk = self.reduce_tile(
-                    self.compute, reduction_type, src_dtype, (masked, weights), dtype, whole_tile=True
+                    self.compute,
+                    reduction_type,
+                    src_dtype,
+                    (masked, weights),
+                    dtype,
+                    whole_tile=True,
                 )
                 self.fold(self.compute, reduction_type, src_dtype, accs, chunk, None)
                 result_max = cast(CSEVariable, result_var)
@@ -6267,13 +6343,24 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 result_var = result_max, result_sum
             elif reduction_type == "online_softmax_reduce":
                 dense = self.dense_size_list()
-                accs = self.splat(self.body, reduction_type, src_dtype, dense, result_var)
+                accs = self.splat(
+                    self.body, reduction_type, src_dtype, dense, result_var
+                )
                 vals = _as_tuple(value)
-                self.fold(self.compute, reduction_type, src_dtype, accs, vals, step_mask)
-                result_sum = self.cse.newvar(dtype=dtype, shape=cast(Any, result_var).shape)
+                self.fold(
+                    self.compute, reduction_type, src_dtype, accs, vals, step_mask
+                )
+                result_sum = self.cse.newvar(
+                    dtype=dtype, shape=cast(Any, result_var).shape
+                )
                 out = (result_var, result_sum)
                 result_var = self.reduce_tile(
-                    self.post_loop_combine, reduction_type, src_dtype, accs, dtype, out=out
+                    self.post_loop_combine,
+                    reduction_type,
+                    src_dtype,
+                    accs,
+                    dtype,
+                    out=out,
                 )
             elif strict_reduction_loop or scalar_loop:
                 masked = self.cse.generate(
@@ -6286,11 +6373,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 chunk = self.reduce_tile(
                     self.compute, reduction_type, src_dtype, (masked,), torch_acc_type
                 )
-                self.fold(self.compute, reduction_type, src_dtype, (accumulator,), chunk, None)
+                self.fold(
+                    self.compute, reduction_type, src_dtype, (accumulator,), chunk, None
+                )
                 self.post_loop_combine.writeline(f"{result_var} = {accumulator}")
             else:
                 mask = None if reduction_type == "dot" else step_mask
-                self.fold(self.compute, reduction_type, src_dtype, (accumulator,), (value,), mask)
+                self.fold(
+                    self.compute,
+                    reduction_type,
+                    src_dtype,
+                    (accumulator,),
+                    (value,),
+                    mask,
+                )
 
                 if src_dtype == torch.bool:
                     # This is only really used for aten.any. It changes the
@@ -6307,7 +6403,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
 
                 post, out = self.post_loop_combine, (cast(CSEVariable, result_var),)
-                self.reduce_tile(post, reduction_type, src_dtype, (accumulator,), out=out)
+                self.reduce_tile(
+                    post, reduction_type, src_dtype, (accumulator,), out=out
+                )
 
         if self.cooperative_reduction:
             default = ir.Reduction.default_accumulator(reduction_type, src_dtype)

@@ -32,6 +32,7 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
@@ -103,6 +104,7 @@ class Realization:
     inductor: InductorPlan | None = None
     # dim name -> bytes coalesced along it (the tree realizer's tiling_scores)
     scores: dict[str, int] = dataclasses.field(default_factory=dict)
+    index_dtype: torch.dtype = torch.int64  # an argreduce's lane index / accumulator
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -349,6 +351,16 @@ def realize_inductor(
                 features.with_tiling_scores(scores), False
             )
         )
+    if inside and not persistent:
+        # Inductor carries per step here (reduce in the body, unmasked fold);
+        # the lowering builds the full-tile carry only
+        if strict_rblock is not None:
+            return None, "per-step carry (strict reduction loop)"
+        from ..codegen.triton import scalar_accumulators
+
+        n_red = sum(prefix_is_reduction(p) for p in tiling)
+        if scalar_accumulators(features, scores, n_red, False, False):
+            return None, "per-step carry (scalar accumulators)"
     numels = {p: sv.simplify(n) for p, n in tiling.items()}
     layout = range_tree_layout(numels, no_r_dim=not inside, no_x_dim=False)
     pw_trees = [(p, numels[p]) for p, _, _ in layout if not prefix_is_reduction(p)]
@@ -393,7 +405,9 @@ def realize_inductor(
         override_cooperative_reduction=False,
     )
     plan = InductorPlan(tiling, kwargs, persistent, placement_mismatch, mismatch)
-    return Realization(list(dims.values()), indices, [], programs, (), tails, plan), ""
+    real = Realization(list(dims.values()), indices, [], programs, (), tails, plan)
+    real.index_dtype = features.select_index_dtype()
+    return real, ""
 
 
 # ---------------------------------------------------------------- the tree's realizer

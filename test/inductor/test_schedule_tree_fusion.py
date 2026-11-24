@@ -326,6 +326,49 @@ class TestScheduleTreeFusion(TestCase):
         w = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(blockwise_weight_quant, (w,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_welford_looped(self):
+        def f(x, w):
+            mean = x.mean(-1, keepdim=True)
+            var = x.var(-1, keepdim=True, unbiased=False)
+            return (x - mean) * torch.rsqrt(var + 1e-5) * w
+
+        x, w = (
+            torch.randn(512, 6144, device=GPU_TYPE),
+            torch.randn(6144, device=GPU_TYPE),
+        )
+        self._check(f, (x, w), 1, 1)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_welford_persistent(self):
+        def f(x):
+            return torch.var_mean(x, -1)
+
+        self._check(f, (torch.randn(1000, 512, device=GPU_TYPE),), 1, 1)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @parametrize("cols", [512, 5408])
+    def test_argreduce_ties_and_nan(self, cols):
+        def f(x):
+            values, indices = torch.max(x, -1)
+            return x.argmax(-1), x.argmin(-1), values, indices, torch.min(x, -1).values
+
+        x = torch.randn(64, cols, device=GPU_TYPE)
+        x[3, cols // 2] = float("nan")
+        x[5].fill_(2.0)
+        x[7, cols - 1] = x[7].amax() + 1
+        x[8].fill_(float("inf"))
+        self._check(f, (x,), 1, 1, tol=dict(rtol=0, atol=0))
+
+    @inductor_config.patch(
+        {"triton.schedule_tree_mode": "take_all", "triton.scalar_accumulators": False}
+    )
+    def test_online_softmax_looped(self):
+        def f(x):
+            return torch.log_softmax(x, -1)
+
+        self._check(f, (torch.randn(64, 8192, device=GPU_TYPE),), 1, 1)
+
     def test_seq_and_tile_reduce(self):
         # one member reduces a2 (tile) under the a1 loop, the other reduces a1
         # and a2: the a1 accumulator must not span the a2 axis, or the lanes

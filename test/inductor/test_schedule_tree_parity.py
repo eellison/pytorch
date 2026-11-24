@@ -27,8 +27,11 @@ from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 
 # ---------------------------------------------------------------- canonical form
 
-_SSA = re.compile(r"\b_?(?:tmp|acc)\d+\b")
+_SSA = re.compile(r"\b_?(?:tmp|acc)\d+(?:_\w+)?\b")  # incl. _index/_mean/_next suffixes
 _ENTRY = re.compile(r"^(?P<name>[xyz]\d+|r\d+_\d+) = (?P<rhs>.+)$")
+_INDEX_SYM = r"[xyz]index|rindex|r\d+_index|[xyz]\d+|r\d+_\d+"
+_INDEX_COPY = re.compile(rf"^(\w+) = ({_INDEX_SYM})$")
+_NOOP_INDEX_CAST = re.compile(rf"\(\(({_INDEX_SYM})\)\)\.to\(tl\.int(?:32|64)\)")
 _INDEX_NAMES = ("xindex", "yindex", "zindex", "r0_index", "r1_index", "rindex")
 # small, mid and large points (up to 2**31): a term with a large divisor or
 # modulus must change the value at some point
@@ -109,6 +112,12 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
     entries: dict[str, str] = {}
     alias: dict[str, str] = {}
     defs: dict[str, tuple[str, int]] = {}  # rhs -> (name, indent of its block)
+    # a name assigned more than once is a loop carry: its definitions are
+    # not pure values and take no part in the textual CSE
+    assigned = collections.Counter(
+        m.group(1) for l in lines if (m := re.match(r"^\s*(\w+) = ", l))
+    )
+    carried = {n for n, c in assigned.items() if c > 1}
     out = []
     for l in lines:
         s = l.strip()
@@ -123,7 +132,14 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
             continue
         s = _subst(s, entries)
         s = _subst(s, alias)
-        ma = re.match(r"^(\w+) = tl\.broadcast_to\((\w+), \[.*\]\)$", s)
+        # an index symbol cast to the kernel's index dtype (index_expr's
+        # spelling) is the symbol: every index symbol already has that dtype
+        s = _NOOP_INDEX_CAST.sub(r"\1", s)
+        mi = _INDEX_COPY.match(s)
+        if mi:  # a copy of an index symbol is the symbol (rindex = r0_index)
+            alias[mi.group(1)] = mi.group(2)
+            continue
+        ma = re.match(r"^(\w+) = tl\.broadcast_to\((\w+), (?:\[.*\]|\w+\.shape)\)$", s)
         if ma:
             alias[ma.group(1)] = ma.group(2)
             continue
@@ -142,6 +158,8 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
             grid_wheres += 1
             continue
         md = re.match(r"^(\w+) = (.+)$", s)
+        if md and md.group(1) in carried:
+            md = None
         if md and md.group(2) in defs:  # textual CSE
             alias[md.group(1)] = defs[md.group(2)][0]
             continue
@@ -325,6 +343,28 @@ def _fixtures():
             ln,
             (r(512, 6144, device=d), r(6144, device=d), r(6144, device=d)),
         ),
+        "welford_persistent": (
+            lambda x: torch.var_mean(x, -1),
+            (r(1000, 512, device=d),),
+        ),
+        "argmax_looped": (lambda y: y.argmax(-1), (r(1000, 5408, device=d),)),
+        "argmax_persistent": (lambda y: y.argmax(-1), (r(1000, 512, device=d),)),
+        "argmin_persistent_half": (
+            lambda y: y.argmin(-1),
+            (r(1000, 512, device=d, dtype=torch.float16),),
+        ),
+        "max_with_index_looped": (
+            lambda y: torch.max(y, -1),
+            (r(1000, 5408, device=d),),
+        ),
+        "min_with_index_persistent": (
+            lambda y: torch.min(y, -1),
+            (r(1000, 512, device=d),),
+        ),
+        "argmax_2d_logical_index": (
+            lambda y: y.argmax(-1),
+            (r(64, 128, 64, device=d).permute(0, 2, 1).contiguous().view(64, 8192),),
+        ),
     }
 
 
@@ -395,6 +435,62 @@ class TestParityClassifier(TestCase):
             "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
         )
         self.assertTrue(classify(a, b)["semantic"])
+
+    def test_suffixed_ssa_names_canonicalize(self):
+        # Inductor's accumulator names carry suffixes; the tree's are _accN
+        a = _kernel(
+            "_tmp2_index = tl.full([XBLOCK], 0, tl.int32)",
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp2_mean_next = _tmp2_index + tmp0",
+            "tl.store(out_ptr0 + (xindex), tmp2_mean_next, xmask)",
+        )
+        b = _kernel(
+            "_acc0 = tl.full([XBLOCK], 0, tl.int32)",
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "_acc0_next = _acc0 + tmp0",
+            "tl.store(out_ptr0 + (xindex), _acc0_next, xmask)",
+        )
+        self.assertFalse(classify(a, b)["semantic"])
+
+    def test_swapped_carries_visible(self):
+        # two carries with the same init are not one value: swapping their
+        # roles must stay visible (loop carries take no part in textual CSE)
+        a = _kernel(
+            "_acc0 = tl.full([XBLOCK], 0, tl.float32)",
+            "_acc1 = tl.full([XBLOCK], 0, tl.float32)",
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "_acc0 = _acc0 + tmp0",
+            "_acc1 = _acc1 * tmp0",
+            "tl.store(out_ptr0 + (xindex), _acc0, xmask)",
+            "tl.store(out_ptr1 + (xindex), _acc1, xmask)",
+        )
+        b = _kernel(
+            "_acc0 = tl.full([XBLOCK], 0, tl.float32)",
+            "_acc1 = tl.full([XBLOCK], 0, tl.float32)",
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "_acc1 = _acc1 + tmp0",
+            "_acc0 = _acc0 * tmp0",
+            "tl.store(out_ptr0 + (xindex), _acc0, xmask)",
+            "tl.store(out_ptr1 + (xindex), _acc1, xmask)",
+        )
+        self.assertTrue(classify(a, b)["semantic"])
+        self.assertFalse(classify(a, a)["semantic"])
+
+    def test_noop_index_cast_is_the_symbol(self):
+        # index_expr casts to the kernel's index dtype, which every index
+        # symbol already has
+        a = _kernel(
+            "tmp0 = ((xindex)).to(tl.int32)",
+            "tmp1 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp2 = tmp1 + tmp0",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        b = _kernel(
+            "tmp1 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp2 = tmp1 + xindex",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        self.assertFalse(classify(a, b)["semantic"])
 
 
 @unittest.skipUnless(HAS_GPU and IS_H100, "H100 parity fixtures")
@@ -469,10 +565,30 @@ class TestScheduleTreeParity(TestCase):
 
     @parametrize("name", list(_fixtures()))
     def test_fixture(self, name):
+        if name in ("max_with_index_looped", "min_with_index_persistent"):
+            # two members share one reduction: Inductor's reduction cache
+            # merges them by text, the tree keys on Value identity (b3b)
+            self.skipTest("record-time CSE (b3b)")
         fn, args = _fixtures()[name]
-        allowed = ()
-        fallback = "welford" if name == "layernorm_welford" else None
-        self._parity(fn, args, allowed, expect_fallback=fallback)
+        # Inductor's welford fallback masks the first sum's value twice and
+        # never reads the first copy: a dead grid-mask where
+        allowed = ("grid_mask_where",) if name == "welford_persistent" else ()
+        self._parity(fn, args, allowed)
+
+    @inductor_config.patch({"triton.scalar_accumulators": False})
+    def test_online_softmax_looped(self):
+        self._parity(
+            lambda x: torch.log_softmax(x, -1),
+            (torch.randn(64, 8192, device=GPU_TYPE),),
+        )
+
+    def test_scalar_accumulators_fallback(self):
+        # Inductor carries per step here; the tree declines by name
+        self._parity(
+            lambda x: torch.log_softmax(x, -1),
+            (torch.randn(64, 8192, device=GPU_TYPE),),
+            expect_fallback="per-step carry",
+        )
 
     def test_dynamic_shapes(self):
         fn, args = _fixtures()["red_looped"]

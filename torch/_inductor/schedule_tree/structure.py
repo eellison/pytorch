@@ -237,8 +237,29 @@ def _full_terms(
     return out
 
 
-_SUPPORTED_REDUCTIONS = ("sum", "max", "min", "prod", "online_softmax_reduce")
-MULTI_OUTPUT_REDUCTIONS = ("online_softmax_reduce",)
+_SUPPORTED_REDUCTIONS = (
+    "sum",
+    "max",
+    "min",
+    "prod",
+    "online_softmax_reduce",
+    "welford_reduce",
+    "welford_combine",
+    "argmax",
+    "argmin",
+    "argmax_value",
+    "argmin_value",
+    "argmax_with_value",
+    "argmin_with_value",
+)
+# the tree's own realizer keeps these tile-reduced (see realize())
+MULTI_OUTPUT_REDUCTIONS = (
+    "online_softmax_reduce",
+    "welford_reduce",
+    "welford_combine",
+    "argmax_with_value",
+    "argmin_with_value",
+)
 
 
 class Member:

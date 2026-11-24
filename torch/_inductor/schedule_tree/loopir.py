@@ -237,6 +237,9 @@ class RType:
     arity: int
     commutative: bool  # order of combination is free (up to float rounding)
     acc_dtypes: Any  # (src dtype) -> accumulator dtype(s)
+    # loop-carried components when more than the outputs (an argreduce
+    # carries (value, index) and outputs one of them)
+    carry: int = 0
 
     def identity(self, dtype: torch.dtype) -> Any:
         from ..ir import Reduction
@@ -244,6 +247,9 @@ class RType:
         return Reduction.default_accumulator(self.name, dtype)
 
     name: str = ""
+
+    def ncarry(self) -> int:
+        return self.carry or self.arity
 
 
 def _acc_upcast(dtype: torch.dtype) -> torch.dtype:
@@ -262,15 +268,17 @@ def _value_index(dtype: torch.dtype) -> tuple[torch.dtype, torch.dtype]:
 
 
 def _welford(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
-    return (torch.float32,) * 3
+    return (_acc_upcast(dtype),) * 3
 
 
 def _softmax(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     return (_acc_upcast(dtype),) * 2
 
 
-def _rtype(name: str, arity: int, commutative: bool, acc_dtypes: Any) -> RType:
-    return RType(arity, commutative, acc_dtypes, name)
+def _rtype(
+    name: str, arity: int, commutative: bool, acc_dtypes: Any, carry: int = 0
+) -> RType:
+    return RType(arity, commutative, acc_dtypes, carry, name)
 
 
 # rtype -> arity, commutativity, accumulator dtype rule; identities come from
@@ -285,8 +293,10 @@ RTYPES: dict[str, RType] = {
     "min": _rtype("min", 1, True, _acc_upcast),
     "fmax": _rtype("fmax", 1, True, _acc_upcast),
     # the lower index wins a tie: the combine is not commutative
-    "argmax": _rtype("argmax", 1, False, lambda d: torch.int64),
-    "argmin": _rtype("argmin", 1, False, lambda d: torch.int64),
+    "argmax": _rtype("argmax", 1, False, lambda d: torch.int64, carry=2),
+    "argmin": _rtype("argmin", 1, False, lambda d: torch.int64, carry=2),
+    "argmax_value": _rtype("argmax_value", 1, False, _acc_upcast, carry=2),
+    "argmin_value": _rtype("argmin_value", 1, False, _acc_upcast, carry=2),
     "argmax_with_value": _rtype("argmax_with_value", 2, False, _value_index),
     "argmin_with_value": _rtype("argmin_with_value", 2, False, _value_index),
     "welford_reduce": _rtype("welford_reduce", 3, True, _welford),
@@ -426,8 +436,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                     check_use(v, f"fold {s.rtype}")
                 check_use(s.mask, f"fold {s.rtype}")
                 rt = RTYPES.get(s.rtype)
-                if rt is not None and len(values(s.out)) != rt.arity:
-                    problems.append(f"fold {s.rtype} {s.out}: arity {rt.arity}")
+                if rt is not None and len(values(s.out)) != rt.ncarry():
+                    problems.append(f"fold {s.rtype} {s.out}: arity {rt.ncarry()}")
             elif isinstance(s, Loop):
                 n = len(s.iter_args)
                 if not (len(s.inits) == len(s.yields) == len(s.results) == n):

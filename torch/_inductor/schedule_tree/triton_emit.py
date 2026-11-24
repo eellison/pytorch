@@ -33,7 +33,7 @@ from .. import config, ir
 from ..codegen.common import DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
-from ..codegen.triton import get_triton_reduction_function, TritonKernel, TritonSymbols
+from ..codegen.triton import TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of
 from ..utils import (
     DelayReplaceLine,
@@ -60,18 +60,13 @@ from .loopir import (
     Store,
     uses,
     Value,
+    values,
 )
 
 
 if TYPE_CHECKING:
     from .realization import Realization
 
-_COMBINE = {
-    "sum": lambda a, b: f"{a} + {b}",
-    "prod": lambda a, b: f"{a} * {b}",
-    "max": lambda a, b: f"triton_helpers.maximum({a}, {b})",
-    "min": lambda a, b: f"triton_helpers.minimum({a}, {b})",
-}
 _GRID_PREFIXES = ("x", "y", "z")
 _INNER_PREFIXES = ("r0_", "r1_", "r2_", "r3_")
 
@@ -105,15 +100,18 @@ def assign_prefixes(prog: Program) -> dict[Dim, str]:
 @dataclasses.dataclass(eq=False)
 class Env:
     """One nesting level of the kernel body: the top level or a loop body.
-    Owns the code of that level, TritonKernel's per-body buffers (header:
-    index entries, masks and whatever precedes a loop; then loads, compute,
-    stores, post), the CSE scope over the parent's, and the dims bound here.
-    A value is defined in one env and used from it or its ancestors."""
+    Owns the code of that level, TritonKernel's per-body buffers (combine:
+    the finals of a loop just closed, its post_loop_combine; header: index
+    entries, masks, reduction stores and whatever precedes a loop; then
+    loads, compute, stores, post), the CSE scope over the parent's, and the
+    dims bound here. A value is defined in one env and used from it or its
+    ancestors."""
 
     parent: Env | None
     dims: list[Dim]  # bound at this level
     loop: Loop | None = None  # the loop this env is the body of
     code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    combine: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     header: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     loads: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     compute: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
@@ -149,7 +147,8 @@ class Env:
         return (self.parent.chain() if self.parent else []) + [self]
 
     def flush(self) -> None:
-        for b in (self.header, self.loads, self.compute, self.stores, self.post):
+        bufs = (self.combine, self.header, self.loads, self.compute, self.stores, self.post)
+        for b in bufs:
             self.code.splice(b)
             b.clear()
 
@@ -274,6 +273,7 @@ class Emitter:
         self.acc_name: dict[Value, str] = {}
         self.nacc = 0
         self.inplace_folds: OrderedSet[Value] = OrderedSet()
+        self.loop_results: OrderedSet[Value] = OrderedSet()
 
     # ---------------------------------------------------------------- kernel
 
@@ -439,7 +439,8 @@ class Emitter:
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
         for s in stmts:
             if isinstance(s, Loop):
-                folds = {f.out: f for f in s.body if isinstance(f, Fold)}
+                self.loop_results.update(s.results)
+                folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
                 for arg, init, y in zip(s.iter_args, s.inits, s.yields):
                     name = f"_acc{self.nacc}"
                     self.nacc += 1
@@ -447,7 +448,7 @@ class Emitter:
                     if n_uses[init] == 1:
                         self.acc_name[init] = name
                     f = folds.get(y)
-                    if f is not None and f.acc is arg and n_uses[arg] == 1:
+                    if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
                         self.inplace_folds.add(y)
                 self.plan_loops(s.body, n_uses)
 
@@ -580,11 +581,12 @@ class Emitter:
                 self.splat(k.compute, s)
             elif isinstance(s, Reduce):
                 # a loop's result is reduced right after the loop (TritonKernel's
-                # post-loop combine), before this region's loads
+                # post_loop_combine), before the reduction stores and this
+                # region's loads
                 seq = all(d.kind == "seq" for d in s.axes)
-                self.reduce(env.header if seq else k.compute, s)
+                self.reduce(env.combine if seq else k.compute, s)
             elif isinstance(s, Fold):
-                self.fold(k.compute, s)
+                self.fold(env, k.compute, s)
             elif isinstance(s, Loop):
                 self.loop(env, s)
                 ordered = False
@@ -758,76 +760,85 @@ class Emitter:
         return v
 
     def reduce(self, code: IndentedBuffer, s: Reduce) -> None:
+        """TritonKernel.reduce_tile per axis, innermost first; a small-float
+        reduction is computed and returned in float32 (the store converts).
+        A Reduce over fresh values (not loop results) is a whole-tile
+        reduce, which is when an argreduce's two-pass helper pays off."""
+        from ..codegen.triton import ARG_REDUCTION_TYPES
+
         k = self.k
-        v = self._upcast(self.val[s.value])
-        # as TritonKernel.reduction: a small-float reduction is computed and
-        # returned in float32; the store converts
-        out_dtype = s.dtype
-        if out_dtype in (torch.float16, torch.bfloat16):
-            out_dtype = torch.float32
-        shape = [str(x) for x in v.shape]
-        if s.rtype == "online_softmax_reduce":
-            if len(s.axes) != 1:
-                raise NotImplementedError(
-                    "schedule_tree: online softmax over several tile axes"
-                )
-            d = s.axes[0]
-            out_shape = list(shape)
-            out_shape[d.axis] = "1"
-            mx = k.cse.newvar(dtype=v.dtype, shape=tuple(out_shape))
-            sm = k.cse.newvar(dtype=v.dtype, shape=tuple(out_shape))
-            ones = f"tl.full({v}.shape, 1, {triton_type(v.dtype)})"
-            code.writeline(
-                f"{mx}, {sm} = triton_helpers.online_softmax_reduce({v}, {ones}, {d.axis}, "
-                f"{config.use_fast_math}, {config.strict_signed_zero})"
-            )
-            code.writeline(f"{mx} = tl.expand_dims({mx}, {d.axis})")
-            code.writeline(f"{sm} = tl.expand_dims({sm}, {d.axis})")
-            self.val[s.out[0]], self.val[s.out[1]] = mx, sm
-            return
+        vals = [self._upcast(self.val[v]) for v in values(s.value)]
+        outs = values(s.out)
+        dts = tuple(s.dtype) if isinstance(s.dtype, (tuple, list)) else (s.dtype,) * len(outs)
+        out_dtypes = [torch.float32 if d in (torch.float16, torch.bfloat16) else d for d in dts]
+        whole = not any(v in self.loop_results for v in values(s.value))
+        arg = s.rtype in ARG_REDUCTION_TYPES
+        if arg and whole and vals[1].shape != vals[0].shape:
+            # tl.reduce wants equal shapes: the lane index spans the reduced
+            # dims only (TritonKernel's tl.broadcast_to(rindex, value.shape))
+            v, i = vals
+            expr = f"tl.broadcast_to({i}, {v}.shape)"
+            vals[1] = k.cse.generate(code, expr, dtype=i.dtype, shape=v.shape)
         dims = sorted(s.axes, key=lambda d: -d.axis)
         for d in dims:
-            shape[d.axis] = "1"
-            # TritonKernel's spelling: reduce the axis away, then re-expand
-            expr = f"{get_triton_reduction_function(s.rtype)}({v}, {d.axis})"
-            if k.num_reduction_dims == 1 and d.axis == len(shape) - 1:
-                expr = k.reduction_resize(expr)
-            else:
-                expr = f"tl.expand_dims({expr}, {d.axis})"
-            dtype = v.dtype
-            if d is dims[-1] and d.kind == "tile":
-                # TritonKernel's final_reduction casts the result inline
-                expr, dtype = f"{expr}.to({triton_type(out_dtype)})", out_dtype
-            v = k.cse.generate(code, expr, dtype=dtype, shape=tuple(shape))
-        self.val[s.out] = v if v.dtype == out_dtype else V.ops.to_dtype(v, out_dtype)
+            last = d is dims[-1]
+            # TritonKernel's final_reduction casts the result inline
+            dtype = out_dtypes[0] if (last and d.kind == "tile") or len(outs) > 1 else None
+            out = None
+            if arg and last:
+                shape = tuple("1" if i == d.axis else x for i, x in enumerate(vals[0].shape))
+                out = tuple(k.cse.newvar(dtype=dt, shape=shape) for dt in out_dtypes)
+            res = k.reduce_tile(
+                code, s.rtype, vals[0].dtype, tuple(vals), dtype, d.axis, out, whole
+            )
+            vals = list(res)
+        for o, v, dt in zip(outs, vals, out_dtypes):
+            self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
 
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
-        expr = f"tl.full([{', '.join(shape)}], {constant_repr(s.value)}, {triton_type(s.dtype)})"
-        name = self.acc_name.get(s.out)
-        if name is None:
-            self.val[s.out] = k.cse.generate(
-                code, expr, dtype=s.dtype, shape=tuple(shape)
-            )
-        else:
-            code.writeline(f"{name} = {expr}")
-            self.val[s.out] = k.create_cse_var(
-                name, ValueRanges.unknown(), s.dtype, tuple(shape)
-            )
+        outs = values(s.out)
+        dts = tuple(s.dtype) if isinstance(s.dtype, (tuple, list)) else (s.dtype,) * len(outs)
+        for out, val, dt in zip(outs, values(s.value), dts):
+            expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
+            name = self.acc_name.get(out)
+            if name is None:
+                self.val[out] = k.cse.generate(code, expr, dtype=dt, shape=tuple(shape))
+            else:
+                code.writeline(f"{name} = {expr}")
+                self.val[out] = k.create_cse_var(name, ValueRanges.unknown(), dt, tuple(shape))
 
-    def fold(self, code: IndentedBuffer, s: Fold) -> None:
+    def fold(self, env: Env, code: IndentedBuffer, s: Fold) -> None:
+        """TritonKernel.fold rebinds the accumulators in place, which is what
+        a Fold that is its slot's yield and the iter arg's only use means; a
+        plain Fold read elsewhere gets a fresh value."""
         k = self.k
-        acc, v = self.val[s.acc], self._upcast(self.val[s.value])
-        expr = _COMBINE[s.rtype](acc, v)
+        accs = tuple(self.val[a] for a in values(s.acc))
+        vals = tuple(self._upcast(self.val[v]) for v in values(s.value))
+        outs = values(s.out)
+        mask = None if s.mask is None else str(self.val[s.mask])
+        if all(o in self.inplace_folds for o in outs):
+            first = None
+            if s.rtype == "welford_reduce":
+                loop = env.loop
+                if loop is None:
+                    raise AssertionError("welford_reduce fold outside a loop")
+                # Inductor's flattened loop offset when the kernel defines it
+                offset = "roffset" if self.rflat else f"{self.prefix[loop.dim]}offset"
+                first = f"{offset} == 0"
+            res = k.fold(code, s.rtype, vals[0].dtype, accs, vals, mask, first=first)
+            for o, r in zip(outs, res):
+                self.val[o] = r
+            return
+        if len(accs) != 1:
+            raise NotImplementedError("schedule_tree: a tuple fold read outside its loop")
+        (acc,), (v,) = accs, vals
+        expr = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)
         shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
-        if s.mask is not None:
+        if mask is not None:
             # TritonKernel's spelling: combine, then keep acc off the mask
             new = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
-            expr = f"tl.where({self.val[s.mask]}, {new}, {acc})"
-        if s.out in self.inplace_folds:
-            code.writeline(f"{acc} = {expr}")
-            self.val[s.out] = acc
-            return
+            expr = f"tl.where({mask}, {new}, {acc})"
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
 
     def loop(self, env: Env, lp: Loop) -> None:
