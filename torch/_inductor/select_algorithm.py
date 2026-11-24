@@ -63,6 +63,7 @@ from .codegen.common import (
     WorkspaceArg,
     WorkspaceZeroMode,
 )
+from .codegen.simd import Env
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller
 from .codegen.triton import (
@@ -354,6 +355,9 @@ class PartialRender:
 
 # This is used to store info needed for lowering each subgraph in triton
 # templates
+
+
+_ENV_FIELDS = ("body", "compute", "indexing_code", "loads", "stores", "cse")
 
 
 @dataclasses.dataclass()
@@ -760,13 +764,29 @@ class TritonTemplateKernel(TritonKernel):
         old_state = {
             key.name: getattr(self, key.name)
             for key in dataclasses.fields(SubgraphInfo)
+            if key.name not in _ENV_FIELDS
         }
+        old_env = self.env
 
         if body_name not in self.subgraph_bodies:
             raise AssertionError(body_name)
 
         subgraph = self.subgraph_bodies[body_name]
+        # the subgraph's buffers and CSE scope are an env of their own; a
+        # subgraph without a CSE of its own shares the current one
+        self.env = Env(
+            body=subgraph.body,
+            indexing_code=subgraph.indexing_code,
+            loads=subgraph.loads,
+            compute=subgraph.compute,
+            stores=subgraph.stores,
+            post_loop_combine=old_env.post_loop_combine,
+            post_loop_store=old_env.post_loop_store,
+            cse=subgraph.cse if subgraph.cse is not None else old_env.cse,
+        )
         for key, value in subgraph.to_dict().items():
+            if key in _ENV_FIELDS:
+                continue
             if value is None and key in subgraph.only_copy_if_non_none_fields:
                 continue
             setattr(self, key, value)
@@ -785,6 +805,7 @@ class TritonTemplateKernel(TritonKernel):
                 for key in dataclasses.fields(SubgraphInfo)
             }
         )
+        self.env = old_env
         for key, value in old_state.items():
             setattr(self, key, value)
 

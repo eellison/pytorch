@@ -121,8 +121,10 @@ from .common import (
     WorkspaceZeroMode,
 )
 from .simd import (
+    _env_field,
     constant_repr,
     DerivedIterationRangesRoot,
+    Env,
     IterationRanges,
     IterationRangesEntry,
     IterationRangesRoot,
@@ -3448,6 +3450,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.fixed_config = fixed_config
         self.is_combo_kernel: bool = is_combo_kernel
         self.per_subkernel_blocks: bool = per_subkernel_blocks
+        # the root env: the body buffers and CSE scope the base classes set
+        # up below live on it (the properties after __init__)
+        self.env: Env = Env()
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
         # Cache of values that can be reused for the prologue.
@@ -3505,6 +3510,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.has_load_with_contiguous_rdim = False
         # We track the store name since a store can be canceled later
         self.stores_with_contiguous_rdim: list[str] = []
+
+    # The current env's buffers and CSE scope, read and assigned through the
+    # kernel as before (Kernel.__init__, swap_buffers, indirect_load, the
+    # template subgraph swap and the schedule tree's Emitter all assign them).
+    body = _env_field("body")
+    indexing_code = _env_field("indexing_code")
+    loads = _env_field("loads")
+    compute = _env_field("compute")
+    stores = _env_field("stores")
+    post_loop_combine = _env_field("post_loop_combine")
+    post_loop_store = _env_field("post_loop_store")
+    cse = _env_field("cse")
 
     @property
     def uses_tma(self) -> bool:
@@ -7175,13 +7192,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dtype=var.dtype,
                         shape=("R0_BLOCK",),
                     )
-                    import unittest
-
-                    with unittest.mock.patch.object(self, "compute", self.body):
-                        updated = combine_fn(
-                            accumname2var[name],
-                            newval,
-                        )
+                    compute = self.compute
+                    self.compute = self.body
+                    try:
+                        updated = combine_fn(accumname2var[name], newval)
+                    finally:
+                        self.compute = compute
                     self.body.writeline(f"{name} = {updated}")
 
             for idx in range(len(self.saved_partial_accumulate)):

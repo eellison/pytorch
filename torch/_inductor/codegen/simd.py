@@ -113,6 +113,40 @@ def get_max_tiles(default: int = 2) -> int:
     return max_tiles if max_tiles is not None else default
 
 
+@dataclasses.dataclass(eq=False)
+class Env:
+    """One nesting level of a kernel's generated code: the buffers its
+    statements are written to and the CSE scope they are generated under. A
+    kernel has a root env; a template subgraph swaps another in; loop
+    bodies become their own levels as the levels take over the reduction
+    loop (B, a2-a5)."""
+
+    parent: Env | None = None
+    body: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    indexing_code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    loads: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    compute: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    stores: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    post_loop_combine: IndentedBuffer = dataclasses.field(
+        default_factory=IndentedBuffer
+    )
+    post_loop_store: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    cse: Any = None
+
+
+def _env_field(name: str) -> property:
+    def get(self: Any) -> Any:
+        return getattr(self.env, name)
+
+    def set_(self: Any, value: Any) -> None:
+        setattr(self.env, name, value)
+
+    def delete(self: Any) -> None:
+        setattr(self.env, name, None)
+
+    return property(get, set_, delete)
+
+
 def range_tree_layout(
     numels: dict[str, sympy.Expr], no_r_dim: bool, no_x_dim: bool
 ) -> list[tuple[str, int | None, int | None]]:
@@ -920,9 +954,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                     # A must be > B .
                     #
                     first = remaining[current_group]
-                    if sv.statically_known_gt(
-                        size, first
-                    ) or sv.statically_known_gt(FloorDiv(size, first), 1):
+                    if sv.statically_known_gt(size, first) or sv.statically_known_gt(
+                        FloorDiv(size, first), 1
+                    ):
                         n_pieces = 2
                 if n_pieces > 1:
                     whole = remaining[current_group : current_group + n_pieces - 1]
@@ -930,11 +964,10 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                     if not sv.statically_known_multiple_of(size, taken):
                         raise CantSplit(size, taken)
                     pieces = [*whole, FloorDiv(size, taken)]
-                    ids = [add_range(current_group + i, p) for i, p in enumerate(pieces)]
-                    return_getters.append(
-                        # pyrefly: ignore [bad-argument-type]
-                        make_combined(pieces[1:], ids)
-                    )
+                    g = current_group
+                    ids = [add_range(g + i, p) for i, p in enumerate(pieces)]
+                    # pyrefly: ignore [bad-argument-type]
+                    return_getters.append(make_combined(pieces[1:], ids))
                 else:
                     if current_group >= len(remaining):
                         raise CantSplit(size, 0)

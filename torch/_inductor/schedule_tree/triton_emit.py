@@ -163,7 +163,7 @@ class Adapter(TritonKernel):
         self.real = real
         self.parity = real.inductor is not None
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
-        self.env: Env | None = None  # the env being emitted
+        self.tree_env: Env | None = None  # the env being emitted
         self.root: Env | None = None
         inner = [d for d in prog.dims if d.kind != "grid"]
         if self.parity:
@@ -222,9 +222,9 @@ class Adapter(TritonKernel):
     def codegen_iteration_ranges_entry(self, entry):
         # an entry is defined in the env that binds its dim: a loop-dim entry
         # in the loop body, the rest at the top (before the loop that uses it)
-        if self.env is None or self.root is None:
+        if self.tree_env is None or self.root is None:
             raise AssertionError("entries are emitted inside an Env")
-        env = self.env if entry.prefix in self.loop_prefixes else self.root
+        env = self.tree_env if entry.prefix in self.loop_prefixes else self.root
         env.header.writeline(
             f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
         )
@@ -292,13 +292,13 @@ class Emitter:
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
-            k.root = k.env = root
+            k.root = k.tree_env = root
             self.prologue(root)
             for ix in p.indices:
                 if ix.dim.kind != "seq":
                     self.entry[ix].codegen()
             self.region(root, p.body)
-            k.env = None
+            k.tree_env = None
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             k.active = OrderedSet(self.prefix.values())
@@ -541,7 +541,7 @@ class Emitter:
         statement goes to the header in program order (what precedes a loop at
         the top level is written straight to TritonKernel's body)."""
         k = self.k
-        k.env = env
+        k.tree_env = env
         k.cse._cache = env.scope
         if ordered:
             k.loads = k.compute = k.stores = env.header
@@ -608,7 +608,7 @@ class Emitter:
                     shape=v.shape,
                 )
                 return
-        env = self.k.env
+        env = self.k.tree_env
         if (
             s.name == "and_"
             and env is not None
@@ -655,7 +655,7 @@ class Emitter:
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
         other = ""
-        tree_mask = k.env is not None and k.env.is_tree_mask(mask)
+        tree_mask = k.tree_env is not None and k.tree_env.is_tree_mask(mask)
         if indexing.has_mask() and (rindex or not tree_mask):
             other = f", other={constant_repr(s.other)}"
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
