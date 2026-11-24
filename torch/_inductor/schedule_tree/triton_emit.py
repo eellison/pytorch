@@ -121,6 +121,7 @@ class Env:
     post: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     scope: Any = None  # CSE cache, scoped over the parent's
     masks: dict[Dim, Any] = dataclasses.field(default_factory=dict)  # bound here
+    emitted: OrderedSet[Any] = dataclasses.field(default_factory=OrderedSet)  # entries
 
     def __post_init__(self) -> None:
         if self.scope is None:
@@ -219,12 +220,15 @@ class Adapter(TritonKernel):
     def codegen_reduction_numels(self, buffer):
         pass
 
-    def codegen_iteration_ranges_entry(self, entry):
-        # an entry is defined in the env that binds its dim: a loop-dim entry
-        # in the loop body, the rest at the top (before the loop that uses it)
+    def emit_entry(self, entry):
+        # an entry is spelled once per Env that binds its dim: a loop-dim
+        # entry in each loop body that uses it, the rest once at the top
         if self.tree_env is None or self.root is None:
             raise AssertionError("entries are emitted inside an Env")
         env = self.tree_env if entry.prefix in self.loop_prefixes else self.root
+        if entry in env.emitted:
+            return
+        env.emitted.add(entry)
         env.header.writeline(
             f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
         )
@@ -853,7 +857,6 @@ class Emitter:
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
         k.active.discard(p)
-        tree.cache_clear()  # the entries of a sibling loop are its own
         env.flush()
         env.code.splice(inits)
         stages = ""
