@@ -164,6 +164,22 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 
+def constant_mask(
+    numel: sympy.Expr, max_block: int, grid_dim: int | None, has_zdim: bool
+) -> bool:
+    """Whether a range tree's mask is superfluous: its numel is a multiple of
+    every block it can be launched with, and, for the y grid, the launch fits
+    the y grid cap (see Note: Constant mask optimisation in
+    TritonKernel._has_constant_mask)."""
+    if V.graph.sizevars.statically_known_multiple_of(numel, max_block):
+        return (
+            grid_dim != 1
+            or has_zdim
+            or V.graph.sizevars.statically_known_leq(numel, get_max_y_grid())
+        )
+    return False
+
+
 def get_triton_reduction_function(reduction_type):
     use_helper = reduction_type in ("any", "max", "min", "prod", "fmax")
     module = "triton_helpers" if use_helper else "tl"
@@ -7721,34 +7737,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return ()
         return None
 
-    def codegen_kernel(self, name=None) -> str:
-        """
-        Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
-        metadata, and benchmarking infra.
-        """
-
-        code = IndentedBuffer()
-
+    def size_hints(self) -> dict[str, int]:
+        """Per range tree, the next power of two of its numel hint."""
         size_hints = {}
         for prefix, numel in self.numels.items():
             if prefix_is_reduction(prefix) and not self.inside_reduction:
                 continue
-
             numel_hint = V.graph.sizevars.optimization_hint(numel)
-            size_hint = next_power_of_2(int(numel_hint))
-            size_hints[prefix] = size_hint
+            size_hints[prefix] = next_power_of_2(int(numel_hint))
+        return size_hints
 
-        if name is None:
-            code.splice(self.gen_common_triton_imports())
-            device_type = V.graph.get_current_device_or_throw().type
-            if device_type == "cpu":
-                code.splice("triton_helpers.set_driver_to_cpu()")
-            else:
-                code.splice("triton_helpers.set_driver_to_gpu()")
-
-            if config.benchmark_kernel:
-                code.splice(self.imports_for_benchmark_kernel())
-
+    def kernel_signature(self) -> tuple[list[ArgName], list[Any], list[str]]:
+        """The generated kernel's argdefs and signature (buffers, size vars,
+        numel args, block constexprs) and its mutated argument names."""
         argdefs, _, signature, _ = self.args.python_argdefs()
         # maps actual expression to SizeArg if it is in sizevars replacements
         for i, arg in enumerate(signature):
@@ -7832,7 +7833,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if self.mix_order_reduction:
             add_constexpr_arg("RSPLIT_SIZE")
             add_constexpr_arg("NUM_STAGES")
+        return argdefs, signature, mutated_args
 
+    def kernel_meta(
+        self, argdefs: list[ArgName], signature: list[Any], mutated_args: list[str]
+    ) -> tuple[TritonMeta, dict[str, Any]]:
+        """triton_meta (its configs are added once the body is known) and
+        inductor_meta of the generated kernel."""
         triton_meta_signature = signature_to_meta(
             signature, size_dtype=self.index_dtype, argdefs=argdefs
         )
@@ -7870,15 +7877,76 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
-
-        # Triton compiler includes equal_to_1 args into constants even
-        # when they are not constexpr. otherwise there may be a segfault
-        # during launching the Inductor-compiled Triton kernel.
-        # https://github.com/pytorch/pytorch/issues/120478#issuecomment-1962822307
-        # https://github.com/triton-lang/triton/blob/231efe9ed2d200be0f69a07c298e4342b08efe3d/python/triton/runtime/jit.py#L384
         for arg_num in equal_1_arg_indices(signature):  # type: ignore[index]
             triton_meta["constants"][signature[arg_num].name] = 1  # type: ignore[index,union-attr]
+        return triton_meta, inductor_meta
 
+    def heuristics_decorator(
+        self,
+        size_hints: dict[str, int],
+        signature: list[Any],
+        triton_meta: TritonMeta,
+        inductor_meta: dict[str, Any],
+    ) -> str:
+        """The @triton_heuristics decorator line for this kernel."""
+        if self.fixed_config:
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    config={self.fixed_config.config!r},
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r}
+                )
+                @triton.jit
+            """
+        elif self.inside_reduction:
+            reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    size_hints={size_hints!r},
+                    reduction_hint={reduction_hint},
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r}
+                )
+                @triton.jit
+            """
+        else:
+            hint = select_tile_hint(size_hints, signature)
+            tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    size_hints={size_hints!r}, {tile_hint}
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r},
+                    min_elem_per_thread={self.min_elem_per_thread}
+                )
+                @triton.jit
+            """
+        return heuristics_line
+
+    def codegen_kernel(self, name=None) -> str:
+        """
+        Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
+        metadata, and benchmarking infra.
+        """
+
+        code = IndentedBuffer()
+        size_hints = self.size_hints()
+        if name is None:
+            code.splice(self.gen_common_triton_imports())
+            device_type = V.graph.get_current_device_or_throw().type
+            if device_type == "cpu":
+                code.splice("triton_helpers.set_driver_to_cpu()")
+            else:
+                code.splice("triton_helpers.set_driver_to_gpu()")
+
+            if config.benchmark_kernel:
+                code.splice(self.imports_for_benchmark_kernel())
+
+        argdefs, signature, mutated_args = self.kernel_signature()
+        triton_meta, inductor_meta = self.kernel_meta(argdefs, signature, mutated_args)
         self.triton_meta = triton_meta
         self.inductor_meta = inductor_meta
 
@@ -7918,42 +7986,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline("")
             code.splice(helper)
 
-        if self.fixed_config:
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    config={self.fixed_config.config!r},
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r}
-                )
-                @triton.jit
-            """
-        elif self.inside_reduction:
-            reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    size_hints={size_hints!r},
-                    reduction_hint={reduction_hint},
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r}
-                )
-                @triton.jit
-            """
-        else:
-            hint = select_tile_hint(size_hints, signature)
-            tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    size_hints={size_hints!r}, {tile_hint}
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r},
-                    min_elem_per_thread={self.min_elem_per_thread}
-                )
-                @triton.jit
-            """
-        code.splice(heuristics_line)
+        code.splice(
+            self.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
+        )
         kernel_name = name or str(Placeholder.KERNEL_NAME)
         code.writeline(
             f"def {kernel_name}({', '.join(x.full_name() for x in argdefs)}):"
@@ -8300,14 +8335,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # only use a constant mask if ynumel < max_ygrid.
         # It's faster to avoid masking at all.  But it is sound to always
         # mask.
-        if V.graph.sizevars.statically_known_multiple_of(tree.numel, max_block):
-            return (
-                tree.grid_dim != 1
-                or tree.has_zdim
-                or V.graph.sizevars.statically_known_leq(tree.numel, get_max_y_grid())
-            )
-
-        return False
+        return constant_mask(tree.numel, max_block, tree.grid_dim, tree.has_zdim)
 
     def _has_constant_xmask(self) -> bool:
         xtree = self.range_trees[0]
