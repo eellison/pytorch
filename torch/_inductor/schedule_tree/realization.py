@@ -293,7 +293,15 @@ def realize_inductor(
     if coalesce is not None:
         try:
             mismatch = tiling_mismatch(
-                kernel, grid, red, node_schedule, numel, rnumel, tiling, scores
+                kernel,
+                grid,
+                red,
+                node_schedule,
+                numel,
+                rnumel,
+                tiling,
+                scores,
+                coalesce.norm_read_writes,
             )
         except Exception as e:  # the shadow must not break codegen
             mismatch = f"{type(e).__name__}: {e}"
