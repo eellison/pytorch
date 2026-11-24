@@ -770,11 +770,15 @@ class Emitter:
         k = self.k
         acc, v = self.val[s.acc], self._upcast(self.val[s.value])
         expr = _COMBINE[s.rtype](acc, v)
+        shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
+        if s.mask is not None:
+            # TritonKernel's spelling: combine, then keep acc off the mask
+            new = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
+            expr = f"tl.where({self.val[s.mask]}, {new}, {acc})"
         if s.out in self.inplace_folds:
             code.writeline(f"{acc} = {expr}")
             self.val[s.out] = acc
             return
-        shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
 
     def loop(self, code: IndentedBuffer, lp: Loop, cache: Any) -> None:

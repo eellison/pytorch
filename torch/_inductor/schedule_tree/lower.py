@@ -356,20 +356,22 @@ class _Recorder(DefaultHandler):
             and not any(d is x for x in done)
             and (d.kind != "seq" or any(d is l.dim for l in inside))
         ]
-        value = self.identity_outside(self.mask_for(dims), rtype, acc_dtype, value)
+        # lanes outside the mask keep the accumulator (TritonKernel's
+        # `acc = where(mask, acc + v, acc)`; bit-exact with it under fp fusion)
+        mask = self.mask_for(dims)
         init, acc, out, res, red = (prog.value() for _ in range(5))
         identity = ir.Reduction.default_accumulator(rtype, acc_dtype)
         parent = self.lw.parent_region[lp]
         at = next(i for i, s in enumerate(parent) if s is lp)
         parent.insert(at, Splat(identity, acc_dtype, dims, init))
-        self.region.append(Fold(rtype, acc, value, out))
+        self.region.append(Fold(rtype, acc, value, out, mask))
         lp.iter_args.append(acc)
         lp.inits.append(init)
         lp.yields.append(out)
         lp.results.append(res)
         span = self.lw.span
         span[init] = span[acc] = OrderedSet(dims)
-        span[out] = span[res] = span[acc] | self.lw.span_of(value)
+        span[out] = span[res] = span[acc] | self.lw.span_of(value) | self.lw.span_of(mask)
         span[red] = span[res] - OrderedSet([lp.dim])
         self.region = parent
         parent.append(Reduce(rtype, dtype, res, [lp.dim], red))

@@ -183,18 +183,8 @@ def _rule_reorder(minus: list[str], plus: list[str]) -> bool:
     return sorted(minus) == sorted(plus)
 
 
-def _rule_where_add_order(minus: list[str], plus: list[str]) -> bool:
-    """acc = where(m, acc + v, acc)  vs  acc = acc + where(m, v, 0)"""
-    a = "\n".join(minus) + "\n"
-    b = "\n".join(plus) + "\n"
-    ma = re.search(r"(\w+) = (\w+) \+ (\w+)\n\2 = tl\.where\((.+?), \1, \2\)", a)
-    mb = re.search(r"(\w+) = tl\.where\((.+?), (\w+), 0\)\n(\w+) = \4 \+ \1", b)
-    return bool(ma and mb and ma.group(4) == mb.group(2))
-
-
 RULES = {
     "reorder": _rule_reorder,
-    "where_add_order": _rule_where_add_order,
 }
 
 
@@ -371,18 +361,13 @@ class TestScheduleTreeParity(TestCase):
     @parametrize("name", list(_fixtures()))
     def test_fixture(self, name):
         fn, args = _fixtures()[name]
-        allowed = {
-            "red_looped": ("where_add_order",),
-            "red_two_atoms": ("where_add_order",),
-            "red_mean_then_use": ("where_add_order",),
-            "red_plus_pw_outside": ("where_add_order",),
-        }.get(name, ())
+        allowed = ()
         fallback = "welford" if name == "layernorm_welford" else None
         self._parity(fn, args, allowed, expect_fallback=fallback)
 
     def test_dynamic_shapes(self):
         fn, args = _fixtures()["red_looped"]
-        self._parity(fn, args, ("where_add_order",), dynamic=True)
+        self._parity(fn, args, dynamic=True)
 
     @inductor_config.patch({"triton.cooperative_reductions": True})
     def test_cooperative_fallback(self):

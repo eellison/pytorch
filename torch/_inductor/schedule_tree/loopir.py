@@ -147,11 +147,12 @@ class Reduce:  # over tile axes, every lane; result keeps dims (size 1 on reduce
 
 
 @dataclasses.dataclass(eq=False)
-class Fold:  # out = combine_rtype(acc, value), every lane
+class Fold:  # out = combine_rtype(acc, value) on the lanes of `mask`, acc elsewhere
     rtype: str
     acc: Value
     value: Value
     out: Value
+    mask: Value | None = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -234,7 +235,7 @@ def uses(stmts: list[Any]) -> Counter[Value]:
         elif isinstance(s, Reduce):
             n[s.value] += 1
         elif isinstance(s, Fold):
-            n.update((s.acc, s.value))
+            n.update((s.acc, s.value) + ((s.mask,) if s.mask is not None else ()))
         elif isinstance(s, Loop):
             n.update(s.inits)
             n += uses(s.body)
@@ -266,7 +267,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
         elif isinstance(s, Reduce):
             lines.append(f"{pad}{s.out} = {s.rtype}({s.value}, tile axes {s.dims})")
         elif isinstance(s, Fold):
-            lines.append(f"{pad}{s.out} = fold {s.rtype}({s.acc}, {s.value})")
+            m = "" if s.mask is None else f", mask={s.mask}"
+            lines.append(f"{pad}{s.out} = fold {s.rtype}({s.acc}, {s.value}{m})")
 
 
 __all__ = [
