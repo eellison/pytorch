@@ -233,6 +233,11 @@ class Access:
     const: sympy.Expr
     is_write: bool
     view: tuple[Any, ...]
+    # a read whose index does not separate into digit spans (a wrapped or
+    # clamped expression of several node vars): no terms, no breakpoints, not
+    # part of the buffer's views or the coalescing scores; emitted as written.
+    # It must not read a buffer produced in the same kernel (legality).
+    opaque: bool = False
 
 
 def _offset_outside(
@@ -333,7 +338,11 @@ class Member:
                 try:
                     ts, c = terms(index, self.vars, self.ranges, cmp)
                 except NotImplementedError as e:
-                    self.bad = self.bad or str(e)
+                    if is_w:  # the write index must decode (dense-write rule)
+                        self.bad = self.bad or str(e)
+                        continue
+                    opaque = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+                    self.accesses.append(opaque)
                     continue
                 full = _full_terms(ts, c, self.ranges, cmp)
                 places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
@@ -341,7 +350,8 @@ class Member:
                 self.accesses.append(Access(buf, index, ts, full, c, is_w, view))
         views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
         for a in self.accesses:
-            views.setdefault(a.buf, OrderedSet()).add(a.view)
+            if not a.opaque:
+                views.setdefault(a.buf, OrderedSet()).add(a.view)
         self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
         self.read_bufs = OrderedSet(b for b, _ in reads)
         self.write_bufs = OrderedSet(b for b, _ in writes)

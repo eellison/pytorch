@@ -283,6 +283,9 @@ class Emitter:
         self.nacc = 0
         self.inplace_folds: OrderedSet[Value] = OrderedSet()
         self.loop_results: OrderedSet[Value] = OrderedSet()
+        self.entered: OrderedSet[Any] = (
+            OrderedSet()
+        )  # values broadcast on reduction entry
 
     # ---------------------------------------------------------------- kernel
 
@@ -628,6 +631,7 @@ class Emitter:
                     shape=v.shape,
                 )
             else:  # a reduction identity, inline as TritonKernel.reduction
+                v = self.entering(self.k.compute, v)
                 c = _identity_for(args[2], s.kwargs["identity_dtype"], v.dtype)
                 self.val[s.out] = self.k.cse.generate(
                     self.k.compute,
@@ -635,6 +639,7 @@ class Emitter:
                     dtype=v.dtype,
                     shape=v.shape,
                 )
+                self.entered.add(self.val[s.out])
                 return
         env = self.k.tree_env
         if (
@@ -803,6 +808,25 @@ class Emitter:
         finally:
             k.active = saved
 
+    def entering(self, code: IndentedBuffer, v: Any, shape: Any = None) -> Any:
+        """A value entering a reduction is broadcast once to the dense tile (a
+        fold: to its accumulator's shape, the dense tile in an Inductor-shaped
+        kernel), as TritonKernel.reduction does before masking and reducing: a
+        constant or a sub-tile value would otherwise reduce to a single lane."""
+        k = self.k
+        if v in self.entered:
+            return v
+        if shape is None:
+            if self.real.inductor is None:
+                # a tree-realized kernel's dense tile spans other members' dims
+                return v
+            shape = k.dense_size_list()
+        shape = tuple(shape)
+        expr = f"tl.broadcast_to({v}, [{', '.join(map(str, shape))}])"
+        out = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
+        self.entered.add(out)
+        return out
+
     def _upcast(self, v: Any) -> Any:
         if v.dtype in (torch.float16, torch.bfloat16):
             return V.ops.to_dtype(v, torch.float32)
@@ -816,7 +840,10 @@ class Emitter:
         from ..codegen.triton import ARG_REDUCTION_TYPES
 
         k = self.k
+        whole = not any(v in self.loop_results for v in values(s.value))
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
+        if whole:
+            vals = [self.entering(code, v) for v in vals]
         outs = values(s.out)
         dts = (
             tuple(s.dtype)
@@ -826,7 +853,6 @@ class Emitter:
         out_dtypes = [
             torch.float32 if d in (torch.float16, torch.bfloat16) else d for d in dts
         ]
-        whole = not any(v in self.loop_results for v in values(s.value))
         arg = s.rtype in ARG_REDUCTION_TYPES
         if arg and whole and vals[1].shape != vals[0].shape:
             # tl.reduce wants equal shapes: the lane index spans the reduced
@@ -879,7 +905,10 @@ class Emitter:
         plain Fold read elsewhere gets a fresh value."""
         k = self.k
         accs = tuple(self.val[a] for a in values(s.acc))
-        vals = tuple(self._upcast(self.val[v]) for v in values(s.value))
+        vals = tuple(
+            self.entering(code, self._upcast(self.val[v]), accs[0].shape)
+            for v in values(s.value)
+        )
         outs = values(s.out)
         mask = None if s.mask is None else str(self.val[s.mask])
         if all(o in self.inplace_folds for o in outs):

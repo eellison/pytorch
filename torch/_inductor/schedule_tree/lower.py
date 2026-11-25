@@ -212,8 +212,17 @@ class _Recorder(DefaultHandler):
             defined = None
         if defined is None:
             buf = lw.param(name, "in")
-            mask = self.mask_for(self.index_dims(index), self.pred)
-            span = OrderedSet(self.index_dims(index)) | lw.span_of(mask)
+            dims = self.index_dims(index)
+            if self.pred is not None and index != 0 and lw.real.inductor is not None:
+                # TritonKernel.indexing's need_dense: under a load mask an index
+                # that does not span every active tree takes all their masks
+                active = [
+                    d for d in lw.prog.dims if self.in_reduction or d.kind == "grid"
+                ]
+                if any(d not in dims for d in active):
+                    dims = active
+            mask = self.mask_for(dims, self.pred)
+            span = OrderedSet(dims) | lw.span_of(mask)
             # issued in the outermost region that binds its address and mask
             # (TritonKernel lifts loop-invariant loads to the body); a computed
             # predicate is bound where it was computed

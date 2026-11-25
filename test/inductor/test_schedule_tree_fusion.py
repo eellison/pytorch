@@ -913,6 +913,52 @@ split node var op1.d1 -> (l1[469], l0[64])
         self.assertEqual(const, 0)
         self.assertEqual({t.var: t.stride for t in ts}, {d0: 128 * hw, d1: hw, d2: 1})
 
+    def test_opaque_read_keeps_the_kernel(self):
+        # a read that does not separate (a wrapped expression of two node vars
+        # with a symbolic modulus) is opaque: no breakpoints, the node still
+        # unifies on its other accesses; the same read of an in-kernel producer
+        # is refused by name, and an opaque write declines the member
+        g, s = self._symbolic_graph()
+        wrapped = ModularIndexing(320 * d0 + d1, 1, s) + 1225 * FloorDiv(
+            320 * d0 + d1, s
+        )
+        with V.set_graph_handler(g):
+            m = _node(
+                "op1",
+                [(d0, 4), (d1, 320)],
+                [],
+                [("x", wrapped), ("w", d1)],
+                [("y", 320 * d0 + d1)],
+            )
+            self.assertIsNone(m.bad)
+            self.assertEqual([a.opaque for a in m.accesses], [True, False, False])
+            self.assertEqual(list(m.inconsistent), [])
+            k = Kernel([m])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(sorted(map(str, k.sizes.values())), ["320", "4"])
+            k2 = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 4), (d1, 320)],
+                        [],
+                        [("a", 320 * d0 + d1)],
+                        [("x", 320 * d0 + d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 4), (d1, 320)],
+                        [],
+                        [("x", wrapped)],
+                        [("y", 320 * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIn("through an opaque index", k2.error or "")
+            bad = _node("op2", [(d0, 4), (d1, 320)], [], [("x", d1)], [("y", wrapped)])
+            self.assertIn("non-separable", bad.bad or "")
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one
         with V.set_graph_handler(_FakeGraph()):

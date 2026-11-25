@@ -651,6 +651,36 @@ class TestScheduleTreeParity(TestCase):
         fn, make = _symbolic_radix(name)
         self._parity(fn, make(64), dynamic=True)
 
+    @parametrize("name", ["pw_wrap", "red_ceil_chunk"])
+    def test_dynamic_opaque_access(self, name):
+        # reads that do not separate (a wrap with a symbolic modulus; the
+        # wrapped read of a ceil-chunked split reduction) are emitted as
+        # written and the kernel is still the tree's
+        fns = {
+            "pw_wrap": (lambda x: x.t().reshape(-1, x.shape[0] * 5) + 1, (64, 1225)),
+            "red_ceil_chunk": (lambda x: x.sum((0, 1, 2)), (64, 7, 7, 2560)),
+        }
+        fn, shape = fns[name]
+        self._parity(fn, (torch.randn(*shape, device=GPU_TYPE),), dynamic=True)
+
+    def test_static_split_reduction_masked_broadcast_read(self):
+        # a split reduction whose masked body also reads a per-channel operand:
+        # under the body's predicate that non-dense load takes every tree's
+        # mask (TritonKernel.indexing's need_dense)
+        def fn(g, x, m):
+            return (g * (x.float() - m)).sum((0, 2, 3))
+
+        g = torch.randn(128, 192, 71, 71, device=GPU_TYPE)
+        x = torch.randn(128, 192, 71, 71, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        m = torch.randn(1, 192, 1, 1, device=GPU_TYPE)
+        self._parity(fn, (g, x, m))
+
+    def test_static_split_reduction_wrapped_read(self):
+        # Inductor's split reduction of a numel its chunk does not divide reads
+        # ModularIndexing(C*p0 + p2, 1, numel) under its own mask: opaque
+        self._parity(lambda x: x.sum(), (torch.randn(128, 149, 149, device=GPU_TYPE),))
+
     def test_dynamic_argreduce_flat_lane(self):
         # argmin over a sliced (s0 - 1, 4, 4) buffer with no logical index:
         # the lane is the node's flattened reduction position (Inductor's

@@ -78,6 +78,7 @@ class ShadowRecord:
     # lowering at codegen reproduced the fusion-time program text (None: the
     # kernel was lowered once)
     idempotent: bool | None = None
+    opaque: int = 0  # accesses emitted as written (no digit spans)
 
 
 shadow_log: list[ShadowRecord] = []
@@ -101,6 +102,7 @@ def _shadow_tree_record(
         tiling_mismatch=real.inductor.tiling_mismatch if real.inductor else None,
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
+        opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         tails=dict(real.tails),
         dims=[
             {
@@ -277,6 +279,12 @@ def _has_intermediate(
     )
 
 
+def _why(reason: str, n_opaque: int) -> str:
+    """Decline reason, tagged when the members hold opaque accesses so the
+    census can tell declines that an opaque link may explain."""
+    return f"{reason} [opaque={n_opaque}]" if n_opaque else reason
+
+
 def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -299,13 +307,14 @@ def plan_kernel(
         for s in snodes:
             backend._prepare_loop_body(s._body)
     members = [Member.from_scheduler_node(s) for s in snodes]
+    n_opaque = sum(a.opaque for m in members for a in m.accesses)
     for m in members:
         if m.bad:
-            return None, f"{m.name}: {m.bad}"
+            return None, _why(f"{m.name}: {m.bad}", n_opaque)
     split = dict(split or {})
     kernel = Kernel(members, split, grid_reduced)
     if kernel.error:
-        return None, kernel.error
+        return None, _why(kernel.error, n_opaque)
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -324,11 +333,11 @@ def plan_kernel(
                     split.update(res)
                     kernel = Kernel(members, split, grid_reduced)
                     if kernel.error:
-                        return None, kernel.error
+                        return None, _why(kernel.error, n_opaque)
                 else:
                     why = "tiling boundaries did not settle after 4 refinements"
             if real is None and inductor_only:
-                return None, f"inductor realization: {why}"
+                return None, _why(f"inductor realization: {why}", n_opaque)
             if real is None:
                 reals = realize(kernel, min_programs)
                 if not reals:
@@ -341,7 +350,7 @@ def plan_kernel(
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()
     except NotImplementedError as e:
-        return None, str(e)
+        return None, _why(str(e), n_opaque)
     finally:
         metrics.generated_kernel_count = count
     plan = Plan(kernel, real, members, min_programs, renames, emitter, src)
