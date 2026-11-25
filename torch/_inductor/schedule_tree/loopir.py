@@ -130,6 +130,9 @@ class Op:
 class Load:  # masked-off lanes do not access memory and read `other`
     buf: Param
     index: sympy.Expr
+    # the range-tree masks of the dims the address spans (TritonKernel's
+    # mask_vars); the ops.masked predicate in force is the enclosing Masked's,
+    # and the lanes touched are both: lanes(mask, pred)
     mask: Value | None
     other: Any
     out: Value
@@ -141,9 +144,6 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # (`invariant`: TritonKernel._reduction_invariant_indexing_shape)
     dense: bool = False
     invariant: bool = False
-    # the ops.masked predicate this load is the direct result of: the
-    # predicate is not a mask of that result (TritonKernel.masked discards it)
-    masked_result: Value | None = None
     # a repeated ops.load of a buffer stored in this kernel: `out` is the
     # value the first read defined (record-time CSE keeps one value), the
     # statement stands for the read itself, which TritonKernel spells as a
@@ -162,6 +162,33 @@ class Store:
     # issued inside a reduction's iteration space: the store's address sees
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
+
+
+@dataclasses.dataclass(eq=False)
+class Masked:
+    """ops.masked's scope (TritonKernel's `_load_mask`): `body` runs under
+    `pred`, the conjunction of the body's own mask with the enclosing
+    predicate, recorded ahead of the statement new mask first (mask_loads).
+    A Load in the body touches lanes(mask, pred). `result` is the body's
+    value: on the direct path (`direct`: every output of the body is a raw
+    load of a buffer the kernel does not produce) a Load carrying `other`;
+    else the body's loads keep the default `other` and the enclosing region
+    selects where(pred, result, full(other)) right after. A value made in
+    the body is visible later only as `result` or inside another Masked body
+    under the same `pred` (TritonKernel's CSE is keyed by the mask's name);
+    no Loop opens inside a Masked body and no Masked sits in a preamble."""
+
+    pred: Value
+    other: Any
+    body: list[Any] = dataclasses.field(default_factory=list)
+    result: Value | None = None
+    direct: bool = False
+
+
+def lanes(mask: Value | None, pred: Value | None) -> tuple[Value, ...]:
+    """The predicates a memory op runs under: its own range-tree mask and the
+    ops.masked predicate in force; every lane rule takes both."""
+    return tuple(v for v in (mask, pred) if v is not None)
 
 
 @dataclasses.dataclass(eq=False)
@@ -417,6 +444,9 @@ def uses(stmts: list[Any]) -> Counter[Value]:
             n.update(s.inits)
             n += uses(s.body)
             n.update(s.yields)
+        elif isinstance(s, Masked):
+            n[s.pred] += 1
+            n += uses(s.body)
     return n
 
 
@@ -429,9 +459,16 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     rule: a region is cut into segments at each Loop, and an op made in
     segment k is not used in segment k+1 (Inductor invalidates its CSE when
     a loop closes), except loads (its outside_loop_vars), masks and values
-    computed from indices and constants alone (range-tree names)."""
+    computed from indices and constants alone (range-tree names). Masked:
+    a value made in the body is used later only while its predicate is in
+    force (the body, a body nested in it, a later body under the same
+    predicate) or once it is the result of a Masked under that predicate; the direct path's result is a Load carrying `other`
+    and a where-path body's loads keep the default; no Loop inside, none
+    in a preamble."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
+    load_of: dict[Value, Load] = {}  # load value -> its statement
+    scoped: dict[Value, Value] = {}  # value made in a Masked body -> its pred
     # storage -> (buffer stored to it, its index, scattered), first store in
     # program order; `scattered`: a gathered address or a store mode, after
     # which the storage may not be loaded at all nor stored again
@@ -452,9 +489,13 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
 
     segs: dict[int, int] = {}  # id(stmts) -> segment being walked
 
+    pred_stack: list[Value | None] = [None]  # the ops.masked predicate in force
+
     def check_use(v: Any, where: str) -> None:
         if isinstance(v, Value) and v not in defined:
             problems.append(f"{where}: {v} used before its definition")
+        elif isinstance(v, Value) and v in scoped and scoped[v] not in pred_stack:
+            problems.append(f"{where}: {v} is used outside its masked scope")
         elif isinstance(v, Value) and v in escaped and v not in crossing:
             problems.append(f"{where}: {v} is used after the loop that made it")
         elif isinstance(v, Value) and v in made and v not in crossing:
@@ -467,10 +508,46 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     def dims_of(v: Value) -> tuple[Dim, ...]:
         return tuple(v.dims)
 
-    def walk(stmts: list[Any], loops: list[Loop]) -> None:
+    def walk(stmts: list[Any], loops: list[Loop], preamble: bool = False) -> None:
         sid = id(stmts)
         segs[sid] = 0
         for s in stmts:
+            if isinstance(s, Masked):
+                check_use(s.pred, "masked")
+                if s.pred.dtype not in (None, torch.bool):
+                    problems.append(f"masked {s.pred}: predicate is {s.pred.dtype}")
+                if preamble:
+                    problems.append(f"masked {s.pred}: inside a loop preamble")
+                if any(isinstance(b, Loop) for b in s.body):
+                    problems.append(f"masked {s.pred}: a loop opens inside")
+                before = OrderedSet(made)
+                pred_stack.append(s.pred)
+                walk(s.body, loops)
+                pred_stack.pop()
+                if s.result not in defined:
+                    problems.append(f"masked {s.pred}: result {s.result} undefined")
+                for v in made:
+                    if v not in before and v is not s.result:
+                        scoped[v] = s.pred
+                # the result escapes, a value of an earlier body under the
+                # same predicate included (TritonKernel.masked returns the
+                # CSE hit)
+                if scoped.get(s.result) is s.pred:
+                    del scoped[s.result]
+                ld = load_of.get(s.result)
+                for b in s.body:
+                    if isinstance(b, Load) and not b.again and not s.direct:
+                        if b.other != _default_other(b):
+                            problems.append(
+                                f"masked {s.pred}: where-path load {b.out} carries other={b.other}"
+                            )
+                if s.direct and (
+                    ld is None or ld.other != (s.other or _default_other(ld))
+                ):
+                    problems.append(
+                        f"masked {s.pred}: direct result {s.result} is not a load of other={s.other}"
+                    )
+                continue
             if isinstance(s, Op):
                 for a in s.args:
                     check_use(a, s.name)
@@ -530,9 +607,11 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                                 f"load {s.out}: indirect {sym} used before {v}"
                             )
                 crossing.add(s.out)  # issued outside a loop it survives the loop
-                check_use(s.mask, f"load {s.buf}")
-                if s.mask is not None and s.mask.dtype not in (None, torch.bool):
-                    problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
+                load_of.setdefault(s.out, s)
+                for m in lanes(s.mask, pred_stack[-1]):
+                    check_use(m, f"load {s.buf}")
+                    if m.dtype not in (None, torch.bool):
+                        problems.append(f"load {s.buf}: mask {m} is {m.dtype}")
             elif isinstance(s, Store):
                 st = s.buf.storage or s.buf.name
                 gathered = any(
@@ -586,7 +665,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if rt is not None and len(values(s.out)) != rt.ncarry():
                     problems.append(f"fold {s.rtype} {s.out}: arity {rt.ncarry()}")
             elif isinstance(s, Loop):
-                walk(s.preamble, loops)  # defined ahead of the loop, outside it
+                walk(s.preamble, loops, True)  # defined ahead of the loop, outside it
                 n = len(s.iter_args)
                 if not (len(s.inits) == len(s.yields) == len(s.results) == n):
                     problems.append(f"loop {s.dim}: carry arity mismatch")
@@ -619,6 +698,12 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     return problems
 
 
+def _default_other(ld: Load) -> Any:
+    """The `other` a load spells with no ops.masked value: TritonKernel.load's."""
+    dt = ld.buf.dtype
+    return 0.0 if dt is not None and dt.is_floating_point else 0
+
+
 def _outs(x: Any) -> str:
     return ", ".join(map(str, values(x)))
 
@@ -641,6 +726,10 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             lines.append(f"{pad}loop {s.dim}{rng} iter({iters}) -> {res}:")
             _print(s.body, lines, depth + 1)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
+        elif isinstance(s, Masked):
+            d = " direct" if s.direct else ""
+            lines.append(f"{pad}masked {s.pred} other={s.other}{d} -> {s.result}:")
+            _print(s.body, lines, depth + 1)
         elif isinstance(s, Op):
             lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))})")
         elif isinstance(s, Load):
@@ -672,6 +761,7 @@ __all__ = [
     "Load",
     "Loop",
     "Mask",
+    "Masked",
     "Op",
     "Param",
     "Partial",
@@ -680,6 +770,7 @@ __all__ = [
     "Splat",
     "Store",
     "Value",
+    "lanes",
     "uses",
     "values",
     "verify",

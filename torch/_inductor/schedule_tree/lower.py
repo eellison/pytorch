@@ -40,6 +40,7 @@ from .loopir import (
     Load,
     Loop,
     Mask,
+    Masked,
     Op,
     Param,
     Partial,
@@ -92,16 +93,37 @@ class Leaf:
 
 @dataclasses.dataclass(eq=False)
 class Region:
-    """One nesting level of the program: the top or a loop body. A Value is
-    defined in one region and visible from it and the regions nested in it."""
+    """One nesting level of the program: the top, a loop body or an
+    ops.masked body. A Value is defined in one region and visible from it and
+    the regions nested in it."""
 
-    stmts: list[Any]  # prog.body or Loop.body
+    stmts: list[Any]  # prog.body, Loop.body or Masked.body
     parent: Region | None
     loop: Loop | None  # the loop this region is the body of
     dims: list[Dim]  # bound at this level
+    masked: Masked | None = None  # the ops.masked this region is the body of
 
     def chain(self) -> list[Region]:
         return (self.parent.chain() if self.parent else []) + [self]
+
+    @property
+    def pred(self) -> Any:
+        """The ops.masked predicate in force: the innermost Masked's."""
+        for r in reversed(self.chain()):
+            if r.masked is not None:
+                return r.masked.pred
+        return None
+
+    @property
+    def scope(self) -> Region:
+        """The loop body or top level the record-time caches live in: a
+        Masked region scopes the predicate, and the caches key on it
+        (TritonCSE.augment_key) under the enclosing level, so two masked
+        bodies under one predicate share, as TritonKernel's do."""
+        r = self
+        while r.masked is not None and r.parent is not None:
+            r = r.parent
+        return r
 
     @property
     def active(self) -> list[Dim]:
@@ -126,14 +148,32 @@ class _Recorder(DefaultHandler):
         self.lw, self.leaf, self.region = lw, leaf, region
         self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
-        self.pred: Any = None  # conjunction of the enclosing ops.masked predicates
-        # the `other` the loads of a direct-path ops.masked body carry
-        # (TritonKernel's mask_loads(value=other)); None on the where path
-        self.masked_other: Any = None
 
     @property
     def loops(self) -> list[Loop]:
         return self.region.loops
+
+    @property
+    def pred(self) -> Any:
+        """The ops.masked predicate in force (the enclosing Masked's)."""
+        return self.region.pred
+
+    @property
+    def masked_other(self) -> Any:
+        """The `other` the loads of a direct-path ops.masked body carry
+        (TritonKernel's mask_loads(value=other)); None on the where path."""
+        for r in reversed(self.region.chain()):
+            if r.masked is not None:
+                return r.masked.other if r.masked.direct else None
+        return None
+
+    def depth(self, v: Any) -> int:
+        """Position in the current region chain of the region defining `v`;
+        a value from a sibling masked body under the same predicate (a CSE
+        hit there) counts as the current region's."""
+        chain = self.region.chain()
+        r = self.lw.region_of[id(v)]
+        return chain.index(r) if r in chain else len(chain) - 1
 
     def indirect_indexing(
         self, var: Any, size: Any, check: bool = True, wrap_neg: bool = True
@@ -220,11 +260,13 @@ class _Recorder(DefaultHandler):
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
 
     def cse(self, key: tuple[Any, ...], make: Any, region: Region | None = None) -> Any:
-        cache = self.lw.cache
-        for r in reversed(self.region.chain()):
+        # keyed on the predicate in force and kept per enclosing level, as
+        # TritonCSE.augment_key partitions by the load mask's name
+        cache, key = self.lw.cache, (key, self.pred)
+        for r in reversed(self.region.scope.chain()):
             if (r, key) in cache:
                 return cache[(r, key)]
-        v = cache[(region or self.region, key)] = make()
+        v = cache[((region or self.region).scope, key)] = make()
         return v
 
     def conj(self, preds: list[Any]) -> Any:
@@ -232,14 +274,17 @@ class _Recorder(DefaultHandler):
         defines its operands: a conjunction of root masks first wanted inside
         a loop is placed ahead of that loop, where a hoisted load can use it
         (the Emitter spells tree-mask conjunctions inline, so placement is
-        not text)."""
+        not text). Under an ops.masked predicate nothing is hoisted: the
+        conjunction belongs to the body (TritonKernel's CSE scope)."""
         m = None
         chain = self.region.chain()
         for p in filter(None, preds):
             if m is None:
                 m = p
                 continue
-            depth = max(chain.index(self.lw.region_of[id(v)]) for v in (m, p))
+            depth = len(chain) - 1
+            if self.pred is None:
+                depth = max(self.depth(v) for v in (m, p))
             region = chain[depth]
             before = chain[depth + 1] if depth + 1 < len(chain) else None
             m = self.lw.op(region, "and_", (m, p), before=before)
@@ -269,20 +314,20 @@ class _Recorder(DefaultHandler):
         )
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
-        """ops.masked lowered away. TritonKernel.masked's decision, taken
-        from the body's graph before it runs: when every output of the body
-        is a raw load of a buffer this kernel does not produce (and not an
-        unspec scalar), the loads inside take `other` and the result is the
-        load itself; otherwise the loads keep their default `other` and the
-        result is where(pred, result, other) with `other` a full tile. The
+        """ops.masked as a Masked region: its body records under the
+        conjoined predicate (new mask first, as TritonKernel.mask_loads),
+        with TritonKernel.masked's decision taken from the body's graph before
+        it runs: when every output of the body is a raw load of a buffer this
+        kernel does not produce (and not an unspec scalar), the loads inside
+        take `other` and the result is the load itself; otherwise the loads
+        keep their default `other` and the result is where(pred, result,
+        other) with `other` a full tile, recorded after the region. The
         predicate is dropped from the result's mask_vars either way."""
         from ..codegen.triton_utils import should_unwrap_unspec_arg
 
         produced = OrderedSet(self.lw.kernel.producers(self.leaf.member).values())
         outs = (
-            [n for n in body.graph.find_nodes(op="output")]
-            if hasattr(body, "graph")
-            else []
+            list(body.graph.find_nodes(op="output")) if hasattr(body, "graph") else []
         )
         direct = bool(outs)
         for node in outs:
@@ -293,20 +338,22 @@ class _Recorder(DefaultHandler):
                     or should_unwrap_unspec_arg(arg.args[1])
                 ):
                     direct = False
-        saved, self.pred = self.pred, self.conj([self.pred, mask])
-        saved_other, self.masked_other = self.masked_other, (other if direct else None)
-        pred = self.pred
+        pred = self.conj([mask, self.pred])
+        m = Masked(pred, other, direct=direct)
+        saved = self.region
+        saved.stmts.append(m)
+        self.region = Region(m.body, saved, None, [], m)
         try:
             result = body()
         finally:
-            self.pred, self.masked_other = saved, saved_other
+            self.region = saved
+        m.result = result
         if direct:
             ld = self.lw.load_stmt.get(result)
             if ld is None or ld.other != other:
                 raise NotImplementedError(
                     "schedule_tree: masked body result is not its load"
                 )
-            ld.masked_result = pred
             return result
         # `other` spelled as a full tile of the result's shape, selected by the
         # conjoined predicate (TritonKernel.masked's new_mask), which the
@@ -327,7 +374,11 @@ class _Recorder(DefaultHandler):
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
             dense = invariant = False
-            if self.pred is not None and index != 0 and lw.real.inductor is not None:
+            if (
+                self.pred is not None
+                and not index.is_number
+                and lw.real.inductor is not None
+            ):
                 # TritonKernel.indexing's need_dense: under a load mask an index
                 # that does not span every active tree takes all their masks
                 # and is broadcast to the dense tile (a tree with no tail still
@@ -341,8 +392,9 @@ class _Recorder(DefaultHandler):
                         invariant = True
                     else:
                         dims, dense = active, True
-            mask = self.mask_for(dims, self.pred)
-            span = OrderedSet(dims) | lw.span_of(mask)
+            # the range-tree masks only: the predicate is the region's
+            mask = self.mask_for(dims)
+            span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
             # issued in the outermost region that binds its address and mask
             # (TritonKernel lifts loop-invariant loads to the body); a computed
             # predicate is bound where it was computed
@@ -355,10 +407,8 @@ class _Recorder(DefaultHandler):
             chain = self.region.chain()
             for sym in index.free_symbols:
                 v = lw.prog.indirect.get(sym)
-                if v is not None:
-                    bound = lw.region_of[id(v)]
-                    if chain.index(bound) > chain.index(region):
-                        region = bound
+                if v is not None and self.depth(v) > chain.index(region):
+                    region = chain[self.depth(v)]
 
             fresh: dict[str, Any] = {}
             # a zero `other` of a direct-path body spells as the default
@@ -374,7 +424,7 @@ class _Recorder(DefaultHandler):
                     buf, index, mask, other, out, self.in_reduction, dense, invariant
                 )
                 fresh["ld"] = ld
-                lw.load_stmt[out], lw.load_pred[out] = ld, self.pred
+                lw.load_stmt[out] = ld
                 if region is self.region:
                     region.stmts.append(ld)
                 else:
@@ -730,9 +780,6 @@ class Lowering:
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
-        self.load_pred: dict[
-            Any, Any
-        ] = {}  # load value -> ops.masked predicate at issue
         self.prog = Program(name, real.dims, indices=list(real.indices.values()))
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
@@ -775,13 +822,17 @@ class Lowering:
         for an op hoisted out of the region being recorded) with record-time
         CSE over the region chain, segment-scoped."""
         kwargs = kwargs or {}
-        key: Any = ("op", name, args, tuple(sorted(kwargs.items())))
+        # keyed on the predicate in force and kept per enclosing level
+        # (TritonCSE.augment_key: nothing outside a masked body is a hit
+        # inside it, two bodies under one predicate share)
+        key: Any = ("op", name, args, tuple(sorted(kwargs.items())), region.pred)
         try:
             hash(key)
         except TypeError:
             key = None
+        scope = (before or region).scope
         if key is not None:
-            for r, seg in reversed(self.visible(before or region)):
+            for r, seg in reversed(self.visible(scope)):
                 hit = self.op_cache.get((r, seg, key))
                 if hit is not None:
                     return hit
@@ -793,7 +844,7 @@ class Lowering:
         else:
             region.before(before, stmt)
         if key is not None:
-            self.op_cache[(region, self.segment(region, before), key)] = out
+            self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
         self.region_of[id(out)] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:

@@ -1546,6 +1546,67 @@ class TestLoopIR(TestCase):
         lp.body.insert(0, prog.body.pop(0))
         self.assertEqual(loopir.verify(prog, sv), [])
 
+    def test_verify_masked_rules(self):
+        # a value made in a Masked body is used later only as the result or
+        # under the same predicate; a direct result is a Load carrying other;
+        # a where-path body's loads keep the default other; no Loop inside
+        x = loopir.Dim("a0", 64, "grid", axis=0)
+        prog = loopir.Program("p", [x])
+        inp = loopir.Param("in0", "in", torch.float32, [64], [1])
+        c, p0, ld, inner, out = (prog.value() for _ in range(5))
+        for t in (c, ld, inner, out):
+            t.dims, t.dtype = (x,), torch.float32
+        p0.dims, p0.dtype = (x,), torch.bool
+        i = sympy.Symbol("i_l0")
+        m = loopir.Masked(
+            p0, 2.0, [loopir.Load(inp, i, None, 2.0, ld, False)], ld, True
+        )
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, c),
+            loopir.Op("gt", (c, c), {}, p0),
+            m,
+            loopir.Op("add", (ld, c), {}, out),
+        ]
+        self.assertEqual(loopir.verify(prog), [])
+        self.assertIn("masked %2 other=2.0 direct -> %3:", str(prog))
+        m.body.append(loopir.Op("neg", (ld,), {}, inner))
+        prog.body.append(loopir.Op("add", (inner, c), {}, out))
+        problems = loopir.verify(prog)
+        self.assertTrue(
+            any("outside its masked scope" in p for p in problems), problems
+        )
+        prog.body.pop()
+        prog.body.append(
+            loopir.Masked(p0, 0.0, [loopir.Op("add", (inner, c), {}, out)], out)
+        )
+        self.assertEqual(loopir.verify(prog), [])  # same predicate: shared
+        # a body nested in the one that made the value sees it too
+        p1 = prog.value()
+        p1.dims, p1.dtype = (x,), torch.bool
+        m.body.append(loopir.Op("and_", (p0, p0), {}, p1))
+        m.body.append(
+            loopir.Masked(p1, 0.0, [loopir.Op("neg", (inner,), {}, out)], out)
+        )
+        self.assertEqual(loopir.verify(prog), [])
+        m.body.pop()
+        m.body.pop()
+        # the inner value escapes once a Masked under the predicate returns it
+        prog.body.append(loopir.Masked(p0, 0.0, [], inner, True))
+        prog.body.append(loopir.Op("add", (inner, c), {}, out))
+        problems = loopir.verify(prog)
+        self.assertEqual([p for p in problems if "masked scope" in p], [])
+        prog.body.pop()
+        prog.body.pop()
+        m.body[0].other = 0.0
+        self.assertTrue(any("direct result" in p for p in loopir.verify(prog)))
+        m.direct = False
+        self.assertEqual(loopir.verify(prog), [])
+        m.body[0].other = 2.0
+        self.assertTrue(any("where-path load" in p for p in loopir.verify(prog)))
+        m.body[0].other = 0.0
+        m.body.append(loopir.Loop(loopir.Dim("a1", 8, "seq", axis=1)))
+        self.assertTrue(any("a loop opens inside" in p for p in loopir.verify(prog)))
+
     def test_verify_scatter_storage_rules(self):
         # a scattered storage (gathered address or a store mode) is never
         # loaded and stored exactly once; the mode is None or atomic_add

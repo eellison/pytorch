@@ -1150,7 +1150,18 @@ class TestScheduleTreeParity(TestCase):
         }
         self._parity(fns[name], (x, res, w, b, c, d))
 
-    @parametrize("name", ["slice_of_producer", "two_other_paths", "unspec_scalar"])
+    @parametrize(
+        "name",
+        [
+            "pad_cat_bf16",
+            "slice_of_producer",
+            "two_other_paths",
+            "unspec_scalar",
+            "nested_pads",
+            "const_index_under_pred",
+            "recompute_inside",
+        ],
+    )
     def test_masked_need_where(self, name):
         # TritonKernel.masked returns the load with `other` only when the
         # body's output is a raw load of a buffer not produced in the kernel
@@ -1186,11 +1197,31 @@ class TestScheduleTreeParity(TestCase):
         def unspec_scalar(x, s):
             return F.pad(x * s, (0, 2), value=2.0) + 1
 
+        def nested_pads(x):
+            # two levels of ops.masked (pyhpc's shape): the inner body's bounds
+            # test is recomputed under the outer predicate (TritonKernel's CSE
+            # is keyed by the mask) and the conjunction is (mask, prior)
+            return F.pad(F.pad(x, (2, 0))[:, 1:], (0, 3))
+
+        def const_index_under_pred(x, w):
+            # a constant-index load inside a masked body takes the predicate
+            # as its only mask: tl.where(pred, broadcast, 0) after the load
+            return F.pad(x * w[25], (0, 2))
+
+        def recompute_inside(x):
+            # x + 1 at the root and again inside the masked body: no CSE hit
+            # across the predicate, Inductor recomputes it under the mask
+            y = x + 1
+            return torch.where(x > 0, y, F.pad(y, (0, 2))[:, :-2])
+
         cases = {
             "pad_cat_bf16": (pad_cat_bf16, (a, b)),
             "slice_of_producer": (slice_of_producer, (x, y)),
             "two_other_paths": (two_other_paths, (x, y)),
             "unspec_scalar": (unspec_scalar, (x, s)),
+            "nested_pads": (nested_pads, (x,)),
+            "const_index_under_pred": (const_index_under_pred, (x, y[0])),
+            "recompute_inside": (recompute_inside, (x,)),
         }
         fn, args = cases[name]
         self._parity(fn, args)

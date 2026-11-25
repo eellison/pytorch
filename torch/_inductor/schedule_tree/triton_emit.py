@@ -52,6 +52,7 @@ from .loopir import (
     Load,
     Loop,
     Mask,
+    Masked,
     Op,
     Param,
     Partial,
@@ -616,10 +617,15 @@ class Emitter:
             if isinstance(s, Op):
                 self.op(s)
             elif isinstance(s, Load):
+                # a load under a computed mask or an ops.masked predicate
+                # follows the mask (TritonKernel.get_load_buffer's tmpmask), a
+                # gather its index value (TritonKernel.indirect_load)
                 pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
-                # a gather follows its index value (TritonKernel.indirect_load)
+                pure = pure and k._load_mask is None
                 gathered = any(x in self.p.indirect for x in s.index.free_symbols)
                 self.load(k.loads if pure and not gathered else k.compute, s)
+            elif isinstance(s, Masked):
+                self.masked(env, s)
             elif isinstance(s, Store):
                 # TritonKernel's post_loop_store: a reduction node's store comes
                 # last in a persistent kernel and right after the post-loop
@@ -642,6 +648,26 @@ class Emitter:
                 self.fold(env, k.compute, s)
             else:
                 raise AssertionError(f"unknown statement {s!r}")
+
+    def masked(self, env: Env, s: Masked) -> None:
+        """TritonKernel.mask_loads: the body's statements see the predicate
+        as `_load_mask` (their CSE key, need_dense, the integer-index mask and
+        the `other` of a scalar load); `_load_other` stays None, `other` is
+        each Load's own. TritonKernel.masked then drops the predicate from
+        the result's mask_vars (the where path's result does it in `op`)."""
+        k, pv = self.k, self.val[s.pred]
+        saved = k._load_mask
+        k._load_mask = pv
+        try:
+            for st in s.body:
+                self._stmt(env, st)
+        finally:
+            k._load_mask = saved
+        if s.direct:
+            r = self.val[s.result]
+            r.mask_vars = OrderedSet(
+                m for m in r.mask_vars if m is not pv and str(m) != str(pv)
+            )
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
@@ -747,36 +773,39 @@ class Emitter:
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-        # a dense Load takes TritonKernel.indexing's need_dense path: the
-        # address broadcast to the active trees' tile when it does not span
-        # them all (the program's mask stays the operand)
-        indexing = k.indexing(
-            index, override_mask=mask, block_ptr=False, dense_indexing=s.dense
-        )
-        if s.invariant:
-            # TritonKernel's reduction-invariant masked load: the address
-            # broadcast to its own row shape (the reduction axis stays 1)
-            shape = k._broadcast_shape_with_masks(
-                TritonSymbols.get_block_shape(indexing.index), indexing.mask_vars
+        scalar = is_sympy_integer_like(index)
+        unspec = should_unwrap_unspec_arg(name)
+        pred = k._load_mask
+        tree_mask = k.tree_env is not None and k.tree_env.is_tree_mask(mask)
+        if (
+            pred is not None
+            and not scalar
+            and not unspec
+            and (mask is None or tree_mask)
+        ):
+            # under an ops.masked predicate TritonKernel.indexing takes its
+            # own need_dense / reduction-invariant path and adds the predicate
+            # to the range-tree masks of the address; the program's lanes and
+            # its dense / invariant proofs must agree with what it infers
+            indexing = k.indexing(
+                index, block_ptr=False, allow_reduction_invariant_indexing=True
             )
-            if shape:
-                shape_str = "[" + ", ".join(map(str, shape)) + "]"
-                indexing = dataclasses.replace(
-                    indexing,
-                    index_str=f"tl.broadcast_to({indexing.index_str}, {shape_str})",
-                    expand_shape=tuple(shape),
-                )
+            self._check_lanes(s, name, index, mask, pred, indexing)
+        else:
+            # a dense Load takes TritonKernel.indexing's need_dense path: the
+            # address broadcast to the active trees' tile when it does not
+            # span them all (the program's mask stays the operand)
+            indexing = k.indexing(
+                index, override_mask=mask, block_ptr=False, dense_indexing=s.dense
+            )
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
         other = ""
-        tree_mask = k.tree_env is not None and k.tree_env.is_tree_mask(mask)
-        if indexing.has_mask() and (rindex or not tree_mask):
+        if indexing.has_mask() and (rindex or not tree_mask or pred is not None):
             other = f", other={constant_repr(s.other)}"
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
         make_line: Any = lambda line: line  # noqa: E731
-        scalar = is_sympy_integer_like(index)
-        unspec = should_unwrap_unspec_arg(name)
         if unspec:
             # as TritonKernel.load: an unspec 0-d tensor is the scalar argument
             # itself (passed as float32 when half: triton_utils.signature_of)
@@ -837,14 +866,7 @@ class Emitter:
             if not gathered:
                 k.num_load -= 1
         v.mask_vars = indexing.mask_vars
-        if s.masked_result is not None:
-            # TritonKernel.masked: the body's predicate is not a mask of the
-            # value the body returns
-            pv = self.val[s.masked_result]
-            v.mask_vars = OrderedSet(
-                m for m in v.mask_vars if m is not pv and str(m) != str(pv)
-            )
-        if scalar:
+        if scalar and not unspec:
             line = f"tl.broadcast_to({v}, {indexing.expand_str})"
             v = k.cse.generate(code, line, dtype=dtype, shape=indexing.expand_shape)
             if indexing.mask_vars:
@@ -856,6 +878,26 @@ class Emitter:
                 shape = k._broadcast_shape_with_masks(v.shape, indexing.mask_vars)
                 v = k.cse.generate(code, line, dtype=dtype, shape=shape)
         self.val[s.out] = v
+
+    def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
+        """TritonKernel.indexing's masks and broadcast for a load under a
+        predicate against the program's: lanes(mask, pred), `dense`,
+        `invariant`. A disagreement is an Emitter inference contradicting the
+        IR, an error rather than a decline."""
+        k = self.k
+        want = OrderedSet(str(mask).split(" & ")) if mask is not None else OrderedSet()
+        want.add(str(pred))
+        got = OrderedSet(str(m) for m in indexing.mask_vars)
+        bc = indexing.index_str.startswith("tl.broadcast_to(")
+        dense_shape = tuple(map(str, k.dense_size_list()))
+        dense = bc and tuple(map(str, indexing.expand_shape or ())) == dense_shape
+        invariant = bc and not dense
+        if got != want or dense != s.dense or invariant != s.invariant:
+            raise AssertionError(
+                f"schedule_tree: load {name}[{index}]: TritonKernel.indexing masks "
+                f"{sorted(got)} dense={dense} invariant={invariant} vs program "
+                f"{sorted(want)} dense={s.dense} invariant={s.invariant}"
+            )
 
     def store(self, code: IndentedBuffer, s: Store) -> None:
         k, v = self.k, self.val[s.value]
