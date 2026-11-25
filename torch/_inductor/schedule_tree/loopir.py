@@ -108,6 +108,15 @@ class Value:
     # computed from indices and constants alone (record-time provenance): a
     # random stream offset must be such a value, never data
     index_derived: bool = False
+    # Inductor's range for the value (ValueRanges; None = unknown): the
+    # entry of the recording member's body in its BoundVars table, what
+    # CSEProxy._bound_variable reads, so indirect_indexing's wrap-negative
+    # select and bounds assert follow Inductor's own data. The claim holds on
+    # the active lanes of `bounds_src`'s domain (a masked-off lane may hold
+    # any value, as in Inductor); a value two members share carries the
+    # intersection
+    bounds: Any = None
+    bounds_src: str | None = None
 
     def __repr__(self) -> str:
         return f"%{self.id}"
@@ -731,7 +740,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             lines.append(f"{pad}masked {s.pred} other={s.other}{d} -> {s.result}:")
             _print(s.body, lines, depth + 1)
         elif isinstance(s, Op):
-            lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))})")
+            b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"
+            lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))}){b}")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
             again = " (again)" if s.again else ""

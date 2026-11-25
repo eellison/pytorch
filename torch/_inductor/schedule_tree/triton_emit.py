@@ -30,7 +30,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
 from .. import config, ir
-from ..codegen.common import DeferredLine
+from ..codegen.common import CSEVariable, DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
 from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
@@ -697,6 +697,8 @@ class Emitter:
         if s.name == "where" and not isinstance(s.args[2], Value):
             v = args[1]
             if s.kwargs.get("full"):  # ops.masked's other, as TritonKernel.masked
+                if v.bounds.is_bool:
+                    args[2] = bool(args[2])
                 args[2] = self.k.cse.generate(
                     self.k.compute,
                     f"tl.full({v}.shape, {constant_repr(args[2])}, {v}.dtype)",
@@ -730,6 +732,12 @@ class Emitter:
             return
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
+        v = self.val[s.out]
+        if s.out.bounds is not None and isinstance(v, CSEVariable):
+            # the recorded range reaches TritonKernel's variable before
+            # indirect_indexing / check_bounds / masked read it (CSEProxy's
+            # _bound_variable finds no node under the Emitter)
+            v.bounds = v.bounds.tighten(s.out.bounds)
         if s.name == "where" and s.kwargs.get("full"):
             # TritonKernel.masked: the predicate is not a mask of the result
             # (it would otherwise ride along into every address computed from

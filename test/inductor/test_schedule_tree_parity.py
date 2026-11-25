@@ -1226,6 +1226,50 @@ class TestScheduleTreeParity(TestCase):
         fn, args = cases[name]
         self._parity(fn, args)
 
+    @parametrize("name", ["upsample_bilinear", "positions_in_range", "unknown_sign"])
+    def test_value_ranges(self, name):
+        # Inductor's per-node ranges decide indirect_indexing's wrap-negative
+        # select and its bounds assert; the tree records them on its Values
+        # (per member, from the body's BoundVars table) and hands them to
+        # TritonKernel's variables
+        x = torch.randn(2, 3, 16, 16, device=GPU_TYPE)
+        w = torch.randn(2050, 32, device=GPU_TYPE)
+        idx = torch.randint(-5, 5, (64,), device=GPU_TYPE)
+
+        def upsample_bilinear(x):
+            # a clamped, non-negative index: no select, no assert (unet)
+            return F.interpolate(
+                x, scale_factor=2.0, mode="bilinear", align_corners=False
+            )
+
+        def positions_in_range(w):
+            # a float round trip keeps the index indirect; its range [2, 2049]
+            # is inside the table, so the assert is elided (OPT)
+            pos = (torch.arange(2048, device=w.device).to(torch.float32) * 1.0).to(
+                torch.int32
+            )
+            return w[pos + 2] * 2
+
+        def unknown_sign(w, idx):
+            return w[idx] + 1  # unknown range: the select and the assert stay
+
+        cases = {
+            "upsample_bilinear": (upsample_bilinear, (x,)),
+            "positions_in_range": (positions_in_range, (w,)),
+            "unknown_sign": (unknown_sign, (w, idx)),
+        }
+        fn, args = cases[name]
+        self._parity(fn, args)
+        ranged = [
+            s.out
+            for prog in self._programs
+            for s in prog.body
+            if isinstance(s, loopir.Op) and s.out.bounds is not None
+        ]
+        if name != "unknown_sign":
+            self.assertTrue(ranged)
+            self.assertTrue(all(v.bounds_src for v in ranged))
+
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):
         # BN training forward: the running-stat updates are copy_ nodes whose
