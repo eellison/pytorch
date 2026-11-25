@@ -409,20 +409,6 @@ def plan_kernel(
                         f"no feasible realization with >= {min_programs} programs",
                     )
                 real = reals[0]
-            # a scatter without accumulation is last-writer-wins per tile on
-            # duplicate indices: Inductor's behaviour only under Inductor's
-            # tile, so a re-tiled kernel (the tree's realizer or a split) declines
-            if (real.inductor is None or kernel.split) and any(
-                mode is None for m in members for mode in m.scatters.values()
-            ):
-                return None, _why(
-                    "scatter without accumulation re-tiled (parity path only)",
-                    n_opaque,
-                    n_gathers,
-                    n_rng,
-                    n_alias,
-                    n_scatter,
-                )
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()
