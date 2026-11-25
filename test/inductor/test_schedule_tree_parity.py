@@ -1096,6 +1096,60 @@ class TestScheduleTreeParity(TestCase):
         )
         self._parity(fn, (ids, wte, wpe, w, b))
 
+    @parametrize(
+        "name",
+        [
+            "epilogue_root_member",
+            "welford_then_pointwise",
+            "pointwise_then_welford",
+            "reload_twice",
+        ],
+    )
+    def test_section_order(self, name):
+        # TritonKernel flushes loads / compute / stores per node-schedule
+        # section and writes a loop section's hoisted loads and accumulator
+        # inits to the body at encounter time: the tree's Loop.preamble, in
+        # record order, emitted after the preceding segment's own statements.
+        # epilogue_root_member: a root pointwise (x-only loads) between the
+        # var_mean loop and the normalize loop; welford/pointwise: the order
+        # of the accumulator inits and an x-only hoisted load within one loop
+        # section; reload_twice: two members read back a stored buffer in the
+        # second loop, a barrier ahead of each tl.load
+        H = 6144
+        x, res = (
+            torch.randn(512, H, device=GPU_TYPE),
+            torch.randn(512, H, device=GPU_TYPE),
+        )
+        w, b = torch.randn(H, device=GPU_TYPE), torch.randn(H, device=GPU_TYPE)
+        c, d = torch.randn(512, device=GPU_TYPE), torch.randn(512, device=GPU_TYPE)
+
+        def epilogue_root_member(x, res, w, b, c, d):
+            v = x.var(-1, keepdim=True, unbiased=False)
+            out = (x - x.mean(-1, keepdim=True)) * torch.rsqrt(v + 1e-5) * w + b
+            return out, v.squeeze(-1) * c + d
+
+        def welford_then_pointwise(x, res, w, b, c, d):
+            v = x.var(-1, keepdim=True, unbiased=False)
+            y = x * c[:, None]
+            return v, y
+
+        def pointwise_then_welford(x, res, w, b, c, d):
+            y = x * c[:, None]
+            v = x.var(-1, keepdim=True, unbiased=False)
+            return y, v
+
+        def reload_twice(x, res, w, b, c, d):
+            h = x + res
+            return h, F.layer_norm(h, (H,), w, b), h * 2
+
+        fns = {
+            "epilogue_root_member": epilogue_root_member,
+            "welford_then_pointwise": welford_then_pointwise,
+            "pointwise_then_welford": pointwise_then_welford,
+            "reload_twice": reload_twice,
+        }
+        self._parity(fns[name], (x, res, w, b, c, d))
+
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):
         # BN training forward: the running-stat updates are copy_ nodes whose

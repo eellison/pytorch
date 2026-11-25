@@ -112,10 +112,11 @@ class Region:
         return [r.loop for r in self.chain() if r.loop is not None]
 
     def before(self, child: Region, stmt: Any) -> None:
-        """Insert `stmt` ahead of the loop whose body is `child` (a region
-        nested in this one)."""
-        at = next(i for i, s in enumerate(self.stmts) if s is child.loop)
-        self.stmts.insert(at, stmt)
+        """Anchor `stmt` ahead of the loop whose body is `child` (a region
+        nested in this one): the loop's preamble, in record order."""
+        if child.loop is None:
+            raise AssertionError("before(): the child region is not a loop body")
+        child.loop.preamble.append(stmt)
 
 
 class _Recorder(DefaultHandler):
@@ -146,23 +147,40 @@ class _Recorder(DefaultHandler):
             (var,),
             {"size": sympy.sympify(size), "check": check, "wrap_neg": wrap_neg},
         )
-        # one symbol per value: a second member gathering through the same
-        # index (a record-time CSE hit) spells the same address, so the
-        # gather and everything computed from it CSE as Inductor's do through
-        # its store cache (else the welford behind an embedding is lowered
-        # twice and num_reduction over-counts)
-        for sym, v in lw.prog.indirect.items():
-            if v is out:
-                return sym
+        # a fresh symbol per call: the body's set_indirect shim substitutes
+        # it for its own placeholder sequentially (LoopBody.replace_indirect),
+        # so a symbol that names another placeholder of the same body would
+        # be rewritten again by the next substitution (a wrong address).
+        # Values are shared through `canon` at the access instead
         sym = sympy_index_symbol_with_prefix(SymT.INDIRECT, len(lw.prog.indirect))
         lw.prog.indirect[sym] = out
         return sym
+
+    def canon(self, expr: Any) -> Any:
+        """An index with its indirect symbols canonicalized: every symbol
+        bound to one indirect_indexing value spells as the first symbol bound
+        to it, so a second member gathering through the same index records
+        the same address and the gather and everything after it CSE, as
+        Inductor's do through its store cache (else the welford behind an
+        embedding is lowered twice and num_reduction over-counts)."""
+        if not isinstance(expr, sympy.Expr):
+            return expr
+        ind = self.lw.prog.indirect
+        subs = {}
+        for sym in expr.free_symbols:
+            v = ind.get(sym)
+            if v is not None:
+                first = next(s0 for s0, v0 in ind.items() if v0 is v)
+                if first is not sym:
+                    subs[sym] = first
+        return expr.xreplace(subs) if subs else expr
 
     def check_bounds(self, expr: Any, size: Any, lower: bool, upper: bool) -> None:
         """ops.check_bounds: the kernel asserts a composite address is in
         range (a scatter's or a clamped gather's). An Op with the address as
         data, anchored in the leaf region where the body asks for it (its
         symbols are bound there); spelled through CSEProxy.check_bounds."""
+        expr = self.canon(expr)
         self.lw.note_syms(expr, size)
         kw = {"expr": expr, "size": size, "lower": lower, "upper": upper}
         self.lw.op(self.region, "check_bounds", (), kw)
@@ -191,6 +209,7 @@ class _Recorder(DefaultHandler):
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if name in ("scan", "sort", "bucketize", "partial_accumulate"):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
+        args = tuple(self.canon(a) for a in args)
         if name in ("rand", "randn", "randint64"):
             return self._rand(name, args, kwargs)
         return self.lw.op(self.region, name, args, kwargs)
@@ -279,12 +298,14 @@ class _Recorder(DefaultHandler):
 
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
+        index = self.canon(index)
         defined = lw.defs.get(name)
+        reload = False
         if defined is not None and defined[2] not in self.region.chain():
             # defined in a sibling region (an earlier loop): the buffer is
             # complete by now, so keep it and read it back
             lw.materialized.add(name)
-            defined = None
+            defined, reload = None, True
         if defined is None:
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
@@ -322,6 +343,8 @@ class _Recorder(DefaultHandler):
                     if chain.index(bound) > chain.index(region):
                         region = bound
 
+            fresh: dict[str, Any] = {}
+
             def make() -> Any:
                 lw.note_syms(index)
                 other = 0.0 if buf.dtype.is_floating_point else 0
@@ -329,6 +352,7 @@ class _Recorder(DefaultHandler):
                 ld = Load(
                     buf, index, mask, other, out, self.in_reduction, dense, invariant
                 )
+                fresh["ld"] = ld
                 lw.load_stmt[out], lw.load_pred[out] = ld, self.pred
                 if region is self.region:
                     region.stmts.append(ld)
@@ -340,7 +364,21 @@ class _Recorder(DefaultHandler):
                 lw.region_of[id(out)] = region
                 return out
 
-            return self.cse(("load", buf, index, mask), make, region)
+            out = self.cse(("load", buf, index, mask), make, region)
+            if reload and lw.load_stmt[out] is not fresh.get("ld"):
+                # a repeated read-back of a stored buffer: one value, one more
+                # read, as every ops.load of it is TritonKernel's (a barrier
+                # ahead of each; the tl.load text its CSE then drops)
+                ld = lw.load_stmt[out]
+                rd = Load(
+                    buf, index, mask, ld.other, out, self.in_reduction, again=True
+                )
+                if region is self.region:
+                    region.stmts.append(rd)
+                else:
+                    inner = next(r for r in self.region.chain() if r.parent is region)
+                    region.before(inner, rd)
+            return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
             return value
@@ -379,6 +417,7 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
+        index = self.canon(index)
         if self.recomputing:
             self.lw.recompute_value = value
             return

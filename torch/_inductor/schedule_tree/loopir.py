@@ -144,6 +144,11 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # the ops.masked predicate this load is the direct result of: the
     # predicate is not a mask of that result (TritonKernel.masked discards it)
     masked_result: Value | None = None
+    # a repeated ops.load of a buffer stored in this kernel: `out` is the
+    # value the first read defined (record-time CSE keeps one value), the
+    # statement stands for the read itself, which TritonKernel spells as a
+    # read-after-write barrier and a tl.load its text CSE then drops
+    again: bool = False
 
 
 @dataclasses.dataclass(eq=False)
@@ -230,6 +235,11 @@ class Loop:
     step: sympy.Expr | None = None  # None: the emitter's block for the dim
     map: tuple[int, sympy.Expr] = (1, sympy.S.Zero)  # (coef in {+1, -1}, base)
     stages: int | None = None  # pipelining depth; None: the backend's rule
+    # statements anchored ahead of this loop by the lowering (loads hoisted
+    # out of the body, the accumulator splats, mask conjunctions), in record
+    # order: TritonKernel writes these to its body at encounter time while
+    # walking the loop's section, after the preceding section's flush
+    preamble: list[Any] = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.map[0] not in (1, -1):
@@ -403,6 +413,7 @@ def uses(stmts: list[Any]) -> Counter[Value]:
             if s.mask is not None:
                 n[s.mask] += 1
         elif isinstance(s, Loop):
+            n += uses(s.preamble)
             n.update(s.inits)
             n += uses(s.body)
             n.update(s.yields)
@@ -490,6 +501,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
             elif isinstance(s, Load):
                 st = s.buf.storage or s.buf.name
                 loaded.add(st)
+                if s.again and s.out not in defined:
+                    problems.append(f"load {s.out}: repeated read before the first")
                 if st in stored:
                     # the one legal read after a write: a kernel-local buffer
                     # stored in an earlier loop and read back at the index it
@@ -573,6 +586,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if rt is not None and len(values(s.out)) != rt.ncarry():
                     problems.append(f"fold {s.rtype} {s.out}: arity {rt.ncarry()}")
             elif isinstance(s, Loop):
+                walk(s.preamble, loops)  # defined ahead of the loop, outside it
                 n = len(s.iter_args)
                 if not (len(s.inits) == len(s.yields) == len(s.results) == n):
                     problems.append(f"loop {s.dim}: carry arity mismatch")
@@ -621,6 +635,9 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
                 rng = f" [{lo}, {hi}) step {s.step}"
             if s.map != (1, 0):
                 rng += f" map {s.map}"
+            if s.preamble:
+                lines.append(f"{pad}preamble of loop {s.dim}:")
+                _print(s.preamble, lines, depth + 1)
             lines.append(f"{pad}loop {s.dim}{rng} iter({iters}) -> {res}:")
             _print(s.body, lines, depth + 1)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
@@ -628,7 +645,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))})")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
-            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}")
+            again = " (again)" if s.again else ""
+            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}{again}")
         elif isinstance(s, Store):
             m = "" if s.mask is None else f", mask={s.mask}"
             lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")

@@ -591,11 +591,28 @@ class Emitter:
         """TritonKernel's layout per body: index entries and masks, then loads,
         compute, stores, post; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
-        k = self.k
         looped = any(d.kind == "seq" for d in self.p.dims)
         ordered = env.parent is None and looped  # until the first loop
         for s in stmts:
+            if isinstance(s, Loop):
+                # the segment's own loads / compute / stores, then the loop's
+                # preamble in record order (TritonKernel's body writes while
+                # walking the loop's section), then the loop
+                env.flush()
+                for ps in s.preamble:
+                    self.bind(env, True)
+                    self._stmt(env, ps)
+                env.flush()
+                self.loop(env, s)
+                ordered = False
+                continue
             self.bind(env, ordered)
+            self._stmt(env, s)
+        env.flush()
+
+    def _stmt(self, env: Env, s: Any) -> None:
+        k = self.k
+        if True:
             if isinstance(s, Op):
                 self.op(s)
             elif isinstance(s, Load):
@@ -623,12 +640,8 @@ class Emitter:
                 self.reduce(env.combine if seq else k.compute, s)
             elif isinstance(s, Fold):
                 self.fold(env, k.compute, s)
-            elif isinstance(s, Loop):
-                self.loop(env, s)
-                ordered = False
             else:
                 raise AssertionError(f"unknown statement {s!r}")
-        env.flush()
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
@@ -705,6 +718,12 @@ class Emitter:
         the buffer is loaded again later in the kernel."""
         k, name = self.k, s.buf.name
         ptr = self.ptr.get(s.buf) or k.args.input(name)
+        if s.again:
+            # TritonKernel.load for a repeated read of a stored buffer: the
+            # barrier is written, the tl.load line is a CSE hit (no new text,
+            # no num_load); the value is the first read's
+            code.writeline(DeferredLine(name, "tl.debug_barrier()"))
+            return
         # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
         # before counting it
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
