@@ -52,21 +52,22 @@ _SAMPLES = tuple(dict(zip(_INDEX_NAMES[:5], pt)) for pt in _POINTS)
 _KS = (131, 65539, 2**31 - 99, 1048583, 7, 2**24 + 13, 2**30 + 1)
 
 
-def _eval_index(expr: str) -> str | None:
-    """Canonical form of an index expression: its values at fixed points."""
+def _eval_index(expr: str, temps: bool = False) -> str | None:
+    """Canonical form of an index expression: its values at fixed points.
+    With `temps`, SSA temporaries (`tmpN`) in it are opaque integers (a
+    gathered address or a bounds check's expression)."""
     names = set(re.findall(r"[A-Za-z_]\w*", expr))
-    if not names <= set(_INDEX_NAMES) | {n for n in names if re.fullmatch(r"ks\d+", n)}:
+    free = {
+        n
+        for n in names
+        if re.fullmatch(r"ks\d+", n) or (temps and re.fullmatch(r"tmp\d+", n))
+    }
+    if not names <= set(_INDEX_NAMES) | free:
         return None
     vals = []
     for k, pt in enumerate(_SAMPLES):
         env = dict(pt, rindex=pt["r0_index"])
-        env.update(
-            {
-                n: _KS[k] + 7 * i
-                for i, n in enumerate(sorted(names))
-                if n.startswith("ks")
-            }
-        )
+        env.update({n: _KS[k] + 7 * i for i, n in enumerate(sorted(free))})
         try:
             vals.append(int(eval(expr, {"__builtins__": {}}, env)))
         except Exception:
@@ -114,7 +115,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
     ops = collections.Counter(m.group(1) for m in _OPS.finditer(body))
     sig += f"\n# ops {sorted(ops.items())}"
     grid_wheres = 0
-    lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+    lines = [
+        l.rstrip()
+        for l in body.splitlines()
+        if l.strip() and not l.strip().startswith("# kernel path:")
+    ]
     entries: dict[str, str] = {}
     alias: dict[str, str] = {}
     defs: dict[str, tuple[str, int]] = {}  # rhs -> (name, indent of its block)
@@ -183,6 +188,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
         ):
             defs.setdefault(md.group(2), (md.group(1), indent)) if md else None
         s = _canon_pointers(s)
+        s = _canon_assert(s)
         # the same address loaded again with only the eviction policy changed
         # (Inductor spells one address two ways across members and does not
         # CSE them): the counted rule merged_duplicate_load when only one side
@@ -235,6 +241,32 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
     return head + sig, out, grid_wheres, merged_loads
 
 
+def _canon_assert(s: str) -> str:
+    """`tl.device_assert(COND, "MSG")`: COND evaluated by value at the sample
+    points (Inductor spells an address through its range-tree nodes, the tree
+    through its own; temporaries are opaque integers, masks alternate), the
+    message dropped (it is the condition's text again)."""
+    m = re.match(r'^tl\.device_assert\((.*), "[^"]*"\)$', s)
+    if not m:
+        return s
+    py = m.group(1).replace("~", " not ").replace("&", " and ").replace("|", " or ")
+    names = set(re.findall(r"[A-Za-z_]\w*", py)) - {"and", "or", "not"}
+    masks = {n for n in names if n.endswith("mask")}
+    free = {n for n in names if re.fullmatch(r"tmp\d+|ks\d+", n)}
+    if not names <= set(_INDEX_NAMES) | masks | free:
+        return s
+    vals = []
+    for k, pt in enumerate(_SAMPLES):
+        env: dict[str, Any] = dict(pt, rindex=pt["r0_index"])
+        env.update({n: _KS[k] + 7 * i for i, n in enumerate(sorted(free))})
+        env.update({n: bool(k % 2) for n in masks})
+        try:
+            vals.append(int(bool(eval(py, {"__builtins__": {}}, env))))
+        except Exception:
+            return s
+    return f'tl.device_assert(cond{tuple(vals)} masks={sorted(masks)}, "index out of bounds")'
+
+
 def _canon_pointers(s: str) -> str:
     """Evaluate every `ptr + (EXPR)` pointer expression (balanced parens). A
     broadcast around the address (TritonKernel.indexing's need_dense) is
@@ -256,9 +288,9 @@ def _canon_pointers(s: str) -> str:
         expr = s[j + 4 : k]
         dense = expr.endswith(" dense")
         expr = expr[: -len(" dense")] if dense else expr
-        out.append(
-            s[i : j + 4] + (_eval_index(expr) or expr) + (" dense" if dense else "")
-        )
+        # temporaries in a gathered address are opaque integers
+        canon = _eval_index(expr) or _eval_index(expr, temps=True) or expr
+        out.append(s[i : j + 4] + canon + (" dense" if dense else ""))
         i = k
 
 
@@ -631,14 +663,16 @@ class TestScheduleTreeParity(TestCase):
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
-        if bitwise:
-            for x, y in zip(
-                torch.utils._pytree.tree_leaves(out0),
-                torch.utils._pytree.tree_leaves(out1),
-            ):
-                self.assertTrue(torch.equal(x, y))
-        else:
-            self._close(out0, out1)
+        # bitwise: every output, or the listed ones (a looped reduction's
+        # order follows the autotuned block, so its outputs compare close)
+        leaves0 = torch.utils._pytree.tree_leaves(out0)
+        leaves1 = torch.utils._pytree.tree_leaves(out1)
+        exact = range(len(leaves0)) if bitwise is True else (bitwise or ())
+        for i, (x, y) in enumerate(zip(leaves0, leaves1)):
+            if i in exact:
+                self.assertTrue(torch.equal(x, y), f"output {i} is not bitwise equal")
+            else:
+                self.assertEqual(x.float(), y.float(), rtol=1e-3, atol=1e-2)
         for prog in self._programs:
             self.assertEqual(loopir.verify(prog), [])
         if expect_fallback:
@@ -813,7 +847,8 @@ class TestScheduleTreeParity(TestCase):
             "randn": (4096,),
         }
         x = torch.randn(*shapes.get(name, (4096,)), device=GPU_TYPE)
-        self._parity(fns[name], (x,), dynamic=name == "dyn", bitwise=True)
+        # a looped sum's order follows the autotuned block: close, not bitwise
+        self._parity(fns[name], (x,), dynamic=name == "dyn", bitwise=name != "looped")
 
     @parametrize("name", ["persistent", "looped"])
     def test_rng_embedding_layer_norm(self, name):
@@ -839,11 +874,13 @@ class TestScheduleTreeParity(TestCase):
         with inductor_config.patch(
             {"triton.persistent_reductions": name == "persistent"}
         ):
+            # the dropout output is bitwise; the looped layer_norm's order
+            # follows the autotuned block
             self._parity(
                 fn,
                 (ids, pos, wte, wpe, w, b),
                 allowed=("merged_duplicate_load",),
-                bitwise=True,
+                bitwise=True if name == "persistent" else (0,),
             )
 
     @parametrize("name", ["pair", "sibling_pw", "dyn", "two_views"])
@@ -925,6 +962,87 @@ class TestScheduleTreeParity(TestCase):
         x, t = torch.randn(1, 8, device=GPU_TYPE), torch.tensor([3], device=GPU_TYPE)
         fn = lambda x, t: (F.nll_loss(F.log_softmax(x, -1), t), F.log_softmax(x, -1))  # noqa: E731
         self._parity(fn, (x, t))
+
+    @parametrize(
+        "name",
+        [
+            "index_add",
+            "index_put",
+            "two_dims",
+            "two_dims_acc",
+            "masked_acc",
+            "maxpool_bwd",
+            "dyn",
+        ],
+    )
+    def test_scatter(self, name):
+        # a write through a gathered address (ir.Scatter): a plain tl.store or
+        # tl.atomic_add(..., sem='relaxed') at the data-dependent address under
+        # the dense mask, after Inductor's device asserts; the init (zeros) is
+        # its own kernel. Exact where the indices are unique, close under
+        # atomics with duplicates (arrival order)
+        x = torch.randn(64, 512, device=GPU_TYPE)
+        perm = torch.randperm(1024, device=GPU_TYPE)[:64]
+        dup = torch.randint(0, 1024, (64,), device=GPU_TYPE)
+        v = torch.randn(64, device=GPU_TYPE)
+        ii, jj = (
+            torch.randint(0, 1024, (64,), device=GPU_TYPE),
+            torch.randint(0, 512, (64,), device=GPU_TYPE),
+        )
+        vals = torch.randn(256, 64, device=GPU_TYPE)
+        idx = torch.randint(0, 1000, (256,), device=GPU_TYPE)
+        mask = torch.rand(256, device=GPU_TYPE) > 0.3
+        img, g = (
+            torch.randn(4, 8, 32, 32, device=GPU_TYPE),
+            torch.randn(4, 8, 16, 16, device=GPU_TYPE),
+        )
+
+        def zeros(*shape):
+            return torch.zeros(*shape, device=GPU_TYPE)
+
+        def maxpool_bwd(img, g):
+            _, ind = F.max_pool2d(img, 3, 2, 1, return_indices=True)
+            return torch.ops.aten.max_pool2d_with_indices_backward(
+                g, img, [3, 3], [2, 2], [1, 1], [1, 1], False, ind
+            )
+
+        cases = {
+            "index_add": (
+                lambda x, i: zeros(1024, 512).index_add_(0, i, x.softmax(-1)),
+                (x, dup),
+                False,
+            ),
+            "index_put": (
+                lambda x, i: zeros(1024, 512).index_put_((i,), x * 2),
+                (x, perm),
+                True,
+            ),
+            "two_dims": (
+                lambda v, i, j: zeros(1024, 512).index_put_((i, j), v),
+                (v, ii, jj),
+                False,
+            ),
+            "two_dims_acc": (
+                lambda v, i, j: zeros(1024, 512).index_put_((i, j), v, accumulate=True),
+                (v, ii, jj),
+                False,
+            ),
+            "masked_acc": (
+                lambda vals, i, m: torch.ops.aten._unsafe_masked_index_put_accumulate(
+                    zeros(1000, 64), m[:, None], [i, None], vals * 2
+                ),
+                (vals, idx, mask),
+                False,
+            ),
+            "maxpool_bwd": (maxpool_bwd, (img, g), False),
+            "dyn": (
+                lambda x, i: zeros(1024, 512).index_put_((i,), x * 2),
+                (x, perm),
+                True,
+            ),
+        }
+        fn, args, exact = cases[name]
+        self._parity(fn, args, dynamic=name == "dyn", bitwise=exact)
 
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):

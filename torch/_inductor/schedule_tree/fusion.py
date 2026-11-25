@@ -81,6 +81,7 @@ class ShadowRecord:
     opaque: int = 0  # accesses emitted as written (no digit spans)
     mutations: int = 0  # members writing a second name of a graph buffer's storage
     aliases: int = 0  # members writing a view of another buffer (a cat input)
+    scatters: int = 0  # members writing through a gathered address
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
@@ -110,6 +111,7 @@ def _shadow_tree_record(
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         mutations=sum(bool(m.mutates) for m in plan.members),
         aliases=sum(bool(m.alias_of) for m in plan.members),
+        scatters=sum(bool(m.scatters) for m in plan.members),
         rng=sum(
             1 for m in plan.members if m.body is not None and m.body.has_op("load_seed")
         ),
@@ -317,12 +319,23 @@ def _has_intermediate(
 
 
 def _why(
-    reason: str, n_opaque: int, n_gathers: int = 0, n_rng: int = 0, n_alias: int = 0
+    reason: str,
+    n_opaque: int,
+    n_gathers: int = 0,
+    n_rng: int = 0,
+    n_alias: int = 0,
+    n_scatter: int = 0,
 ) -> str:
     """Decline reason, tagged when the members hold opaque or gathered
-    accesses, draw random numbers or write aliases, so the census can tell
-    declines such a member may explain."""
-    counts = {"opaque": n_opaque, "gathers": n_gathers, "rng": n_rng, "alias": n_alias}
+    accesses, draw random numbers, write aliases or scatter, so the census
+    can tell declines such a member may explain."""
+    counts = {
+        "opaque": n_opaque,
+        "gathers": n_gathers,
+        "rng": n_rng,
+        "alias": n_alias,
+        "scatter": n_scatter,
+    }
     tags = [f"{k}={n}" for k, n in counts.items() if n]
     return f"{reason} [{', '.join(tags)}]" if tags else reason
 
@@ -358,8 +371,9 @@ def plan_kernel(
     n_gathers = sum(a.indirect for m in members for a in m.accesses)
     n_rng = sum(1 for m in members if m.body is not None and m.body.has_op("load_seed"))
     n_alias = sum(bool(m.alias_of) for m in members)
+    n_scatter = sum(bool(m.scatters) for m in members)
     if kernel.error:
-        return None, _why(kernel.error, n_opaque, n_gathers, n_rng, n_alias)
+        return None, _why(kernel.error, n_opaque, n_gathers, n_rng, n_alias, n_scatter)
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -395,11 +409,25 @@ def plan_kernel(
                         f"no feasible realization with >= {min_programs} programs",
                     )
                 real = reals[0]
+            # a scatter without accumulation is last-writer-wins per tile on
+            # duplicate indices: Inductor's behaviour only under Inductor's
+            # tile, so a re-tiled kernel (the tree's realizer or a split) declines
+            if (real.inductor is None or kernel.split) and any(
+                mode is None for m in members for mode in m.scatters.values()
+            ):
+                return None, _why(
+                    "scatter without accumulation re-tiled (parity path only)",
+                    n_opaque,
+                    n_gathers,
+                    n_rng,
+                    n_alias,
+                    n_scatter,
+                )
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()
     except NotImplementedError as e:
-        return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias)
+        return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias, n_scatter)
     finally:
         metrics.generated_kernel_count = count
     plan = Plan(kernel, real, members, min_programs, renames, emitter, src)

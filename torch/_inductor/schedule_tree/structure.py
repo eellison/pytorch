@@ -333,6 +333,7 @@ class Member:
         body: LoopBody | None = None,
         mutates: dict[str, str] | None = None,
         alias_of: dict[str, str] | None = None,
+        store_modes: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
         # written buffer -> the graph buffer whose storage it overwrites
@@ -343,6 +344,11 @@ class Member:
         # realized into the concatenated buffer: NonOwningLayout); the kernel
         # writes it as a plain strided buffer, the offset is the wrapper's
         self.alias_of: dict[str, str] = dict(alias_of or {})
+        # written buffer -> ops.store mode (None, or "atomic_add" for a
+        # scatter that accumulates); a scatter is a write through a gathered
+        # (data-dependent) address: an opaque write, `Member.scatters`
+        self.store_modes: dict[str, Any] = dict(store_modes or {})
+        self.scatters: dict[str, Any] = {}
         self.snode = snode
         self.body = body
         self.vars = list(var_ranges)
@@ -358,7 +364,13 @@ class Member:
         self._writes: list[Access] = []
         for buf, index in writes:
             if _gathered(index):
-                self.bad = self.bad or f"gathered write index {index}"
+                # a scatter: the address is data, the write has no view and
+                # nothing in the kernel may read the storage (Kernel's
+                # scatter proofs); keyed on the indirect symbol alone
+                self._writes.append(
+                    Access(buf, index, [], [], sympy.S.Zero, True, (), True, True)
+                )
+                self.scatters[buf] = self.store_modes.get(buf)
                 continue
             try:
                 self._writes.append(self._parse(buf, index, True))
@@ -435,6 +447,12 @@ class Member:
             for b in snode.get_outputs()
             if b.get_aliases()
         }
+        store_modes = {
+            entry.buffer_name: entry.mode
+            for mtype, lst in body.memory_usage.items()
+            if mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION)
+            for entry in lst
+        }
         m = Member(
             snode.get_name(),
             dict(body.var_ranges),
@@ -446,6 +464,7 @@ class Member:
             body=body,
             mutates=mutates,
             alias_of=alias_of,
+            store_modes=store_modes,
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
@@ -866,6 +885,7 @@ class Kernel:
         # of the storage's old value: all identity (Inductor's fusable_weak_dep:
         # same index, same size); filled by _verify
         self.mutation_edges: dict[tuple[str, str, str], Any] = {}
+        self.scatter_proofs: dict[str, dict[str, Any]] = {}
         # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
         self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
         for m in self.members:
@@ -914,6 +934,7 @@ class Kernel:
         self.root = []
         self.read_maps = {}
         self.mutation_edges = {}
+        self.scatter_proofs = {}
         self.error = None
         if root is not None:
             self.root = root
@@ -1032,7 +1053,41 @@ class Kernel:
                 self.read_maps[(c.name, buf)] = (by[pn], maps)
                 if any(not identity_map(rm) for rm in maps.values()):
                     self.moves.append(f"recompute:{c.name}.{buf}")
-        return self._verify_aliases() or self._verify_mutations(pos)
+        return (
+            self._verify_aliases()
+            or self._verify_scatters()
+            or self._verify_mutations(pos)
+        )
+
+    def _verify_scatters(self) -> str | None:
+        """What replaces the dense-write rule for a scatter (a write through a
+        gathered address), recorded as `scatter_proofs[buf]`: no member reads
+        the storage under any of its names (Inductor: a synchronizing store
+        mode never satisfies a read, and fusable_weak_dep's `not indirect`
+        clause), exactly one writer of the storage, and a store mode Inductor
+        spells (None or atomic_add). Every lane of the member's domain runs
+        once by construction (its node vars are products of loop vars), the
+        device assert is Inductor's text, and the dense mask is verify()'s."""
+        for w in self.members:
+            for buf, mode in w.scatters.items():
+                if mode not in (None, "atomic_add"):
+                    return f"{w.name}: store mode {mode} of {buf}"
+                names = OrderedSet(
+                    [buf, w.mutates.get(buf, buf), w.alias_of.get(buf, buf)]
+                )
+                for o in self.members:
+                    if names & o.read_bufs:
+                        return f"{o.name} reads {buf}, a scatter of {w.name}"
+                    if o is not w and (
+                        names & o.write_bufs or names & OrderedSet(o.mutates.values())
+                    ):
+                        return f"{buf}'s storage is written by {o.name} and scattered by {w.name}"
+                self.scatter_proofs[buf] = {
+                    "writer": w.name,
+                    "mode": mode,
+                    "names": sorted(names),
+                }
+        return None
 
     def _verify_aliases(self) -> str | None:
         """An alias (a view of a base buffer) is written under its own name
@@ -1070,6 +1125,9 @@ class Kernel:
                 readers = [
                     r for r in self.members if r is not w and real in r.read_bufs
                 ]
+                if readers and buf in w.scatters:
+                    # fusable_weak_dep's `not indirect` clause
+                    return f"{real} is overwritten through a gathered index: {readers[0].name} cannot read its old value in the kernel"
                 if len(readers) > 1:
                     return f"two readers of the old value of {real}: {readers[0].name}, {readers[1].name}"
                 for r in readers:

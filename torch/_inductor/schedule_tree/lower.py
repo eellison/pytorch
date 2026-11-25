@@ -150,6 +150,15 @@ class _Recorder(DefaultHandler):
         lw.prog.indirect[sym] = out
         return sym
 
+    def check_bounds(self, expr: Any, size: Any, lower: bool, upper: bool) -> None:
+        """ops.check_bounds: the kernel asserts a composite address is in
+        range (a scatter's or a clamped gather's). An Op with the address as
+        data, anchored in the leaf region where the body asks for it (its
+        symbols are bound there); spelled through CSEProxy.check_bounds."""
+        self.lw.note_syms(expr, size)
+        kw = {"expr": expr, "size": size, "lower": lower, "upper": upper}
+        self.lw.op(self.region, "check_bounds", (), kw)
+
     def load_seed(self, name: str, offset: Any) -> Any:
         """ops.load_seed: the seed of a random op, a scalar read of the graph's
         seeds buffer at a constant index. Not a Load (no index, mask or other;
@@ -242,7 +251,7 @@ class _Recorder(DefaultHandler):
             self.pred = saved
         for st in self.region.stmts[start:]:
             if isinstance(st, Load) and st.out is result:
-                st.other = other
+                st.other, st.masked_result = other, pred
                 return result
         # a load issued earlier under this very predicate (a CSE hit from
         # another member's masked body) already reads `other` off the mask,
@@ -253,9 +262,12 @@ class _Recorder(DefaultHandler):
             and self.lw.load_pred.get(result) is pred
             and ld.other == other
         ):
+            ld.masked_result = pred
             return result
-        # `other` spelled as a full tile of the result's shape (TritonKernel.masked)
-        return self.lw.op(self.region, "where", (mask, result, other), {"full": True})
+        # `other` spelled as a full tile of the result's shape, selected by the
+        # conjoined predicate (TritonKernel.masked's new_mask), which the
+        # Emitter then drops from the result's mask_vars as TritonKernel does
+        return self.lw.op(self.region, "where", (pred, result, other), {"full": True})
 
     def load(self, name: str, index: sympy.Expr) -> Any:
         lw = self.lw
@@ -364,7 +376,7 @@ class _Recorder(DefaultHandler):
             return
         lw = self.lw
         lw.defs[name] = (value, index, self.region)
-        if mode is not None:
+        if mode not in (None, "atomic_add"):
             raise NotImplementedError(f"schedule_tree: store mode {mode}")
         if (hi := self.leaf.partial_over) is not None:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]

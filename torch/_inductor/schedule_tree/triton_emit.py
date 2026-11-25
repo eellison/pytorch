@@ -691,6 +691,12 @@ class Emitter:
             return
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
+        if s.name == "where" and s.kwargs.get("full"):
+            # TritonKernel.masked: the predicate is not a mask of the result
+            # (it would otherwise ride along into every address computed from
+            # it: a gathered store's or a bounds check's mask)
+            self.val[s.out].mask_vars.discard(args[0])
+            self.val[s.out].mask_vars.discard(str(args[0]))
 
     def load(self, code: IndentedBuffer, s: Load) -> None:
         """TritonKernel.load minus its mask inference: the program's mask is the
@@ -802,6 +808,13 @@ class Emitter:
             if not gathered:
                 k.num_load -= 1
         v.mask_vars = indexing.mask_vars
+        if s.masked_result is not None:
+            # TritonKernel.masked: the body's predicate is not a mask of the
+            # value the body returns
+            pv = self.val[s.masked_result]
+            v.mask_vars = OrderedSet(
+                m for m in v.mask_vars if m is not pv and str(m) != str(pv)
+            )
         if scalar:
             line = f"tl.broadcast_to({v}, {indexing.expand_str})"
             v = k.cse.generate(code, line, dtype=dtype, shape=indexing.expand_shape)
@@ -862,14 +875,24 @@ class Emitter:
                 k.num_store += 1
                 k.store_buffer_names.add(s.buf.name)
             indexing = k.indexing(
-                index, dense_indexing=True, override_mask=mask, block_ptr=False
+                index,
+                dense_indexing=True,
+                override_mask=mask,
+                block_ptr=False,
+                mask_constant_index=s.mode == "atomic_add",
             )
             index_str = indexing.index_str
             if is_sympy_integer_like(index) and v.shape is not None:
                 # as TritonKernel.store: a constant pointer takes the value's shape
                 if not all(str(x) == "1" for x in v.shape):
                     index_str += f".broadcast_to({', '.join(map(str, v.shape))})"
-            line = f"tl.store({ptr} + ({index_str}), {v}, {indexing.mask_str})"
+            if s.mode == "atomic_add":
+                # TritonKernel.store's atomic_add: bool accumulates with OR
+                k.atomic_add_found = True
+                op_name = "atomic_or" if s.buf.dtype == torch.bool else "atomic_add"
+                line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {indexing.mask_str}, sem='relaxed')"
+            else:
+                line = f"tl.store({ptr} + ({index_str}), {v}, {indexing.mask_str})"
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:

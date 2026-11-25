@@ -141,6 +141,9 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # (`invariant`: TritonKernel._reduction_invariant_indexing_shape)
     dense: bool = False
     invariant: bool = False
+    # the ops.masked predicate this load is the direct result of: the
+    # predicate is not a mask of that result (TritonKernel.masked discards it)
+    masked_result: Value | None = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -418,8 +421,11 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     computed from indices and constants alone (range-tree names)."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
-    # storage -> (buffer stored to it, its index), first store in program order
-    stored: dict[str, tuple[str, sympy.Expr]] = {}
+    # storage -> (buffer stored to it, its index, scattered), first store in
+    # program order; `scattered`: a gathered address or a store mode, after
+    # which the storage may not be loaded at all nor stored again
+    stored: dict[str, tuple[str, sympy.Expr, bool]] = {}
+    loaded: OrderedSet[str] = OrderedSet()  # storages loaded so far
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
@@ -483,13 +489,15 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
                 st = s.buf.storage or s.buf.name
+                loaded.add(st)
                 if st in stored:
                     # the one legal read after a write: a kernel-local buffer
                     # stored in an earlier loop and read back at the index it
                     # was stored at (TritonKernel's invalidated store cache)
-                    wname, windex = stored[st]
+                    wname, windex, scattered = stored[st]
                     reload = (
-                        wname == s.buf.name
+                        not scattered
+                        and wname == s.buf.name
                         and s.buf.name in prog.materialized
                         and sympy.expand(windex - s.index) == 0
                     )
@@ -513,13 +521,33 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if s.mask is not None and s.mask.dtype not in (None, torch.bool):
                     problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
             elif isinstance(s, Store):
-                stored.setdefault(s.buf.storage or s.buf.name, (s.buf.name, s.index))
+                st = s.buf.storage or s.buf.name
+                gathered = any(
+                    symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols
+                )
+                scattered = gathered or s.mode is not None
+                if s.mode not in (None, "atomic_add"):
+                    problems.append(f"store {s.buf.name}: mode {s.mode}")
+                for sym in s.index.free_symbols:
+                    if (
+                        symbol_is_type(sym, SymT.INDIRECT)
+                        and prog.indirect.get(sym) not in defined
+                    ):
+                        problems.append(
+                            f"store {s.buf.name}: unbound indirect symbol {sym}"
+                        )
+                # a scattered storage is never loaded and stored exactly once
+                if scattered and st in loaded:
+                    problems.append(
+                        f"store {s.buf.name}: scatter into {st}, which the program loads"
+                    )
+                if st in stored and (scattered or stored[st][2]):
+                    problems.append(
+                        f"store {s.buf.name}: {st} stored again after a scatter"
+                    )
+                stored.setdefault(st, (s.buf.name, s.index, scattered))
                 if not loops:
                     crossing.add(s.value)  # TritonKernel.store's outside_loop_vars
-                if any(symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols):
-                    problems.append(
-                        f"store {s.buf.name}: gathered write index {s.index}"
-                    )
                 check_use(s.value, f"store {s.buf}")
                 check_use(s.mask, f"store {s.buf}")
             elif isinstance(s, Splat):

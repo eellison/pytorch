@@ -1206,8 +1206,110 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ]
             )
             self.assertIn("through a gathered index", k2.error or "")
-            bad = _node("op2", [(d0, 64)], [], [("x", d0)], [("y", ind)])
-            self.assertIn("gathered write", bad.bad or "")
+            # a gathered write is a scatter: an opaque write, not a decline
+            sc = _node("op2", [(d0, 64)], [], [("x", d0)], [("y", ind)])
+            self.assertIsNone(sc.bad)
+            self.assertEqual(sc.scatters, {"y": None})
+            self.assertTrue(sc.accesses[0].opaque and sc.accesses[0].indirect)
+
+    def test_scatter_proofs(self):
+        # a write through a gathered address is an opaque write whose proofs
+        # are names: no reader of the storage under any name, one writer, a
+        # store mode Inductor spells; a producer read at identity still fuses
+        # ahead of it; the mutation rule refuses old-value readers of a
+        # storage overwritten through a gathered index
+        ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+
+        def member(name, reads, writes, mutates=None, store_modes=None):
+            return Member(
+                name,
+                {d0: 64, d1: 512},
+                2,
+                reads,
+                writes,
+                None,
+                mutates=mutates or {},
+                store_modes=store_modes or {},
+            )
+
+        with V.set_graph_handler(_FakeGraph()):
+            ok = Kernel(
+                [
+                    member("op0", [("x", 512 * d0 + d1)], [("v", 512 * d0 + d1)]),
+                    member(
+                        "op1",
+                        [("v", 512 * d0 + d1), ("ids", d0)],
+                        [("out", 512 * ind + d1)],
+                        {"out": "z"},
+                        {"out": "atomic_add"},
+                    ),
+                ]
+            )
+            self.assertIsNone(ok.error, ok.error)
+            self.assertEqual(
+                ok.scatter_proofs,
+                {"out": {"writer": "op1", "mode": "atomic_add", "names": ["out", "z"]}},
+            )
+            self.assertEqual([m.name for m in ok.members], ["op0", "op1"])
+            reader = Kernel(
+                [
+                    member(
+                        "op1",
+                        [("ids", d0), ("x", 512 * d0 + d1)],
+                        [("out", 512 * ind + d1)],
+                        {},
+                        {"out": None},
+                    ),
+                    member("op2", [("out", 512 * d0 + d1)], [("y", 512 * d0 + d1)]),
+                ]
+            )
+            self.assertIn("a scatter of op1", reader.error or "")
+            old_value = Kernel(
+                [
+                    member("op0", [("z", 512 * d0 + d1)], [("y", 512 * d0 + d1)]),
+                    member(
+                        "op1",
+                        [("ids", d0), ("x", 512 * d0 + d1)],
+                        [("out", 512 * ind + d1)],
+                        {"out": "z"},
+                        {"out": "atomic_add"},
+                    ),
+                ]
+            )
+            # the scatter proofs refuse it first (a read of the storage under
+            # its real name); the mutation rule's `not indirect` clause backs it
+            self.assertIn("a scatter of op1", old_value.error or "")
+            two = Kernel(
+                [
+                    member(
+                        "op1",
+                        [("ids", d0), ("x", 512 * d0 + d1)],
+                        [("out", 512 * ind + d1)],
+                        {"out": "z"},
+                        {"out": "atomic_add"},
+                    ),
+                    member(
+                        "op2",
+                        [("ids", d0), ("x", 512 * d0 + d1)],
+                        [("out2", 512 * ind + d1)],
+                        {"out2": "z"},
+                        {"out2": "atomic_add"},
+                    ),
+                ]
+            )
+            self.assertIsNotNone(two.error)
+            mode = Kernel(
+                [
+                    member(
+                        "op1",
+                        [("ids", d0), ("x", 512 * d0 + d1)],
+                        [("out", 512 * ind + d1)],
+                        {},
+                        {"out": "atomic_max"},
+                    )
+                ]
+            )
+            self.assertIn("store mode atomic_max", mode.error or "")
 
     def test_alias_one_name_per_storage(self):
         # a cat input written through a view (alias_of): legal alone and next
@@ -1421,6 +1523,41 @@ class TestLoopIR(TestCase):
         )
         lp.body.insert(0, prog.body.pop(0))
         self.assertEqual(loopir.verify(prog, sv), [])
+
+    def test_verify_scatter_storage_rules(self):
+        # a scattered storage (gathered address or a store mode) is never
+        # loaded and stored exactly once; the mode is None or atomic_add
+        ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+        x = loopir.Dim("a0", 64, "grid", axis=0)
+        prog = loopir.Program("p", [x])
+        out = loopir.Param("out", "out", torch.float32, [1024], [1])
+        idx, v, g = (prog.value() for _ in range(3))
+        for t in (idx, v, g):
+            t.dims, t.dtype = (x,), torch.float32
+        prog.indirect[ind] = idx
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            loopir.Op("indirect_indexing", (v,), {}, idx),
+            loopir.Store(out, ind, v, None, "atomic_add"),
+        ]
+        self.assertEqual(loopir.verify(prog), [])
+        prog.body.append(loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
+        self.assertTrue(
+            any("read after" in p for p in loopir.verify(prog)), loopir.verify(prog)
+        )
+        prog.body.pop()
+        prog.body.insert(0, loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
+        self.assertTrue(
+            any("which the program loads" in p for p in loopir.verify(prog))
+        )
+        prog.body.pop(0)
+        prog.body.append(loopir.Store(out, sympy.Symbol("i_l0"), v, None, None))
+        self.assertTrue(
+            any("stored again after a scatter" in p for p in loopir.verify(prog))
+        )
+        prog.body.pop()
+        prog.body[-1].mode = "atomic_max"
+        self.assertTrue(any("mode atomic_max" in p for p in loopir.verify(prog)))
 
     def test_loop_map_and_index_offset(self):
         d = loopir.Dim("a0", 64, "seq", axis=0)

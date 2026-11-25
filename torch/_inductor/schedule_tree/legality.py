@@ -178,6 +178,8 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     rdeps = [a for a in c.accesses if not a.is_write and a.buf == read_buf]
     if len(wdeps) != 1:
         return f"{p.name} writes {buf} {len(wdeps)} times", maps
+    if wdeps[0].indirect:
+        return f"{c.name} reads {buf}, a scatter of {p.name}", maps
     if not rdeps:
         return f"{c.name} has no indexed read of {buf}", maps
     if any(rd.indirect for rd in rdeps):
