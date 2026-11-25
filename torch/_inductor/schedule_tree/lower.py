@@ -174,6 +174,23 @@ class _Recorder(DefaultHandler):
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
 
+    def invariant(self, dims: list[Dim]) -> bool:
+        """TritonKernel._reduction_invariant_indexing_shape: inside the
+        reduction, a masked load whose address and predicate do not depend on
+        the reduction coordinate keeps its [XBLOCK, 1] shape and no reduction
+        mask; a fixed-size (tile) reduction axis can be left out only when its
+        extent is provably positive, a loop runs no body when empty."""
+        if not self.in_reduction:
+            return False
+        span = OrderedSet(dims) | self.lw.span_of(self.pred)
+        reduced = [d for d in self.lw.prog.dims if d.kind != "grid"]
+        if any(d in span for d in reduced):
+            return False
+        sv = V.graph.sizevars
+        return all(
+            d.kind == "seq" or sv.statically_known_gt(d.extent, 0) for d in reduced
+        )
+
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
         """ops.masked lowered away: loads inside take the predicate on their
         mask, the result is where(pred, result, other); a result that is
@@ -215,11 +232,12 @@ class _Recorder(DefaultHandler):
             dims = self.index_dims(index)
             if self.pred is not None and index != 0 and lw.real.inductor is not None:
                 # TritonKernel.indexing's need_dense: under a load mask an index
-                # that does not span every active tree takes all their masks
+                # that does not span every active tree takes all their masks,
+                # unless the address and the predicate are reduction-invariant
                 active = [
                     d for d in lw.prog.dims if self.in_reduction or d.kind == "grid"
                 ]
-                if any(d not in dims for d in active):
+                if any(d not in dims for d in active) and not self.invariant(dims):
                     dims = active
             mask = self.mask_for(dims, self.pred)
             span = OrderedSet(dims) | lw.span_of(mask)
