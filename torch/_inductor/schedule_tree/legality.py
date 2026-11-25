@@ -209,24 +209,27 @@ def _check_edge(c, p, buf, shared, cmp):
             return f"{c.name} reads {buf} nonlinearly", maps
         r0, coefs = lin
         off = cmp.sv.simplify(r0 - w0)
-        if not off.is_Integer or off < 0:
-            return (
-                f"{c.name} reads {buf} at a non-static or negative offset {off}",
-                maps,
-            )
-        off = int(off)
-        # per-slot offset and extent
-        slot_off = {}
+        if off.free_symbols & OrderedSet(csyms):
+            return f"{c.name} reads {buf} at a non-static offset {off}", maps
+        if not cmp.leq(0, off):
+            return f"{c.name} reads {buf} at a negative offset {off}", maps
+        # per-slot offset and extent: the offset decomposed over the write
+        # strides, innermost first; a symbolic quotient is taken only when the
+        # remainder provably stays inside the slot (no guard)
+        slot_off: dict[str, sympy.Expr] = {}
         slot_terms: dict[str, list[tuple[sympy.Symbol, sympy.Expr]]] = {
             atom: [] for _, _, atom in slots
         }
         rem = off
         for s, size, atom in reversed(slots):
-            if s.is_Integer:
-                slot_off[atom] = rem // int(s)
-                rem = rem % int(s)
-            elif cmp.lt(rem, s):
-                slot_off[atom] = 0
+            if rem.is_Integer and s.is_Integer:
+                slot_off[atom] = sympy.Integer(int(rem) // int(s))
+                rem = sympy.Integer(int(rem) % int(s))
+                continue
+            q = cmp.sv.simplify(FloorDiv(rem, s))
+            r_ = cmp.sv.simplify(rem - s * q)
+            if cmp.leq(0, r_) and cmp.lt(r_, s):
+                slot_off[atom], rem = q, r_
             else:
                 return (
                     f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}",
@@ -251,7 +254,7 @@ def _check_edge(c, p, buf, shared, cmp):
         # against the merged (flattened) size of consecutive slots; a shared slot
         # never merges (it must carry the program's own coordinate exactly)
         def term_hi(atom: str) -> sympy.Expr:
-            hi = sympy.Integer(slot_off[atom])
+            hi = slot_off[atom]
             for sym, k in slot_terms[atom]:
                 v, pl = csyms[sym]
                 hi = hi + k * (cmp.div(dict(c.var_digits[v])[pl], pl) - 1)
@@ -283,7 +286,11 @@ def _check_edge(c, p, buf, shared, cmp):
         for s, size, atom in slots:
             if atom in shared:
                 ts = slot_terms[atom]
-                if slot_off[atom] != 0 or len(ts) != 1 or not cmp.eq(ts[0][1], 1):
+                if (
+                    not cmp.eq(slot_off[atom], 0)
+                    or len(ts) != 1
+                    or not cmp.eq(ts[0][1], 1)
+                ):
                     return (
                         f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}",
                         maps,

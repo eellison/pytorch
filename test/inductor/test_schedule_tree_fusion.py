@@ -1078,6 +1078,60 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertNotEqual(m0.parallel, m1.parallel)
             self.assertNotEqual(m0.reduced, m1.reduced)
 
+    def test_symbolic_offset_read_map(self):
+        # a consumer reading a producer's columns [s, 2s) of a (64, 4s) buffer:
+        # the offset s decomposes over the write strides (4s, 1) as (0, s)
+        # through Cmp, the read map carries it, no guard is added
+        g, s = self._symbolic_graph()
+        with V.set_graph_handler(g):
+            k = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 64), (d1, 4 * s)],
+                        [],
+                        [("x", 4 * s * d0 + d1)],
+                        [("y", 4 * s * d0 + d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 64), (d1, s)],
+                        [],
+                        [("y", 4 * s * d0 + d1 + s)],
+                        [("z", s * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            # unify cut the producer's 4s columns into (4, s): the offset s is
+            # one step of the 4-digit, zero on the others
+            _, rmaps = k.read_maps[("op1", "y")]
+            (rm,) = rmaps.values()
+            offs = sorted(str(off) for off, _, _, _ in rm.values())
+            self.assertEqual(offs, ["0", "0", "1"])
+            self.assertEqual(sorted(map(str, k.sizes.values())), ["4", "64", "s77"])
+            # an offset the strides cannot absorb symbolically is refused by name
+            k2 = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 64), (d1, 4 * s)],
+                        [],
+                        [("x", 4 * s * d0 + d1)],
+                        [("y", 4 * s * d0 + d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 64), (d1, s)],
+                        [],
+                        [("y", 4 * s * d0 + d1 + 5 * s)],
+                        [("z", s * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIn("past atom", k2.error or "")
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one
         with V.set_graph_handler(_FakeGraph()):
