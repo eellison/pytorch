@@ -476,6 +476,68 @@ class _Points:
         return True
 
 
+def default_align(
+    members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp
+) -> None:
+    """unify's post-pass: co-iterate the members the parsed links left apart,
+    by size, as Inductor's node schedule does for every horizontal fusion. A
+    loop var held by one member only may be renamed onto a loop var of the
+    reference (a linked member, else the first) of the same role, iter digit
+    to parallel loop var and reduce digit to reduce loop var, when the digit
+    place and size are equal; loop vars the member already holds are never
+    merged. Legality proves every in-kernel read on the real indices after."""
+    if len(members) < 2 or any(m.bad for m in members):
+        return
+    holders: dict[str, OrderedSet[str]] = collections.defaultdict(OrderedSet)
+    for m in members:
+        for a in m.parallel + m.reduced:
+            holders[a].add(m.name)
+    linked = [
+        m for m in members if any(len(holders[a]) > 1 for a in m.parallel + m.reduced)
+    ]
+    ref = linked[0] if linked else members[0]
+
+    def digits(m: Member, reduce: bool) -> list[tuple[str, sympy.Expr, sympy.Expr]]:
+        vs = m.reduce_vars if reduce else m.iter_vars
+        return [
+            (m.digit_atom[(v, p)], p, q) for v in vs for p, q in m.var_digits.get(v, [])
+        ]
+
+    for m in members:
+        if m is ref:
+            continue
+        private = [a for a in m.parallel + m.reduced if len(holders[a]) == 1]
+        if not private:
+            continue
+        rename: dict[str, str] = {}
+        taken = OrderedSet(m.parallel + m.reduced)
+        for reduce in (False, True):
+            free = [d for d in digits(ref, reduce) if d[0] not in taken]
+            for a, p, q in digits(m, reduce):
+                if a not in private:
+                    continue
+                for i, (ra, rp, rq) in enumerate(free):
+                    if cmp.eq(p, rp) and cmp.eq(q, rq):
+                        rename[a] = ra
+                        del free[i]
+                        break
+        if not rename:
+            continue
+        m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
+        m.parallel = [rename.get(a, a) for a in m.parallel]
+        m.reduced = [rename.get(a, a) for a in m.reduced]
+        m.reads = {
+            b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.reads.items()
+        }
+        m.writes = {
+            b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.writes.items()
+        }
+        for old, new in rename.items():
+            holders[new].add(m.name)
+            del holders[old]
+            sizes.pop(old, None)
+
+
 def unify(
     members: list[Member],
     cmp: Cmp | None = None,
@@ -722,6 +784,7 @@ class Kernel:
         for m in members:
             m.link(linking)
         self.sizes = unify(members, self.cmp, self.split)
+        default_align(members, self.sizes, self.cmp)
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
         levels: dict[str, str] = {}  # member name -> grid-reduced atom

@@ -663,6 +663,19 @@ class TestScheduleTreeParity(TestCase):
         fn, shape = fns[name]
         self._parity(fn, (torch.randn(*shape, device=GPU_TYPE),), dynamic=True)
 
+    def test_dynamic_split_partials_aligned_by_size(self):
+        # a BN backward's split partials: two reductions over the same
+        # ceil-chunked NHWC input, linked only through an opaque wrapped read;
+        # the size default co-iterates them as Inductor's node schedule does
+        def fn(g, x, m):
+            return (g * (x.float() - m)).sum((0, 1, 2)), g.sum((0, 1, 2))
+
+        g = torch.randn(64, 7, 7, 2560, device=GPU_TYPE)
+        x = torch.randn(64, 7, 7, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        m = torch.randn(1, 1, 1, 2560, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0)  # _parity marks g; x must match it
+        self._parity(fn, (g, x, m), dynamic=True)
+
     def test_static_split_reduction_masked_broadcast_read(self):
         # a split reduction whose masked body also reads a per-channel operand:
         # under the body's predicate that non-dense load takes every tree's

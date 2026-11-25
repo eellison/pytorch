@@ -996,6 +996,87 @@ split node var op1.d1 -> (l1[469], l0[64])
                 [("x", False), ("w", True)],
             )
 
+    def test_size_default_aligns_unlinked_members(self):
+        # three split partials of a BN backward read their shared input through
+        # opaque wrapped indices: no parsed link, so the size default renames
+        # each member's private loop vars onto the first member's, iter to
+        # iter and reduce to reduce; the group then has one grid and one loop
+        g, s = self._symbolic_graph()
+        chunk = FloorDiv(49 * s + 24, 25)
+        wrapped = 2560 * ModularIndexing(d0 * chunk + d2, 1, 49 * s) + d1
+        with V.set_graph_handler(g):
+            ms = [
+                _node(
+                    f"op{i}",
+                    [(d0, 25), (d1, 2560)],
+                    [(d2, chunk)],
+                    [("x", wrapped), (f"w{i}", d1)],
+                    [(f"buf{i}", 2560 * d0 + d1)],
+                    "sum",
+                )
+                for i in range(3)
+            ]
+            k = Kernel(ms)
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual([m.parallel for m in ms], [ms[0].parallel] * 3)
+        self.assertEqual([m.reduced for m in ms], [ms[0].reduced] * 3)
+        self.assertEqual(len(k.sizes), 3)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_size_default_respects_roles_and_links(self):
+        # mix-order sum(0)/sum(1): both vars are linked through the parsed read
+        # of x, nothing private, the default does not fire; a lonely member
+        # whose iter digit has only a reduce-sized match stays apart (an iter
+        # digit never joins a reduce loop var)
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 1024)],
+                        [(d1, 1024)],
+                        [("x", 1024 * d1 + d0)],
+                        [("a", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 1024)],
+                        [(d1, 1024)],
+                        [("x", 1024 * d0 + d1)],
+                        [("b", d0)],
+                        "sum",
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            ps = [k.by_name["op0"].parallel[0], k.by_name["op1"].parallel[0]]
+            self.assertNotEqual(ps[0], ps[1])
+            self.assertEqual(k.by_name["op0"].parallel[0], k.by_name["op1"].reduced[0])
+            k2 = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 64)],
+                        [(d1, 512)],
+                        [("x", 512 * d0 + d1)],
+                        [("a", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 512)],
+                        [(d1, 64)],
+                        [("y", 64 * d0 + d1)],
+                        [("b", d0)],
+                        "sum",
+                    ),
+                ]
+            )
+            m0, m1 = k2.members[0], k2.members[1]
+            self.assertNotEqual(m0.parallel, m1.parallel)
+            self.assertNotEqual(m0.reduced, m1.reduced)
+
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one
         with V.set_graph_handler(_FakeGraph()):
