@@ -134,6 +134,13 @@ class Load:  # masked-off lanes do not access memory and read `other`
     other: Any
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
+    # issued under a predicate (ops.masked) with an address that does not span
+    # every active tree: the address is broadcast to the dense tile, as
+    # TritonKernel.indexing's need_dense (`dense`), or, when the address and
+    # the predicate are reduction-invariant, to its own row shape
+    # (`invariant`: TritonKernel._reduction_invariant_indexing_shape)
+    dense: bool = False
+    invariant: bool = False
 
 
 @dataclasses.dataclass(eq=False)
@@ -144,6 +151,9 @@ class Store:
     mask: Value | None
     mode: Any = None
     reduction: bool = False  # a reduction node's own store (ops.store_reduction)
+    # issued inside a reduction's iteration space: the store's address sees
+    # every range tree (TritonKernel.inside_reduction), else the grid trees
+    in_reduction: bool = True
 
 
 @dataclasses.dataclass(eq=False)

@@ -80,6 +80,7 @@ class ShadowRecord:
     idempotent: bool | None = None
     opaque: int = 0  # accesses emitted as written (no digit spans)
     mutations: int = 0  # members writing a second name of a graph buffer's storage
+    aliases: int = 0  # members writing a view of another buffer (a cat input)
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
@@ -108,6 +109,7 @@ def _shadow_tree_record(
         program=plan.emitter.p if plan.emitter is not None else None,
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         mutations=sum(bool(m.mutates) for m in plan.members),
+        aliases=sum(bool(m.alias_of) for m in plan.members),
         rng=sum(
             1 for m in plan.members if m.body is not None and m.body.has_op("load_seed")
         ),
@@ -246,18 +248,32 @@ def _ineligible(scheduler: Scheduler, node: BaseSchedulerNode) -> str | None:
             return f"{snode.get_name()}: not a ComputedBuffer"
         # a mutation (MutationLayoutSHOULDREMOVE: the output is a graph buffer
         # overwritten in place) is a write to a second name of that storage;
-        # an alias (NonOwningLayout: the output is a view of another buffer)
-        # stays declined until views get a read map between layouts
-        if any(b.get_aliases() for b in snode.get_outputs()):
-            return f"{snode.get_name()}: aliasing output"
+        # an alias is a cat input realized into the concatenated buffer
+        # (ConcatKernel.realize_into: NonOwningLayout over a ReinterpretView
+        # of the base's StorageBox), written as a plain strided buffer with
+        # the offset in the wrapper; any other aliasing layout declines
+        for b in snode.get_outputs():
+            if not b.get_aliases():
+                continue
+            layout = b.node.layout
+            if not (
+                isinstance(layout, ir.NonOwningLayout)
+                and isinstance(layout.view, ir.ReinterpretView)
+                and isinstance(layout.view.data, ir.StorageBox)
+            ):
+                view = getattr(layout, "view", None)
+                return f"{snode.get_name()}: aliasing output ({type(layout).__name__} of {type(view).__name__})"
+        real_name = scheduler.mutation_real_name
         mutated = OrderedSet(
-            scheduler.mutation_real_name.get(m, m)
-            for b in snode.get_outputs()
-            for m in b.get_mutations()
+            real_name.get(m, m) for b in snode.get_outputs() for m in b.get_mutations()
         )
         for d in snode.read_writes.reads:
             # StarDep / WeakDep on the mutated storage only order the write
-            if not isinstance(d, MemoryDep) and d.name not in mutated:
+            # (the dep may name an earlier mutation's buffer of that storage)
+            if (
+                not isinstance(d, MemoryDep)
+                and real_name.get(d.name, d.name) not in mutated
+            ):
                 return f"{snode.get_name()}: non-MemoryDep read"
         body = snode._body
         exprs = list(body.var_ranges.values()) + list(body.indexing_exprs.values())
@@ -300,11 +316,13 @@ def _has_intermediate(
     )
 
 
-def _why(reason: str, n_opaque: int, n_gathers: int = 0, n_rng: int = 0) -> str:
+def _why(
+    reason: str, n_opaque: int, n_gathers: int = 0, n_rng: int = 0, n_alias: int = 0
+) -> str:
     """Decline reason, tagged when the members hold opaque or gathered
-    accesses or draw random numbers, so the census can tell declines such a
-    member may explain."""
-    counts = {"opaque": n_opaque, "gathers": n_gathers, "rng": n_rng}
+    accesses, draw random numbers or write aliases, so the census can tell
+    declines such a member may explain."""
+    counts = {"opaque": n_opaque, "gathers": n_gathers, "rng": n_rng, "alias": n_alias}
     tags = [f"{k}={n}" for k, n in counts.items() if n]
     return f"{reason} [{', '.join(tags)}]" if tags else reason
 
@@ -339,8 +357,9 @@ def plan_kernel(
     n_opaque = sum(a.opaque for m in members for a in m.accesses)
     n_gathers = sum(a.indirect for m in members for a in m.accesses)
     n_rng = sum(1 for m in members if m.body is not None and m.body.has_op("load_seed"))
+    n_alias = sum(bool(m.alias_of) for m in members)
     if kernel.error:
-        return None, _why(kernel.error, n_opaque, n_gathers, n_rng)
+        return None, _why(kernel.error, n_opaque, n_gathers, n_rng, n_alias)
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -359,7 +378,9 @@ def plan_kernel(
                     split.update(res)
                     kernel = Kernel(members, split, grid_reduced)
                     if kernel.error:
-                        return None, _why(kernel.error, n_opaque, n_gathers, n_rng)
+                        return None, _why(
+                            kernel.error, n_opaque, n_gathers, n_rng, n_alias
+                        )
                 else:
                     why = "tiling boundaries did not settle after 4 refinements"
             if real is None and inductor_only:
@@ -378,7 +399,7 @@ def plan_kernel(
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()
     except NotImplementedError as e:
-        return None, _why(str(e), n_opaque, n_gathers, n_rng)
+        return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias)
     finally:
         metrics.generated_kernel_count = count
     plan = Plan(kernel, real, members, min_programs, renames, emitter, src)

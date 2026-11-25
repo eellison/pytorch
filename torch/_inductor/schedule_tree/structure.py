@@ -332,12 +332,17 @@ class Member:
         snode: Any = None,
         body: LoopBody | None = None,
         mutates: dict[str, str] | None = None,
+        alias_of: dict[str, str] | None = None,
     ) -> None:
         self.name = name
         # written buffer -> the graph buffer whose storage it overwrites
         # (Inductor's mutation_real_name); its old value is read under the
         # real name, its new value under the written name
         self.mutates: dict[str, str] = dict(mutates or {})
+        # written buffer -> the base buffer it is a view of (a cat input
+        # realized into the concatenated buffer: NonOwningLayout); the kernel
+        # writes it as a plain strided buffer, the offset is the wrapper's
+        self.alias_of: dict[str, str] = dict(alias_of or {})
         self.snode = snode
         self.body = body
         self.vars = list(var_ranges)
@@ -425,6 +430,11 @@ class Member:
             for b in snode.get_outputs()
             for t in b.get_mutations()
         }
+        alias_of = {
+            b.get_name(): b.get_aliases()[0]
+            for b in snode.get_outputs()
+            if b.get_aliases()
+        }
         m = Member(
             snode.get_name(),
             dict(body.var_ranges),
@@ -435,6 +445,7 @@ class Member:
             snode=snode,
             body=body,
             mutates=mutates,
+            alias_of=alias_of,
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
@@ -1021,7 +1032,27 @@ class Kernel:
                 self.read_maps[(c.name, buf)] = (by[pn], maps)
                 if any(not identity_map(rm) for rm in maps.values()):
                     self.moves.append(f"recompute:{c.name}.{buf}")
-        return self._verify_mutations(pos)
+        return self._verify_aliases() or self._verify_mutations(pos)
+
+    def _verify_aliases(self) -> str | None:
+        """An alias (a view of a base buffer) is written under its own name
+        with the base's strides and no offset, so nothing in the kernel can
+        relate it to the base or to another view of it: the base storage is
+        accessed under exactly one name. Inductor never fuses a reader or a
+        mutator of the base with the alias writer (the concat Nop node sits
+        between them); two sibling views fused horizontally are a counted
+        parity fallback until their layouts prove them disjoint."""
+        for m in self.members:
+            for buf, base in m.alias_of.items():
+                for o in self.members:
+                    others = [b for b in o.read_bufs | o.write_bufs if b == base]
+                    others += [v for v in o.mutates.values() if v == base]
+                    others += [
+                        b for b, v in o.alias_of.items() if v == base and b != buf
+                    ]
+                    if others:
+                        return f"{m.name}: {buf} and {o.name}'s {others[0]} share storage {base}"
+        return None
 
     def _verify_mutations(self, pos: dict[str, int]) -> str | None:
         """Inductor's rule for fusing the readers of a storage's old value with

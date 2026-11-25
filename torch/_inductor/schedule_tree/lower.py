@@ -268,15 +268,21 @@ class _Recorder(DefaultHandler):
         if defined is None:
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
+            dense = invariant = False
             if self.pred is not None and index != 0 and lw.real.inductor is not None:
                 # TritonKernel.indexing's need_dense: under a load mask an index
-                # that does not span every active tree takes all their masks,
+                # that does not span every active tree takes all their masks
+                # and is broadcast to the dense tile (a tree with no tail still
+                # counts: Inductor keys on its range trees, not on their masks),
                 # unless the address and the predicate are reduction-invariant
                 active = [
                     d for d in lw.prog.dims if self.in_reduction or d.kind == "grid"
                 ]
-                if any(d not in dims for d in active) and not self.invariant(dims):
-                    dims = active
+                if any(d not in dims for d in active):
+                    if self.invariant(dims):
+                        invariant = True
+                    else:
+                        dims, dense = active, True
             mask = self.mask_for(dims, self.pred)
             span = OrderedSet(dims) | lw.span_of(mask)
             # issued in the outermost region that binds its address and mask
@@ -300,7 +306,9 @@ class _Recorder(DefaultHandler):
                 lw.note_syms(index)
                 other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                ld = Load(
+                    buf, index, mask, other, out, self.in_reduction, dense, invariant
+                )
                 lw.load_stmt[out], lw.load_pred[out] = ld, self.pred
                 if region is self.region:
                     region.stmts.append(ld)
@@ -380,7 +388,9 @@ class _Recorder(DefaultHandler):
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
-        self.region.stmts.append(Store(buf, index, value, mask, mode, reduction))
+        self.region.stmts.append(
+            Store(buf, index, value, mask, mode, reduction, self.in_reduction)
+        )
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value, reduction=True)
@@ -768,13 +778,19 @@ class Lowering:
                 if V.graph.scheduler
                 else {}
             )
+            # the storage a name stands for: a mutation's real name, or the
+            # base buffer an alias (NonOwningLayout) is a view of
+            try:
+                aliases = list(buf.get_inputs_that_alias_output())
+            except NotImplementedError:
+                aliases = []
             p = Param(
                 name,
                 role,
                 V.graph.get_dtype(name),
                 list(buf.get_size()),
                 list(buf.get_stride()),
-                storage=real.get(name, name),
+                storage=aliases[0] if aliases else real.get(name, name),
             )
             self.params[name] = p
             self.prog.params.append(p)

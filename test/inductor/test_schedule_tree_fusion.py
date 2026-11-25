@@ -1209,6 +1209,80 @@ split node var op1.d1 -> (l1[469], l0[64])
             bad = _node("op2", [(d0, 64)], [], [("x", d0)], [("y", ind)])
             self.assertIn("gathered write", bad.bad or "")
 
+    def test_alias_one_name_per_storage(self):
+        # a cat input written through a view (alias_of): legal alone and next
+        # to ordinary members; a reader of the base, a mutator of the base and
+        # a sibling view of the same base in one kernel are refused by name;
+        # an alias writer that is also the old-value reader of a mutation is
+        # an ordinary mutation edge
+        def member(name, reads, writes, mutates=None, alias_of=None):
+            return Member(
+                name,
+                {d0: 64},
+                1,
+                reads,
+                writes,
+                None,
+                mutates=mutates or {},
+                alias_of=alias_of or {},
+            )
+
+        with V.set_graph_handler(_FakeGraph()):
+            ok = Kernel(
+                [
+                    member(
+                        "op0", [("x", d0)], [("buf0", d0)], alias_of={"buf0": "cat"}
+                    ),
+                    member("op1", [("x", d0)], [("y", d0)]),
+                ]
+            )
+            self.assertIsNone(ok.error, ok.error)
+            self.assertEqual(ok.members[0].alias_of, {"buf0": "cat"})
+            reader = Kernel(
+                [
+                    member(
+                        "op0", [("x", d0)], [("buf0", d0)], alias_of={"buf0": "cat"}
+                    ),
+                    member("op1", [("cat", d0)], [("y", d0)]),
+                ]
+            )
+            self.assertIn("share storage cat", reader.error or "")
+            sibling = Kernel(
+                [
+                    member(
+                        "op0", [("x", d0)], [("buf0", d0)], alias_of={"buf0": "cat"}
+                    ),
+                    member(
+                        "op1", [("x", d0)], [("buf1", d0)], alias_of={"buf1": "cat"}
+                    ),
+                ]
+            )
+            self.assertIn("share storage cat", sibling.error or "")
+            mutator = Kernel(
+                [
+                    member(
+                        "op0", [("x", d0)], [("buf0", d0)], alias_of={"buf0": "cat"}
+                    ),
+                    member("op1", [("x", d0)], [("buf1", d0)], mutates={"buf1": "cat"}),
+                ]
+            )
+            self.assertIn("share storage cat", mutator.error or "")
+            both = Kernel(
+                [
+                    member(
+                        "op0",
+                        [("rm", d0), ("x", d0)],
+                        [("buf0", d0)],
+                        alias_of={"buf0": "cat"},
+                    ),
+                    member(
+                        "op1", [("buf0", d0)], [("buf1", d0)], mutates={"buf1": "rm"}
+                    ),
+                ]
+            )
+            self.assertIsNone(both.error, both.error)
+            self.assertEqual(list(both.mutation_edges), [("op0", "op1", "rm")])
+
     def test_mutation_same_index_rule(self):
         # BN running stats: op0 reads the old running mean (rm) per channel and
         # writes the blend to buf0; op1 copies buf0 into rm's storage (buf1

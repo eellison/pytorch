@@ -236,9 +236,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
 
 
 def _canon_pointers(s: str) -> str:
-    """Evaluate every `ptr + (EXPR)` pointer expression (balanced parens)."""
-    # a broadcast around the address is shape plumbing, not arithmetic
-    s = re.sub(r"tl\.broadcast_to\((.+?), \[[^\]]*\]\)", r"\1", s)
+    """Evaluate every `ptr + (EXPR)` pointer expression (balanced parens). A
+    broadcast around the address (TritonKernel.indexing's need_dense) is
+    kept as the marker `dense`: it changes the load's tile shape, so a side
+    spelling it alone is a hunk, not an alias."""
+    s = re.sub(r"tl\.broadcast_to\((.+?), \[[^\]]*\]\)", r"\1 dense", s)
     out, i = [], 0
     while True:
         j = s.find(" + (", i)
@@ -252,7 +254,11 @@ def _canon_pointers(s: str) -> str:
                 break
             k += 1
         expr = s[j + 4 : k]
-        out.append(s[i : j + 4] + (_eval_index(expr) or expr))
+        dense = expr.endswith(" dense")
+        expr = expr[: -len(" dense")] if dense else expr
+        out.append(
+            s[i : j + 4] + (_eval_index(expr) or expr) + (" dense" if dense else "")
+        )
         i = k
 
 
@@ -839,6 +845,86 @@ class TestScheduleTreeParity(TestCase):
                 allowed=("merged_duplicate_load",),
                 bitwise=True,
             )
+
+    @parametrize("name", ["pair", "sibling_pw", "dyn", "two_views"])
+    def test_alias_cat(self, name):
+        # cat inputs realized into the concatenated buffer (NonOwningLayout):
+        # the kernel writes each through its own out_ptr with the base's
+        # strides and no offset (the wrapper's reinterpret_tensor carries
+        # it). pair: two single-member alias kernels; sibling_pw: an alias
+        # writer fused horizontally with a pointwise sharing its read;
+        # two_views: two views of one base fused horizontally decline by name
+        a, b = (
+            torch.randn(8, 16, 14, 14, device=GPU_TYPE),
+            torch.randn(8, 16, 14, 14, device=GPU_TYPE),
+        )
+        b1 = torch.randn(16, 1, 1, device=GPU_TYPE)
+
+        def pair(a, b, b1):
+            return torch.cat([torch.relu(a + b1), F.max_pool2d(b, 3, 1, 1)], 1)
+
+        def sibling_pw(a, b, b1):
+            t = a + b1
+            return torch.cat([torch.relu(t), F.max_pool2d(b, 3, 1, 1)], 1), t * 2
+
+        def two_views(a, b, b1):
+            return torch.cat([F.max_pool2d(b, 3, 1, 1), F.avg_pool2d(b, 3, 1, 1)], 1)
+
+        if name == "dyn":  # cat needs both inputs' dim 0 dynamic
+            torch._dynamo.mark_dynamic(b, 0)
+        fns = {
+            "pair": pair,
+            "sibling_pw": sibling_pw,
+            "dyn": pair,
+            "two_views": two_views,
+        }
+        self._parity(
+            fns[name],
+            (a, b, b1),
+            dynamic=name == "dyn",
+            expect_fallback="share storage" if name == "two_views" else None,
+        )
+
+    def test_masked_dense_broadcast_no_tail(self):
+        # inception's cat kernel: under the cat-branch predicate a per-column
+        # load whose address spans only x is broadcast to the dense tile
+        # (need_dense) although the y tree has no tail (its mask is a constant
+        # True): Inductor keys on its range trees, not on their masks
+        a, b = (
+            torch.randn(1024, 384, device=GPU_TYPE),
+            torch.randn(1024, 384, device=GPU_TYPE),
+        )
+        s1, s2 = torch.randn(384, device=GPU_TYPE), torch.randn(384, device=GPU_TYPE)
+        fn = lambda a, b, s1, s2: torch.cat([a * s1, b * s2], 1).t().contiguous()  # noqa: E731
+        self._parity(fn, (a, b, s1, s2))
+
+    def test_masked_reduction_invariant_row_broadcast(self):
+        # ghostnet's cat + mean kernel: inside the reduction, a per-channel
+        # load under the cat-branch predicate is reduction-invariant, so
+        # Inductor keeps its row shape and spells the address as
+        # tl.broadcast_to(x0, [XBLOCK, 1]) (_reduction_invariant_indexing_shape)
+        N, C, H = 8, 32, 28
+        a = torch.randn(N, C, H, H, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(N, C, H, H, device=GPU_TYPE, dtype=torch.bfloat16)
+        m1, s1, m2, s2 = (torch.randn(C, 1, 1, device=GPU_TYPE) for _ in range(4))
+
+        def fn(a, b, m1, s1, m2, s2):
+            t = torch.cat(
+                [torch.relu((a.float() - m1) * s1), torch.relu((b.float() - m2) * s2)],
+                1,
+            )
+            t = t.to(torch.bfloat16)
+            return t, t.float().mean((2, 3))
+
+        self._parity(fn, (a, b, m1, s1, m2, s2))
+
+    def test_store_dense_broadcast_single_row(self):
+        # GPT2's loss kernel (xnumel 1): a store inside the reduction whose
+        # address spans only r sees every tree (TritonKernel.inside_reduction)
+        # and is broadcast to the dense tile, although its value is one row
+        x, t = torch.randn(1, 8, device=GPU_TYPE), torch.tensor([3], device=GPU_TYPE)
+        fn = lambda x, t: (F.nll_loss(F.log_softmax(x, -1), t), F.log_softmax(x, -1))  # noqa: E731
+        self._parity(fn, (x, t))
 
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):

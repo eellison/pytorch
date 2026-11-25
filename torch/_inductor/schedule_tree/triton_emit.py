@@ -722,7 +722,25 @@ class Emitter:
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-        indexing = k.indexing(index, override_mask=mask, block_ptr=False)
+        # a dense Load takes TritonKernel.indexing's need_dense path: the
+        # address broadcast to the active trees' tile when it does not span
+        # them all (the program's mask stays the operand)
+        indexing = k.indexing(
+            index, override_mask=mask, block_ptr=False, dense_indexing=s.dense
+        )
+        if s.invariant:
+            # TritonKernel's reduction-invariant masked load: the address
+            # broadcast to its own row shape (the reduction axis stays 1)
+            shape = k._broadcast_shape_with_masks(
+                TritonSymbols.get_block_shape(indexing.index), indexing.mask_vars
+            )
+            if shape:
+                shape_str = "[" + ", ".join(map(str, shape)) + "]"
+                indexing = dataclasses.replace(
+                    indexing,
+                    index_str=f"tl.broadcast_to({indexing.index_str}, {shape_str})",
+                    expand_shape=tuple(shape),
+                )
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
@@ -801,15 +819,30 @@ class Emitter:
         k, v = self.k, self.val[s.value]
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
-        saved = k.active
         spans = OrderedSet(
             d for d in self.p.dims if d.axis is not None and str(v.shape[d.axis]) != "1"
         )
-        k.active = OrderedSet(
-            self.prefix[d]
-            for d in self.p.dims
-            if self.prefix[d] in saved and (d.axis is None or d in spans)
-        )
+        saved = k.active
+        if self.real.inductor is not None:
+            # as TritonKernel: a store inside the reduction sees every tree (an
+            # address that does not span them all is broadcast, dense_indexing),
+            # a store outside it and a reduction's own store the grid trees
+            kinds = (
+                ("grid",)
+                if s.reduction or not s.in_reduction
+                else ("grid", "seq", "tile")
+            )
+            k.active = OrderedSet(
+                self.prefix[d]
+                for d in self.p.dims
+                if d.kind in kinds and self.prefix[d] in saved
+            )
+        else:
+            k.active = OrderedSet(
+                self.prefix[d]
+                for d in self.p.dims
+                if self.prefix[d] in saved and (d.axis is None or d in spans)
+            )
         try:
             index = s.index.xreplace(self.sub)
             mask = None if s.mask is None else self.val[s.mask]
