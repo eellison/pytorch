@@ -931,10 +931,11 @@ split node var op1.d1 -> (l1[469], l0[64])
                 [("y", 320 * d0 + d1)],
             )
             self.assertIsNone(m.bad)
-            self.assertEqual([a.opaque for a in m.accesses], [True, False, False])
-            self.assertEqual(list(m.inconsistent), [])
             k = Kernel([m])
             self.assertIsNone(k.error, k.error)
+            # single-member input reads are opaque whether or not they parse
+            self.assertEqual([a.opaque for a in m.accesses], [True, True, False])
+            self.assertEqual(list(m.inconsistent), [])
             self.assertEqual(sorted(map(str, k.sizes.values())), ["320", "4"])
             k2 = Kernel(
                 [
@@ -958,6 +959,42 @@ split node var op1.d1 -> (l1[469], l0[64])
             bad = _node("op2", [(d0, 4), (d1, 320)], [], [("x", d1)], [("y", wrapped)])
             self.assertIn("non-separable", bad.bad or "")
         self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_only_linking_reads_are_parsed(self):
+        # a read links members when its buffer is written in the kernel or
+        # read by two or more of them (the mix-order pair through x); a
+        # read only one member makes is opaque by construction
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 1024)],
+                        [(d1, 1024)],
+                        [("x", 1024 * d1 + d0)],
+                        [("a", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 1024)],
+                        [(d1, 1024)],
+                        [("x", 1024 * d0 + d1), ("w", d1)],
+                        [("b", d0)],
+                        "sum",
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            by = k.by_name
+            self.assertEqual(
+                [(a.buf, a.opaque) for a in by["op0"].accesses if not a.is_write],
+                [("x", False)],
+            )
+            self.assertEqual(
+                [(a.buf, a.opaque) for a in by["op1"].accesses if not a.is_write],
+                [("x", False), ("w", True)],
+            )
 
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one

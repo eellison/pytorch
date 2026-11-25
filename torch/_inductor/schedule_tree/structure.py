@@ -18,6 +18,7 @@ checked on the real indices afterwards (legality.py).
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import itertools
 from typing import Any
@@ -331,28 +332,19 @@ class Member:
         self.n_iter = n_iter
         self.rtype = reduction_type
         self.bad: str | None = None
-        self.accesses: list[Access] = []
-        cmp = Cmp()
-        for is_w, items in ((False, reads), (True, writes)):
-            for buf, index in items:
-                try:
-                    ts, c = terms(index, self.vars, self.ranges, cmp)
-                except NotImplementedError as e:
-                    if is_w:  # the write index must decode (dense-write rule)
-                        self.bad = self.bad or str(e)
-                        continue
-                    opaque = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
-                    self.accesses.append(opaque)
-                    continue
-                full = _full_terms(ts, c, self.ranges, cmp)
-                places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
-                view = (buf, tuple(sorted(places, key=str)))
-                self.accesses.append(Access(buf, index, ts, full, c, is_w, view))
-        views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
-        for a in self.accesses:
-            if not a.opaque:
-                views.setdefault(a.buf, OrderedSet()).add(a.view)
-        self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
+        self.cmp = Cmp()
+        # writes are parsed now (the dense-write rule and every split are
+        # stated on them); reads wait for link(): only a read that can tie
+        # node vars to another member's is worth parsing
+        self._reads = list(reads)
+        self._writes: list[Access] = []
+        for buf, index in writes:
+            try:
+                self._writes.append(self._parse(buf, index, True))
+            except NotImplementedError as e:
+                self.bad = self.bad or str(e)
+        self.accesses: list[Access] = list(self._writes)
+        self.inconsistent: OrderedSet[str] = OrderedSet()
         self.read_bufs = OrderedSet(b for b, _ in reads)
         self.write_bufs = OrderedSet(b for b, _ in writes)
         # filled by unify()
@@ -364,6 +356,36 @@ class Member:
         self.grid_reduced: list[str] = []  # reduce levels placed across programs
         self.reads: dict[str, OrderedSet[str]] = {}
         self.writes: dict[str, OrderedSet[str]] = {}
+
+    def _parse(self, buf: str, index: sympy.Expr, is_w: bool) -> Access:
+        ts, c = terms(index, self.vars, self.ranges, self.cmp)
+        full = _full_terms(ts, c, self.ranges, self.cmp)
+        places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
+        return Access(
+            buf, index, ts, full, c, is_w, (buf, tuple(sorted(places, key=str)))
+        )
+
+    def link(self, linking: OrderedSet[str]) -> None:
+        """Parse the reads of linking buffers (written in the kernel, or read
+        by several members: the only reads that can tie this member's node
+        vars to another's); every other read is opaque by construction."""
+        reads: list[Access] = []
+        for buf, index in self._reads:
+            acc = None
+            if buf in linking:
+                try:
+                    acc = self._parse(buf, index, False)
+                except NotImplementedError:
+                    acc = None
+            if acc is None:
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+            reads.append(acc)
+        self.accesses = reads + self._writes
+        views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
+        for a in self.accesses:
+            if not a.opaque:
+                views.setdefault(a.buf, OrderedSet()).add(a.view)
+        self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
 
     @staticmethod
     def from_scheduler_node(snode: Any) -> Member:
@@ -694,6 +716,11 @@ class Kernel:
         self.cmp = Cmp()
         self.error: str | None = None
         self.split = dict(split or {})
+        written = OrderedSet(b for m in members for b in m.write_bufs)
+        readers = collections.Counter(b for m in members for b in m.read_bufs)
+        linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
+        for m in members:
+            m.link(linking)
         self.sizes = unify(members, self.cmp, self.split)
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind

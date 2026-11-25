@@ -307,12 +307,12 @@ def plan_kernel(
         for s in snodes:
             backend._prepare_loop_body(s._body)
     members = [Member.from_scheduler_node(s) for s in snodes]
-    n_opaque = sum(a.opaque for m in members for a in m.accesses)
     for m in members:
         if m.bad:
-            return None, _why(f"{m.name}: {m.bad}", n_opaque)
+            return None, f"{m.name}: {m.bad}"
     split = dict(split or {})
     kernel = Kernel(members, split, grid_reduced)
+    n_opaque = sum(a.opaque for m in members for a in m.accesses)
     if kernel.error:
         return None, _why(kernel.error, n_opaque)
     renames = dict(renames or {})
