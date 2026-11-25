@@ -331,8 +331,13 @@ class Member:
         reduction_type: str | None,
         snode: Any = None,
         body: LoopBody | None = None,
+        mutates: dict[str, str] | None = None,
     ) -> None:
         self.name = name
+        # written buffer -> the graph buffer whose storage it overwrites
+        # (Inductor's mutation_real_name); its old value is read under the
+        # real name, its new value under the written name
+        self.mutates: dict[str, str] = dict(mutates or {})
         self.snode = snode
         self.body = body
         self.vars = list(var_ranges)
@@ -414,6 +419,12 @@ class Member:
                 elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
                     writes.append((entry.buffer_name, index))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
+        real = getattr(snode.scheduler, "mutation_real_name", {})
+        mutates = {
+            b.get_name(): real.get(t, t)
+            for b in snode.get_outputs()
+            for t in b.get_mutations()
+        }
         m = Member(
             snode.get_name(),
             dict(body.var_ranges),
@@ -423,6 +434,7 @@ class Member:
             rtype,
             snode=snode,
             body=body,
+            mutates=mutates,
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
@@ -757,15 +769,29 @@ def leaves(t: Any) -> list[Member]:
     return [m for c in t.children for m in leaves(c)]
 
 
+def _after(members: list[Member]) -> dict[str, OrderedSet[str]]:
+    """Members a writer must follow: every reader of the old value of a
+    storage it overwrites (the scheduler's WeakDeps, derived from the
+    accesses)."""
+    out: dict[str, OrderedSet[str]] = {m.name: OrderedSet() for m in members}
+    for w in members:
+        for real in w.mutates.values():
+            out[w.name].update(
+                r.name for r in members if r is not w and real in r.read_bufs
+            )
+    return out
+
+
 def _topo(members: list[Member]) -> list[Member]:
     left, out, done = list(members), [], OrderedSet()
     writer = {b: m.name for m in members for b in m.write_bufs}
+    after = _after(members)
     while left:
         for m in left:
             if all(
                 writer.get(b) in (None, m.name) or writer[b] in done
                 for b in m.read_bufs
-            ):
+            ) and all(r in done for r in after[m.name]):
                 out.append(m)
                 done.add(m.name)
                 left.remove(m)
@@ -797,6 +823,9 @@ class Kernel:
         written = OrderedSet(b for m in members for b in m.write_bufs)
         readers = collections.Counter(b for m in members for b in m.read_bufs)
         linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
+        # a storage overwritten in the kernel links its old-value readers to
+        # the writer (the same-index rule needs their reads parsed)
+        linking |= OrderedSet(real for m in members for real in m.mutates.values())
         for m in members:
             m.link(linking)
         self.sizes = unify(members, self.cmp, self.split)
@@ -816,6 +845,10 @@ class Kernel:
             m = next(x for x in members if x.name == name_)
             if v in m.var_digits:
                 levels[name_] = m.atoms_of(v)[0]
+        # (reader, writer, storage) -> the reader's maps onto the writer's write
+        # of the storage's old value: all identity (Inductor's fusable_weak_dep:
+        # same index, same size); filled by _verify
+        self.mutation_edges: dict[tuple[str, str, str], Any] = {}
         # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
         self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
         for m in self.members:
@@ -863,6 +896,7 @@ class Kernel:
         self.grid = list(grid)
         self.root = []
         self.read_maps = {}
+        self.mutation_edges = {}
         self.error = None
         if root is not None:
             self.root = root
@@ -981,6 +1015,36 @@ class Kernel:
                 self.read_maps[(c.name, buf)] = (by[pn], maps)
                 if any(not identity_map(rm) for rm in maps.values()):
                     self.moves.append(f"recompute:{c.name}.{buf}")
+        return self._verify_mutations(pos)
+
+    def _verify_mutations(self, pos: dict[str, int]) -> str | None:
+        """Inductor's rule for fusing the readers of a storage's old value with
+        its writer (Scheduler.fusable_weak_dep): one writer, every read of the
+        old value at the writer's own index and size, at most one reading
+        member, and the reads placed before the write."""
+        from .legality import check_edge, identity_map
+
+        writers: dict[str, Member] = {}
+        for w in self.members:
+            for buf, real in w.mutates.items():
+                if real in writers:
+                    return f"{real} is overwritten by {writers[real].name} and {w.name}"
+                writers[real] = w
+                readers = [
+                    r for r in self.members if r is not w and real in r.read_bufs
+                ]
+                if len(readers) > 1:
+                    return f"two readers of the old value of {real}: {readers[0].name}, {readers[1].name}"
+                for r in readers:
+                    if pos[r.name] > pos[w.name]:
+                        return f"{r.name} reads the old value of {real} after {w.name} overwrites it"
+                    shared = OrderedSet(self.grid)
+                    err, maps = check_edge(r, w, buf, shared, self.cmp, read_buf=real)
+                    if err:
+                        return err
+                    if not all(identity_map(rm) for rm in maps.values()):
+                        return f"{r.name} reads the old value of {real} at another coordinate than {w.name} writes"
+                    self.mutation_edges[(r.name, w.name, real)] = maps
         return None
 
     def show(self, real: Any = None) -> str:

@@ -85,6 +85,7 @@ class Param:
     shape: list[sympy.Expr] = dataclasses.field(default_factory=list)
     stride: list[sympy.Expr] | None = None  # None: contiguous or unknown
     sym: sympy.Symbol | None = None  # size params: the symbol the body uses
+    storage: str | None = None  # the graph buffer this param's storage is (mutation)
 
     def __repr__(self) -> str:
         return self.name
@@ -404,6 +405,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     computed from indices and constants alone (range-tree names)."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
+    stored: dict[str, str] = {}  # storage -> the buffer stored to it (program order)
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
 
@@ -446,6 +448,11 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if s.dim.kind == "seq" and not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
+                st = s.buf.storage or s.buf.name
+                if st in stored:
+                    problems.append(
+                        f"load {s.out}: {s.buf.name} read after {stored[st]} overwrote its storage {st}"
+                    )
                 for sym in s.index.free_symbols:
                     if symbol_is_type(sym, SymT.INDIRECT):
                         v = prog.indirect.get(sym)
@@ -462,6 +469,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if s.mask is not None and s.mask.dtype not in (None, torch.bool):
                     problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
             elif isinstance(s, Store):
+                stored.setdefault(s.buf.storage or s.buf.name, s.buf.name)
                 if any(symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols):
                     problems.append(
                         f"store {s.buf.name}: gathered write index {s.index}"

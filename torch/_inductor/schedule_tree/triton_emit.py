@@ -272,6 +272,7 @@ class Emitter:
         self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}
+        self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
             Param, tuple[str, str, int]
@@ -315,7 +316,11 @@ class Emitter:
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= p.materialized
-            for prm in p.params:
+            # inputs first: a read of a storage the kernel also overwrites
+            # (mutation) must get its own in_ptr, as it does in Inductor where
+            # the reader node is codegen'd before the writer; KernelArgs.input
+            # would otherwise hand back the out_ptr registered for the write
+            for prm in sorted(p.params, key=lambda q: q.role != "in"):
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
@@ -444,11 +449,15 @@ class Emitter:
         """
 
     def declare(self, prm: Param) -> None:
+        # the argument a param is spelled with is fixed here: a read of a
+        # storage the kernel also overwrites (mutation) keeps its in_ptr even
+        # after the write registered an out_ptr for the same storage, as in
+        # Inductor where the reader node is codegen'd before the writer
         k = self.k
         if prm.role == "in":
-            k.args.input(prm.name)
+            self.ptr[prm] = k.args.input(prm.name)
         elif prm.role in ("out", "inout"):  # codespell:ignore inout
-            k.args.output(prm.name)
+            self.ptr[prm] = k.args.output(prm.name)
         elif prm.role == "workspace":
             # same-dtype workspaces share one allocation, at element offsets
             self.workspace[prm] = k.args.workspace(
@@ -680,7 +689,7 @@ class Emitter:
         evict_last for broadcast or uncoalesced loads, else evict_first unless
         the buffer is loaded again later in the kernel."""
         k, name = self.k, s.buf.name
-        ptr = k.args.input(name)
+        ptr = self.ptr.get(s.buf) or k.args.input(name)
         # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
         # before counting it
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
@@ -807,7 +816,7 @@ class Emitter:
                 ptr, _, off = self.workspace[s.buf]
                 index = index + off
             else:
-                ptr = k.args.output(s.buf.name)
+                ptr = self.ptr.get(s.buf) or k.args.output(s.buf.name)
                 k.num_store += 1
                 k.store_buffer_names.add(s.buf.name)
             indexing = k.indexing(

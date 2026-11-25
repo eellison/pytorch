@@ -731,12 +731,18 @@ class Lowering:
         p = self.params.get(name)
         if p is None:
             buf = V.graph.get_buffer(name)
+            real = (
+                getattr(V.graph.scheduler, "mutation_real_name", {})
+                if V.graph.scheduler
+                else {}
+            )
             p = Param(
                 name,
                 role,
                 V.graph.get_dtype(name),
                 list(buf.get_size()),
                 list(buf.get_stride()),
+                storage=real.get(name, name),
             )
             self.params[name] = p
             self.prog.params.append(p)

@@ -155,20 +155,27 @@ def identity_map(read_map: ReadMap) -> bool:
 
 
 def check_edge(
-    c: Member, p: Member, buf: str, shared: OrderedSet[str], cmp: Cmp
+    c: Member,
+    p: Member,
+    buf: str,
+    shared: OrderedSet[str],
+    cmp: Cmp,
+    read_buf: str | None = None,
 ) -> tuple[str | None, dict[sympy.Expr, ReadMap]]:
     """(None, read maps) if every read of buf by c is proven same-program on
     the shared atoms given p's write, else (reason, {}). The read map of each
     read index (producer atom -> offset and consumer digits) lets the lowering
     recompute a pointwise producer at the consumer's coordinates."""
-    err, maps = _check_edge(c, p, buf, shared, cmp)
+    err, maps = _check_edge(c, p, buf, shared, cmp, read_buf or buf)
     return (err, {}) if err else (None, maps)
 
 
-def _check_edge(c, p, buf, shared, cmp):
+def _check_edge(c, p, buf, shared, cmp, read_buf):
+    # read_buf differs from buf for a mutation: the reader sees the storage's
+    # old value under its real name, the writer writes the new one under buf
     maps: dict[sympy.Expr, ReadMap] = {}
     wdeps = [a for a in p.accesses if a.is_write and a.buf == buf]
-    rdeps = [a for a in c.accesses if not a.is_write and a.buf == buf]
+    rdeps = [a for a in c.accesses if not a.is_write and a.buf == read_buf]
     if len(wdeps) != 1:
         return f"{p.name} writes {buf} {len(wdeps)} times", maps
     if not rdeps:

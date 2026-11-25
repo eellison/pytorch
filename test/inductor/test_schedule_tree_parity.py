@@ -714,6 +714,20 @@ class TestScheduleTreeParity(TestCase):
         }
         self._parity(fns[name], (ids, emb, pos), dynamic=name == "dyn")
 
+    @parametrize("dynamic", [False, True])
+    def test_batch_norm_training_mutation(self, dynamic):
+        # BN training forward: the running-stat updates are copy_ nodes whose
+        # output buffers mutate the graph inputs; the old value is read per
+        # channel by the blend and overwritten at the same index (Inductor's
+        # fusable_weak_dep), in one fused kernel with the var_mean
+        def fn(x, w, b, rm, rv):
+            return torch.nn.functional.batch_norm(x, rm, rv, w, b, training=True)
+
+        x = torch.randn(32, 64, 56, 56, device=GPU_TYPE)
+        w, b = torch.randn(64, device=GPU_TYPE), torch.randn(64, device=GPU_TYPE)
+        rm, rv = torch.zeros(64, device=GPU_TYPE), torch.ones(64, device=GPU_TYPE)
+        self._parity(fn, (x, w, b, rm.clone(), rv.clone()), dynamic=dynamic)
+
     def test_dynamic_argreduce_flat_lane(self):
         # argmin over a sliced (s0 - 1, 4, 4) buffer with no logical index:
         # the lane is the node's flattened reduction position (Inductor's

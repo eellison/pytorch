@@ -79,6 +79,7 @@ class ShadowRecord:
     # kernel was lowered once)
     idempotent: bool | None = None
     opaque: int = 0  # accesses emitted as written (no digit spans)
+    mutations: int = 0  # members writing a second name of a graph buffer's storage
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
 
@@ -105,6 +106,7 @@ def _shadow_tree_record(
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
+        mutations=sum(bool(m.mutates) for m in plan.members),
         gathers=sum(a.indirect for m in plan.members for a in m.accesses),
         moves=list(plan.kernel.moves),
         tails=dict(real.tails),
@@ -238,10 +240,21 @@ def _ineligible(scheduler: Scheduler, node: BaseSchedulerNode) -> str | None:
             snode.node, ir.ComputedBuffer
         ):
             return f"{snode.get_name()}: not a ComputedBuffer"
-        if snode.has_aliasing_or_mutation() or snode.node.get_mutation_names():
-            return f"{snode.get_name()}: aliasing or mutation"
-        if not all(isinstance(d, MemoryDep) for d in snode.read_writes.reads):
-            return f"{snode.get_name()}: non-MemoryDep read"
+        # a mutation (MutationLayoutSHOULDREMOVE: the output is a graph buffer
+        # overwritten in place) is a write to a second name of that storage;
+        # an alias (NonOwningLayout: the output is a view of another buffer)
+        # stays declined until views get a read map between layouts
+        if any(b.get_aliases() for b in snode.get_outputs()):
+            return f"{snode.get_name()}: aliasing output"
+        mutated = OrderedSet(
+            scheduler.mutation_real_name.get(m, m)
+            for b in snode.get_outputs()
+            for m in b.get_mutations()
+        )
+        for d in snode.read_writes.reads:
+            # StarDep / WeakDep on the mutated storage only order the write
+            if not isinstance(d, MemoryDep) and d.name not in mutated:
+                return f"{snode.get_name()}: non-MemoryDep read"
         body = snode._body
         exprs = list(body.var_ranges.values()) + list(body.indexing_exprs.values())
         if free_unbacked_symbols(exprs):

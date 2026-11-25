@@ -1186,6 +1186,59 @@ split node var op1.d1 -> (l1[469], l0[64])
             bad = _node("op2", [(d0, 64)], [], [("x", d0)], [("y", ind)])
             self.assertIn("gathered write", bad.bad or "")
 
+    def test_mutation_same_index_rule(self):
+        # BN running stats: op0 reads the old running mean (rm) per channel and
+        # writes the blend to buf0; op1 copies buf0 into rm's storage (buf1
+        # mutates rm). Legal: one writer, one reader of the old value at the
+        # writer's index, reader placed first. A neighbour read of the old
+        # value, a second writer, and a read placed after the write are refused.
+        def member(name, reads, writes, mutates=None):
+            return Member(name, {d0: 64}, 1, reads, writes, None, mutates=mutates or {})
+
+        with V.set_graph_handler(_FakeGraph()):
+            ok = Kernel(
+                [
+                    member("op0", [("rm", d0), ("mean", d0)], [("buf0", d0)]),
+                    member("op1", [("buf0", d0)], [("buf1", d0)], {"buf1": "rm"}),
+                ]
+            )
+            self.assertIsNone(ok.error, ok.error)
+            self.assertEqual(list(ok.mutation_edges), [("op0", "op1", "rm")])
+            self.assertEqual([m.name for m in ok.members], ["op0", "op1"])
+            neighbour = Kernel(
+                [
+                    member("op0", [("rm", d0 + 1), ("mean", d0)], [("buf0", d0)]),
+                    member("op1", [("buf0", d0)], [("buf1", d0)], {"buf1": "rm"}),
+                ]
+            )
+            self.assertIn("past atom", neighbour.error or "")
+            # reversed: same extent, another program's element
+            reversed_ = Kernel(
+                [
+                    member("op0", [("rm", 63 - d0), ("mean", d0)], [("buf0", d0)]),
+                    member("op1", [("buf0", d0)], [("buf1", d0)], {"buf1": "rm"}),
+                ]
+            )
+            self.assertIsNotNone(reversed_.error)
+            self.assertIn("rm", reversed_.error)
+            twice = Kernel(
+                [
+                    member("op0", [("mean", d0)], [("buf0", d0)], {"buf0": "rm"}),
+                    member("op1", [("buf0", d0)], [("buf1", d0)], {"buf1": "rm"}),
+                ]
+            )
+            self.assertIn("overwritten by op0 and op1", twice.error or "")
+            # the writer does not read the reader's output: order comes from
+            # the mutation alone (the scheduler's WeakDep)
+            unlinked = Kernel(
+                [
+                    member("op1", [("mean", d0)], [("buf1", d0)], {"buf1": "rm"}),
+                    member("op0", [("rm", d0), ("w", d0)], [("y", d0)]),
+                ]
+            )
+            self.assertIsNone(unlinked.error, unlinked.error)
+            self.assertEqual([m.name for m in unlinked.members], ["op0", "op1"])
+
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one
         with V.set_graph_handler(_FakeGraph()):
