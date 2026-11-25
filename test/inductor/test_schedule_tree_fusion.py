@@ -1546,6 +1546,36 @@ class TestLoopIR(TestCase):
         lp.body.insert(0, prog.body.pop(0))
         self.assertEqual(loopir.verify(prog, sv), [])
 
+    def test_decline_kinds(self):
+        # every decline names itself; the kind is read off the name
+        unsupported = [
+            "op3: ops.scan",
+            "op1: reduction type custom",
+            "inductor realization: per-step carry (scalar accumulators)",
+            "planner-owned (deferred): mix-order reduction",
+            "op2: not a ComputedBuffer",
+            "schedule_tree: store mode atomic_max",
+            "inductor realization: not Inductor-shaped: op1 loops over ['l2'], neither grid nor the reduce path",
+            "tree realization: no grid dimension [opaque=2]",
+        ]
+        illegal = [
+            "op1->op2 via buf3: write not dense at loop var l6 (stride 5216, expected 128) [opaque=1]",
+            "op2 reads buf1 through a gathered index",
+            "op0: non-divisible or unordered split of p1",
+            "buf0's storage is written by op1 and scattered by op2",
+            "op2: buf4 and op1's buf3 share storage buf2",
+            "grid (128, 64) != group (8192, 1)",
+            "schedule_tree: op2 reads buf1 without a proven edge",
+        ]
+        for why in unsupported:
+            self.assertEqual(fusion.decline_kind(why), "unsupported", why)
+        for why in illegal:
+            self.assertEqual(fusion.decline_kind(why), "illegal", why)
+        self.assertEqual(fusion.decline_kind("something new"), "unclassified")
+        rec = fusion.ShadowRecord(["op0"], "fallback", "op0: ops.sort")
+        self.assertEqual(rec.kind, "unsupported")
+        self.assertEqual(fusion.ShadowRecord(["op0"], "tree").kind, "")
+
     def test_verify_masked_rules(self):
         # a value made in a Masked body is used later only as the result or
         # under the same predicate; a direct result is a Load carrying other;

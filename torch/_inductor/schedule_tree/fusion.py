@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -65,6 +66,10 @@ class ShadowRecord:
     nodes: list[str]
     status: str  # "tree" | "tree_fused" (post-pass fusion) | "fallback"
     why: str = ""
+    # a fallback's kind: "unsupported" (the tree has no spelling yet) or
+    # "illegal" (it could not prove the fusion); "unclassified" names a
+    # reason the table below does not know, which the census reports
+    kind: str = ""
     kernel_name: str = ""
     realizer: str = ""  # "inductor" | "tree"
     placement_mismatch: bool = False  # tree placement != Inductor's node schedule
@@ -85,6 +90,53 @@ class ShadowRecord:
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
+
+    def __post_init__(self) -> None:
+        if self.status == "fallback" and not self.kind:
+            self.kind = decline_kind(self.why)
+
+
+# Decline kinds, by the reason's text (every decline names itself; the
+# table is the one place the names are read back). `unsupported`: no
+# spelling in the tree yet (ops, reduction types, carries, store modes, node
+# kinds, realizations); `illegal`: a proof the tree could not make (read
+# maps, write density, unification, placement, mutation / alias / scatter
+# rules, Inductor's loop structure).
+_UNSUPPORTED = re.compile(
+    r"planner-owned|template epilogue|combo / foreach|^node type |not a triton gpu node"
+    r"|not a ComputedBuffer|non-MemoryDep read|unbacked symbols|aliasing output \("
+    r"|\bops\.|reduction type |per-step carry|cooperative reduction|mix-order reduction"
+    r"|fixed config|multi-kernel|native matmul|kernel benchmark|kernel type "
+    r"|store mode|split partial of|welford across tile and loop|data-dependent random offset"
+    r"|reads reduction .* at other coordinates|recompute of .* produced no value"
+    r"|masked body result is not its load|not Inductor-shaped|no feasible realization"
+    r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
+    r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
+    r"|unmasked store spans|^no plan$"
+)
+_ILLEGAL = re.compile(
+    r"write index|nonlinear write|write does not depend|write depends on|write strides?"
+    r"|write not dense|writes .* \d+ times|a scatter of|has no indexed read"
+    r"|through a gathered index|through an opaque index|reads .* nonlinearly"
+    r"|non-static offset|negative offset|non-digit-aligned|not decomposable"
+    r"|fits no write slot|reads .* past atom|another program's coordinate"
+    r"|through a different digit|is not a parallel write dim|non-separable"
+    r"|breakpoint propagation|non-divisible|conflicting sizes|two digits of"
+    r"|does not reduce|grid-reduced by .* but not split|placed before its producer"
+    r"|finalized after the kernel|share storage|is overwritten|readers of the old value"
+    r"|reads the old value|storage is written by|written by .* and "
+    r"|grid \(.*\) != group|illegal on Inductor's loop structure|var split does not cut"
+    r"|tiling boundaries did not settle|lowering-split member is not a split partial"
+    r"|without a proven edge|no read map|bound .* on a grid-only var"
+)
+
+
+def decline_kind(why: str) -> str:
+    if _ILLEGAL.search(why):
+        return "illegal"
+    if _UNSUPPORTED.search(why):
+        return "unsupported"
+    return "unclassified"
 
 
 shadow_log: list[ShadowRecord] = []
