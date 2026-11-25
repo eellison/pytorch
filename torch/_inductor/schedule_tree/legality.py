@@ -137,36 +137,36 @@ def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     return w0, slots
 
 
-# producer atom -> (offset, [(consumer atom, k)], div, mod): the atom's value at
-# the consumer's coordinates is ((offset + sum(k * atom)) // div) % mod; mod is
+# read map: producer atom -> (offset, [(consumer atom, k)], div, mod); the
+# atom's value at the consumer's coordinates is ((offset + sum(k * atom)) // div) % mod; mod is
 # None for a slot that was proven to hold the whole read on its own
-Decomp = dict[
+ReadMap = dict[
     str, tuple[sympy.Expr, list[tuple[str, sympy.Expr]], sympy.Expr, sympy.Expr | None]
 ]
 
 
 def check_edge(
     c: Member, p: Member, buf: str, shared: OrderedSet[str], cmp: Cmp
-) -> tuple[str | None, dict[sympy.Expr, Decomp]]:
-    """(None, decompositions) if every read of buf by c is proven same-program
-    on the shared atoms given p's write, else (reason, {}). The decomposition
-    of each read index (producer atom -> offset and consumer digits) lets the
-    lowering recompute a pointwise producer at the consumer's coordinates."""
-    err, decomps = _check_edge(c, p, buf, shared, cmp)
-    return (err, {}) if err else (None, decomps)
+) -> tuple[str | None, dict[sympy.Expr, ReadMap]]:
+    """(None, read maps) if every read of buf by c is proven same-program on
+    the shared atoms given p's write, else (reason, {}). The read map of each
+    read index (producer atom -> offset and consumer digits) lets the lowering
+    recompute a pointwise producer at the consumer's coordinates."""
+    err, maps = _check_edge(c, p, buf, shared, cmp)
+    return (err, {}) if err else (None, maps)
 
 
 def _check_edge(c, p, buf, shared, cmp):
-    decomps: dict[sympy.Expr, Decomp] = {}
+    maps: dict[sympy.Expr, ReadMap] = {}
     wdeps = [a for a in p.accesses if a.is_write and a.buf == buf]
     rdeps = [a for a in c.accesses if not a.is_write and a.buf == buf]
     if len(wdeps) != 1:
-        return f"{p.name} writes {buf} {len(wdeps)} times", decomps
+        return f"{p.name} writes {buf} {len(wdeps)} times", maps
     if not rdeps:
-        return f"{c.name} has no indexed read of {buf}", decomps
+        return f"{c.name} has no indexed read of {buf}", maps
     dense = dense_write(p, wdeps[0].index, cmp)
     if isinstance(dense, str):
-        return f"{p.name}->{c.name} via {buf}: {dense}", decomps
+        return f"{p.name}->{c.name} via {buf}: {dense}", maps
     w0, slots = dense
     slot_atoms = OrderedSet(atom for _, _, atom in slots)
     for a in shared:
@@ -179,7 +179,7 @@ def _check_edge(c, p, buf, shared, cmp):
             if not size1:
                 return (
                     f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}",
-                    decomps,
+                    maps,
                 )
     csyms = {
         _digit_sym("c", v, pl): (v, pl)
@@ -191,17 +191,17 @@ def _check_edge(c, p, buf, shared, cmp):
         if r is None:
             return (
                 f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}",
-                decomps,
+                maps,
             )
         lin = _linear(r, list(csyms))
         if lin is None:
-            return f"{c.name} reads {buf} nonlinearly", decomps
+            return f"{c.name} reads {buf} nonlinearly", maps
         r0, coefs = lin
         off = cmp.sv.simplify(r0 - w0)
         if not off.is_Integer or off < 0:
             return (
                 f"{c.name} reads {buf} at a non-static or negative offset {off}",
-                decomps,
+                maps,
             )
         off = int(off)
         # per-slot offset and extent
@@ -219,7 +219,7 @@ def _check_edge(c, p, buf, shared, cmp):
             else:
                 return (
                     f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}",
-                    decomps,
+                    maps,
                 )
         for sym, coef in coefs.items():
             # home slot: the largest write stride dividing the coefficient; the
@@ -232,7 +232,7 @@ def _check_edge(c, p, buf, shared, cmp):
             if home is None:
                 return (
                     f"{c.name} reads {buf}: term {coef}*{sym} fits no write slot",
-                    decomps,
+                    maps,
                 )
             slot_terms[home[0]].append((sym, home[1]))
 
@@ -264,7 +264,7 @@ def _check_edge(c, p, buf, shared, cmp):
                 ):
                     return (
                         f"{c.name} reads {buf} past atom {slots[j][2]} of {p.name} (max {hi} >= {rel})",
-                        decomps,
+                        maps,
                     )
                 j += 1
             groups.append(list(range(i, j + 1)))
@@ -275,15 +275,15 @@ def _check_edge(c, p, buf, shared, cmp):
                 if slot_off[atom] != 0 or len(ts) != 1 or not cmp.eq(ts[0][1], 1):
                     return (
                         f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}",
-                        decomps,
+                        maps,
                     )
                 v, pl = csyms[ts[0][0]]
                 if c.digit_atom[(v, pl)] != atom:
                     return (
                         f"{c.name} reads {buf} on shared atom {atom} through a different digit",
-                        decomps,
+                        maps,
                     )
-        decomp: Decomp = {}
+        read_map: ReadMap = {}
         for group in groups:
             off_flat, parts_flat, rel = sympy.S.Zero, [], sympy.S.One
             rels = []
@@ -298,9 +298,9 @@ def _check_edge(c, p, buf, shared, cmp):
             for l, div in zip(group, rels):
                 _, n_, a_ = slots[l]
                 mod = n_ if len(group) > 1 else None
-                decomp[a_] = (off_flat, parts_flat, div, mod)
-        decomps[rd.index] = decomp
-    return None, decomps
+                read_map[a_] = (off_flat, parts_flat, div, mod)
+        maps[rd.index] = read_map
+    return None, maps
 
 
 __all__ = ["check_edge", "dense_write", "digitize"]

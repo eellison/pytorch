@@ -692,10 +692,8 @@ class Kernel:
             m = next(x for x in members if x.name == name_)
             if v in m.var_digits:
                 levels[name_] = m.atoms_of(v)[0]
-        # (consumer, buf) -> (producer, {read index: slot decomposition}); filled by _verify
-        self.edge_decomp: dict[
-            tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]
-        ] = {}
+        # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
+        self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
@@ -739,7 +737,7 @@ class Kernel:
         verify legality."""
         self.grid = list(grid)
         self.root = []
-        self.edge_decomp = {}
+        self.read_maps = {}
         self.error = None
         if root is not None:
             self.root = root
@@ -852,10 +850,10 @@ class Kernel:
                         break
                     common.append(x.atom)
                 shared = OrderedSet(self.grid) | OrderedSet(common)
-                err, decomps = check_edge(c, by[pn], buf, shared, self.cmp)
+                err, maps = check_edge(c, by[pn], buf, shared, self.cmp)
                 if err:
                     return err
-                self.edge_decomp[(c.name, buf)] = (by[pn], decomps)
+                self.read_maps[(c.name, buf)] = (by[pn], maps)
         return None
 
     def show(self, real: Any = None) -> str:

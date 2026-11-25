@@ -9,8 +9,8 @@ that dim or whose value spans it; `ops.masked` predicates are folded into the
 same values), and how a read of a produced buffer is served: a value defined
 in an enclosing region is reused, one defined in a sibling region (an earlier
 reduction loop) is re-loaded (the buffer is marked must-keep), and a read at
-other coordinates recomputes the pointwise producer there, using the slot
-decomposition legality proved. Every produced buffer is stored; Inductor's
+other coordinates recomputes the pointwise producer there, through the read
+map legality proved. Every produced buffer is stored; Inductor's
 kernel-exit pass drops the stores of buffers no later kernel reads.
 """
 
@@ -771,26 +771,26 @@ class Lowering:
         """Producer leaf, its var values at the consumer's read coordinates, and
         whether those are exactly the producer's own coordinates."""
         c = consumer.member
-        entry = self.kernel.edge_decomp.get((c.name, buf))
+        entry = self.kernel.read_maps.get((c.name, buf))
         if entry is None:
             raise NotImplementedError(
                 f"schedule_tree: {c.name} reads {buf} without a proven edge"
             )
-        producer, decomps = entry
+        producer, maps = entry
         subs = dict(zip(c.vars, consumer.exprs()))
-        decomp = None
-        for orig, d in decomps.items():
+        read_map = None
+        for orig, d in maps.items():
             if sympy_subs(orig, subs) == index:
-                decomp = d
+                read_map = d
                 break
-        if decomp is None:
+        if read_map is None:
             raise NotImplementedError(
-                f"schedule_tree: no decomposition for {c.name} reading {buf}[{index}]"
+                f"schedule_tree: no read map for {c.name} reading {buf}[{index}]"
             )
         indices = self.real.indices
 
         def slot(atom: str) -> sympy.Expr:
-            off, parts, div, mod = decomp.get(atom, (0, [], 1, None))
+            off, parts, div, mod = read_map.get(atom, (0, [], 1, None))
             flat = sympy.Integer(off) + sum(
                 (k * indices[a].sym for a, k in parts), sympy.S.Zero
             )
@@ -798,7 +798,7 @@ class Lowering:
 
         identity = all(
             mod is None and off == 0 and len(parts) == 1 and parts[0] == (atom, 1)
-            for atom, (off, parts, div, mod) in decomp.items()
+            for atom, (off, parts, div, mod) in read_map.items()
         )
         exprs = []
         for v in producer.vars:
