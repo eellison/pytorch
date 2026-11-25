@@ -105,6 +105,9 @@ class Value:
     id: int
     dtype: torch.dtype | None = None
     dims: tuple[Dim, ...] = ()
+    # computed from indices and constants alone (record-time provenance): a
+    # random stream offset must be such a value, never data
+    index_derived: bool = False
 
     def __repr__(self) -> str:
         return f"%{self.id}"
@@ -405,7 +408,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     computed from indices and constants alone (range-tree names)."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
-    stored: dict[str, str] = {}  # storage -> the buffer stored to it (program order)
+    # storage -> (buffer stored to it, its index), first store in program order
+    stored: dict[str, tuple[str, sympy.Expr]] = {}
+    escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
 
@@ -423,6 +428,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     def check_use(v: Any, where: str) -> None:
         if isinstance(v, Value) and v not in defined:
             problems.append(f"{where}: {v} used before its definition")
+        elif isinstance(v, Value) and v in escaped and v not in crossing:
+            problems.append(f"{where}: {v} is used after the loop that made it")
         elif isinstance(v, Value) and v in made and v not in crossing:
             sid, k = made[v]
             if sid in segs and segs[sid] != k:
@@ -443,6 +450,23 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 vals = [a for a in s.args if isinstance(a, Value)]
                 if all(a in crossing for a in vals):
                     crossing.add(s.out)  # computed from indices and constants
+                if s.name == "load_seed":
+                    buf = s.args[0]
+                    if isinstance(buf, Param) and buf.role != "in":
+                        problems.append(
+                            f"load_seed: {buf.name} is stored in the program"
+                        )
+                elif s.name in ("rand", "randn", "randint64"):
+                    ndim = sum(d.axis is not None for d in prog.dims)
+                    if s.kwargs.get("ndim") != ndim:
+                        problems.append(
+                            f"{s.name} {s.out}: ndim {s.kwargs.get('ndim')} != program's {ndim}"
+                        )
+                    off = s.args[1]
+                    if not (isinstance(off, Value) and off.index_derived):
+                        problems.append(
+                            f"{s.name} {s.out}: offset {off} is not index-derived"
+                        )
             elif isinstance(s, Mask):
                 crossing.add(s.out)
                 if s.dim.kind == "seq" and not any(lp.dim is s.dim for lp in loops):
@@ -450,9 +474,19 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
             elif isinstance(s, Load):
                 st = s.buf.storage or s.buf.name
                 if st in stored:
-                    problems.append(
-                        f"load {s.out}: {s.buf.name} read after {stored[st]} overwrote its storage {st}"
+                    # the one legal read after a write: a kernel-local buffer
+                    # stored in an earlier loop and read back at the index it
+                    # was stored at (TritonKernel's invalidated store cache)
+                    wname, windex = stored[st]
+                    reload = (
+                        wname == s.buf.name
+                        and s.buf.name in prog.materialized
+                        and sympy.expand(windex - s.index) == 0
                     )
+                    if not reload:
+                        problems.append(
+                            f"load {s.out}: {s.buf.name} read after {wname} overwrote its storage {st}"
+                        )
                 for sym in s.index.free_symbols:
                     if symbol_is_type(sym, SymT.INDIRECT):
                         v = prog.indirect.get(sym)
@@ -469,7 +503,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if s.mask is not None and s.mask.dtype not in (None, torch.bool):
                     problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
             elif isinstance(s, Store):
-                stored.setdefault(s.buf.storage or s.buf.name, s.buf.name)
+                stored.setdefault(s.buf.storage or s.buf.name, (s.buf.name, s.index))
+                if not loops:
+                    crossing.add(s.value)  # TritonKernel.store's outside_loop_vars
                 if any(symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols):
                     problems.append(
                         f"store {s.buf.name}: gathered write index {s.index}"
@@ -488,6 +524,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 rt = RTYPES.get(s.rtype)
                 if rt is not None and len(values(s.out)) != rt.arity:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
+                # a reduction's result outlives every later loop
+                # (TritonKernel.reduction's outside_loop_vars)
+                crossing.update(values(s.out))
             elif isinstance(s, Fold):
                 for v in values(s.acc) + values(s.value):
                     check_use(v, f"fold {s.rtype}")
@@ -505,7 +544,10 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                         problems.append(f"loop {s.dim}: {i} dims != init {init} dims")
                 folds = {values(f.out)[0]: f for f in s.body if isinstance(f, Fold)}
                 defined.update(s.iter_args)
+                before = OrderedSet(made)
                 walk(s.body, loops + [s])
+                yields = OrderedSet(s.yields)
+                escaped.update(v for v in made if v not in before and v not in yields)
                 segs[sid] += 1
                 crossing.update(s.results)
                 for i, y in zip(s.iter_args, s.yields):

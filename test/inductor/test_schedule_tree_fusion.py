@@ -352,6 +352,29 @@ class TestScheduleTreeFusion(TestCase):
         self._check(fn, (ids, emb), 1, 1)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_rng_retile_bitwise(self):
+        # the tree splits the row sum of a dropout and reduces across the grid;
+        # the stream offset is index-derived, so a re-tiled rand draws the same
+        # seed at the same offset: the dropout output is bitwise the unfused
+        # compile's (the split sums differ by summation order only)
+        def fn(x):
+            t = torch.nn.functional.dropout(x, 0.5, training=True)
+            return t, t.sum(-1), t.sum(0)
+
+        x = torch.randn(256, 512, device=GPU_TYPE)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch.manual_seed(0)
+            ref = torch.compile(fn)(x)
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        cfn = self._check(fn, (x,), 2, 2, ref=ref)
+        torch.manual_seed(0)
+        self.assertTrue(torch.equal(cfn(x)[0], ref[0]))
+        rec = next(r for r in fusion.shadow_log if r.realizer == "tree")
+        self.assertEqual(rec.rng, 1)
+        self.assertTrue(any(m.startswith("split:") for m in rec.moves), rec.moves)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_welford_looped(self):
         def f(x, w):
             mean = x.mean(-1, keepdim=True)

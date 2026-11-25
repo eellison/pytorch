@@ -632,6 +632,15 @@ class Emitter:
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
+        if s.name == "load_seed":
+            # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
+            # lifted to a kernel argument; not counted in num_load
+            self.val[s.out] = V.ops.load_seed(s.args[0].name, s.kwargs["offset"])
+            return
+        if s.name in ("rand", "randn", "randint64"):
+            kw = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "ndim"}
+            self.val[s.out] = getattr(V.ops, s.name)(*args, **kw)
+            return
         if s.name == "indirect_indexing":
             # through the kernel's CSEProxy: Inductor's wrap-negative where,
             # bounds-driven device_assert and TMP symbol

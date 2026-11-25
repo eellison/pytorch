@@ -48,6 +48,7 @@ from .loopir import (
     RTYPES,
     Splat,
     Store,
+    Value,
 )
 from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member
 
@@ -149,15 +150,32 @@ class _Recorder(DefaultHandler):
         lw.prog.indirect[sym] = out
         return sym
 
+    def load_seed(self, name: str, offset: Any) -> Any:
+        """ops.load_seed: the seed of a random op, a scalar read of the graph's
+        seeds buffer at a constant index. Not a Load (no index, mask or other;
+        never an access): an Op on the buffer's Param, which the Emitter spells
+        through CSEProxy with the index lifted to a load_seed_offset argument."""
+        buf = self.lw.param(name, "in")
+        return self.lw.op(self.region, "load_seed", (buf,), {"offset": int(offset)})
+
+    def _rand(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        """ops.rand / randn / randint64: the stream position is the offset
+        value, which must come from indices alone; the tile dimensionality the
+        spelling depends on (rand4x for 1-D tiles, tl.rand otherwise) is
+        recorded on the op so verify() can hold the emitter to it."""
+        off = args[1]
+        if not (isinstance(off, Value) and off.index_derived):
+            raise NotImplementedError(
+                f"schedule_tree: data-dependent random offset in ops.{name}"
+            )
+        ndim = sum(d.axis is not None for d in self.lw.prog.dims)
+        return self.lw.op(self.region, name, args, {**kwargs, "ndim": ndim})
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if name in (
-            "scan",
-            "sort",
-            "bucketize",
-            "partial_accumulate",
-            "load_seed",
-        ):
+        if name in ("scan", "sort", "bucketize", "partial_accumulate"):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
+        if name in ("rand", "randn", "randint64"):
+            return self._rand(name, args, kwargs)
         return self.lw.op(self.region, name, args, kwargs)
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
@@ -692,6 +710,20 @@ class Lowering:
         self.span[out] = span
         out.dims = tuple(d for d in self.prog.dims if d in span)
         out.dtype = self.op_dtype(name, args, kwargs or {})
+        # provenance: indices, constants, and ops over index-derived values
+        # only; a gathered address is not (its symbol stands for data)
+        vals = [a for a in args if isinstance(a, Value)]
+        syms = OrderedSet(
+            x for a in args if isinstance(a, sympy.Expr) for x in a.free_symbols
+        )
+        gathered = any(x in self.prog.indirect for x in syms)
+        out.index_derived = (
+            name in ("index_expr", "value_expr", "constant") and not gathered
+        ) or (
+            bool(vals)
+            and all(v.index_derived for v in vals)
+            and name not in ("load_seed", "rand", "randn", "randint64")
+        )
         return out
 
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:

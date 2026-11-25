@@ -15,8 +15,9 @@ from typing import Any
 
 import torch
 import torch._inductor.config as inductor_config
+import torch.nn.functional as F
 from torch._inductor.codegen.triton import TritonScheduling
-from torch._inductor.schedule_tree import fusion
+from torch._inductor.schedule_tree import fusion, loopir
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -29,6 +30,7 @@ from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 
 # ---------------------------------------------------------------- canonical form
 
+_EVICTION = re.compile(r", eviction_policy='evict_\w+'")
 _SSA = re.compile(r"\b_?(?:tmp|acc)\d+(?:_\w+)?\b")  # incl. _index/_mean/_next suffixes
 _ENTRY = re.compile(r"^(?P<name>[xyz]\d+|r\d+_\d+) = (?P<rhs>.+)$")
 _INDEX_SYM = r"[xyz]index|rindex|r\d+_index|[xyz]\d+|r\d+_\d+"
@@ -90,13 +92,15 @@ _OPS = re.compile(
 )
 
 
-def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
+def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
     """(decorator + signature + raw op counts, body lines, grid-mask wheres
-    dropped) with kernel names, hashes, index entries, SSA names, broadcast
-    aliases and reduce-resize spellings normalized. The decorator/meta and
-    the signature stay verbatim; the counts of loads, stores, atomics and
-    reductions in the raw text are part of the head, so no canonicalization
-    can merge two of them away."""
+    dropped, duplicate loads merged) with kernel names, hashes, index
+    entries, SSA names, broadcast aliases and reduce-resize spellings
+    normalized. The decorator/meta and the signature stay verbatim; the
+    counts of loads, stores, atomics and reductions in the raw text are part
+    of the head, so no canonicalization can merge two of them away, except
+    the counted merge of a second load of one address (the head's load
+    counts are reduced by it so the rule, not the head, reports it)."""
     start = src.find("@triton_heuristics")
     jit = src.find("@triton.jit", start)
     head = src[start:jit]
@@ -120,6 +124,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
         m.group(1) for l in lines if (m := re.match(r"^\s*(\w+) = ", l))
     )
     carried = {n for n, c in assigned.items() if c > 1}
+    dup_loads: dict[
+        str, tuple[str, int]
+    ] = {}  # load rhs sans eviction -> (name, indent)
+    merged_loads = 0
+    stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
     out = []
     for l in lines:
         s = l.strip()
@@ -128,6 +137,8 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
         # not in a sibling loop body
         for rhs in [k for k, (_, d) in defs.items() if d > indent]:
             del defs[rhs]
+        for rhs in [k for k, (_, d) in dup_loads.items() if d > indent]:
+            del dup_loads[rhs]
         m = _ENTRY.match(s)
         if m and _eval_index(_subst(m.group("rhs"), entries)) is not None:
             entries[m.group("name")] = "(" + _subst(m.group("rhs"), entries) + ")"
@@ -172,6 +183,21 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
         ):
             defs.setdefault(md.group(2), (md.group(1), indent)) if md else None
         s = _canon_pointers(s)
+        # the same address loaded again with only the eviction policy changed
+        # (Inductor spells one address two ways across members and does not
+        # CSE them): the counted rule merged_duplicate_load when only one side
+        # has the second load. Conditions (PARITY.md, named rules): same
+        # pointer, address, mask and other (the key); the pointer is a plain
+        # input never stored in the kernel; the surviving load's line, with
+        # its eviction policy, still has to match the other side's first load
+        ml = re.match(r"^(\w+) = (tl\.load\((in_ptr\d+) \+ .+)$", s)
+        if ml and ml.group(1) not in carried and ml.group(3) not in stored_ptrs:
+            key = _EVICTION.sub("", ml.group(2))
+            if key in dup_loads and dup_loads[key][1] <= indent:
+                alias[ml.group(1)] = dup_loads[key][0]
+                merged_loads += 1
+                continue
+            dup_loads[key] = (ml.group(1), indent)
         # conjunction temporaries are spelled inline and sorted, as Inductor's
         mb = re.match(r"^(\w+) = (\w+(?: & \w+)+)$", s)
         if mb:
@@ -195,7 +221,18 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int]:
         return names.setdefault(m.group(0), f"v{len(names)}")
 
     out = [_SSA.sub(ren, l) for l in out]
-    return head + sig, out, grid_wheres
+    # the merged loads leave the head's load counts: the rule accounts for them
+    sig = re.sub(
+        r"\('tl\.load', (\d+)\)",
+        lambda m: f"('tl.load', {int(m.group(1)) - merged_loads})",
+        sig,
+    )
+    head = re.sub(
+        r"'num_load': (\d+)",
+        lambda m: f"'num_load': {int(m.group(1)) - merged_loads}",
+        head,
+    )
+    return head + sig, out, grid_wheres, merged_loads
 
 
 def _canon_pointers(s: str) -> str:
@@ -258,11 +295,13 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
+    if d0 != d1:
+        rules["merged_duplicate_load"] = abs(d0 - d1)
     semantic = list(_hunks(b0, b1))
     if h0 != h1:
         a, b = h0.splitlines(), h1.splitlines()
@@ -567,8 +606,10 @@ class TestScheduleTreeParity(TestCase):
                 "triton.schedule_tree_mode": "replace",
             }
         ):
+            torch.manual_seed(0)  # the rng fixtures draw their seeds at run time
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
         torch.cuda.synchronize()
+        self._programs = [s.program for s in fusion.shadow_log if s.program is not None]
         return (
             out,
             {k[1]: k for k in KERNELS},
@@ -579,10 +620,21 @@ class TestScheduleTreeParity(TestCase):
             ],
         )
 
-    def _parity(self, fn, args, allowed=(), dynamic=False, expect_fallback=None):
+    def _parity(
+        self, fn, args, allowed=(), dynamic=False, expect_fallback=None, bitwise=False
+    ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
-        self._close(out0, out1)
+        if bitwise:
+            for x, y in zip(
+                torch.utils._pytree.tree_leaves(out0),
+                torch.utils._pytree.tree_leaves(out1),
+            ):
+                self.assertTrue(torch.equal(x, y))
+        else:
+            self._close(out0, out1)
+        for prog in self._programs:
+            self.assertEqual(loopir.verify(prog), [])
         if expect_fallback:
             self.assertTrue(
                 all(s[0] == "fallback" and expect_fallback in s[2] for s in shadow),
@@ -713,6 +765,80 @@ class TestScheduleTreeParity(TestCase):
             "two": lambda i, e, p: e[i] + e.flip(0)[i],
         }
         self._parity(fns[name], (ids, emb, pos), dynamic=name == "dyn")
+
+    @parametrize(
+        "name",
+        [
+            "dropout1d",
+            "red_epilogue",
+            "two_seeds",
+            "looped",
+            "dyn",
+            "randint",
+            "randn",
+            "odd",
+            "tiny",
+        ],
+    )
+    def test_rng(self, name):
+        # ops.load_seed is an Op on the seeds buffer (the index lifted to
+        # load_seed_offset); rand's stream offset is index-derived and its
+        # spelling (rand4x on 1-D tiles, tl.rand otherwise) follows the tile
+        # rank recorded on the op; same seeds, so the streams match bitwise
+        F = torch.nn.functional
+        fns = {
+            "dropout1d": lambda x: F.dropout(x, 0.5, training=True),
+            "red_epilogue": lambda x: F.dropout(x.softmax(-1), 0.2, training=True),
+            "two_seeds": lambda x: F.dropout(x, 0.5) + F.dropout(x, 0.3),
+            "looped": lambda x: F.dropout(x, 0.5).sum(-1),
+            "dyn": lambda x: F.dropout(x, 0.5, training=True),
+            "randint": lambda x: x + torch.randint_like(x, 0, 10),
+            "randn": lambda x: x + torch.randn_like(x),
+            "odd": lambda x: F.dropout(x, 0.5, training=True),
+            "tiny": lambda x: F.dropout(x, 0.5, training=True),
+        }
+        shapes = {
+            "red_epilogue": (64, 512),
+            "two_seeds": (64, 512),
+            "looped": (64, 16384),
+            "odd": (4095,),
+            "tiny": (3,),
+            "randint": (4096,),
+            "randn": (4096,),
+        }
+        x = torch.randn(*shapes.get(name, (4096,)), device=GPU_TYPE)
+        self._parity(fns[name], (x,), dynamic=name == "dyn", bitwise=True)
+
+    @parametrize("name", ["persistent", "looped"])
+    def test_rng_embedding_layer_norm(self, name):
+        # GPT2/Deberta's embedding kernel: dropout(wte[ids] + wpe[pos]) saved
+        # for backward, then layer_norm. Persistent: Inductor spells the wpe
+        # address two ways (a split range var, an inline modulus) and loads
+        # it twice; the tree loads once (merged_duplicate_load). Looped: the
+        # dropout output is stored in the first loop and read back in the
+        # second with Inductor's barrier.
+        H = 768 if name == "persistent" else 1536
+        wte, wpe = (
+            torch.randn(1000, H, device=GPU_TYPE),
+            torch.randn(512, H, device=GPU_TYPE),
+        )
+        w, b = torch.randn(H, device=GPU_TYPE), torch.randn(H, device=GPU_TYPE)
+        ids = torch.randint(0, 1000, (4, 512), device=GPU_TYPE)
+        pos = torch.arange(512, device=GPU_TYPE).expand(4, 512)
+
+        def fn(ids, pos, wte, wpe, w, b):
+            d = F.dropout(wte[ids] + wpe[pos], 0.1, training=True)
+            return d, F.layer_norm(d, (H,), w, b)
+
+        with inductor_config.patch(
+            {"triton.persistent_reductions": name == "persistent"}
+        ):
+            self._parity(
+                fn,
+                (ids, pos, wte, wpe, w, b),
+                allowed=("merged_duplicate_load",),
+                bitwise=True,
+            )
 
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):
