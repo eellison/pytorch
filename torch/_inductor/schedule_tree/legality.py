@@ -145,6 +145,15 @@ ReadMap = dict[
 ]
 
 
+def identity_map(read_map: ReadMap) -> bool:
+    """The read lands on the producer's own coordinates on every write atom: a
+    consumer that reads it needs no recompute."""
+    return all(
+        mod is None and off == 0 and parts == [(atom, 1)]
+        for atom, (off, parts, div, mod) in read_map.items()
+    )
+
+
 def check_edge(
     c: Member, p: Member, buf: str, shared: OrderedSet[str], cmp: Cmp
 ) -> tuple[str | None, dict[sympy.Expr, ReadMap]]:

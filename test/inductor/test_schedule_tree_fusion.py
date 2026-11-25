@@ -779,6 +779,7 @@ class TestScheduleTreeLegality(TestCase):
                 k.show(),
                 """\
 loop vars {'l0': 64, 'l1': 469, 'l2': 768} grid ['l1'] finalize {'l1': 'wrapper'}
+moves ['split:op1.d1', 'grid_reduce:op1.l1']
 split node var op1.d1 -> (l1[469], l0[64])
   loop l0[64]:
     loop l2[768]:

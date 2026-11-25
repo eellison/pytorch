@@ -30,6 +30,7 @@ from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
 from ..utils import sympy_subs
 from ..virtualized import V
+from .legality import identity_map
 from .loopir import (
     _acc_upcast,
     Dim,
@@ -823,10 +824,7 @@ class Lowering:
             )
             return flat if mod is None else ModularIndexing(flat, div, mod)
 
-        identity = all(
-            mod is None and off == 0 and len(parts) == 1 and parts[0] == (atom, 1)
-            for atom, (off, parts, div, mod) in read_map.items()
-        )
+        identity = identity_map(read_map)
         exprs = []
         for v in producer.vars:
             exprs.append(

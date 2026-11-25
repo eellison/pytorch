@@ -79,6 +79,7 @@ class ShadowRecord:
     # kernel was lowered once)
     idempotent: bool | None = None
     opaque: int = 0  # accesses emitted as written (no digit spans)
+    moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
 
 
 shadow_log: list[ShadowRecord] = []
@@ -103,6 +104,7 @@ def _shadow_tree_record(
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
+        moves=list(plan.kernel.moves),
         tails=dict(real.tails),
         dims=[
             {

@@ -478,7 +478,7 @@ class _Points:
 
 def default_align(
     members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp
-) -> None:
+) -> list[str]:
     """unify's post-pass: co-iterate the members the parsed links left apart,
     by size, as Inductor's node schedule does for every horizontal fusion. A
     loop var held by one member only may be renamed onto a loop var of the
@@ -486,8 +486,9 @@ def default_align(
     to parallel loop var and reduce digit to reduce loop var, when the digit
     place and size are equal; loop vars the member already holds are never
     merged. Legality proves every in-kernel read on the real indices after."""
+    aligned: list[str] = []
     if len(members) < 2 or any(m.bad for m in members):
-        return
+        return aligned
     holders: dict[str, OrderedSet[str]] = collections.defaultdict(OrderedSet)
     for m in members:
         for a in m.parallel + m.reduced:
@@ -523,6 +524,7 @@ def default_align(
                         break
         if not rename:
             continue
+        aligned.append(m.name)
         m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
         m.parallel = [rename.get(a, a) for a in m.parallel]
         m.reduced = [rename.get(a, a) for a in m.reduced]
@@ -536,6 +538,7 @@ def default_align(
             holders[new].add(m.name)
             del holders[old]
             sizes.pop(old, None)
+    return aligned
 
 
 def unify(
@@ -784,7 +787,15 @@ class Kernel:
         for m in members:
             m.link(linking)
         self.sizes = unify(members, self.cmp, self.split)
-        default_align(members, self.sizes, self.cmp)
+        # every move names itself: "Inductor + moves" is read off this list,
+        # and a kernel with no moves must be Inductor's text (census rule)
+        self.moves: list[str] = [f"split:{n}.{v}" for n, v in self.split]
+        self.moves += [
+            f"size_default:{n}" for n in default_align(members, self.sizes, self.cmp)
+        ]
+        self.moves += [
+            f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque
+        ]
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
         levels: dict[str, str] = {}  # member name -> grid-reduced atom
@@ -817,6 +828,7 @@ class Kernel:
             m.reduced.remove(atom)
             m.grid_reduced.append(atom)
             self.finalize[atom] = "wrapper"
+            self.moves.append(f"grid_reduce:{name_}.{atom}")
         # a grid level is shared: every member reducing that atom splits it
         # the same way (its split is one atom), so it can join the grid
         for name_, atom in levels.items():
@@ -920,7 +932,7 @@ class Kernel:
         return list(seen)
 
     def _verify(self) -> str | None:
-        from .legality import check_edge
+        from .legality import check_edge, identity_map
 
         pos: dict[str, int] = {}
         path: dict[str, list[Any]] = {}
@@ -954,6 +966,8 @@ class Kernel:
                 if err:
                     return err
                 self.read_maps[(c.name, buf)] = (by[pn], maps)
+                if any(not identity_map(rm) for rm in maps.values()):
+                    self.moves.append(f"recompute:{c.name}.{buf}")
         return None
 
     def show(self, real: Any = None) -> str:
@@ -964,6 +978,8 @@ class Kernel:
         if self.finalize:
             head += f" finalize {self.finalize}"
         lines = [head]
+        if self.moves:
+            lines.append(f"moves {self.moves}")
         for name, var in self.split:
             m = self.by_name[name]
             lvs = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
