@@ -146,6 +146,14 @@ class _Recorder(DefaultHandler):
             (var,),
             {"size": sympy.sympify(size), "check": check, "wrap_neg": wrap_neg},
         )
+        # one symbol per value: a second member gathering through the same
+        # index (a record-time CSE hit) spells the same address, so the
+        # gather and everything computed from it CSE as Inductor's do through
+        # its store cache (else the welford behind an embedding is lowered
+        # twice and num_reduction over-counts)
+        for sym, v in lw.prog.indirect.items():
+            if v is out:
+                return sym
         sym = sympy_index_symbol_with_prefix(SymT.INDIRECT, len(lw.prog.indirect))
         lw.prog.indirect[sym] = out
         return sym

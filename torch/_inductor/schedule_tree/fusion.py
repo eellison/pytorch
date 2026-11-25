@@ -409,6 +409,18 @@ def plan_kernel(
                         f"no feasible realization with >= {min_programs} programs",
                     )
                 real = reals[0]
+            if not any(d.kind == "grid" for d in real.dims):
+                # Inductor always keeps an x tree (numel 1 for a full
+                # reduction); a realization with no grid dimension has no
+                # grid type to launch with (the fuzzer's find)
+                return None, _why(
+                    "tree realization: no grid dimension",
+                    n_opaque,
+                    n_gathers,
+                    n_rng,
+                    n_alias,
+                    n_scatter,
+                )
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()

@@ -31,6 +31,9 @@ from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 # ---------------------------------------------------------------- canonical form
 
 _EVICTION = re.compile(r", eviction_policy='evict_\w+'")
+_REDUCE_OP = re.compile(
+    r"^((?:tl|triton_helpers)\.(?:sum|max|min|max2|min2|prod|any|xor_sum|welford\w*))\("
+)
 _SSA = re.compile(r"\b_?(?:tmp|acc)\d+(?:_\w+)?\b")  # incl. _index/_mean/_next suffixes
 _ENTRY = re.compile(r"^(?P<name>[xyz]\d+|r\d+_\d+) = (?P<rhs>.+)$")
 _INDEX_SYM = r"[xyz]index|rindex|r\d+_index|[xyz]\d+|r\d+_\d+"
@@ -93,7 +96,7 @@ _OPS = re.compile(
 )
 
 
-def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
+def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     """(decorator + signature + raw op counts, body lines, grid-mask wheres
     dropped, duplicate loads merged) with kernel names, hashes, index
     entries, SSA names, broadcast aliases and reduce-resize spellings
@@ -133,6 +136,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
         str, tuple[str, int]
     ] = {}  # load rhs sans eviction -> (name, indent)
     merged_loads = 0
+    merged_reductions: collections.Counter[str] = collections.Counter()
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
     out = []
     for l in lines:
@@ -180,6 +184,12 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
             md = None
         if md and md.group(2) in defs:  # textual CSE
             alias[md.group(1)] = defs[md.group(2)][0]
+            # a reduction line Inductor spelled twice (its reduction cache
+            # missed on a re-broadcast operand) is the counted rule
+            # merged_duplicate_reduction when only one side has it
+            mr = _REDUCE_OP.match(md.group(2))
+            if mr:
+                merged_reductions[mr.group(1)] += 1
             continue
         if (
             md
@@ -238,7 +248,16 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int]:
         lambda m: f"'num_load': {int(m.group(1)) - merged_loads}",
         head,
     )
-    return head + sig, out, grid_wheres, merged_loads
+    for op_name, n in merged_reductions.items():
+        sig = re.sub(
+            rf"\('{re.escape(op_name)}', (\d+)\)",
+            lambda m: f"('{op_name}', {int(m.group(1)) - n})",
+            sig,
+        )
+    # num_reduction counts ops.reduction calls on both sides (a cache hit
+    # is still a call), so it is not touched: only the raw op count was
+    n_red = sum(merged_reductions.values())
+    return head + sig, out, grid_wheres, merged_loads, n_red
 
 
 def _canon_assert(s: str) -> str:
@@ -333,13 +352,15 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0, r0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1, r1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
     if d0 != d1:
         rules["merged_duplicate_load"] = abs(d0 - d1)
+    if r0 != r1:
+        rules["merged_duplicate_reduction"] = abs(r0 - r1)
     semantic = list(_hunks(b0, b1))
     if h0 != h1:
         a, b = h0.splitlines(), h1.splitlines()
@@ -1043,6 +1064,37 @@ class TestScheduleTreeParity(TestCase):
         }
         fn, args, exact = cases[name]
         self._parity(fn, args, dynamic=name == "dyn", bitwise=exact)
+
+    def test_bert_layer_norm_std(self):
+        # BERT_pytorch's manual LayerNorm: x.mean() and x.std() (its own mean
+        # inside) reduce x twice; Inductor's reduction cache misses on the
+        # second node's re-broadcast operand and emits three tl.sum, the
+        # tree's record-time CSE two: the counted rule merged_duplicate_reduction
+        # (num_reduction counts the calls on both sides and agrees)
+        x = torch.randn(2048, 768, device=GPU_TYPE)
+        a, b = torch.randn(768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE)
+
+        def fn(x, a, b):
+            mean = x.mean(-1, keepdim=True)
+            std = x.std(-1, keepdim=True)
+            return a * (x - mean) / (std + 1e-6) + b
+
+        self._parity(fn, (x, a, b), allowed=("merged_duplicate_reduction",))
+
+    def test_embedding_layer_norm_infer(self):
+        # hf inference embedding kernels: wte[ids] is gathered by the mean,
+        # var and normalize members; one indirect symbol per index value keeps
+        # the gather and the welford behind it CSE'd (num_reduction 4, not 6)
+        wte, wpe = (
+            torch.randn(1000, 768, device=GPU_TYPE),
+            torch.randn(512, 768, device=GPU_TYPE),
+        )
+        w, b = torch.randn(768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE)
+        ids = torch.randint(0, 1000, (4, 512), device=GPU_TYPE)
+        fn = lambda ids, wte, wpe, w, b: F.layer_norm(
+            wte[ids] + wpe[: ids.shape[1]][None], (768,), w, b
+        )
+        self._parity(fn, (ids, wte, wpe, w, b))
 
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):

@@ -351,6 +351,28 @@ class TestScheduleTreeFusion(TestCase):
         emb = torch.randn(1000, 96, device=GPU_TYPE)
         self._check(fn, (ids, emb), 1, 1)
 
+    @inductor_config.patch(
+        {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_min_programs": 1,
+        }
+    )
+    def test_full_reduction_pair_without_grid_dim_compiles(self):
+        # the fuzzer's find: a full reduction to a scalar offered to the tree
+        # with its pointwise consumer gives the tree realizer no grid
+        # dimension; the post-pass pair now declines (silently, as every
+        # post-pass refusal) and Inductor's two kernels stand, instead of
+        # _get_grid_type failing the compile
+        def fn(x):
+            t = torch.exp(x)
+            return t, (t * 2).sum(-1)
+
+        x = torch.randn(2, device=GPU_TYPE)
+        fusion.shadow_log.clear()
+        out = torch.compile(fn, fullgraph=True)(x)
+        self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual([r.status for r in fusion.shadow_log], ["tree", "tree"])
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
         # the tree splits the row sum of a dropout and reduces across the grid;

@@ -128,31 +128,54 @@ def _is_pow2(n: sympy.Expr) -> bool:
 def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
     """(grid atoms, reduce atoms in loop order) when every reduction member
     reduces the same atoms under one loop path and every pointwise member is
-    at the root (parallel == grid) or under that whole path; None otherwise."""
+    at the root (parallel == grid) or under that whole path; None otherwise
+    (`inductor_shape_reason` says why)."""
+    shape, _ = _inductor_shape(kernel)
+    return shape
+
+
+def inductor_shape_reason(kernel: Kernel) -> str:
+    return _inductor_shape(kernel)[1]
+
+
+def _inductor_shape(kernel: Kernel) -> tuple[tuple[list[str], list[str]] | None, str]:
     if any(m.grid_reduced for m in kernel.members):
-        return None
+        return None, "a grid-reduced member"
     grid = OrderedSet(kernel.grid)
     paths = kernel.paths()
     red: list[str] | None = None
+    first: str | None = None
     for m, path in paths:
         if m.is_reduction:
             if red is None:
-                red = list(path)
+                red, first = list(path), m.name
             if OrderedSet(m.reduced) != OrderedSet(red) or OrderedSet(
                 path
             ) != OrderedSet(red):
-                return None
+                return (
+                    None,
+                    f"{m.name} reduces {list(m.reduced)} under {list(path)}, {first} {red}",
+                )
     reds = OrderedSet(red or [])
     for m, path in paths:
         if OrderedSet(m.loop_atoms) - grid - reds:
-            return None
+            return (
+                None,
+                f"{m.name} loops over {sorted(OrderedSet(m.loop_atoms) - grid - reds)}, neither grid nor the reduce path {red}",
+            )
         if not m.is_reduction:
             inside = OrderedSet(path) == reds and reds
             if OrderedSet(m.parallel) != (grid | reds if inside else grid):
-                return None
+                return (
+                    None,
+                    f"{m.name} is parallel over {list(m.parallel)}, not {'the grid and the reduce path' if inside else 'the grid'}",
+                )
             if path and not inside:
-                return None
-    return list(kernel.grid), list(red or [])
+                return (
+                    None,
+                    f"{m.name} sits under {list(path)}, not the reduce path {red}",
+                )
+    return (list(kernel.grid), list(red or [])), ""
 
 
 def _inductor_tree(
@@ -263,7 +286,7 @@ def realize_inductor(
     sv = V.graph.sizevars
     shape = inductor_shape(kernel)
     if shape is None:
-        return None, "not Inductor-shaped"
+        return None, f"not Inductor-shaped: {inductor_shape_reason(kernel)}"
     grid, red = shape
     numel = sympy_product(kernel.sizes[a] for a in grid)
     rnumel = sympy_product(kernel.sizes[a] for a in red)
