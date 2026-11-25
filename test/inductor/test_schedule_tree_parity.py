@@ -1150,6 +1150,51 @@ class TestScheduleTreeParity(TestCase):
         }
         self._parity(fns[name], (x, res, w, b, c, d))
 
+    @parametrize("name", ["slice_of_producer", "two_other_paths", "unspec_scalar"])
+    def test_masked_need_where(self, name):
+        # TritonKernel.masked returns the load with `other` only when the
+        # body's output is a raw load of a buffer not produced in the kernel
+        # (and not an unspec scalar); an upcast load or a read of an
+        # in-kernel producer gets tl.where(mask, value, tl.full(...)) with the
+        # inner loads on their default `other`
+        a = torch.randn(4, 16, 14, 14, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 16, 16, 14, device=GPU_TYPE, dtype=torch.bfloat16)
+        x, y = (
+            torch.randn(64, 512, device=GPU_TYPE),
+            torch.randn(64, 512, device=GPU_TYPE),
+        )
+        s = torch.tensor(1.5)  # a 0-d CPU scalar: an unspec arg
+
+        def pad_cat_bf16(a, b):
+            return (
+                torch.cat([F.pad(a, (0, 0, 1, 1)), b], 1)
+                .permute(0, 2, 3, 1)
+                .contiguous()
+            )
+
+        def slice_of_producer(x, y):
+            h = x * y
+            return h, torch.cat([h[:, :1], h[:, :-1]], 1)
+
+        def two_other_paths(x, y):
+            # the same address under the same predicate: a raw load (other 3.0)
+            # and an upcast load (where path, inner load on the default other)
+            return F.pad(x, (0, 2), value=3.0), F.pad(
+                x.to(torch.bfloat16).float(), (0, 2), value=3.0
+            )
+
+        def unspec_scalar(x, s):
+            return F.pad(x * s, (0, 2), value=2.0) + 1
+
+        cases = {
+            "pad_cat_bf16": (pad_cat_bf16, (a, b)),
+            "slice_of_producer": (slice_of_producer, (x, y)),
+            "two_other_paths": (two_other_paths, (x, y)),
+            "unspec_scalar": (unspec_scalar, (x, s)),
+        }
+        fn, args = cases[name]
+        self._parity(fn, args)
+
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):
         # BN training forward: the running-stat updates are copy_ nodes whose

@@ -34,7 +34,7 @@ from ..codegen.common import DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
 from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
-from ..codegen.triton_utils import config_of
+from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..utils import (
     DelayReplaceLine,
     IndentedBuffer,
@@ -776,7 +776,17 @@ class Emitter:
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
         make_line: Any = lambda line: line  # noqa: E731
         scalar = is_sympy_integer_like(index)
-        if scalar:
+        unspec = should_unwrap_unspec_arg(name)
+        if unspec:
+            # as TritonKernel.load: an unspec 0-d tensor is the scalar argument
+            # itself (passed as float32 when half: triton_utils.signature_of)
+            line, shape = ptr, ()
+            if dtype in (torch.float16, torch.bfloat16):
+                if config.triton.codegen_upcast_to_fp32:
+                    dtype = torch.float32
+                else:
+                    line += f".to({triton_type(dtype)})"
+        elif scalar:
             # as TritonKernel.load: a constant index loads a scalar, broadcast below
             line, shape = f"tl.load({ptr} + ({index}))", ()
         else:
@@ -812,7 +822,7 @@ class Emitter:
             and config.triton.codegen_upcast_to_fp32
         ):
             line, dtype = line + ".to(tl.float32)", torch.float32
-        if dtype == torch.bool and torch.version.hip is None:
+        if dtype == torch.bool and torch.version.hip is None and not unspec:
             line += ".to(tl.int1)"
         if name in self.p.materialized:
             # read-after-write of a buffer stored earlier in this kernel

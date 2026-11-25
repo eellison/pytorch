@@ -127,6 +127,9 @@ class _Recorder(DefaultHandler):
         self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
         self.pred: Any = None  # conjunction of the enclosing ops.masked predicates
+        # the `other` the loads of a direct-path ops.masked body carry
+        # (TritonKernel's mask_loads(value=other)); None on the where path
+        self.masked_other: Any = None
 
     @property
     def loops(self) -> list[Loop]:
@@ -266,29 +269,43 @@ class _Recorder(DefaultHandler):
         )
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
-        """ops.masked lowered away: loads inside take the predicate on their
-        mask, the result is where(pred, result, other); a result that is
-        itself a load made here takes `other` directly (TritonKernel.masked)."""
+        """ops.masked lowered away. TritonKernel.masked's decision, taken
+        from the body's graph before it runs: when every output of the body
+        is a raw load of a buffer this kernel does not produce (and not an
+        unspec scalar), the loads inside take `other` and the result is the
+        load itself; otherwise the loads keep their default `other` and the
+        result is where(pred, result, other) with `other` a full tile. The
+        predicate is dropped from the result's mask_vars either way."""
+        from ..codegen.triton_utils import should_unwrap_unspec_arg
+
+        produced = OrderedSet(self.lw.kernel.producers(self.leaf.member).values())
+        outs = (
+            [n for n in body.graph.find_nodes(op="output")]
+            if hasattr(body, "graph")
+            else []
+        )
+        direct = bool(outs)
+        for node in outs:
+            for arg in node.args:
+                if (
+                    getattr(arg, "target", None) != "load"
+                    or arg.args[1] in produced
+                    or should_unwrap_unspec_arg(arg.args[1])
+                ):
+                    direct = False
         saved, self.pred = self.pred, self.conj([self.pred, mask])
+        saved_other, self.masked_other = self.masked_other, (other if direct else None)
         pred = self.pred
-        start = len(self.region.stmts)
         try:
             result = body()
         finally:
-            self.pred = saved
-        for st in self.region.stmts[start:]:
-            if isinstance(st, Load) and st.out is result:
-                st.other, st.masked_result = other, pred
-                return result
-        # a load issued earlier under this very predicate (a CSE hit from
-        # another member's masked body) already reads `other` off the mask,
-        # as TritonKernel.masked returns such a load directly
-        ld = self.lw.load_stmt.get(result)
-        if (
-            ld is not None
-            and self.lw.load_pred.get(result) is pred
-            and ld.other == other
-        ):
+            self.pred, self.masked_other = saved, saved_other
+        if direct:
+            ld = self.lw.load_stmt.get(result)
+            if ld is None or ld.other != other:
+                raise NotImplementedError(
+                    "schedule_tree: masked body result is not its load"
+                )
             ld.masked_result = pred
             return result
         # `other` spelled as a full tile of the result's shape, selected by the
@@ -344,10 +361,14 @@ class _Recorder(DefaultHandler):
                         region = bound
 
             fresh: dict[str, Any] = {}
+            # a zero `other` of a direct-path body spells as the default
+            # (TritonKernel.load: `if self._load_other:`)
+            other = 0.0 if buf.dtype.is_floating_point else 0
+            if self.masked_other:
+                other = self.masked_other
 
             def make() -> Any:
                 lw.note_syms(index)
-                other = 0.0 if buf.dtype.is_floating_point else 0
                 out = lw.prog.value()
                 ld = Load(
                     buf, index, mask, other, out, self.in_reduction, dense, invariant
@@ -364,7 +385,11 @@ class _Recorder(DefaultHandler):
                 lw.region_of[id(out)] = region
                 return out
 
-            out = self.cse(("load", buf, index, mask), make, region)
+            # keyed on the spelled `other` (TritonKernel's text CSE: a where-path
+            # body's default-other load hits an earlier direct-path load of the
+            # same address only when the two spell the same)
+            key = ("load", buf, index, mask, type(other).__name__, other)
+            out = self.cse(key, make, region)
             if reload and lw.load_stmt[out] is not fresh.get("ld"):
                 # a repeated read-back of a stored buffer: one value, one more
                 # read, as every ops.load of it is TritonKernel's (a barrier
