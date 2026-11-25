@@ -499,10 +499,10 @@ def _programs_alone(
 def _split_candidates(
     members: list[Member], min_programs: int = 1
 ) -> list[tuple[dict[tuple[str, sympy.Symbol], int], dict[str, sympy.Symbol]]]:
-    """Split moves to try: a reduction member's reduce var, chunked so one
-    program streams ~schedule_tree_split_bytes (fewer rows if that would not
-    give min_programs chunks), becomes (chunks, rows) with the chunks a
-    grid-reduced level finalized outside the kernel. Every reduction member
+    """Split moves to try: a reduction member's reduce var, chunked by
+    Inductor's rsplit rule (fewer rows if that would not give min_programs
+    chunks), becomes (chunks, rows) with the chunks a grid-reduced level
+    finalized outside the kernel. Every reduction member
     that reduces over the same atoms grid-reduces the chunk atom too. The
     chunk size is a structural input chosen here, before unify, and searched
     by the driver (one candidate per reduce var)."""
@@ -515,21 +515,12 @@ def _split_candidates(
         parallel_elsewhere = OrderedSet(
             a for o in members if o is not m for a in o.parallel
         )
-        itemsize = max(
-            (
-                V.graph.get_dtype(b).itemsize
-                for b in m.read_bufs
-                if b in V.graph.name_to_buffer or b in V.graph.graph_inputs
-            ),
-            default=4,
-        )
         for v in m.reduce_vars:
             atoms = OrderedSet(m.atoms_of(v)) if v in m.var_digits else OrderedSet()
             if not atoms & parallel_elsewhere:
                 continue
-            others = sympy.Mul(*[m.ranges[u] for u in m.vars if u != v])
             rows = sv.optimization_hint(m.ranges[v])
-            chunk = split_chunk(itemsize, others)
+            chunk = split_chunk(rows, m.snode.get_device())
             while chunk > 16 and rows < min_programs * chunk:
                 chunk //= 2
             if rows < 2 * chunk:

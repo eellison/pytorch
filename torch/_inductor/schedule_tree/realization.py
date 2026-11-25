@@ -41,8 +41,8 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import get_warp_size, TRITON_MAX_BLOCK
-from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
+from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
+from ..runtime.runtime_utils import get_max_y_grid, last_power_of_2, next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
@@ -712,12 +712,16 @@ def _configs(
     return cfgs[:max_configs]
 
 
-def split_chunk(itemsize: int, row_elems: sympy.Expr) -> int:
-    """Rows per program for the split move: enough rows that one program
-    streams ~schedule_tree_split_bytes, clamped to [16, 256], power of two."""
-    row_bytes = max(1, _hint(row_elems) * itemsize)
-    rows = config.triton.schedule_tree_split_bytes // row_bytes
-    return max(16, min(256, 1 << max(0, int(math.log2(max(rows, 1))))))
+def split_chunk(rows: int, device: torch.device) -> int:
+    """Rows per program for the split move: Inductor's mix-order
+    `_pick_split_size` (one program per ~8 waves of SMs over the rows, a
+    power of two clamped to [16, 128]; `mix_order_reduction_split_size`
+    overrides)."""
+    if config.triton.mix_order_reduction_split_size is not None:
+        return config.triton.mix_order_reduction_split_size
+    num_sm = DeviceProperties.create(device).multi_processor_count
+    chunk = max(last_power_of_2(rows // (num_sm * 8)), 16)
+    return min(chunk, 128)
 
 
 __all__ = [

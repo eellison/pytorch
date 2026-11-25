@@ -275,9 +275,11 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
-        # row chunks, a loop over the rows of a chunk with the dw column
-        # partials carried, 96-wide tile; the lowering's split finalizes are
-        # absorbed and the two bf16 casts of the dw sums stay.
+        # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
+        # 8 waves of 132 SMs), the chunk's rows and the 96 columns one tile,
+        # the dw column partials reduced over the rows of the tile; the
+        # lowering's split finalizes are absorbed and the two bf16 casts of
+        # the dw sums stay.
         bf = torch.bfloat16
         args = (
             torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
@@ -297,8 +299,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(names[0].startswith("triton_sch_"), names)
         src = codes[0][codes[0].index("def triton_sch_") :]
         src = src[: src.index("\n\n\n")]
-        self.assertIn("for r0_offset in tl.range(", src)
-        self.assertEqual(src.count("= tl.full([R0_BLOCK, R1_BLOCK], 0, tl.float32)"), 2)
+        self.assertNotIn("tl.range(", src)
+        self.assertIn("R0_BLOCK: tl.constexpr = 16", src)
+        self.assertEqual(src.count("tl.sum(tmp"), 6)  # 4 row stats + 2 dw partials
+        self.assertEqual(src.count("tl.store(ws_ptr + ("), 2)
         self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
         # both dw finalizes (absorbed from the lowering's split) in one launch
         self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
