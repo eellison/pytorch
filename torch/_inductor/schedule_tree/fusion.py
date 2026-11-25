@@ -643,6 +643,9 @@ def _emit(
     log.debug("schedule_tree program:\n%s", prog)
     kernel = emitter.k
     kernel.removed_buffers |= OrderedSet(plan.renames)
+    # one generated kernel, as TritonKernel.__init__ counts it flag-off; the
+    # planning-time kernels were discounted in plan_kernel
+    metrics.generated_kernel_count += 1
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
     shadow_log.append(

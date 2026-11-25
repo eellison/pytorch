@@ -25,7 +25,7 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 
-from .structure import _norm_div, Cmp, Member
+from .structure import _norm_div, _size_expr, Cmp, Member
 
 
 def _digit_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
@@ -60,17 +60,18 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
 
     index = sympy.sympify(index)
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    vars_ = OrderedSet(m.vars)
     index = index.replace(
-        lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div
+        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
+        lambda e: _norm_div(e, vars_, cmp),
     )
     rep = {}
-    vars_ = OrderedSet(m.vars)
     for f in index.atoms(sympy.Function):
         if not f.free_symbols & vars_:
             continue  # a size expression such as FloorDiv(s + 255, 256): a coefficient
         if not isinstance(f, (FloorDiv, ModularIndexing)):
             return None
-        if f.args[0] not in vars_ or not all(a.is_Integer for a in f.args[1:]):
+        if f.args[0] not in vars_ or not all(_size_expr(a, vars_) for a in f.args[1:]):
             return None
         v, div = f.args[0], f.args[1]
         hi = div * f.args[2] if isinstance(f, ModularIndexing) else None

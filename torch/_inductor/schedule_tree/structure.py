@@ -95,24 +95,34 @@ class Cmp:
         return out
 
 
-def _norm_div(e: sympy.Expr) -> sympy.Expr:
-    """FloorDiv(a*v + b, c) == FloorDiv(v, c/a) exactly when a | c and 0 <= b < a."""
-    if isinstance(e, (FloorDiv, ModularIndexing)):
-        base, div = e.args[0], e.args[1]
-        lin = sympy.expand(base)
-        syms = list(lin.free_symbols)
-        if len(syms) == 1 and div.is_Integer:
-            v = syms[0]
-            try:
-                p = sympy.Poly(lin, v)
-            except sympy.PolynomialError:
-                return e
-            if p.degree() == 1 and all(c.is_Integer for c in p.all_coeffs()):
-                a, b = (int(c) for c in p.all_coeffs())
-                if a > 0 and int(div) % a == 0 and 0 <= b < a and (a, b) != (1, 0):
-                    args = (v, sympy.Integer(int(div) // a)) + tuple(e.args[2:])
-                    return type(e)(*args)
-    return e
+def _size_expr(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol]) -> bool:
+    """True when e mentions no node var (sizes and constants only)."""
+    return not (sympy.sympify(e).free_symbols & vars_)
+
+
+def _norm_div(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol], cmp: Cmp) -> sympy.Expr:
+    """FloorDiv(a*v + b, c) == FloorDiv(v, c/a) exactly when a | c and 0 <= b < a;
+    a, b, c may be size expressions (proved through cmp, never a guard)."""
+    if not isinstance(e, (FloorDiv, ModularIndexing)):
+        return e
+    base, div = e.args[0], e.args[1]
+    lin = sympy.expand(base)
+    syms = list(lin.free_symbols & vars_)
+    if len(syms) != 1 or not _size_expr(div, vars_):
+        return e
+    v = syms[0]
+    try:
+        p = sympy.Poly(lin, v)
+    except sympy.PolynomialError:
+        return e
+    if p.degree() != 1:
+        return e
+    a, b = p.all_coeffs()
+    if (a, b) == (1, 0) or not cmp.lt(0, a) or not cmp.divides(a, div):
+        return e
+    if not (cmp.leq(0, b) and cmp.lt(b, a)):
+        return e
+    return type(e)(v, cmp.div(div, a), *e.args[2:])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,81 +134,93 @@ class Term:
 
 
 def _distribute_mod(
-    e: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr]
+    e: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
 ) -> sympy.Expr:
     """ModularIndexing(sum of var terms, 1, m) -> per-term form when the terms
     form a mixed radix that never carries, e.g. with d1 < 128:
-    ModularIndexing(128*d0 + d1, 1, 4096) == 128*ModularIndexing(d0, 1, 32) + d1."""
-    if not isinstance(e, ModularIndexing) or e.args[1] != 1 or not e.args[2].is_Integer:
+    ModularIndexing(128*d0 + d1, 1, 4096) == 128*ModularIndexing(d0, 1, 32) + d1.
+    "No carry" is the sum of the spans below m, linear in the size symbols."""
+    if not isinstance(e, ModularIndexing) or e.args[1] != 1:
         return e
-    m = int(e.args[2])
+    m = e.args[2]
+    if not _size_expr(m, vars_):
+        return e
     items = []
     for t in sympy.Add.make_args(sympy.expand(e.args[0])):
-        coef, rest = t.as_coeff_Mul()
-        if not (
-            coef.is_Integer
-            and int(coef) > 0
-            and isinstance(rest, sympy.Symbol)
-            and rest in ranges
-            and ranges[rest].is_Integer
-        ):
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        if not (isinstance(rest, sympy.Symbol) and rest in ranges and cmp.lt(0, coef)):
             return e
-        items.append((int(coef), rest, int(ranges[rest])))
-    items.sort()
-    out, below = sympy.S.Zero, 0  # below: max value of the lower terms
+        items.append((coef, rest, ranges[rest]))
+    coefs = cmp.order([c for c, _, _ in items])
+    if coefs is None:
+        return e
+    items.sort(key=lambda it: coefs.index(it[0]))
+    out, below = sympy.S.Zero, sympy.S.Zero  # below: max value of the lower terms
     for i, (c, v, r) in enumerate(items):
-        if c % m == 0:
+        if cmp.divides(m, c):
             continue
-        if below + c * (r - 1) < m:
+        span = sympy.expand(c * (r - 1))
+        if cmp.lt(below + span, m):
             out += c * v
         elif (
-            m % c == 0 and below < c and all(cj % m == 0 for cj, _, _ in items[i + 1 :])
+            cmp.divides(c, m)
+            and cmp.lt(below, c)
+            and all(cmp.divides(m, cj) for cj, _, _ in items[i + 1 :])
         ):
-            out += c * ModularIndexing(v, 1, m // c)
+            out += c * ModularIndexing(v, 1, cmp.div(m, c))
         else:
             return e
-        below += c * (r - 1)
+        below += span
     return out
 
 
 def terms(
     index: sympy.Expr,
     vars_: list[sympy.Symbol],
-    ranges: dict[sympy.Symbol, sympy.Expr] | None = None,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    cmp: Cmp,
 ) -> tuple[list[Term], sympy.Expr]:
+    """Split index into one Term per node var digit span plus a constant.
+    Divisors and moduli may be size expressions; a FloorDiv or ModularIndexing
+    of anything but a single node var is non-separable."""
+    vs = OrderedSet(vars_)
     index = sympy.sympify(index)
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
-    if ranges:
-        index = index.replace(
-            lambda e: isinstance(e, ModularIndexing),
-            lambda e: _distribute_mod(e, ranges),
-        )
     index = index.replace(
-        lambda e: isinstance(e, (FloorDiv, ModularIndexing)), _norm_div
+        lambda e: isinstance(e, ModularIndexing),
+        lambda e: _distribute_mod(e, ranges, vs, cmp),
     )
-    out, const = [], sympy.S.Zero
+    index = index.replace(
+        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
+        lambda e: _norm_div(e, vs, cmp),
+    )
+    # one stride per var part: expand() spreads a symbolic stride such as
+    # (A + 1)*(B + 1) over several monomials of the same var
+    strides: dict[sympy.Expr, sympy.Expr] = {}
     for t in sympy.Add.make_args(sympy.expand(index)):
+        if t == 0:
+            continue
         coef, rest = t.as_independent(*vars_, as_Add=False)
-        if rest == 1:
-            const += coef
-        elif isinstance(rest, sympy.Symbol) and rest in vars_:
+        strides[rest] = strides.get(rest, sympy.S.Zero) + coef
+    out, const = [], strides.pop(sympy.S.One, sympy.S.Zero)
+    for rest, coef in strides.items():
+        if coef.free_symbols:
+            coef = sympy.factor(coef)
+        if isinstance(rest, sympy.Symbol) and rest in vs:
             out.append(Term(rest, sympy.S.One, None, coef))
         elif (
-            isinstance(rest, FloorDiv)
-            and rest.args[0] in vars_
-            and rest.args[1].is_Integer
+            isinstance(rest, (FloorDiv, ModularIndexing))
+            and rest.args[0] in vs
+            and all(_size_expr(a, vs) for a in rest.args[1:])
         ):
-            out.append(Term(rest.args[0], rest.args[1], None, coef))
-        elif (
-            isinstance(rest, ModularIndexing)
-            and rest.args[0] in vars_
-            and rest.args[1].is_Integer
-            and rest.args[2].is_Integer
-        ):
-            v, div, mod = rest.args
-            out.append(Term(v, div, div * mod, coef))
+            v, div = rest.args[0], rest.args[1]
+            hi = div * rest.args[2] if isinstance(rest, ModularIndexing) else None
+            out.append(Term(v, div, hi, coef))
         else:
-            raise NotImplementedError(f"non-separable index term {t}")
+            raise NotImplementedError(f"non-separable index term {coef * rest}")
     return out, const
 
 
@@ -211,6 +233,16 @@ class Access:
     const: sympy.Expr
     is_write: bool
     view: tuple[Any, ...]
+
+
+def _offset_outside(
+    const: sympy.Expr, stride: sympy.Expr, n: sympy.Expr, span: sympy.Expr, cmp: Cmp
+) -> bool:
+    """The constant offset does not land inside this digit span: it is a whole
+    number of spans, or lies below the span's stride."""
+    if const.is_Integer and stride.is_Integer and n.is_Integer:
+        return (int(const) // int(stride)) % int(n) == 0
+    return cmp.divides(span, const) or (cmp.leq(0, const) and cmp.lt(const, stride))
 
 
 def _full_terms(
@@ -228,11 +260,8 @@ def _full_terms(
         outer = [u.stride for u in ts if cmp.lt(t.stride, u.stride)]
         if outer and not all(cmp.divides(span, o) for o in outer):
             continue
-        if const != 0:
-            if not (const.is_Integer and t.stride.is_Integer and n.is_Integer):
-                continue
-            if (int(const) // int(t.stride)) % int(n) != 0:
-                continue
+        if const != 0 and not _offset_outside(const, t.stride, n, span, cmp):
+            continue
         out.append(t)
     return out
 
@@ -302,15 +331,13 @@ class Member:
         for is_w, items in ((False, reads), (True, writes)):
             for buf, index in items:
                 try:
-                    ts, c = terms(index, self.vars, self.ranges)
+                    ts, c = terms(index, self.vars, self.ranges, cmp)
                 except NotImplementedError as e:
                     self.bad = self.bad or str(e)
                     continue
                 full = _full_terms(ts, c, self.ranges, cmp)
-                view = (
-                    buf,
-                    tuple(sorted((str(t.var), t.lo, t.hi, t.stride) for t in full)),
-                )
+                places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
+                view = (buf, tuple(sorted(places, key=str)))
                 self.accesses.append(Access(buf, index, ts, full, c, is_w, view))
         views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
         for a in self.accesses:
@@ -449,9 +476,15 @@ def unify(
     def hi_of(m: Member, t: Term) -> sympy.Expr:
         return t.hi if t.hi is not None else m.ranges[t.var]
 
-    changed = True
+    changed, rounds = True, 0
     while changed:
-        changed = False
+        changed, rounds = False, rounds + 1
+        if rounds > 64:
+            # symbolic places that never close under propagation (seen once,
+            # from a stride spread over several terms); a decline, not a hang
+            for m in members:
+                m.bad = m.bad or "breakpoint propagation did not converge"
+            return {}
         for m, a in acc:
             for t in a.full:
                 vp, bp = pts[(m.name, t.var)], pts[a.buf]

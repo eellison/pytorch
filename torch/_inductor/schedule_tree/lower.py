@@ -364,13 +364,14 @@ class _Recorder(DefaultHandler):
                 value, lane = vals
                 lane = self._default("to_dtype", (lane, idx_dtype), {})
             else:
+                # the node's flattened reduction position: Inductor's physical
+                # `rindex` once its reduce vars are flattened in order
                 (value,) = vals
-                rvars = self.leaf.exprs()[self.leaf.member.n_iter :]
-                if len(rvars) != 1:
-                    raise AssertionError(
-                        f"{rtype}: {len(rvars)} reduced vars, no logical index"
-                    )
-                lane = self._default("index_expr", (rvars[0], idx_dtype), {})
+                m = self.leaf.member
+                flat = sympy.S.Zero
+                for e, v in zip(self.leaf.exprs()[m.n_iter :], m.reduce_vars):
+                    flat = flat * m.ranges[v] + e
+                lane = self._default("index_expr", (flat, idx_dtype), {})
             vals, acc = (value, lane), _acc_upcast(src_dtype)
             kinds = {
                 "index": (idx_dtype,),

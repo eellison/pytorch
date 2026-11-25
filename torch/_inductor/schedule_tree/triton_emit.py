@@ -33,7 +33,7 @@ from .. import config, ir
 from ..codegen.common import DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.simd_kernel_features import SIMDKernelFeatures
-from ..codegen.triton import TritonKernel, TritonSymbols
+from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of
 from ..utils import (
     DelayReplaceLine,
@@ -41,6 +41,7 @@ from ..utils import (
     Placeholder,
     ScopedDict,
     sympy_product,
+    sympy_subs,
     triton_type,
 )
 from ..virtualized import V
@@ -288,6 +289,17 @@ class Emitter:
     def block_name(self, d: Dim) -> str:
         return f"{self.prefix[d].upper()}BLOCK"
 
+    def define_entry(self, ix: Index) -> None:
+        """Entries are defined up front, not at first use as in Inductor, so
+        SIMDKernel.codegen_indexing's host-side precompute of symbolic
+        products (ps0 = 384*s0) is applied here."""
+        e = self.entry[ix]
+        sv = V.graph.sizevars
+        reps = {ps: sv.lookup_precomputed_size(ps) for ps in e.precomputed_args()}
+        if reps:
+            e.expr = sympy_subs(e.expr, reps)
+        e.codegen()
+
     def source(self) -> str:
         k, p = self.k, self.p
         with k:
@@ -308,7 +320,7 @@ class Emitter:
             self.prologue(root)
             for ix in p.indices:
                 if ix.dim.kind != "seq":
-                    self.entry[ix].codegen()
+                    self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
         # kernel-local buffers were removed on exit; the signature follows
@@ -676,29 +688,38 @@ class Emitter:
             other = f", other={constant_repr(s.other)}"
         coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
         make_line: Any = lambda line: line  # noqa: E731
-        if k.is_broadcasted(index) or not coalesced:
-            ep = ", eviction_policy='evict_last'"
-        elif (
-            s.in_reduction
-            and k.inside_reduction
-            and (k.persistent_reduction or k.range_trees[-1].is_loop or k.loop_prefixes)
-        ):
-            expected = counts[name]
-
-            def decide_later() -> str:
-                if counts[name] > expected and rindex:
-                    return "evict_last"
-                return "evict_first"
-
-            ep = ", eviction_policy='<EP>'"
-            make_line = lambda line: DelayReplaceLine("<EP>", decide_later, line)  # noqa: E731
+        scalar = is_sympy_integer_like(index)
+        if scalar:
+            # as TritonKernel.load: a constant index loads a scalar, broadcast below
+            line, shape = f"tl.load({ptr} + ({index}))", ()
         else:
-            ep = ""
-        line = (
-            f"tl.load({ptr} + ({indexing.index_str}), {indexing.mask_str}{ep}{other})"
-        )
-        shape = indexing.expand_shape or TritonSymbols.get_block_shape(indexing.index)
-        shape = k._broadcast_shape_with_masks(shape, indexing.mask_vars)
+            if k.is_broadcasted(index) or not coalesced:
+                ep = ", eviction_policy='evict_last'"
+            elif (
+                s.in_reduction
+                and k.inside_reduction
+                and (
+                    k.persistent_reduction
+                    or k.range_trees[-1].is_loop
+                    or k.loop_prefixes
+                )
+            ):
+                expected = counts[name]
+
+                def decide_later() -> str:
+                    if counts[name] > expected and rindex:
+                        return "evict_last"
+                    return "evict_first"
+
+                ep = ", eviction_policy='<EP>'"
+                make_line = lambda line: DelayReplaceLine("<EP>", decide_later, line)  # noqa: E731
+            else:
+                ep = ""
+            line = f"tl.load({ptr} + ({indexing.index_str}), {indexing.mask_str}{ep}{other})"
+            shape = indexing.expand_shape or TritonSymbols.get_block_shape(
+                indexing.index
+            )
+            shape = k._broadcast_shape_with_masks(shape, indexing.mask_vars)
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
@@ -718,6 +739,17 @@ class Emitter:
             counts[name] -= 1
             k.num_load -= 1
         v.mask_vars = indexing.mask_vars
+        if scalar:
+            line = f"tl.broadcast_to({v}, {indexing.expand_str})"
+            v = k.cse.generate(code, line, dtype=dtype, shape=indexing.expand_shape)
+            if indexing.mask_vars:
+                zero = {torch.bool: "True"}.get(
+                    dtype, "0.0" if dtype.is_floating_point else "0"
+                )
+                fill = constant_repr(s.other) if s.other else zero
+                line = f"tl.where({indexing.mask_str}, {v}, {fill})"
+                shape = k._broadcast_shape_with_masks(v.shape, indexing.mask_vars)
+                v = k.cse.generate(code, line, dtype=dtype, shape=shape)
         self.val[s.out] = v
 
     def store(self, code: IndentedBuffer, s: Store) -> None:
@@ -754,7 +786,12 @@ class Emitter:
             indexing = k.indexing(
                 index, dense_indexing=True, override_mask=mask, block_ptr=False
             )
-            line = f"tl.store({ptr} + ({indexing.index_str}), {v}, {indexing.mask_str})"
+            index_str = indexing.index_str
+            if is_sympy_integer_like(index) and v.shape is not None:
+                # as TritonKernel.store: a constant pointer takes the value's shape
+                if not all(str(x) == "1" for x in v.shape):
+                    index_str += f".broadcast_to({', '.join(map(str, v.shape))})"
+            line = f"tl.store({ptr} + ({index_str}), {v}, {indexing.mask_str})"
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:
@@ -892,7 +929,7 @@ class Emitter:
             k.codegen_reduction_indices(child.header)
         for ix in self.p.indices:
             if ix.dim is d:
-                self.entry[ix].codegen()
+                self.define_entry(ix)
         self.region(child, lp.body)
         for arg, y in zip(lp.iter_args, lp.yields):
             if str(self.val[y]) != str(self.val[arg]):

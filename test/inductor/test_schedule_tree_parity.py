@@ -10,6 +10,7 @@ import collections
 import difflib
 import re
 import unittest
+import unittest.mock
 from typing import Any
 
 import torch
@@ -18,6 +19,7 @@ from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.schedule_tree import fusion
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -286,6 +288,30 @@ def _define_kernel(self, src, node_schedule, kernel):
     return name
 
 
+def _symbolic_radix(name="red"):
+    """Reshape chains through an unrealized pointwise: the flat view of a
+    (64*s, 384) or (s, 1225) node read back as (64, s, 384) or (1225, s)."""
+
+    def red(x, b):
+        return (x.reshape(-1, 384) + b).reshape(-1).reshape(64, -1, 384).sum(1)
+
+    def pw(x, b):
+        return (x.reshape(-1, 384) + b).reshape(-1).reshape(64, -1, 384) * 2
+
+    def transpose(x):
+        return (x * 2).reshape(-1).reshape(1225, -1).sum(1)
+
+    def make(n):
+        if name == "transpose":
+            return (torch.randn(n, 1225, device=GPU_TYPE),)
+        return (
+            torch.randn(n, 64, 384, device=GPU_TYPE),
+            torch.randn(384, device=GPU_TYPE),
+        )
+
+    return {"red": red, "pw": pw, "transpose": transpose}[name], make
+
+
 def ln(x, w, b):
     return torch.nn.functional.layer_norm(x, (x.shape[-1],), w, b)
 
@@ -305,6 +331,10 @@ def _fixtures():
     return {
         "pw1d": (lambda x: torch.sin(x) + 1, (r(4320, device=d),)),
         "pw1d_pow2": (lambda x: torch.sin(x) + 1, (r(4096, device=d),)),
+        "pw_scalar_load": (
+            lambda x, s: x * s + 1,
+            (r(4320, device=d), r((), device=d)),
+        ),
         "pw2d_transpose": (lambda x: x.t().contiguous() + 1, (r(4096, 729, device=d),)),
         "pw3d_reshape": (
             lambda x, b: (x + b[None, :, None]).to(torch.bfloat16),
@@ -612,6 +642,58 @@ class TestScheduleTreeParity(TestCase):
     def test_dynamic_shapes(self):
         fn, args = _fixtures()["red_looped"]
         self._parity(fn, args, dynamic=True)
+
+    @parametrize("name", ["red", "pw", "transpose"])
+    def test_dynamic_symbolic_radix(self, name):
+        # a view chain through an unrealized pointwise reads
+        # ModularIndexing(p0*s + p2, 1, 64*s): a mixed radix with a symbolic
+        # radix, separated without a guard
+        fn, make = _symbolic_radix(name)
+        self._parity(fn, make(64), dynamic=True)
+
+    def test_dynamic_argreduce_flat_lane(self):
+        # argmin over a sliced (s0 - 1, 4, 4) buffer with no logical index:
+        # the lane is the node's flattened reduction position (Inductor's
+        # physical rindex); a scalar output index (0) is a constant term
+        fn = lambda x: (x.mean(-1)[1:].argmin(), x.mean(-1)[1:].argmax())  # noqa: E731
+        self._parity(fn, (torch.randn(6, 4, 4, 8, device=GPU_TYPE),), dynamic=True)
+
+    def _dynamic_gate(self, fn, make_args):
+        """Guard-free and hint-invariant: the tree adds no ShapeEnv guard, and
+        two example sizes under the same symbols give the same kernels (modulo
+        size_hints) and the same census."""
+        envs = []
+        orig_init = ShapeEnv.__init__
+
+        def init(env, *a, **kw):
+            orig_init(env, *a, **kw)
+            envs.append(env)
+
+        texts, census = [], []
+        # the second size would otherwise hit the FX graph cache of the first
+        caches = inductor_config.patch({"force_disable_caches": True})
+        with caches, unittest.mock.patch.object(ShapeEnv, "__init__", init):
+            for n in (64, 96):
+                guards = []
+                for on in (False, True):
+                    start = len(envs)
+                    _, k, _, shadow = self._run(fn, make_args(n), on, dynamic=True)
+                    guards.append(sum(len(e.guards) for e in envs[start:]))
+                self.assertEqual(guards[0], guards[1], "the tree added a guard")
+                # size_hints and tiling_scores are hint-derived by design
+                hints = re.compile(r"size_hints=\{[^}]*\}|'tiling_scores': \{[^}]*\}")
+                strip = lambda src: hints.sub("", src)  # noqa: E731
+                texts.append({nodes: strip(k[nodes][2]) for nodes in k})
+                census.append([s[:3] for s in shadow])
+        self.assertEqual(texts[0], texts[1])
+        self.assertEqual(census[0], census[1])
+
+    def test_dynamic_gate_symbolic_radix(self):
+        self._dynamic_gate(*_symbolic_radix())
+
+    def test_dynamic_gate_red_looped(self):
+        fn, _ = _fixtures()["red_looped"]
+        self._dynamic_gate(fn, lambda n: (torch.randn(n, 8192, device=GPU_TYPE),))
 
     @inductor_config.patch({"triton.cooperative_reductions": True})
     def test_cooperative_fallback(self):

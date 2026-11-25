@@ -1,5 +1,7 @@
 # Owner(s): ["module: inductor"]
 
+import importlib
+import inspect
 import re
 import unittest
 
@@ -9,7 +11,13 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.schedule_tree import fusion, loopir
-from torch._inductor.schedule_tree.structure import Kernel, Member
+from torch._inductor.schedule_tree.structure import (
+    _norm_div,
+    Cmp,
+    Kernel,
+    Member,
+    terms,
+)
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -21,7 +29,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 
 
@@ -839,6 +847,93 @@ split node var op1.d1 -> (l1[469], l0[64])
                 self.assertTrue(
                     all(n <= 65535 for n in _programs_per_dim(r.dims, c)[1:])
                 )
+
+    def _symbolic_graph(self):
+        g = _FakeGraph()
+        s = sympy.Symbol("s77", integer=True, positive=True)
+        g.sizevars.shape_env.var_to_range[s] = ValueRanges(2, 10**9)
+        return g, s
+
+    def test_symbolic_radix_terms(self):
+        # ModularIndexing(p0*s + p2, 1, 1225*s) with p2 < s never wraps: the
+        # mod is the identity, proved on the sum of the spans, no guard added
+        g, s = self._symbolic_graph()
+        index = 384 * ModularIndexing(d0 * s + d2, 1, 1225 * s) + d1
+        ranges = {d0: 1225, d1: 384, d2: s}
+        with V.set_graph_handler(g):
+            cmp = Cmp()
+            ts, const = terms(index, [d0, d1, d2], ranges, cmp)
+            self.assertEqual(const, 0)
+            self.assertEqual(
+                {t.var: t.stride for t in ts}, {d0: 384 * s, d1: 1, d2: 384}
+            )
+            self.assertEqual(
+                _norm_div(FloorDiv(2 * d0 + 1, 2 * s), OrderedSet([d0]), cmp),
+                FloorDiv(d0, s),
+            )
+            # a wrapped read of a ceil-chunked split reduction still declines
+            chunk = FloorDiv(1225 * s + 9, 10)
+            wrapped = ModularIndexing(d0 * chunk + d2, 1, 1225 * s)
+            with self.assertRaisesRegex(NotImplementedError, "non-separable"):
+                terms(wrapped, [d0, d2], {d0: 10, d2: chunk}, cmp)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_symbolic_place_split(self):
+        # a transpose through a symbolic radix: op1 splits d0 at place s and
+        # legality digitizes FloorDiv(d0, s) / ModularIndexing(d0, 1, s)
+        g, s = self._symbolic_graph()
+        with V.set_graph_handler(g):
+            k = Kernel(
+                [
+                    _node("op0", [(d0, 8 * s)], [], [("x", d0)], [("y", d0)]),
+                    _node(
+                        "op1",
+                        [(d0, 8 * s)],
+                        [],
+                        [("y", d0)],
+                        [("z", 8 * ModularIndexing(d0, 1, s) + FloorDiv(d0, s))],
+                    ),
+                ]
+            )
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual(sorted(map(str, k.sizes.values()), key=str), ["8", "s77"])
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_symbolic_stride_spread_over_terms(self):
+        # (128*p0 + p1)*(A + 1)*(B + 1) + p2 expands to several monomials per
+        # var; terms() keeps one stride per var (test_batch_norm_2d_2 dynamic)
+        g, s = self._symbolic_graph()
+        s2 = sympy.Symbol("s53", integer=True, positive=True)
+        g.sizevars.shape_env.var_to_range[s2] = ValueRanges(2, 10**9)
+        hw = (FloorDiv(s - 1, 2) + 1) * (FloorDiv(s2 - 1, 2) + 1)
+        with V.set_graph_handler(g):
+            ts, const = terms(
+                (128 * d0 + d1) * hw + d2, [d0, d1, d2], {d0: s, d1: 128, d2: hw}, Cmp()
+            )
+        self.assertEqual(const, 0)
+        self.assertEqual({t.var: t.stride for t in ts}, {d0: 128 * hw, d1: hw, d2: 1})
+
+    def test_zero_index_is_a_constant(self):
+        # a scalar read (index 0) is a constant term, not a non-separable one
+        with V.set_graph_handler(_FakeGraph()):
+            self.assertEqual(terms(sympy.S.Zero, [d0], {d0: 8}, Cmp()), ([], 0))
+            m = _node(
+                "op0", [(d0, 1024)], [], [("c", sympy.S.Zero), ("x", d0)], [("y", d0)]
+            )
+        self.assertIsNone(m.bad)
+
+    def test_structure_is_hint_free(self):
+        # structure and legality must be hint-invariant and guard-free; only
+        # the realizers' scoring may read hints, through optimization_hint
+        banned = re.compile(
+            r"\bsize_hints?\(|\bguard_\w+\(|\bevaluate_expr\(|guarding_hint"
+        )
+        for name in ("structure", "legality", "lower", "realization", "tiling"):
+            mod = importlib.import_module(f"torch._inductor.schedule_tree.{name}")
+            hits = [
+                ln for ln in inspect.getsource(mod).splitlines() if banned.search(ln)
+            ]
+            self.assertEqual(hits, [], name)
 
 
 class TestLoopIR(TestCase):
