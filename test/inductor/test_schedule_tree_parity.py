@@ -694,6 +694,26 @@ class TestScheduleTreeParity(TestCase):
         # ModularIndexing(C*p0 + p2, 1, numel) under its own mask: opaque
         self._parity(lambda x: x.sum(), (torch.randn(128, 149, 149, device=GPU_TYPE),))
 
+    @parametrize("name", ["pw", "red", "neg", "dyn", "two"])
+    def test_gather(self, name):
+        # data-dependent reads: the index value goes through CSEProxy
+        # (wrap-negative where, device_assert) and the gathered load follows it
+        # in the compute section, as TritonKernel spells it
+        emb = torch.randn(1000, 96, device=GPU_TYPE)
+        pos = torch.randn(64, 96, device=GPU_TYPE)
+        ids = torch.randint(0, 1000, (8, 64), device=GPU_TYPE)
+        if name == "neg":
+            ids = ids - 1000  # negative indices wrap
+        fns = {
+            "pw": lambda i, e, p: e[i] + p[: i.shape[1]],
+            "red": lambda i, e, p: e[i].sum(-1),
+            "neg": lambda i, e, p: e[i] * 2,
+            "dyn": lambda i, e, p: e[i] + p[: i.shape[1]],
+            # two gathers through one index tensor: one indirect op, two symbols
+            "two": lambda i, e, p: e[i] + e.flip(0)[i],
+        }
+        self._parity(fns[name], (ids, emb, pos), dynamic=name == "dyn")
+
     def test_dynamic_argreduce_flat_lane(self):
         # argmin over a sliced (s0 - 1, 4, 4) buffer with no logical index:
         # the lane is the node's flattened reduction position (Inductor's

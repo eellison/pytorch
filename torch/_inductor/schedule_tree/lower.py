@@ -24,11 +24,12 @@ import sympy
 import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import ModularIndexing
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from .. import ir
 from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
-from ..utils import sympy_subs
+from ..utils import sympy_index_symbol_with_prefix, sympy_subs
 from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
@@ -129,9 +130,27 @@ class _Recorder(DefaultHandler):
     def loops(self) -> list[Loop]:
         return self.region.loops
 
+    def indirect_indexing(
+        self, var: Any, size: Any, check: bool = True, wrap_neg: bool = True
+    ) -> Any:
+        """ops.indirect_indexing: a data-dependent index. The Op's value is
+        bound to a fresh SymT.INDIRECT symbol that the body's set_indirect
+        shim substitutes into the addresses that follow; the Emitter spells
+        the value through TritonKernel's CSEProxy (wrap-negative, bounds
+        assert) and maps the symbol to the TMP symbol it returns."""
+        lw = self.lw
+        out = lw.op(
+            self.region,
+            "indirect_indexing",
+            (var,),
+            {"size": sympy.sympify(size), "check": check, "wrap_neg": wrap_neg},
+        )
+        sym = sympy_index_symbol_with_prefix(SymT.INDIRECT, len(lw.prog.indirect))
+        lw.prog.indirect[sym] = out
+        return sym
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if name in (
-            "indirect_indexing",
             "scan",
             "sort",
             "bucketize",
@@ -249,6 +268,15 @@ class _Recorder(DefaultHandler):
             if self.pred is None:
                 while region.parent is not None and region.loop.dim not in span:
                     region = region.parent
+            # a gathered address is bound where its index value is defined,
+            # not only by the dims it varies along
+            chain = self.region.chain()
+            for sym in index.free_symbols:
+                v = lw.prog.indirect.get(sym)
+                if v is not None:
+                    bound = lw.region_of[id(v)]
+                    if chain.index(bound) > chain.index(region):
+                        region = bound
 
             def make() -> Any:
                 lw.note_syms(index)
@@ -719,7 +747,9 @@ class Lowering:
     def note_syms(self, *exprs: Any) -> None:
         for e in exprs:
             if isinstance(e, sympy.Expr):
-                self.syms |= e.free_symbols
+                self.syms |= OrderedSet(
+                    x for x in e.free_symbols if not symbol_is_type(x, SymT.INDIRECT)
+                )
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:

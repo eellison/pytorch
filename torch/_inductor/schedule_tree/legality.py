@@ -173,6 +173,9 @@ def _check_edge(c, p, buf, shared, cmp):
         return f"{p.name} writes {buf} {len(wdeps)} times", maps
     if not rdeps:
         return f"{c.name} has no indexed read of {buf}", maps
+    if any(rd.indirect for rd in rdeps):
+        # whole-buffer dependence: no same-program proof without a barrier
+        return f"{c.name} reads {buf} through a gathered index", maps
     if any(rd.opaque for rd in rdeps):
         return f"{c.name} reads {buf} through an opaque index", maps
     dense = dense_write(p, wdeps[0].index, cmp)

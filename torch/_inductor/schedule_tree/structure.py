@@ -27,6 +27,7 @@ import sympy
 
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from ..loop_body import LoopBody, MemoryUsageType
 from ..virtualized import V
@@ -239,6 +240,7 @@ class Access:
     # part of the buffer's views or the coalescing scores; emitted as written.
     # It must not read a buffer produced in the same kernel (legality).
     opaque: bool = False
+    indirect: bool = False  # a gather: the index carries a data-dependent symbol
 
 
 def _offset_outside(
@@ -310,6 +312,12 @@ MULTI_OUTPUT_REDUCTIONS = (
 )
 
 
+def _gathered(index: sympy.Expr) -> bool:
+    return any(
+        symbol_is_type(x, SymT.INDIRECT) for x in sympy.sympify(index).free_symbols
+    )
+
+
 class Member:
     """One scheduler node as the structure layer sees it."""
 
@@ -339,6 +347,9 @@ class Member:
         self._reads = list(reads)
         self._writes: list[Access] = []
         for buf, index in writes:
+            if _gathered(index):
+                self.bad = self.bad or f"gathered write index {index}"
+                continue
             try:
                 self._writes.append(self._parse(buf, index, True))
             except NotImplementedError as e:
@@ -372,7 +383,11 @@ class Member:
         reads: list[Access] = []
         for buf, index in self._reads:
             acc = None
-            if buf in linking:
+            if _gathered(index):
+                # a gather is opaque by construction: terms() would fold the
+                # data-dependent term into the constant and parse the rest
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True, True)
+            elif buf in linking:
                 try:
                     acc = self._parse(buf, index, False)
                 except NotImplementedError:
@@ -411,8 +426,6 @@ class Member:
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
-        if body.indirect_vars:
-            m.bad = m.bad or "indirect indexing"
         for op in ("scan", "sort", "bucketize", "partial_accumulate", "load_seed"):
             if body.has_op(op):
                 m.bad = m.bad or f"ops.{op}"

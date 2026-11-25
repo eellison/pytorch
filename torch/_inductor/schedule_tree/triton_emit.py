@@ -591,7 +591,9 @@ class Emitter:
                 self.op(s)
             elif isinstance(s, Load):
                 pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
-                self.load(k.loads if pure else k.compute, s)
+                # a gather follows its index value (TritonKernel.indirect_load)
+                gathered = any(x in self.p.indirect for x in s.index.free_symbols)
+                self.load(k.loads if pure and not gathered else k.compute, s)
             elif isinstance(s, Store):
                 # TritonKernel's post_loop_store: a reduction node's store comes
                 # last in a persistent kernel and right after the post-loop
@@ -621,6 +623,20 @@ class Emitter:
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
+        if s.name == "indirect_indexing":
+            # through the kernel's CSEProxy: Inductor's wrap-negative where,
+            # bounds-driven device_assert and TMP symbol
+            kw = s.kwargs
+            sym = V.ops.indirect_indexing(
+                args[0], kw["size"], kw["check"], kw["wrap_neg"]
+            )
+            # two gathers through one index tensor CSE to one Op: every body
+            # symbol bound to it spells the same TMP symbol
+            for body_sym, v in self.p.indirect.items():
+                if v is s.out:
+                    self.sub[body_sym] = sym
+            self.val[s.out] = sym
+            return
         if s.name == "where" and not isinstance(s.args[2], Value):
             v = args[1]
             if s.kwargs.get("full"):  # ops.masked's other, as TritonKernel.masked
@@ -665,7 +681,11 @@ class Emitter:
         the buffer is loaded again later in the kernel."""
         k, name = self.k, s.buf.name
         ptr = k.args.input(name)
-        k.num_load += 1
+        # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
+        # before counting it
+        gathered = any(x in self.p.indirect for x in s.index.free_symbols)
+        if not gathered:
+            k.num_load += 1
         counts = k._load_counts
         counts[name] += 1
         dtype = V.graph.get_dtype(name)
@@ -683,6 +703,7 @@ class Emitter:
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
+        gathered = any(x in self.p.indirect for x in s.index.free_symbols)
         indexing = k.indexing(index, override_mask=mask, block_ptr=False)
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
@@ -742,7 +763,8 @@ class Emitter:
         if v.use_count > 1:
             # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
             counts[name] -= 1
-            k.num_load -= 1
+            if not gathered:
+                k.num_load -= 1
         v.mask_vars = indexing.mask_vars
         if scalar:
             line = f"tl.broadcast_to({v}, {indexing.expand_str})"

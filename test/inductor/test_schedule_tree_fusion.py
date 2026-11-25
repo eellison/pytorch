@@ -339,6 +339,19 @@ class TestScheduleTreeFusion(TestCase):
         self._check(blockwise_weight_quant, (w,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_gather_index_from_in_kernel_producer(self):
+        # the index tensor is computed in the kernel (ids + 1, clamped) and
+        # read by the gather member at its own coordinates: an ordinary
+        # read-map edge; the set_indirect shim replays under recompute
+        def fn(ids, emb):
+            j = torch.clamp(ids + 1, max=999)
+            return emb[j] * 2 + emb[ids]
+
+        ids = torch.randint(0, 999, (8, 64), device=GPU_TYPE)
+        emb = torch.randn(1000, 96, device=GPU_TYPE)
+        self._check(fn, (ids, emb), 1, 1)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_welford_looped(self):
         def f(x, w):
             mean = x.mean(-1, keepdim=True)
@@ -1131,6 +1144,47 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIn("past atom", k2.error or "")
         self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_gathered_reads(self):
+        # a gather of an input is an opaque read with the gather named; a
+        # gather of an in-kernel producer is refused by name; a gathered write
+        # declines the member
+        ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+        with V.set_graph_handler(_FakeGraph()):
+            m = _node(
+                "op0",
+                [(d0, 64), (d1, 96)],
+                [],
+                [("ids", d0), ("emb", 96 * ind + d1)],
+                [("y", 96 * d0 + d1)],
+            )
+            k = Kernel([m])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                [(a.buf, a.opaque, a.indirect) for a in m.accesses if not a.is_write],
+                [("ids", True, False), ("emb", True, True)],
+            )
+            k2 = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 1000), (d1, 96)],
+                        [],
+                        [("w", 96 * d0 + d1)],
+                        [("emb", 96 * d0 + d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 64), (d1, 96)],
+                        [],
+                        [("ids", d0), ("emb", 96 * ind + d1)],
+                        [("y", 96 * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIn("through a gathered index", k2.error or "")
+            bad = _node("op2", [(d0, 64)], [], [("x", d0)], [("y", ind)])
+            self.assertIn("gathered write", bad.bad or "")
 
     def test_zero_index_is_a_constant(self):
         # a scalar read (index 0) is a constant term, not a non-separable one

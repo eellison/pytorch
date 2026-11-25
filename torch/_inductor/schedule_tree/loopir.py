@@ -20,6 +20,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 
 if TYPE_CHECKING:
@@ -325,6 +326,10 @@ class Program:
     # kernel-local buffers read back from a sibling region: stored after all
     materialized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
     n_reductions: int = 0  # ops.reduction calls (TritonKernel.num_reduction)
+    # data-dependent index symbols (SymT.INDIRECT, from the body) and the
+    # indirect_indexing Op value each is bound to; a Load index may mention
+    # them, a Store index may not (gathered writes decline)
+    indirect: dict[sympy.Symbol, Value] = dataclasses.field(default_factory=dict)
     _n: int = 0
 
     def value(self) -> Value:
@@ -336,9 +341,14 @@ class Program:
         return [d for d in self.dims if d.kind == "grid"]
 
     def index_dims(self, expr: sympy.Expr) -> list[Dim]:
-        """Dims of the indices an expression uses, in program dim order."""
+        """Dims of the indices an expression uses, in program dim order; an
+        indirect symbol contributes the dims of the value it is bound to."""
         syms = expr.free_symbols
         used = OrderedSet(i.dim for i in self.indices if i.sym in syms)
+        for sym in syms:
+            v = self.indirect.get(sym)
+            if v is not None:
+                used.update(v.dims)
         return [d for d in self.dims if d in used]
 
     def __str__(self) -> str:
@@ -414,7 +424,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
         elif isinstance(v, Value) and v in made and v not in crossing:
             sid, k = made[v]
             if sid in segs and segs[sid] != k:
-                problems.append(f"{where}: {v} made in segment {k} is used in segment {segs[sid]}")
+                problems.append(
+                    f"{where}: {v} made in segment {k} is used in segment {segs[sid]}"
+                )
 
     def dims_of(v: Value) -> tuple[Dim, ...]:
         return tuple(v.dims)
@@ -434,11 +446,26 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 if s.dim.kind == "seq" and not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
+                for sym in s.index.free_symbols:
+                    if symbol_is_type(sym, SymT.INDIRECT):
+                        v = prog.indirect.get(sym)
+                        if v is None:
+                            problems.append(
+                                f"load {s.out}: unbound indirect symbol {sym}"
+                            )
+                        elif v not in defined:
+                            problems.append(
+                                f"load {s.out}: indirect {sym} used before {v}"
+                            )
                 crossing.add(s.out)  # issued outside a loop it survives the loop
                 check_use(s.mask, f"load {s.buf}")
                 if s.mask is not None and s.mask.dtype not in (None, torch.bool):
                     problems.append(f"load {s.buf}: mask {s.mask} is {s.mask.dtype}")
             elif isinstance(s, Store):
+                if any(symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols):
+                    problems.append(
+                        f"store {s.buf.name}: gathered write index {s.index}"
+                    )
                 check_use(s.value, f"store {s.buf}")
                 check_use(s.mask, f"store {s.buf}")
             elif isinstance(s, Splat):
