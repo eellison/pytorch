@@ -395,7 +395,7 @@ def _why(
 def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
-    split: dict[tuple[str, sympy.Symbol], Any] | None = None,
+    split: dict[tuple[str, int], Any] | None = None,
     grid_reduced: dict[str, sympy.Symbol] | None = None,
     min_programs: int = 1,
     renames: dict[str, str] | None = None,
@@ -498,7 +498,7 @@ def _programs_alone(
 
 def _split_candidates(
     members: list[Member], min_programs: int = 1
-) -> list[tuple[dict[tuple[str, sympy.Symbol], int], dict[str, sympy.Symbol]]]:
+) -> list[tuple[dict[tuple[str, int], int], dict[str, sympy.Symbol]]]:
     """Split moves to try: a reduction member's reduce var, chunked by
     Inductor's rsplit rule (fewer rows if that would not give min_programs
     chunks), becomes (chunks, rows) with the chunks a grid-reduced level
@@ -534,9 +534,9 @@ def _split_candidates(
             }
             if (
                 all(splittable(o.rtype) for o in members if o.name in levels)
-                and (({(m.name, v): chunk}, levels)) not in out
+                and (({(m.name, m.vars.index(v)): chunk}, levels)) not in out
             ):
-                out.append(({(m.name, v): chunk}, levels))
+                out.append(({(m.name, m.vars.index(v)): chunk}, levels))
     return out
 
 

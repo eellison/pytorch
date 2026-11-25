@@ -605,7 +605,7 @@ def default_align(
 def unify(
     members: list[Member],
     cmp: Cmp | None = None,
-    split: dict[tuple[str, sympy.Symbol], int] | None = None,
+    split: dict[tuple[str, int], int] | None = None,
 ) -> dict[str, sympy.Expr]:
     """Refine members' vars and buffers into digits until all accesses agree;
     union digits linked by an access. Fills each member's digits, atoms and
@@ -618,10 +618,13 @@ def unify(
     for m in members:
         for v in m.vars:
             pts[(m.name, v)] = _Points(m.ranges[v])
-    for key, chunk in (split or {}).items():
+    by_name = {m.name: m for m in members}
+    for (name, pos), chunk in (split or {}).items():
         # the split move seeds a place; a split even when the var's range is
-        # symbolic (the chain then gets a ceil top and a bound)
-        pts[key].splits.add(sympy.Integer(chunk))
+        # symbolic (the chain then gets a ceil top and a bound). The var is
+        # named by its position in the member's own var order, which is the
+        # same across the planning and codegen bodies (their symbols are not)
+        pts[(name, by_name[name].vars[pos])].splits.add(sympy.Integer(chunk))
     acc = [
         (m, a)
         for m in members
@@ -843,11 +846,13 @@ class Kernel:
     def __init__(
         self,
         members: list[Member],
-        split: dict[tuple[str, sympy.Symbol], int] | None = None,
+        split: dict[tuple[str, int], int] | None = None,
         grid_reduced: dict[str, sympy.Symbol] | None = None,
     ) -> None:
-        """`split` seeds a place in a member var (the split move: the var is
-        cut into (chunks, within-chunk) atoms); `grid_reduced` names, per
+        """`split` seeds a place in a member var, keyed (member name, the
+        var's position in the member's own var order) so the key survives a
+        re-planned body (the split move: the var is cut into (chunks,
+        within-chunk) atoms); `grid_reduced` names, per
         member, a reduce var whose outermost atom is a reduce level placed
         across programs: the member writes one partial per program and the
         level is finalized after the kernel (`finalize`, per atom; only the
@@ -867,7 +872,8 @@ class Kernel:
         self.sizes = unify(members, self.cmp, self.split)
         # every move names itself: "Inductor + moves" is read off this list,
         # and a kernel with no moves must be Inductor's text (census rule)
-        self.moves: list[str] = [f"split:{n}.{v}" for n, v in self.split]
+        named = {m.name: m for m in members}
+        self.moves: list[str] = [f"split:{n}.{named[n].vars[i]}" for n, i in self.split]
         self.moves += [
             f"size_default:{n}" for n in default_align(members, self.sizes, self.cmp)
         ]
@@ -1152,8 +1158,9 @@ class Kernel:
         lines = [head]
         if self.moves:
             lines.append(f"moves {self.moves}")
-        for name, var in self.split:
+        for name, pos in self.split:
             m = self.by_name[name]
+            var = m.vars[pos]
             lvs = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
             lines.append(f"split node var {name}.{var} -> ({lvs})")
 

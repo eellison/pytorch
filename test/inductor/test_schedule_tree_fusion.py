@@ -822,7 +822,7 @@ class TestScheduleTreeLegality(TestCase):
                         "sum",
                     ),
                 ],
-                split={("op1", d1): 64},
+                split={("op1", 1): 64},  # op1's var 1 is d1
                 grid_reduced={"op1": d1},
             )
         self.assertIsNone(k.error, k.error)

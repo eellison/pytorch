@@ -207,7 +207,7 @@ def _inductor_tree(
 
 
 Slots = dict[str, tuple[str, sympy.Expr, sympy.Expr]]
-Split = dict[tuple[str, sympy.Symbol], sympy.Expr]
+Split = dict[tuple[str, int], sympy.Expr]  # (member, var position) -> place
 
 
 def _slots(
@@ -234,7 +234,8 @@ def _slots(
                     for v, ds in m.var_digits.items():
                         for p, _ in ds:
                             if m.digit_atom[(v, p)] == a:
-                                return None, {(m.name, v): sv.simplify(p * need)}
+                                key = (m.name, m.vars.index(v))
+                                return None, {key: sv.simplify(p * need)}
                 return None, None
             else:
                 return None, None
