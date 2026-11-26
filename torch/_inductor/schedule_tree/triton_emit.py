@@ -1150,13 +1150,9 @@ class Emitter:
         if whole:
             vals = [self.entering(code, v) for v in vals]
         outs = values(s.out)
-        dts = (
-            tuple(s.dtype)
-            if isinstance(s.dtype, (tuple, list))
-            else (s.dtype,) * len(outs)
-        )
         out_dtypes = [
-            torch.float32 if d in (torch.float16, torch.bfloat16) else d for d in dts
+            torch.float32 if o.dtype in (torch.float16, torch.bfloat16) else o.dtype
+            for o in outs
         ]
         arg = s.rtype in ARG_REDUCTION_TYPES
         if arg and whole and vals[1].shape != vals[0].shape:
@@ -1205,12 +1201,8 @@ class Emitter:
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
         outs = values(s.out)
-        dts = (
-            tuple(s.dtype)
-            if isinstance(s.dtype, (tuple, list))
-            else (s.dtype,) * len(outs)
-        )
-        for out, val, dt in zip(outs, values(s.value), dts):
+        for out, val in zip(outs, values(s.value)):
+            dt = out.dtype
             expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
             name = self.acc_name.get(out)
             if name is None:

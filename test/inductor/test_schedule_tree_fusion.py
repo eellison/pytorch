@@ -1883,9 +1883,9 @@ class TestLoopIR(TestCase):
         lp = loopir.Loop(seq, [acc], [init], [], [out], [res])
         lp.body = [loopir.Fold("sum", acc, v, out)]  # no mask: an unguarded fold
         prog.body = [
-            loopir.Splat(0.0, torch.float32, [tile], init),
+            loopir.Splat(0.0, [tile], init),
             lp,
-            loopir.Reduce("sum", torch.float32, res, [tile], red),
+            loopir.Reduce("sum", res, [tile], red),
         ]
         undefined = ["fold sum: %3 used before its definition"]
         self.assertEqual(loopir.verify(prog), undefined)
@@ -2116,11 +2116,10 @@ class TestLoopIR(TestCase):
         tile = loopir.Dim("a2", 256, "tile", axis=0)
         prog = loopir.Program("p", [tile])
         v = [prog.value() for _ in range(7)]
-        f32x3 = (torch.float32,) * 3
         acc, out = (v[0], v[1], v[2]), (v[3], v[4], v[5])
         prog.body = [
-            loopir.Splat((0.0, 0.0, 0.0), f32x3, [tile], acc),
-            loopir.Reduce("welford_combine", f32x3, acc, [tile], out),
+            loopir.Splat((0.0, 0.0, 0.0), [tile], acc),
+            loopir.Reduce("welford_combine", acc, [tile], out),
         ]
         self.assertEqual(loopir.verify(prog), [])
         line = "%4, %5, %6 = welford_combine(%1, %2, %3, tile axes [a2[256]])"
@@ -2151,9 +2150,9 @@ class TestLoopIR(TestCase):
             loopir.Op("add", (v[4], v[2]), {}, v[5]),
         ]
         prog.body = [
-            loopir.Splat(0.0, torch.float32, [tile], v[0]),
+            loopir.Splat(0.0, [tile], v[0]),
             lp,
-            loopir.Reduce("sum", torch.float32, v[6], [seq], v[7]),
+            loopir.Reduce("sum", v[6], [seq], v[7]),
             loopir.Store(y, 256 * ig.sym + itile.sym, v[7], None),
         ]
         self.assertExpectedInline(
@@ -2162,7 +2161,7 @@ class TestLoopIR(TestCase):
 program ema grid [a0[64]] dims [a0[64], a1[128], a2[256]]
   in arg0_1: torch.float32[64, 128, 256]
   out buf0: torch.float32[64, 256]
-  %1 = splat(0.0, torch.float32, dims [a2[256]])
+  %1 = splat(0.0, dims [a2[256]])
   loop a1[128] iter(%2 = %1) -> %7:
     %3 = load arg0_1[32768*i_a0 + 256*i_a1 + i_a2]
     %4 = constant(0.9, torch.float32)

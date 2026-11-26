@@ -198,11 +198,11 @@ class Mask:
 
 @dataclasses.dataclass(eq=False)
 class Splat:
-    """A constant tile spanning `dims` (size 1 on the others). `value`, `dtype`
-    and `out` are tuples for a tuple accumulator (one per component)."""
+    """A constant tile spanning `dims` (size 1 on the others); the dtype is the
+    out's. `value` and `out` are tuples for a tuple accumulator (one per
+    component)."""
 
     value: Any
-    dtype: Any
     dims: list[Dim]
     out: Any
 
@@ -211,10 +211,10 @@ class Splat:
 class Reduce:
     """Cross-lane combine over `axes`, every lane; `axes` is a subset of the
     value's dims and the result keeps the others (size 1 on the reduced
-    axes). `value`, `dtype` and `out` are tuples for a tuple rtype."""
+    axes); the result dtype is the out's. `value` and `out` are tuples for a
+    tuple rtype."""
 
     rtype: str
-    dtype: Any
     value: Any
     axes: list[Dim]
     out: Any
@@ -753,7 +753,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             lines.append(f"{pad}{s.out} = mask {s.dim}")
         elif isinstance(s, Splat):
             o = _outs(s.out)
-            lines.append(f"{pad}{o} = splat({s.value}, {s.dtype}, dims {s.dims})")
+            lines.append(f"{pad}{o} = splat({s.value}, dims {s.dims})")
         elif isinstance(s, Reduce):
             o, v = _outs(s.out), _outs(s.value)
             lines.append(f"{pad}{o} = {s.rtype}({v}, tile axes {s.axes})")

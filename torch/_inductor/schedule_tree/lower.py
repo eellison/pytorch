@@ -679,9 +679,7 @@ class _Recorder(DefaultHandler):
                 ]
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(
-                    Reduce(lrt, _one(ldt), _one(vals), tile, _one(outs))
-                )
+                self.region.stmts.append(Reduce(lrt, _one(vals), tile, _one(outs)))
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
@@ -755,7 +753,7 @@ class _Recorder(DefaultHandler):
             tuple(prog.value() for _ in range(n)) for _ in range(4)
         )
         reds = tuple(prog.value() for _ in out_dtypes)
-        parent.before(body, Splat(_one(idents), _one(accd), dims, _one(inits)))
+        parent.before(body, Splat(_one(idents), dims, _one(inits)))
         self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
         lp.iter_args.extend(accs)
         lp.inits.extend(inits)
@@ -777,9 +775,7 @@ class _Recorder(DefaultHandler):
             red.dims, red.dtype = self.lw.ordered(span[red]), dt
             where[id(red)] = parent
         self.region = parent
-        parent.stmts.append(
-            Reduce(rtype, _one(out_dtypes), _one(ress), [lp.dim], _one(reds))
-        )
+        parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
         return reds
 
 
