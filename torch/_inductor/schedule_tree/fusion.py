@@ -123,7 +123,7 @@ _UNSUPPORTED = re.compile(
     r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
     r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
     r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms|PDL"
-    r"|\d+ reduce trees|programs after the split move"
+    r"|\d+ loop nests on distinct atoms|programs after the split move"
     r"|sibling tile levels under a blocked grid|reduce tiling .* cuts inside a level"
 )
 _ILLEGAL = re.compile(

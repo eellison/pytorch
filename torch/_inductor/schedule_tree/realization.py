@@ -561,7 +561,7 @@ def _realize_generalized(
             if config.triton.persistent_reductions
             else " (persistent_reductions=False)"
         )
-        return None, f"{n_r} reduce trees in a looped kernel{flag} (Inductor names two)"
+        return None, f"{n_r} loop nests on distinct atoms in a looped kernel{flag} (Inductor names two reduce trees)"
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
     # is a split seed the caller refines with (as a grid boundary is); a
     # boundary between levels changes nothing, the levels are the trees
@@ -583,7 +583,7 @@ def _realize_generalized(
         if r_slots is None and split is not None:
             return split, f"reduce tiling {path_tiling} cuts inside a level of {path}"
     if n_r > 4:
-        return None, f"{n_r} reduce trees"
+        return None, f"{n_r} loop nests on distinct atoms"
     # the grid: a single grid atom under a tile level is Inductor's scalar
     # XBLOCK = 1 idiom (the tile is the program's work); otherwise the grid
     # tiling once, from every path's accesses, falling back to one tree per

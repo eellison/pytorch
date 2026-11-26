@@ -1074,6 +1074,59 @@ split node var op1.d1 -> (l1[469], l0[64])
         self.assertEqual(len(k.sizes), 3)
         self.assertEqual(g.sizevars.shape_env.guards, [])
 
+    def test_size_default_aligns_components(self):
+        # REALIZER_SHAPES.md arm 1, GPT-J's rotary shape: two pointwise pairs,
+        # each linked inside (op8 reads op5's buf5, op9 op7's buf7), linked to
+        # each other only through the table read on the position var d1. The
+        # k pair's three other atoms are held by two members, so they were
+        # never "private"; the component takes the q pair's atoms through its
+        # anchor op7, and the kernel is one grid
+        from torch.utils._sympy.functions import ModularIndexing as MI
+
+        def pair(q, a, b, c, tab_index):
+            idx = 256 * d0 + 4096 * d1 + d2
+            return [
+                _node(
+                    f"op{5 + 2 * q}",
+                    [(d0, 16), (d1, 128), (d2, 256)],
+                    [],
+                    [(a, idx), ("tab", tab_index)],
+                    [(b, idx)],
+                ),
+                _node(
+                    f"op{8 + q}",
+                    [(d0, 16), (d1, 128), (d2, 256)],
+                    [],
+                    [(b, idx)],
+                    [(c, 32768 * d0 + 256 * d1 + d2)],
+                ),
+            ]
+
+        with V.set_graph_handler(_FakeGraph()):
+            tab = 64 * d1 + MI(d2, 2, 32)
+            k = Kernel(
+                pair(0, "buf4", "buf5", "buf8", tab)
+                + pair(1, "buf6", "buf7", "buf9", tab)
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                sorted(m for m in k.moves if m.startswith("size_default")),
+                ["size_default:op7", "size_default:op9"],
+            )
+            self.assertEqual(k.by_name["op7"].parallel, k.by_name["op5"].parallel)
+            self.assertEqual(k.by_name["op9"].parallel, k.by_name["op8"].parallel)
+            self.assertEqual(len(k.grid), 4, k.show())
+            # negative control: the k pair reads the table through d2 at the
+            # position var's place (the shared atom sits elsewhere): no rename
+            k = Kernel(
+                pair(0, "buf4", "buf5", "buf8", tab)
+                + pair(1, "buf6", "buf7", "buf9", 64 * d2 + MI(d1, 2, 32))
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                [m for m in k.moves if m.startswith("size_default")], [], k.show()
+            )
+
     def test_size_default_respects_roles_and_links(self):
         # mix-order sum(0)/sum(1): both vars are linked through the parsed read
         # of x, nothing private, the default does not fire; a lonely member

@@ -1532,6 +1532,46 @@ class TestScheduleTreeParity(TestCase):
 
         self._parity(fn, (torch.randn(64, 8192, device=GPU_TYPE),))
 
+    def test_rotary_pairs_coiterate(self):
+        # REALIZER_SHAPES.md arm 1 (GPT-J's rotary): q and k rotated with one
+        # gathered sin/cos table, each kept and copied transposed, so each
+        # branch is a linked producer/consumer pair and the pairs share only
+        # the position var through an opaque gather. The k pair's atoms are
+        # held by two members (never "private"); the component takes the q
+        # pair's through its anchor and Inductor's four-node pointwise kernel
+        # comes out identical
+        B, S, D, R = 16, 128, 256, 64
+
+        def rot(x):
+            x1, x2 = x[..., ::2], x[..., 1::2]
+            return torch.stack((-x2, x1), -1).flatten(-2)
+
+        def fn(q, k, sincos, pos):
+            sc = sincos[pos]
+            sin = sc[:, : R // 2].repeat_interleave(2, -1)[None]
+            cos = sc[:, R // 2 :].repeat_interleave(2, -1)[None]
+
+            def apply(x):
+                xr, xp = x[..., :R], x[..., R:]
+                return torch.cat([xr * cos + rot(xr) * sin, xp], -1)
+
+            rq, rk = apply(q), apply(k)
+            t = lambda x: x.permute(1, 0, 2).contiguous()  # noqa: E731
+            return t(rq), t(rk), rq, rk
+
+        q = torch.randn(B, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        k = torch.randn(B, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        sincos = torch.randn(S, R, device=GPU_TYPE, dtype=torch.bfloat16)
+        pos = torch.arange(S, device=GPU_TYPE)
+        self._parity(fn, (q, k, sincos, pos))
+        moves = [
+            m
+            for s in fusion.shadow_log
+            for m in s.tree.split("\n")
+            if m.startswith("moves")
+        ]
+        self.assertTrue(any(m.count("size_default") == 2 for m in moves), moves)
+
     def test_zz_gather_out_of_range_asserts(self):
         # the oracle cannot see a dropped assert (in-range inputs agree); a
         # position past the symbolic row count must trap in the tree's kernel

@@ -538,16 +538,42 @@ class _Points:
         return True
 
 
+def _chains(m: Member) -> dict[str, list[tuple[sympy.Expr, sympy.Expr, str]]]:
+    """The member's flat digit chains per role, innermost digit first: (flat
+    place, size, atom), the flat place being the digit's place within its var
+    times the ranges of the inner vars of the same role (the node's row-major
+    index, as Inductor's is_compatible reads the node's ranges)."""
+    out: dict[str, list[tuple[sympy.Expr, sympy.Expr, str]]] = {}
+    for role, vs in (("iter", m.iter_vars), ("reduce", m.reduce_vars)):
+        chain: list[tuple[sympy.Expr, sympy.Expr, str]] = []
+        inner: sympy.Expr = sympy.S.One
+        for v in reversed(vs):
+            for p, q in m.var_digits.get(v, []):
+                chain.append((p * inner, q / p, m.digit_atom[(v, p)]))
+            inner = inner * m.ranges[v]
+        out[role] = chain
+    return out
+
+
 def default_align(
     members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp
 ) -> list[str]:
-    """unify's post-pass: co-iterate the members the parsed links left apart,
-    by size, as Inductor's node schedule does for every horizontal fusion. A
-    loop var held by one member only may be renamed onto a loop var of the
-    reference (a linked member, else the first) of the same role, iter digit
-    to parallel loop var and reduce digit to reduce loop var, when the digit
-    place and size are equal; loop vars the member already holds are never
-    merged. Legality proves every in-kernel read on the real indices after."""
+    """unify's post-pass: co-iterate by Inductor's grouping (REALIZER_SHAPES.md).
+    Inductor's node schedule co-iterates nodes of one numel with no access
+    linking them; here the members the parsed links left on their own loop
+    vars take the reference's when their flat digit chains agree. The
+    reference is the first reduction member, else the first linked member,
+    else the first member; its atoms are the kernel's. Every other atom is a
+    candidate; the members holding candidates form components (connected
+    through candidate atoms), each matched through one anchor, its first
+    member in topological order: the anchor's iter chain against the
+    reference's iter chain and its reduce chain against the reference's,
+    digit by digit by flat place and size (`Cmp.eq`; a symbolic place it
+    cannot prove is no match), an atom the anchor already shares with the
+    reference having to sit where the reference has it. A rename is per
+    loop var, applied to every holder; a component renames every candidate
+    the match names or nothing. Legality proves every in-kernel read on the
+    real indices after."""
     aligned: list[str] = []
     if len(members) < 2 or any(m.bad for m in members):
         return aligned
@@ -555,50 +581,76 @@ def default_align(
     for m in members:
         for a in m.parallel + m.reduced:
             holders[a].add(m.name)
-    linked = [
-        m for m in members if any(len(holders[a]) > 1 for a in m.parallel + m.reduced)
-    ]
-    ref = linked[0] if linked else members[0]
-
-    def digits(m: Member, reduce: bool) -> list[tuple[str, sympy.Expr, sympy.Expr]]:
-        vs = m.reduce_vars if reduce else m.iter_vars
-        return [
-            (m.digit_atom[(v, p)], p, q) for v in vs for p, q in m.var_digits.get(v, [])
+    by_name = {m.name: m for m in members}
+    ref = next((m for m in members if m.is_reduction), None)
+    if ref is None:
+        linked = [
+            m
+            for m in members
+            if any(len(holders[a]) > 1 for a in m.parallel + m.reduced)
         ]
-
-    for m in members:
+        ref = linked[0] if linked else members[0]
+    ref_atoms = OrderedSet(ref.parallel + ref.reduced)
+    ref_chains = _chains(ref)
+    # candidate components: members connected through non-reference atoms
+    comp: dict[str, str] = {}  # candidate atom -> the component's anchor
+    order: dict[str, int] = {}
+    for m in _topo(members):
+        order[m.name] = len(order)
         if m is ref:
             continue
-        private = [a for a in m.parallel + m.reduced if len(holders[a]) == 1]
-        if not private:
+        cands = [a for a in m.parallel + m.reduced if a not in ref_atoms]
+        if not cands:
             continue
+        roots = OrderedSet(comp[a] for a in cands if a in comp)
+        root = min(roots, key=order.__getitem__) if roots else m.name
+        for a, r in list(comp.items()):
+            if r in roots:
+                comp[a] = root
+        for a in cands:
+            comp[a] = root
+    for root in OrderedSet(comp.values()):
+        anchor = by_name[root]
         rename: dict[str, str] = {}
-        taken = OrderedSet(m.parallel + m.reduced)
-        for reduce in (False, True):
-            free = [d for d in digits(ref, reduce) if d[0] not in taken]
-            for a, p, q in digits(m, reduce):
-                if a not in private:
-                    continue
-                for i, (ra, rp, rq) in enumerate(free):
-                    if cmp.eq(p, rp) and cmp.eq(q, rq):
-                        rename[a] = ra
-                        del free[i]
+        chains = _chains(anchor)
+        for role in ("iter", "reduce"):
+            chain, ref_chain = chains[role], ref_chains[role]
+            if not chain:
+                continue
+            if len(chain) != len(ref_chain):
+                rename = {}
+                break
+            for (fp, q, a), (rfp, rq, ra) in zip(chain, ref_chain):
+                if not (cmp.eq(fp, rfp) and cmp.eq(q, rq)):
+                    rename = {}
+                    break
+                if a in ref_atoms:
+                    if a != ra:
+                        rename = {}
                         break
+                elif rename.setdefault(a, ra) != ra:
+                    rename = {}
+                    break
+            else:
+                continue
+            break
         if not rename:
             continue
-        aligned.append(m.name)
-        m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
-        m.parallel = [rename.get(a, a) for a in m.parallel]
-        m.reduced = [rename.get(a, a) for a in m.reduced]
-        m.reads = {
-            b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.reads.items()
-        }
-        m.writes = {
-            b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.writes.items()
-        }
+        for m in members:
+            if not any(a in rename for a in m.parallel + m.reduced):
+                continue
+            aligned.append(m.name)
+            m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
+            m.parallel = [rename.get(a, a) for a in m.parallel]
+            m.reduced = [rename.get(a, a) for a in m.reduced]
+            m.reads = {
+                b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.reads.items()
+            }
+            m.writes = {
+                b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.writes.items()
+            }
         for old, new in rename.items():
-            holders[new].add(m.name)
-            del holders[old]
+            holders[new] |= holders.pop(old)
             sizes.pop(old, None)
     return aligned
 
