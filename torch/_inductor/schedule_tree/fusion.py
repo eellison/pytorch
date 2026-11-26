@@ -32,7 +32,13 @@ from ..scheduler import (
 from ..utils import Placeholder
 from ..virtualized import V
 from .lower import lower
-from .realization import Realization, realize, realize_inductor, split_chunk
+from .realization import (
+    inductor_shape_reason,
+    Realization,
+    realize,
+    realize_inductor,
+    split_chunk,
+)
 from .structure import Kernel, Member, splittable
 from .triton_emit import Emitter
 
@@ -71,9 +77,15 @@ class ShadowRecord:
     # reason the table below does not know, which the census reports
     kind: str = ""
     kernel_name: str = ""
-    realizer: str = ""  # "inductor" | "tree"
-    placement_mismatch: bool = False  # tree placement != Inductor's node schedule
+    realizer: str = ""  # "inductor" | "inductor-generalized" | "tree"
+    # tree placement != Inductor's node schedule; None where undefined (the
+    # generalized branch has no node schedule to compare with)
+    placement_mismatch: bool | None = False
     tiling_mismatch: str | None = None  # tree-derived tiling != Inductor's: how
+    # the realization's decisions, the parity golden: dims (name, extent,
+    # kind, axis, blocked), tails, and for an Inductor plan its tiling,
+    # persistent, no_x_dim, strict_rblock, cooperative and V.choices kwargs
+    fingerprint: dict[str, Any] | None = None
     tree: str = ""
     program: Any = None  # the LoopIR Program (tests run loopir.verify on it)
     tails: dict[str, bool] = dataclasses.field(default_factory=dict)
@@ -112,7 +124,8 @@ _UNSUPPORTED = re.compile(
     r"|masked body result is not its load|not Inductor-shaped|no feasible realization"
     r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
     r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
-    r"|unmasked store spans|^no plan$"
+    r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms"
+    r"|reduce levels \(Inductor names two\)|programs after the split move"
 )
 _ILLEGAL = re.compile(
     r"write index|nonlinear write|write does not depend|write depends on|write strides?"
@@ -150,14 +163,36 @@ def _shadow_tree_record(
     idempotent: bool | None = None,
 ) -> ShadowRecord:
     real = plan.real
+    ip = real.inductor
+    realizer = "tree"
+    if ip is not None:
+        realizer = "inductor-generalized" if ip.generalized else "inductor"
+    fingerprint: dict[str, Any] = {
+        "dims": [(d.name, str(d.extent), d.kind, d.axis, d.blocked) for d in real.dims],
+        "tails": sorted(real.tails.items()),
+    }
+    if ip is not None:
+        fingerprint.update(
+            tiling={k: str(v) for k, v in ip.tiling.items()},
+            persistent=ip.persistent,
+            no_x_dim=ip.no_x_dim,
+            strict_rblock=ip.strict_rblock,
+            cooperative=ip.cooperative,
+            kwargs={k: str(v) for k, v in ip.kernel_kwargs.items() if k != "features"},
+            min_blocks=dict(ip.min_blocks),
+            generalized=ip.generalized,
+        )
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
         kernel_name=kernel_name,
         idempotent=idempotent,
-        realizer="inductor" if real.inductor is not None else "tree",
-        placement_mismatch=bool(real.inductor and real.inductor.placement_mismatch),
-        tiling_mismatch=real.inductor.tiling_mismatch if real.inductor else None,
+        realizer=realizer,
+        placement_mismatch=(
+            None if ip is None or ip.generalized else bool(ip.placement_mismatch)
+        ),
+        tiling_mismatch=None if ip is None or ip.generalized else ip.tiling_mismatch,
+        fingerprint=fingerprint,
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
@@ -449,6 +484,13 @@ def plan_kernel(
                         )
                 else:
                     why = "tiling boundaries did not settle after 4 refinements"
+            if inductor_only and real is not None and real.inductor.generalized:
+                # replace mode emits Inductor-shaped kernels only; the
+                # generalized branch is the post-pass's
+                real, why = (
+                    None,
+                    f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
+                )
             if real is None and inductor_only:
                 return None, _why(
                     f"inductor realization: {why}", n_opaque, n_gathers, n_rng
@@ -462,9 +504,9 @@ def plan_kernel(
                     )
                 real = reals[0]
             if not any(d.kind == "grid" for d in real.dims):
-                # Inductor always keeps an x tree (numel 1 for a full
-                # reduction); a realization with no grid dimension has no
-                # grid type to launch with (the fuzzer's find)
+                # the tree's own realizer (sibling loops, until stage B) has
+                # no grid type to launch with; the generalized branch plans
+                # xnumel = 1 instead
                 return None, _why(
                     "tree realization: no grid dimension",
                     n_opaque,
@@ -546,19 +588,32 @@ def _plan_with_split(
     min_programs: int,
     renames: dict[str, str],
 ) -> tuple[Plan | None, str]:
+    """The unsplit kernel first (a kernel with no grid atom plans as one
+    program, never a decline); when it has fewer than `min_programs` programs
+    the split candidates are tried in order and the first that plans with
+    enough programs is taken. `min_programs` is the post-pass's one policy
+    input, not a realizer's: a kernel short of it after the split move is
+    the post-pass's decline."""
     plan, why = plan_kernel(
         scheduler, snodes, min_programs=min_programs, renames=renames
     )
-    if plan is None:
-        members = [Member.from_scheduler_node(s) for s in snodes]
-        for split, levels in _split_candidates(members, min_programs):
-            plan, why2 = plan_kernel(
-                scheduler, snodes, split, levels, min_programs, renames
-            )
-            if plan is not None:
-                break
-            why += f"; split {split}: {why2}"
-    return plan, why
+    if plan is not None and plan.real.programs >= min_programs:
+        return plan, why
+    short = plan
+    members = [Member.from_scheduler_node(s) for s in snodes]
+    for split, levels in _split_candidates(members, min_programs):
+        cand, why2 = plan_kernel(
+            scheduler, snodes, split, levels, min_programs, renames
+        )
+        if cand is not None and cand.real.programs >= min_programs:
+            return cand, why2
+        why += f"; split {split}: {why2 or f'{cand.real.programs} programs'}"
+    if short is not None:
+        return (
+            None,
+            f"{short.real.programs} programs after the split move (< {min_programs}); {why}",
+        )
+    return None, why
 
 
 def try_fuse(

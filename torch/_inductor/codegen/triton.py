@@ -5911,7 +5911,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             shape = tuple(v.shape[:axis] + v.shape[axis + 1 :])
             parts.append(self.cse.newvar(dtype=dtype, shape=shape))
         buffer.writeline(f"{', '.join(map(str, parts))} = {call}")
-        resized = [resize(p, p.shape) for p in parts]
+        # _resize puts the reduced axis back as size 1 in the input's shape
+        resized = [resize(p, v.shape) for p, v in zip(parts, values)]
         if out is None:
             gen = self.cse.generate
             return tuple(gen(buffer, e, dtype=dtype, shape=s) for e, s in resized)
@@ -7576,6 +7577,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["min_xblock"] = self.min_xblock
         if self.min_rblock is not None:
             out["min_rblock"] = self.min_rblock
+        if self.min_blocks:
+            out["min_blocks"] = dict(self.min_blocks)
         if self.cooperative_reduction:
             out["persistent_reduction"] = self.persistent_reduction
         if (rblock := self._get_native_matmul_persistent_rblock()) is not None:

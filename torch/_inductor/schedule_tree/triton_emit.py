@@ -171,12 +171,15 @@ class Adapter(TritonKernel):
     def __init__(self, prog: Program, nodes: list[Any], real: Realization) -> None:
         self.prog = prog
         self.real = real
-        self.parity = real.inductor is not None
+        # Inductor-shaped: Inductor's text (its section order, flattened
+        # reduction index, store placement); the generalized branch takes
+        # Inductor's dims, kwargs and decorator with the tree's body rules
+        self.parity = real.inductor is not None and not real.inductor.generalized
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
         self.tree_env: Env | None = None  # the env being emitted
         self.root: Env | None = None
         inner = [d for d in prog.dims if d.kind != "grid"]
-        if self.parity:
+        if real.inductor is not None:
             self.prefixes = {d: d.name for d in prog.dims}
             numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
         else:
@@ -197,6 +200,9 @@ class Adapter(TritonKernel):
         )
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         super().__init__(numels, **kwargs)
+        if real.inductor is not None and real.inductor.generalized:
+            self.no_x_dim = real.inductor.no_x_dim
+            self.min_blocks = dict(real.inductor.min_blocks)
 
     def construct_range_trees(
         self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim
@@ -400,7 +406,7 @@ class Emitter:
         for helper in k.helper_functions:
             code.writeline("")
             code.splice(helper)
-        if k.parity:
+        if self.real.inductor is not None:
             decorator = k.heuristics_decorator(
                 size_hints, signature, triton_meta, inductor_meta
             )
@@ -915,7 +921,7 @@ class Emitter:
             d for d in self.p.dims if d.axis is not None and str(v.shape[d.axis]) != "1"
         )
         saved = k.active
-        if self.real.inductor is not None:
+        if k.parity:
             # as TritonKernel: a store inside the reduction sees every tree (an
             # address that does not span them all is broadcast, dense_indexing),
             # a store outside it and a reduction's own store the grid trees

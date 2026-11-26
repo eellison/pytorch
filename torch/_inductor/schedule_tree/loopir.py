@@ -483,6 +483,10 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
     # which the storage may not be loaded at all nor stored again
     stored: dict[str, tuple[str, sympy.Expr, bool]] = {}
     loaded: OrderedSet[str] = OrderedSet()  # storages loaded so far
+    # storages stored inside a loop that has closed: complete for the
+    # program's domain, readable at any index after it
+    completed: OrderedSet[str] = OrderedSet()
+    stored_in: list[OrderedSet[str]] = []  # per open loop, the storages it stores
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
@@ -598,7 +602,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                         not scattered
                         and wname == s.buf.name
                         and s.buf.name in prog.materialized
-                        and sympy.expand(windex - s.index) == 0
+                        and (st in completed or sympy.expand(windex - s.index) == 0)
                     )
                     if not reload:
                         problems.append(
@@ -647,6 +651,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                         f"store {s.buf.name}: {st} stored again after a scatter"
                     )
                 stored.setdefault(st, (s.buf.name, s.index, scattered))
+                for open_loop in stored_in:
+                    open_loop.add(st)
                 if not loops:
                     crossing.add(s.value)  # TritonKernel.store's outside_loop_vars
                 check_use(s.value, f"store {s.buf}")
@@ -685,7 +691,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 folds = {values(f.out)[0]: f for f in s.body if isinstance(f, Fold)}
                 defined.update(s.iter_args)
                 before = OrderedSet(made)
+                stored_in.append(OrderedSet())
                 walk(s.body, loops + [s])
+                completed.update(stored_in.pop())
                 yields = OrderedSet(s.yields)
                 escaped.update(v for v in made if v not in before and v not in yields)
                 segs[sid] += 1

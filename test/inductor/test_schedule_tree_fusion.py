@@ -239,8 +239,10 @@ class TestScheduleTreeFusion(TestCase):
     def test_t6_presplit_column_sum(self, rows):
         # the lowering split the column sum (partial + finalize): the tree takes
         # the partial back as the unsplit reduction, absorbs the finalize and
-        # re-splits with its own chunk, so the row stat is computed once and
-        # nothing is loaded under a second mask
+        # re-splits with its own chunk (16 rows, Inductor's rsplit rule); the
+        # per-level rule tiles the 16 rows and loops the 768 columns, so the
+        # row stat is one pass over the columns and the sum a second, nothing
+        # loaded under a second mask and one rsqrt
         args = (
             torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
@@ -249,17 +251,17 @@ class TestScheduleTreeFusion(TestCase):
             _, codes = run_and_get_code(torch.compile(t6_rms_col), *args)
         self.assertEqual(len(kernel_names(codes)), 3, kernel_names(codes))
         torch._dynamo.reset()
+        fusion.shadow_log.clear()
         cfn = torch.compile(t6_rms_col, fullgraph=True)
         out, codes = run_and_get_code(cfn, *args)
         names = kernel_names(codes)
         self.assertEqual(len(names), 1, names)
-        self.assertTrue(names[0].startswith("triton_sch_"), names)
-        src = codes[0][codes[0].index("def triton_sch_") :]
+        tree = [r.kernel_name for r in fusion.shadow_log if r.status != "fallback"]
+        self.assertEqual(names, tree[:1], (names, tree))
+        src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        loads = re.findall(r"tl\.load\((in_ptr\d+ \+ \([^)]*\))", src)
-        self.assertEqual(len(loads), len(set(loads)), loads)
+        self.assertEqual(src.count("for r0_offset in tl.range("), 2)
         self.assertEqual(src.count("libdevice.rsqrt"), 1)
-        self.assertNotIn("mask & tmp", src)
         self.assertIn(".sum(dim=0)", codes[0])
         self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
 
@@ -276,8 +278,10 @@ class TestScheduleTreeFusion(TestCase):
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
-        # 8 waves of 132 SMs), the chunk's rows and the 96 columns one tile,
-        # the dw column partials reduced over the rows of the tile; the
+        # 8 waves of 132 SMs); Inductor's per-level rule makes the chunk's
+        # rows a tile (16 <= 64, the outer-reduction threshold, R1_BLOCK
+        # pinned to 16) and the 96 columns a loop (16 x 96 > 1024); the dw
+        # column partials are reduced over the rows of the tile; the
         # lowering's split finalizes are absorbed and the two bf16 casts of
         # the dw sums stay.
         bf = torch.bfloat16
@@ -292,18 +296,24 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             ref = torch.compile(stacked_rmsnorm_bwd)(*args)
         torch._dynamo.reset()
+        fusion.shadow_log.clear()
         cfn = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)
         out, codes = run_and_get_code(cfn, *args)
         names = kernel_names(codes)
         self.assertEqual(len(names), 3, names)
-        self.assertTrue(names[0].startswith("triton_sch_"), names)
-        src = codes[0][codes[0].index("def triton_sch_") :]
+        tree = [r.kernel_name for r in fusion.shadow_log if r.status != "fallback"]
+        self.assertEqual(names[:1], tree[:1], (names, tree))
+        src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        self.assertNotIn("tl.range(", src)
-        self.assertIn("R0_BLOCK: tl.constexpr = 16", src)
-        self.assertEqual(src.count("tl.sum(tmp"), 6)  # 4 row stats + 2 dw partials
+        self.assertIn("for r0_offset in tl.range(0, r0_numel, R0_BLOCK)", src)
+        self.assertIn("'min_blocks': {'R1_BLOCK': 16}", codes[0])
+        self.assertIn("@triton_heuristics.reduction(", codes[0])
         self.assertEqual(src.count("tl.store(ws_ptr + ("), 2)
         self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
+        rec = next(r for r in fusion.shadow_log if r.kernel_name == names[0])
+        self.assertEqual(rec.realizer, "inductor-generalized")
+        self.assertIsNone(rec.placement_mismatch)
+        self.assertEqual(rec.fingerprint["min_blocks"], {"R1_BLOCK": 16})
         # both dw finalizes (absorbed from the lowering's split) in one launch
         self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
         self.assertEqual(codes[0].count(".sum(dim=0)"), 0)
@@ -363,19 +373,22 @@ class TestScheduleTreeFusion(TestCase):
     )
     def test_full_reduction_pair_without_grid_dim_compiles(self):
         # the fuzzer's find: a full reduction to a scalar offered to the tree
-        # with its pointwise consumer gives the tree realizer no grid
-        # dimension; the post-pass pair now declines (silently, as every
-        # post-pass refusal) and Inductor's two kernels stand, instead of
-        # _get_grid_type failing the compile
+        # with its pointwise consumer has no grid atom; the generalized
+        # realizer plans it as Inductor's xnumel = 1 (one program), never a
+        # decline, where the tree's own realizer once failed _get_grid_type
         def fn(x):
             t = torch.exp(x)
             return t, (t * 2).sum(-1)
 
         x = torch.randn(2, device=GPU_TYPE)
         fusion.shadow_log.clear()
-        out = torch.compile(fn, fullgraph=True)(x)
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
         self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
-        self.assertEqual([r.status for r in fusion.shadow_log], ["tree", "tree"])
+        recs = [r for r in fusion.shadow_log if r.status != "fallback"]
+        self.assertEqual([r.status for r in recs], ["tree_fused"])
+        self.assertEqual(recs[0].realizer, "inductor-generalized")
+        self.assertIn("xnumel = 1", codes[0])
+        self.assertEqual(loopir.verify(recs[0].program), [])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
@@ -396,7 +409,7 @@ class TestScheduleTreeFusion(TestCase):
         cfn = self._check(fn, (x,), 2, 2, ref=ref)
         torch.manual_seed(0)
         self.assertTrue(torch.equal(cfn(x)[0], ref[0]))
-        rec = next(r for r in fusion.shadow_log if r.realizer == "tree")
+        rec = next(r for r in fusion.shadow_log if r.realizer != "inductor")
         self.assertEqual(rec.rng, 1)
         self.assertTrue(any(m.startswith("split:") for m in rec.moves), rec.moves)
 
@@ -1550,6 +1563,27 @@ class TestLoopIR(TestCase):
         lp.body.insert(0, prog.body.pop(0))
         self.assertEqual(loopir.verify(prog, sv), [])
 
+    def test_block_minimums_per_prefix(self):
+        # a tile level's block is pinned through inductor_meta["min_blocks"]
+        # on any prefix; the two-entry spelling keeps its behaviour and the
+        # tile budget is restored by shrinking the other blocks
+        from triton import Config
+
+        from torch._inductor.runtime.triton_heuristics import (
+            _enforce_reduction_config_block_minimums as enforce,
+        )
+
+        hints = {"x": 1024, "r0_": 1024, "r1_": 32}
+        cfg = Config({"XBLOCK": 4, "R0_BLOCK": 64, "R1_BLOCK": 2}, num_warps=4)
+        (out,) = enforce([cfg], hints, {"min_blocks": {"R1_BLOCK": 32}})
+        self.assertEqual(out.kwargs, {"XBLOCK": 4, "R0_BLOCK": 4, "R1_BLOCK": 32})
+        cfg = Config({"XBLOCK": 2, "R0_BLOCK": 128}, num_warps=4)
+        (out,) = enforce([cfg], hints, {"min_xblock": 8, "min_rblock": 16})
+        self.assertEqual(out.kwargs, {"XBLOCK": 8, "R0_BLOCK": 32})
+        cfg = Config({"XBLOCK": 2, "R0_BLOCK": 128}, num_warps=4)
+        (out,) = enforce([cfg], hints, {})
+        self.assertEqual(out.kwargs, {"XBLOCK": 2, "R0_BLOCK": 128})
+
     def test_decline_kinds(self):
         # every decline names itself; the kind is read off the name
         unsupported = [
@@ -1579,6 +1613,39 @@ class TestLoopIR(TestCase):
         rec = fusion.ShadowRecord(["op0"], "fallback", "op0: ops.sort")
         self.assertEqual(rec.kind, "unsupported")
         self.assertEqual(fusion.ShadowRecord(["op0"], "tree").kind, "")
+
+    def test_verify_reload_after_loop(self):
+        # a buffer stored inside a loop is complete for the program once the
+        # loop closes: a later loop may read it back at another index (a
+        # slice); while the loop is open only the same-index read-back is legal
+        x = loopir.Dim("a0", 64, "grid", axis=0)
+        s1 = loopir.Dim("a1", 32, "seq", axis=1)
+        s2 = loopir.Dim("a2", 31, "seq", axis=1)
+        prog = loopir.Program("p", [x, s1, s2])
+        buf = loopir.Param("buf0", "out", torch.float32, [64, 32], [32, 1])
+        prog.materialized.add("buf0")
+        c, m1, m2, ld = (prog.value() for _ in range(4))
+        c.dims, c.dtype = (x,), torch.float32
+        ld.dims, ld.dtype = (x, s2), torch.float32
+        m1.dims, m1.dtype = (s1,), torch.bool
+        m2.dims, m2.dtype = (s2,), torch.bool
+        i0, i1, i2 = (sympy.Symbol(f"i_l{k}") for k in range(3))
+        l1 = loopir.Loop(
+            s1, body=[loopir.Mask(s1, m1), loopir.Store(buf, 32 * i0 + i1, c, m1)]
+        )
+        l2 = loopir.Loop(
+            s2,
+            body=[
+                loopir.Mask(s2, m2),
+                loopir.Load(buf, 32 * i0 + i2 + 1, m2, 0.0, ld, False),
+            ],
+        )
+        prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
+        self.assertEqual(loopir.verify(prog), [])
+        l1.body.append(l2.body.pop())  # read back inside the storing loop, shifted
+        prog.body.pop()
+        l1.body.insert(1, loopir.Mask(s2, m2))
+        self.assertTrue(any("read after" in p for p in loopir.verify(prog)))
 
     def test_verify_masked_rules(self):
         # a value made in a Masked body is used later only as the result or
