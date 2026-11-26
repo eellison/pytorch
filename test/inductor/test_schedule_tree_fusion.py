@@ -240,9 +240,9 @@ class TestScheduleTreeFusion(TestCase):
         # the lowering split the column sum (partial + finalize): the tree takes
         # the partial back as the unsplit reduction, absorbs the finalize and
         # re-splits with its own chunk (16 rows, Inductor's rsplit rule); the
-        # per-level rule tiles the 16 rows and loops the 768 columns, so the
-        # row stat is one pass over the columns and the sum a second, nothing
-        # loaded under a second mask and one rsqrt
+        # per-level rule tiles the 16 rows (r0_) and loops the 768 columns
+        # (r1_), so the row stat is one pass over the columns and the sum a
+        # second, nothing loaded under a second mask and one rsqrt
         args = (
             torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
@@ -260,7 +260,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(names, tree[:1], (names, tree))
         src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        self.assertEqual(src.count("for r0_offset in tl.range("), 2)
+        self.assertEqual(src.count("for r1_offset in tl.range("), 2)
         self.assertEqual(src.count("libdevice.rsqrt"), 1)
         self.assertIn(".sum(dim=0)", codes[0])
         self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
@@ -279,11 +279,11 @@ class TestScheduleTreeFusion(TestCase):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
         # 8 waves of 132 SMs); Inductor's per-level rule makes the chunk's
-        # rows a tile (16 <= 64, the outer-reduction threshold, R1_BLOCK
-        # pinned to 16) and the 96 columns a loop (16 x 96 > 1024); the dw
-        # column partials are reduced over the rows of the tile; the
-        # lowering's split finalizes are absorbed and the two bf16 casts of
-        # the dw sums stay.
+        # rows (r0_, the outer level) a tile (16 <= 64, the outer-reduction
+        # threshold, R0_BLOCK pinned to 16) and the 96 columns (r1_) a loop
+        # (16 x 96 > 1024); the dw column partials are reduced over the rows
+        # of the tile; the lowering's split finalizes are absorbed and the two
+        # bf16 casts of the dw sums stay.
         bf = torch.bfloat16
         args = (
             torch.randn(8191, 96, device=GPU_TYPE, dtype=bf),
@@ -305,15 +305,15 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(names[:1], tree[:1], (names, tree))
         src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        self.assertIn("for r0_offset in tl.range(0, r0_numel, R0_BLOCK)", src)
-        self.assertIn("'min_blocks': {'R1_BLOCK': 16}", codes[0])
+        self.assertIn("for r1_offset in tl.range(0, r1_numel, R1_BLOCK)", src)
+        self.assertIn("'min_blocks': {'R0_BLOCK': 16}", codes[0])
         self.assertIn("@triton_heuristics.reduction(", codes[0])
         self.assertEqual(src.count("tl.store(ws_ptr + ("), 2)
         self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
         rec = next(r for r in fusion.shadow_log if r.kernel_name == names[0])
         self.assertEqual(rec.realizer, "inductor-generalized")
         self.assertIsNone(rec.placement_mismatch)
-        self.assertEqual(rec.fingerprint["min_blocks"], {"R1_BLOCK": 16})
+        self.assertEqual(rec.fingerprint["min_blocks"], {"R0_BLOCK": 16})
         # both dw finalizes (absorbed from the lowering's split) in one launch
         self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
         self.assertEqual(codes[0].count(".sum(dim=0)"), 0)
@@ -898,31 +898,6 @@ split node var op1.d1 -> (l1[469], l0[64])
         self.assertEqual(len(k.grid), 1)
         self.assertEqual(k.sizes[k.grid[0]], 256)
         self.assertEqual(list(k.by_name["op0"].bounded), [d0])
-
-    def test_grid_y_z_capped(self):
-        # the stride-1 atom takes program_id(0); the 100352 rows land on
-        # program_id(1), which the launch API caps at 65535 programs
-        from torch._inductor.schedule_tree.realization import _programs_per_dim, realize
-
-        k = self._kernel(
-            [
-                _node(
-                    "op0",
-                    [(d0, 100352), (d1, 128)],
-                    [],
-                    [("x", 128 * d0 + d1)],
-                    [("y", 128 * d0 + d1)],
-                )
-            ]
-        )
-        self.assertIsNone(k.error, k.error)
-        reals = realize(k)
-        self.assertTrue(reals)
-        for r in reals:
-            for c in r.configs:
-                self.assertTrue(
-                    all(n <= 65535 for n in _programs_per_dim(r.dims, c)[1:])
-                )
 
     def _symbolic_graph(self):
         g = _FakeGraph()

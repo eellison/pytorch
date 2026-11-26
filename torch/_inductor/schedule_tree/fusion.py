@@ -35,7 +35,6 @@ from .lower import lower
 from .realization import (
     inductor_shape_reason,
     Realization,
-    realize,
     realize_inductor,
     split_chunk,
 )
@@ -77,7 +76,7 @@ class ShadowRecord:
     # reason the table below does not know, which the census reports
     kind: str = ""
     kernel_name: str = ""
-    realizer: str = ""  # "inductor" | "inductor-generalized" | "tree"
+    realizer: str = ""  # "inductor" (Inductor-shaped) | "inductor-generalized"
     # tree placement != Inductor's node schedule; None where undefined (the
     # generalized branch has no node schedule to compare with)
     placement_mismatch: bool | None = False
@@ -90,7 +89,6 @@ class ShadowRecord:
     program: Any = None  # the LoopIR Program (tests run loopir.verify on it)
     tails: dict[str, bool] = dataclasses.field(default_factory=dict)
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
-    configs: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     programs: int = 0
     # lowering at codegen reproduced the fusion-time program text (None: the
     # kernel was lowered once)
@@ -164,9 +162,7 @@ def _shadow_tree_record(
 ) -> ShadowRecord:
     real = plan.real
     ip = real.inductor
-    realizer = "tree"
-    if ip is not None:
-        realizer = "inductor-generalized" if ip.generalized else "inductor"
+    realizer = "inductor-generalized" if ip.generalized else "inductor"
     fingerprint: dict[str, Any] = {
         "dims": [(d.name, str(d.extent), d.kind, d.axis, d.blocked) for d in real.dims],
         "tails": sorted(real.tails.items()),
@@ -215,14 +211,6 @@ def _shadow_tree_record(
                 "contiguous": d.contiguous,
             }
             for d in real.dims
-        ],
-        configs=[
-            {
-                "blocks": dict(c.blocks),
-                "num_warps": c.num_warps,
-                "num_stages": c.num_stages,
-            }
-            for c in real.configs
         ],
         programs=real.programs,
     )
@@ -438,12 +426,12 @@ def plan_kernel(
     inductor_only: bool = False,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
-    codegen). An Inductor-shaped kernel takes Inductor's realization, refining
-    atoms its tiling splits. `inductor_only` (an Inductor-grouped node in
-    replace mode) declines anything else, so the node goes to Inductor's
-    codegen; kernels the post-pass created take the tree's own realizer.
-    Phase-1 scaffolding: the two realizers converge on one once the
-    generalized tiling score reproduces Inductor's choice (PARITY_DESIGN.md)."""
+    codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
+    realization (refining atoms its tiling splits), any other tree shape
+    Inductor's rules per loop path (`realize_inductor`'s generalized branch).
+    `inductor_only` (an Inductor-grouped node in replace mode) declines the
+    generalized branch, so the node goes to Inductor's codegen; `min_programs`
+    is the post-pass's policy, recorded on the Plan."""
     backend = _triton_backend(scheduler, snodes[0])
     if codegen and backend is not None:
         for s in snodes:
@@ -472,7 +460,7 @@ def plan_kernel(
             why = "no triton backend"
             if backend is not None:
                 for _ in range(4):
-                    res, why = realize_inductor(kernel, snodes, backend)
+                    res, why = realize_inductor(kernel, snodes, backend, inductor_only)
                     if not isinstance(res, dict):
                         real = res
                         break
@@ -491,24 +479,9 @@ def plan_kernel(
                     None,
                     f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
                 )
-            if real is None and inductor_only:
-                return None, _why(
-                    f"inductor realization: {why}", n_opaque, n_gathers, n_rng
-                )
             if real is None:
-                reals = realize(kernel, min_programs)
-                if not reals:
-                    return (
-                        None,
-                        f"no feasible realization with >= {min_programs} programs",
-                    )
-                real = reals[0]
-            if not any(d.kind == "grid" for d in real.dims):
-                # the tree's own realizer (sibling loops, until stage B) has
-                # no grid type to launch with; the generalized branch plans
-                # xnumel = 1 instead
                 return None, _why(
-                    "tree realization: no grid dimension",
+                    f"inductor realization: {why}",
                     n_opaque,
                     n_gathers,
                     n_rng,

@@ -2482,8 +2482,6 @@ class triton:
     # Reject a tree kernel whose grid has fewer programs than this, unless one
     # of the inputs already had fewer.
     schedule_tree_min_programs: int = 64
-    # Elements per tensor kept in registers by a tree kernel (persistent tile budget).
-    schedule_tree_tile_budget: int = 16384
 
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder

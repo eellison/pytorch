@@ -26,7 +26,6 @@ of launch configs for autotuning.
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -42,39 +41,17 @@ from ..codegen.simd_kernel_features import (
     SIMDKernelFeatures,
 )
 from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
-from ..runtime.runtime_utils import get_max_y_grid, last_power_of_2, next_power_of_2
+from ..runtime.runtime_utils import last_power_of_2, next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .loopir import Dim, Index
-from .structure import (
-    contiguous_atom,
-    Kernel,
-    Leaf,
-    Loop,
-    min_strides,
-    MULTI_OUTPUT_REDUCTIONS,
-)
-from .tiling import score_dims, select_tiling, tiling_mismatch
+from .structure import contiguous_atom, Kernel, Leaf, Loop, min_strides
+from .tiling import select_tiling, tiling_mismatch
 
 
 if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
-
-
-MAX_TILE_PER_STEP = 16384  # elements per iteration of the innermost loop
-MIN_TILE = 2048  # below this a program does too little work per launch
-# elements of full-tile values live per program before spilling: 8 warps at
-# 256 registers per thread (fp32 words)
-REG_BUDGET_ELEMS = 65536
-REGS_PER_WARP = 256 * 32
-
-
-@dataclasses.dataclass
-class LaunchConfig:
-    blocks: dict[str, int]  # dim name -> block (tile dims fixed at next_pow2(extent))
-    num_warps: int
-    num_stages: int = 1
 
 
 @dataclasses.dataclass
@@ -102,35 +79,24 @@ class InductorPlan:
     # the kernel-level decisions the realization fingerprint records
     strict_rblock: int | None = None
     cooperative: bool = False
+    # a persistent generalized kernel: the largest tile one loop nest keeps
+    # live (sibling nests are sequential), the one reduction hint Inductor's
+    # persistent heuristics are given
+    persistent_hint: int | None = None
 
 
 @dataclasses.dataclass
 class Realization:
     dims: list[Dim]
     indices: dict[str, Index]  # atom -> its index slot
-    configs: list[LaunchConfig]
-    programs: int  # hint, for the config with the most programs
-    cost: tuple[Any, ...]
+    programs: int  # hint
     tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
-    inductor: InductorPlan | None = None
-    # dim name -> bytes coalesced along it (the tree realizer's tiling_scores)
-    scores: dict[str, int] = dataclasses.field(default_factory=dict)
+    inductor: InductorPlan
     index_dtype: torch.dtype = torch.int64  # an argreduce's lane index / accumulator
 
 
 def _hint(e: sympy.Expr) -> int:
     return V.graph.sizevars.optimization_hint(e)
-
-
-def _itemsize(buf: str) -> int:
-    try:
-        return V.graph.get_dtype(buf).itemsize
-    except Exception:
-        return 4
-
-
-def _is_pow2(n: sympy.Expr) -> bool:
-    return n.is_Integer and int(n) > 0 and (int(n) & (int(n) - 1)) == 0
 
 
 # ---------------------------------------------------------------- Inductor's realization
@@ -287,11 +253,27 @@ def _constant_mask(
 
 
 def realize_inductor(
-    kernel: Kernel, snodes: list[Any], backend: TritonScheduling
+    kernel: Kernel,
+    snodes: list[Any],
+    backend: TritonScheduling,
+    inductor_only: bool = True,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
-    when the tree does not emit this kernel as Inductor's."""
+    when the tree does not emit this kernel as Inductor's. Any other tree
+    shape, and (unless `inductor_only`: replace mode, where the kernel must
+    be Inductor's) an Inductor-shaped kernel Inductor itself emits otherwise
+    (cooperative, per-step carry, a fixed config, ...), takes Inductor's
+    rules per loop path (`_realize_generalized`)."""
+    res, why = _realize_inductor_shaped(kernel, snodes, backend)
+    if res is None and not inductor_only and inductor_shape(kernel) is not None:
+        return _realize_generalized(kernel, snodes)
+    return res, why
+
+
+def _realize_inductor_shaped(
+    kernel: Kernel, snodes: list[Any], backend: TritonScheduling
+) -> tuple[Realization | Split | None, str]:
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
@@ -448,7 +430,7 @@ def realize_inductor(
         strict_rblock=strict_rblock,
         cooperative=bool(cooperative),
     )
-    real = Realization(list(dims.values()), indices, [], programs, (), tails, plan)
+    real = Realization(list(dims.values()), indices, programs, tails, plan)
     real.index_dtype = features.select_index_dtype()
     return real, ""
 
@@ -456,38 +438,80 @@ def realize_inductor(
 # ------------------------------------------- Inductor's rules on tree shapes
 
 
+def _layout(
+    numels: dict[str, sympy.Expr], no_x_dim: bool
+) -> list[tuple[str, int | None, int | None]]:
+    """range_tree_layout for any number of reduce prefixes: (prefix,
+    tensor_dim, grid_dim) in range-tree order, pointwise tensor dims z, y, x
+    (none when the grid is scalar) then the reduce trees in order."""
+    grid = [p for p in ("x", "y", "z") if p in numels]
+    reds = [p for p in numels if prefix_is_reduction(p)]
+    tensor = ([] if no_x_dim else list(reversed(grid))) + reds
+    return [
+        (
+            p,
+            tensor.index(p) if p in tensor else None,
+            grid.index(p) if p in grid else None,
+        )
+        for p in grid + reds
+    ]
+
+
 def _realize_generalized(
     kernel: Kernel, snodes: list[Any]
-) -> tuple[Realization | None, str]:
-    """A kernel Inductor has no node schedule for (a grid-reduced level, a
-    member reducing part of the loop path, no grid atom), realized by
-    Inductor's rules applied per level of the one loop path (stage A of
-    ONE_REALIZER.md; sibling loops are stage B and stay with realize()):
+) -> tuple[Realization | Split | None, str]:
+    """A kernel Inductor has no node schedule for (sibling loops, a
+    grid-reduced level, a member reducing part of a loop path, no grid
+    atom), realized by Inductor's rules (ONE_REALIZER.md, stages A and B):
 
-    - level role, outer to inner: a level is `tile` iff the product of the
-      levels tiled so far times its extent passes Inductor's persistent
-      threshold for the level's access pattern (should_use_persistent_reduction:
-      1024 when the level is a contiguous atom of the members' loads, else
-      64) and the extent is static; otherwise `seq`, which adds nothing to the
-      product. Mix-order: columns tile, rows seq; a nested group amax: groups
-      seq, the group tile.
-    - a single grid dim is scalar (Inductor's XBLOCK = 1 persistent idiom)
-      when the path holds a tile level; no grid atom is x with numel 1.
-    - prefixes: grid dims x, y, z by stride; reduce levels r0_ for the
-      innermost level outward (Inductor's inner tensor axis); dims and tails
-      from range_tree_layout and TritonKernel's constant-mask rule.
-    - a looped kernel pins each tile level's block to its extent
-      (inductor_meta["min_blocks"]); a persistent one fixes them as Inductor
-      does."""
-    from ..codegen.simd import range_tree_layout
-
+    - the grid tiling once, from the union of every path's accesses
+      (`select_tiling` on pointwise = the grid atoms, reduce = the union of
+      the paths' atoms; Inductor sums its access scores over the kernel); a
+      tiling boundary inside a grid atom is the split seed the caller refines
+      with, as for Inductor-shaped kernels; when Inductor's split does not cut
+      at the atoms, one tree per grid atom, x the stride-1 one;
+    - one reduce tree per level of a path (the tree's loops are the
+      structure: a member may reduce one level and be parallel along another,
+      which a merged tree could not express); prefixes r0_, r1_, ... in path
+      order, the outer level of a path first (Inductor's own order: the
+      last is the inner, contiguous one); a looped kernel has at most two
+      (Inductor's reduction configs name two), a persistent one up to four
+      (its blocks are body constants);
+    - tile or seq per reduce tree, outer to inner along its path: a tree is
+      a tile iff the product of the trees tiled so far on the path times its
+      extent passes should_use_persistent_reduction's threshold for its
+      access pattern (1024 when the tree holds a contiguous atom of the
+      loads, ReductionHint.INNER; else 64) and the extent is static; a seq
+      tree adds nothing to the product;
+    - a single grid dim is scalar (Inductor's XBLOCK = 1 idiom) when some
+      tree is a tile; no grid atom is x with numel 1 and one program;
+    - dims and tails from range_tree_layout and TritonKernel's constant-mask
+      rule; Inductor's decorator; a looped kernel pins each tile tree's
+      block to its extent (inductor_meta["min_blocks"])."""
     sv = V.graph.sizevars
-    paths = kernel.paths()
-    chain: list[str] = max((p for _, p in paths), key=len, default=[])
-    for m, p in paths:
-        if p != chain[: len(p)]:
-            return None, f"several loop paths: {m.name} under {p}, not {chain}"
     members = kernel.members
+    placed = kernel.paths()
+    nests: dict[tuple[str, ...], None] = {}
+    for _, path in placed:
+        nests.setdefault(tuple(path), None)
+    # a path that is a prefix of another is the same loop nest, entered at an
+    # outer level; the nests are the maximal paths, in placement order
+    paths = [
+        list(p)
+        for p in nests
+        if not any(len(q) > len(p) and q[: len(p)] == p for q in nests)
+    ]
+    strides = min_strides(members)
+    big = sympy.Integer(1 << 62)
+    grid = sorted(kernel.grid, key=lambda a: _hint(strides.get(a, big)))
+    if len(grid) > 3:
+        return None, f"{len(grid)} grid atoms"
+    union: list[str] = []
+    for path in paths:
+        union += [a for a in path if a not in union]
+    numel = sympy_product(kernel.sizes[a] for a in grid)
+    runion = sympy_product(kernel.sizes[a] for a in union)
+    nodes = [m.snode for m in members]
     # the levels the loads are contiguous along (ReductionHint.INNER is about
     # the reduced variable's stride in the loads; a stride-1 store along a
     # level says nothing about reducing it)
@@ -497,54 +521,97 @@ def _realize_generalized(
         for acc in m.accesses
         if not acc.is_write and (a := contiguous_atom(m, acc))
     )
-    roles: dict[str, str] = {}
-    prod = 1
-    for a in chain:
-        size = kernel.sizes[a]
-        threshold = 1024 if a in contiguous else 64
-        tile = (
-            config.triton.persistent_reductions
-            and size.is_Integer
-            and prod * int(size) <= threshold
-        )
-        roles[a] = "tile" if tile else "seq"
-        if tile:
-            prod *= int(size)
-    persistent = bool(chain) and all(roles[a] == "tile" for a in chain)
-    any_tile = any(roles[a] == "tile" for a in chain)
-    strides = min_strides(members)
-    big = sympy.Integer(1 << 62)
-    grid = sorted(kernel.grid, key=lambda a: _hint(strides.get(a, big)))
-    if len(grid) > 3:
-        return None, f"{len(grid)} grid atoms"
-    scalar = any_tile and len(grid) <= 1
+    slots: Slots = {}
     numels: dict[str, sympy.Expr] = {}
-    atom_of: dict[str, str] = {}
-    for prefix, a in zip(("x", "y", "z"), grid):
-        numels[prefix], atom_of[prefix] = kernel.sizes[a], a
-    if not grid:
-        numels["x"] = sympy.S.One  # one program: Inductor's xnumel = 1
-    for i, a in enumerate(reversed(chain)):
-        prefix = f"r{i}_"
-        numels[prefix], atom_of[prefix] = kernel.sizes[a], a
-    if len(chain) > 2:
-        return None, f"{len(chain)} reduce levels (Inductor names two)"
-    layout = range_tree_layout(numels, no_r_dim=not chain, no_x_dim=scalar)
-    numel = sympy_product(numels[p] for p in numels if not prefix_is_reduction(p))
-    rnumel = sympy_product(numels[p] for p in numels if prefix_is_reduction(p))
+    roles: dict[str, str] = {}
+    r_prefix: dict[str, str] = {}  # level atom -> its reduce tree
+    for path in paths:
+        # one reduce tree per level: the tree's loops are the structure (a
+        # member may reduce one level and be parallel along another, which a
+        # merged tree could not express); a level shared by two nests is one
+        # tree, named at its first appearance
+        prod = 1
+        for a in path:
+            extent = kernel.sizes[a]
+            prefix = r_prefix.get(a)
+            if prefix is None:
+                prefix = r_prefix[a] = f"r{len(r_prefix)}_"
+                slots[a] = (prefix, sympy.S.One, extent)
+                numels[prefix] = extent
+            threshold = 1024 if a in contiguous else 64
+            tile = (
+                config.triton.persistent_reductions
+                and extent.is_Integer
+                and prod * int(extent) <= threshold
+            )
+            role = "tile" if tile else "seq"
+            # a level two nests decide differently loops (a seq level is
+            # always valid; a tile pins its block)
+            roles[prefix] = role if roles.get(prefix, role) == role else "seq"
+            if roles[prefix] == "tile":
+                prod *= int(extent)
+    n_r = len(r_prefix)
+    persistent = n_r > 0 and all(r == "tile" for r in roles.values())
+    any_tile = any(r == "tile" for r in roles.values())
+    if n_r > 2 and not persistent:
+        # a looped kernel's blocks are Inductor's reduction configs, which
+        # name two reduce dims; a persistent kernel's are body constants
+        return None, f"{n_r} reduce trees in a looped kernel (Inductor names two)"
+    if n_r > 4:
+        return None, f"{n_r} reduce trees"
+    # the grid: a single grid atom under a tile level is Inductor's scalar
+    # XBLOCK = 1 idiom (the tile is the program's work); otherwise the grid
+    # tiling once, from every path's accesses, falling back to one tree per
+    # grid atom (x the stride-1 one) when Inductor's split does not cut at
+    # the atoms
+    scores: dict[str, sympy.Expr] | None = None
+    scalar = any_tile and len(grid) <= 1
+    pw_trees: list[tuple[str, sympy.Expr]] | None = None
+    if not scalar:
+        selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
+        if selected is not None:
+            (tiling, scores), _ = selected
+            pw_trees = [
+                (p, sv.simplify(n))
+                for p, n in tiling.items()
+                if not prefix_is_reduction(p)
+            ]
+            pw_slots, split = _slots(kernel, grid, pw_trees)
+            if pw_slots is None and split is not None:
+                return split, f"tiling {tiling} does not fit the grid atoms"
+            if pw_slots is None:
+                pw_trees = None
+            else:
+                slots.update(pw_slots)
+    if pw_trees is None:
+        scores = None
+        pw_trees = [(p, kernel.sizes[a]) for p, a in zip(("x", "y", "z"), grid)]
+        slots.update(
+            {
+                a: (p, sympy.S.One, kernel.sizes[a])
+                for p, a in zip(("x", "y", "z"), grid)
+            }
+        )
+        if not grid:
+            pw_trees = [("x", sympy.S.One)]
+    if sum(r == "tile" for r in roles.values()) > 1 and len(pw_trees) > 1:
+        # sibling tiles multiply into every dense tile (masks, broadcasts)
+        # with the blocked grid's; Inductor has no such kernel
+        return None, "sibling tile levels under a blocked grid"
+    numels = {**dict(pw_trees), **numels}
+    layout = _layout(numels, scalar)
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
-        a = atom_of.get(prefix)
-        kind = "grid" if not is_r else roles[a]
+        atoms = [a for a, (p, _, _) in slots.items() if p == prefix]
         dims[prefix] = Dim(
             prefix,
             numels[prefix],
-            kind,
+            roles[prefix] if is_r else "grid",
             blocked=not scalar,
             axis=tensor_dim,
-            contiguous=a in contiguous,
+            contiguous=any(a in contiguous for a in atoms),
         )
         tails[prefix] = not _constant_mask(
             prefix,
@@ -552,25 +619,38 @@ def _realize_generalized(
             is_r,
             grid_dim,
             "z" in numels,
-            is_r and roles[a] == "tile",
+            is_r and roles[prefix] == "tile",
             True,
             None,
         )
-    indices = {a: Index(a, dims[p]) for p, a in atom_of.items()}
-    features = SIMDKernelFeatures(list(snodes), numel, rnumel)
+    # Inductor's entry order: per range tree, innermost slot first
+    indices: dict[str, Index] = {}
+    for prefix in dims:
+        for a, (p, divisor, length) in sorted(
+            slots.items(), key=lambda kv: _hint(kv[1][1])
+        ):
+            if p == prefix:
+                indices[a] = Index(a, dims[prefix], divisor, length)
+    features = SIMDKernelFeatures(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,
-        "tiling_scores": None,
+        "tiling_scores": scores,
         "override_persistent_reduction": persistent,
         "override_cooperative_reduction": False,
     }
     min_blocks = {}
     if not persistent:
-        for prefix, a in atom_of.items():
-            if prefix_is_reduction(prefix) and roles[a] == "tile":
+        for prefix, role in roles.items():
+            if role == "tile":
                 min_blocks[f"{prefix.upper()}BLOCK"] = next_power_of_2(
                     int(numels[prefix])
                 )
+    persistent_hint = None
+    if persistent:
+        persistent_hint = max(
+            math.prod(next_power_of_2(int(kernel.sizes[a])) for a in path)
+            for path in paths
+        )
     plan = InductorPlan(
         dict(numels),
         kwargs,
@@ -578,290 +658,12 @@ def _realize_generalized(
         generalized=True,
         no_x_dim=scalar,
         min_blocks=min_blocks,
+        persistent_hint=persistent_hint,
     )
-    programs = _hint(numel)
-    real = Realization(list(dims.values()), indices, [], programs, (), tails, plan)
+    programs = math.prod(_hint(n) for _, n in pw_trees)
+    real = Realization(list(dims.values()), indices, programs, tails, plan)
     real.index_dtype = features.select_index_dtype()
     return real, ""
-
-
-# ---------------------------------------------------------------- the tree's realizer
-
-
-def realize(
-    kernel: Kernel, min_programs: int = 1, max_configs: int = 8
-) -> list[Realization]:
-    """All feasible realizations of `kernel`, best first (empty = infeasible)."""
-    sizes = kernel.sizes
-    budget = config.triton.schedule_tree_tile_budget
-    members = kernel.members
-    inner = kernel.inner_atoms()
-    grid = list(kernel.grid)
-    if len(grid) > 3 or len(inner) > 4:
-        return []
-    strides = min_strides(members)
-    paths = kernel.paths()
-    produced = OrderedSet(b for m in members for b in m.write_bufs)
-    # accesses: (numel hint, contiguous atom, buffer); the largest ones must
-    # coalesce, and each distinct buffer among them is a live full-size tile
-    accesses: list[tuple[int, str | None, str]] = []
-    external_reads: dict[str, int] = {}
-    for m in members:
-        for a in m.accesses:
-            atoms = (
-                m.writes.get(a.buf, OrderedSet())
-                if a.is_write
-                else m.reads.get(a.buf, OrderedSet())
-            )
-            numel = math.prod(_hint(sizes[x]) for x in atoms)
-            accesses.append((numel, contiguous_atom(m, a), a.buf))
-            if not a.is_write and a.buf not in produced:
-                external_reads[a.buf] = max(
-                    external_reads.get(a.buf, 0), numel * _itemsize(a.buf)
-                )
-    biggest = max((n for n, _, _ in accesses), default=1)
-    must_coalesce = OrderedSet(
-        ca for n, ca, _ in accesses if ca is not None and n * 4 >= biggest
-    )
-    # stride-1 dims of the large accesses only: a row-stat store is stride-1
-    # along rows but says nothing about how rows should be tiled
-    contiguous = must_coalesce
-    live = max(1, len(OrderedSet(b for n, _, b in accesses if n * 4 >= biggest)))
-    tile_only = OrderedSet(
-        a for m in members if m.rtype in MULTI_OUTPUT_REDUCTIONS for a in m.reduced
-    )
-    out: list[Realization] = []
-    for blocked in itertools.product((False, True), repeat=len(grid)):
-        grid_blocked = dict(zip(grid, blocked))
-        if any(a in must_coalesce and not grid_blocked[a] for a in grid):
-            continue
-        for modes in itertools.product(("tile", "seq"), repeat=len(inner)):
-            mode = dict(zip(inner, modes))
-            if any(mode[a] == "tile" and not sizes[a].is_Integer for a in inner):
-                continue
-            if any(mode[a] == "seq" for a in tile_only):
-                continue
-            ok = True
-            for m, path in paths:
-                elems = math.prod(
-                    next_power_of_2(int(sizes[a])) for a in path if mode[a] == "tile"
-                )
-                elems *= math.prod(8 for a in grid if grid_blocked[a])
-                if elems > budget:
-                    ok = False
-                for i, a in enumerate(path):
-                    if a in m.reduced and mode[a] == "seq":
-                        if any(
-                            b in m.parallel and mode[b] != "tile" for b in path[i + 1 :]
-                        ):
-                            ok = False
-            if not ok:
-                continue
-            passes = 0
-            for buf, nbytes in external_reads.items():
-                passes += nbytes * _passes(kernel, buf, mode)
-            dims, atom_dim = _make_dims(
-                kernel, grid, grid_blocked, inner, mode, strides, contiguous
-            )
-            score = score_dims(kernel, dims, atom_dim)
-            # a tensor spans the blocked grid dims plus the dims of one path
-            spans = [
-                [a for a in grid if grid_blocked[a]] + list(path) for _, path in paths
-            ]
-            cfgs = [
-                c
-                for c in _configs(dims, spans, max_configs, live)
-                if _grid_fits(dims, c)
-            ]
-            if not cfgs:
-                continue
-            programs = max(_programs(dims, c) for c in cfgs)
-            if programs < min_programs:
-                continue
-            n_contig_tile = sum(
-                1 for a in inner if a in contiguous and mode[a] == "tile"
-            )
-            n_seq = sum(1 for a in inner if mode[a] == "seq")
-            # the smallest config bounds the register pressure autotuning can
-            # fall back to; the largest bounds the work per step it can reach
-            step = min(_elems(spans, c.blocks) for c in cfgs)
-            big = max(_elems(spans, c.blocks) for c in cfgs)
-            pressure = max(0, step * live - REG_BUDGET_ELEMS)
-            # coalescing first (Inductor's tiling score), then the realizer's
-            # own terms: passes over external bytes, register pressure, work
-            # per step
-            cost = (
-                -score.value,
-                passes,
-                pressure,
-                max(0, MIN_TILE - big),
-                -n_contig_tile,
-                n_seq,
-                step,
-            )
-            indices = {a: Index(a, d) for a, d in atom_dim.items()}
-            out.append(
-                Realization(
-                    dims,
-                    indices,
-                    cfgs,
-                    programs,
-                    cost,
-                    _tails(dims, cfgs),
-                    scores=score.by_dim,
-                )
-            )
-    out.sort(key=lambda r: r.cost)
-    return out
-
-
-def _tails(dims: list[Dim], cfgs: list[LaunchConfig]) -> dict[str, bool]:
-    """A tile's block is next_pow2(extent), so only a non-pow2 extent has a
-    tail; a seq or blocked grid dim has one unless every config's block
-    divides the extent; scalar grid dims never do."""
-    out = {}
-    for d in dims:
-        if d.kind == "grid" and not d.blocked:
-            out[d.name] = False
-        elif d.kind == "tile":
-            out[d.name] = not _is_pow2(d.extent)
-        else:
-            out[d.name] = not d.extent.is_Integer or any(
-                int(d.extent) % c.blocks[d.name] for c in cfgs
-            )
-    return out
-
-
-def _passes(kernel: Kernel, buf: str, mode: dict[str, str]) -> int:
-    keys: OrderedSet[tuple[int, ...]] = OrderedSet()
-
-    def walk(t: Any, key: tuple[int, ...]) -> None:
-        if isinstance(t, Leaf):
-            if buf in t.member.read_bufs:
-                keys.add(key)
-            return
-        key2 = key + (id(t),) if mode[t.atom] == "seq" else key
-        for ch in t.children:
-            walk(ch, key2)
-
-    for t in kernel.root:
-        walk(t, ())
-    return max(1, len(keys))
-
-
-def _make_dims(kernel, grid, grid_blocked, inner, mode, strides, contiguous):
-    big = sympy.Integer(1 << 62)
-
-    def stride_hint(a: str) -> int:
-        return _hint(strides.get(a, big))
-
-    grid_sorted = sorted(grid, key=stride_hint)  # smallest stride -> program_id(0)
-    inner_sorted = sorted(inner, key=lambda a: -stride_hint(a))  # contiguous last
-    dims: list[Dim] = []
-    atom_dim: dict[str, Dim] = {}
-    for a in grid_sorted:
-        d = Dim(
-            a,
-            kernel.sizes[a],
-            "grid",
-            blocked=grid_blocked[a],
-            contiguous=a in contiguous,
-        )
-        dims.append(d)
-        atom_dim[a] = d
-    for a in inner_sorted:
-        d = Dim(a, kernel.sizes[a], mode[a], contiguous=a in contiguous)
-        dims.append(d)
-        atom_dim[a] = d
-    # tensor axes: blocked grid dims first, then inner dims, contiguous one last
-    with_axis = [d for d in dims if d.kind == "grid" and d.blocked] + [
-        d for d in dims if d.kind != "grid"
-    ]
-    for axis, d in enumerate(with_axis):
-        d.axis = axis
-    return dims, atom_dim
-
-
-def _elems(spans: list[list[str]], blocks: dict[str, int]) -> int:
-    """Elements of the largest tensor of one step: the product of the blocks
-    along one span (blocked grid dims plus the dims of one path)."""
-    return max((math.prod(blocks.get(a, 1) for a in span) for span in spans), default=1)
-
-
-def _programs_per_dim(dims: list[Dim], cfg: LaunchConfig) -> list[int]:
-    out = []
-    for d in dims:
-        if d.kind != "grid":
-            continue
-        n = _hint(d.extent)
-        out.append(-(-n // cfg.blocks[d.name]) if d.blocked else n)
-    return out
-
-
-def _programs(dims: list[Dim], cfg: LaunchConfig) -> int:
-    return math.prod(_programs_per_dim(dims, cfg))
-
-
-def _grid_fits(dims: list[Dim], cfg: LaunchConfig) -> bool:
-    """program_id(1) and program_id(2) are capped by the launch API."""
-    return all(n <= get_max_y_grid() for n in _programs_per_dim(dims, cfg)[1:])
-
-
-BLOCKS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
-
-
-def _configs(
-    dims: list[Dim], spans: list[list[str]], max_configs: int, live: int
-) -> list[LaunchConfig]:
-    """Blocks for the tunable dims (seq and blocked grid), chosen jointly:
-    every pow2 combination whose step fits MAX_TILE_PER_STEP, ranked by
-    register pressure of `live` full tiles, then by reaching MIN_TILE elements
-    per step, then by the smallest such step, then by balance between the
-    dims. Best combinations first, each with its warp/stage variants."""
-    fixed = {d.name: next_power_of_2(int(d.extent)) for d in dims if d.kind == "tile"}
-    tunable = [d for d in dims if d.kind == "seq" or (d.kind == "grid" and d.blocked)]
-    options = []
-    for d in tunable:
-        lo = 16 if d.contiguous else 2
-        cap = next_power_of_2(int(d.extent)) if d.extent.is_Integer else BLOCKS[-1]
-        cands = [b for b in BLOCKS if lo <= b <= cap]
-        options.append(cands or [min(lo, cap)])
-    ranked = []
-    for choice in itertools.product(*options) if options else [()]:
-        blocks = dict(fixed)
-        for d, b in zip(tunable, choice):
-            blocks[d.name] = b
-        elems = _elems(spans, blocks)
-        if elems > MAX_TILE_PER_STEP:
-            continue
-        pressure = max(0, elems * live - REG_BUDGET_ELEMS)
-        balance = max(choice) // min(choice) if choice else 1
-        ranked.append((pressure, max(0, MIN_TILE - elems), elems, balance, blocks))
-    ranked.sort(key=lambda t: t[:4])
-    stages = [1, 2] if any(d.kind == "seq" for d in dims) else [1]
-    cfgs: list[LaunchConfig] = []
-    for _, _, elems, _, blocks in ranked:
-        warps = (
-            [8, 16]
-            if elems >= MAX_TILE_PER_STEP
-            else [4, 8]
-            if elems >= MIN_TILE
-            else [2, 4]
-        )
-        # fewer warps than the live tiles need would spill for certain
-        need = next_power_of_2(-(-elems * live // REGS_PER_WARP))
-        warps = sorted(OrderedSet(min(16, max(w, need)) for w in warps))
-        for w in warps:
-            for s in stages:
-                cfgs.append(LaunchConfig(blocks, w, s))
-        if len(cfgs) >= max_configs:
-            break
-    if not cfgs:
-        blocks = dict(fixed)
-        for d in tunable:
-            blocks[d.name] = 16 if d.contiguous else 4
-        cfgs = [LaunchConfig(blocks, 4, 1)]
-    return cfgs[:max_configs]
 
 
 def split_chunk(rows: int, device: torch.device) -> int:
@@ -878,10 +680,8 @@ def split_chunk(rows: int, device: torch.device) -> int:
 
 __all__ = [
     "InductorPlan",
-    "LaunchConfig",
     "Realization",
     "inductor_shape",
-    "realize",
     "realize_inductor",
     "split_chunk",
 ]

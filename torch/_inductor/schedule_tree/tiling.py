@@ -17,7 +17,6 @@ test (PARITY.md, deferred fixes).
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 from collections import defaultdict
 from typing import Any, TYPE_CHECKING
@@ -28,7 +27,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Identity
 
 from ..dependencies import ReadWrites
-from ..tiling_utils import analyze_normalized, FusedNormalizedReadsWrites, score_access
+from ..tiling_utils import analyze_normalized, FusedNormalizedReadsWrites
 from ..utils import sympy_product, sympy_subs
 from ..virtualized import V
 
@@ -235,81 +234,6 @@ def _var_expr(
             expr = expr + p * after * n
         prev = n
     return expr
-
-
-@dataclasses.dataclass
-class DimScore:
-    """A tree realization scored as Inductor scores a tiling: bytes coalesced
-    per dim (the dim's lanes step the address by one), bytes coalesced on
-    nothing, and the ranking value (coalesced bytes scaled by each dim's
-    block headroom, plus 5% of the uncoalesced bytes, over Inductor's size
-    penalties; higher is better)."""
-
-    by_dim: dict[str, int]
-    uncoalesced: int
-    value: float
-
-
-def score_dims(kernel: Kernel, dims: list[Dim], atom_dim: dict[str, Dim]) -> DimScore:
-    """Score a realization of the tree realizer's (one dim per atom) with
-    Inductor's per-access scorer, the accesses rewritten over the dims."""
-    from ..codegen.simd import CandidateTiling
-
-    sv = V.graph.sizevars
-    sym = {d.name: sympy.Symbol(f"d_{d.name}", integer=True) for d in dims}
-    asym = {a: sym[d.name] for a, d in atom_dim.items()}
-    ranges = {sym[d.name]: d.extent for d in dims}
-    inner = [d for d in dims if d.kind != "grid"]
-    lanes = [d for d in dims if d.kind == "grid" and d.axis is not None]
-    lane = max(lanes, key=lambda d: d.axis) if lanes else None
-    innermost = sym[lane.name] if lane is not None and not inner else None
-    members = kernel.members
-    if any(m.snode is None for m in members):
-        return DimScore({}, 0, 0.0)  # no scheduler, no buffers to size
-    op_names = OrderedSet(m.name for m in members)
-    removed = OrderedSet(
-        b
-        for m in members
-        for b in m.write_bufs
-        if V.graph.scheduler.can_buffer_be_removed_through_fusion(b, op_names)
-    )
-    inputs = _inputs(members) - removed
-    reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-    writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-    for m in members:
-        subs = {}
-        for v in m.vars:
-            if v not in m.var_digits:
-                return DimScore({}, 0, 0.0)
-            digits = m.var_digits[v]
-            subs[v] = sympy.Add(*[p * asym[m.digit_atom[(v, p)]] for p, _ in digits])
-        for a in m.accesses:
-            skip = a.buf in removed if a.is_write else a.buf not in inputs
-            if skip:
-                continue
-            index = a.index.replace(Identity, lambda x: x)
-            expr = sv.simplify_with_ranges(sympy_subs(index, subs), ranges)
-            (writes if a.is_write else reads)[expr].add(a.buf)
-    by_dim: dict[str, int] = defaultdict(int)
-    uncoalesced = 0
-    for is_write, table in ((False, reads), (True, writes)):
-        for expr, bufs in table.items():
-            scored = score_access(expr, ranges, bufs, is_write, innermost)
-            if scored is None:
-                continue
-            d = next((d for d in dims if sym[d.name] == scored.var), None)
-            if d is not None and d.axis is not None:
-                by_dim[d.name] += scored.bytes
-            else:  # a scalar grid dim's lanes do not step the address
-                uncoalesced += scored.bytes
-    value = 0.0
-    for d in dims:
-        block = min(sv.optimization_hint(d.extent, fallback=32), 8)
-        value += by_dim.get(d.name, 0) * block / 8
-    value += 0.05 * uncoalesced
-    for d in dims:
-        value /= 1.005 if CandidateTiling.is_good_size(d.extent) else 1.025
-    return DimScore(dict(by_dim), uncoalesced, value)
 
 
 Selection = tuple[dict[str, sympy.Expr], dict[str, sympy.Expr] | None]

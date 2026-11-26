@@ -20,6 +20,7 @@ takes the schedule_tree decorator.
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -39,6 +40,7 @@ from ..utils import (
     DelayReplaceLine,
     IndentedBuffer,
     Placeholder,
+    prefix_is_reduction,
     ScopedDict,
     sympy_product,
     sympy_subs,
@@ -71,7 +73,6 @@ if TYPE_CHECKING:
     from .realization import Realization
 
 _GRID_PREFIXES = ("x", "y", "z")
-_INNER_PREFIXES = ("r0_", "r1_", "r2_", "r3_")
 
 
 def _identity_for(constant: Any, src_dtype: torch.dtype, dtype: torch.dtype) -> Any:
@@ -86,18 +87,6 @@ def _identity_for(constant: Any, src_dtype: torch.dtype, dtype: torch.dtype) -> 
     if constant == torch.iinfo(src_dtype).min:
         return torch.iinfo(dtype).min
     return constant
-
-
-def assign_prefixes(prog: Program) -> dict[Dim, str]:
-    grid = [d for d in prog.dims if d.kind == "grid"]
-    inner = [d for d in prog.dims if d.kind != "grid"]
-    if len(grid) > len(_GRID_PREFIXES) or len(inner) > len(_INNER_PREFIXES):
-        raise NotImplementedError(
-            f"schedule_tree: {len(grid)} grid / {len(inner)} inner dims"
-        )
-    out = dict(zip(grid, _GRID_PREFIXES))
-    out.update(zip(inner, _INNER_PREFIXES))
-    return out
 
 
 @dataclasses.dataclass(eq=False)
@@ -174,33 +163,21 @@ class Adapter(TritonKernel):
         # Inductor-shaped: Inductor's text (its section order, flattened
         # reduction index, store placement); the generalized branch takes
         # Inductor's dims, kwargs and decorator with the tree's body rules
-        self.parity = real.inductor is not None and not real.inductor.generalized
+        self.parity = not real.inductor.generalized
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
         self.tree_env: Env | None = None  # the env being emitted
         self.root: Env | None = None
         inner = [d for d in prog.dims if d.kind != "grid"]
-        if real.inductor is not None:
-            self.prefixes = {d: d.name for d in prog.dims}
-            numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        else:
-            self.prefixes = assign_prefixes(prog)
-            # TritonKernel's convention: a pointwise kernel has r0_numel 1
-            numels = {self.prefixes[d]: d.extent for d in prog.dims}
-            numels.setdefault("r0_", sympy.S.One)
-            numel = sympy_product(d.extent for d in prog.grid)
-            rnumel = sympy_product(d.extent for d in inner)
-            kwargs = {
-                "features": SIMDKernelFeatures(list(nodes), numel, rnumel),
-                "override_persistent_reduction": bool(inner)
-                and all(d.kind == "tile" for d in inner),
-                "override_cooperative_reduction": False,
-            }
+        # dims are named by Inductor's prefixes; numels and kwargs are the
+        # realization's (Inductor's own, or its rules per loop path)
+        self.prefixes = {d: d.name for d in prog.dims}
+        numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
         self.loop_prefixes = OrderedSet(
             self.prefixes[d] for d in prog.dims if d.kind == "seq"
         )
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         super().__init__(numels, **kwargs)
-        if real.inductor is not None and real.inductor.generalized:
+        if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
 
@@ -226,6 +203,28 @@ class Adapter(TritonKernel):
                 )
             )
         return trees
+
+    def create_constant_mask(self, entry: Any) -> str:
+        """A scalar grid dim's all-true mask as a broadcastable [1, ..., 1]
+        tile on the generalized branch: sibling nests' tiles multiply into
+        the dense tile Inductor spells it over (MLA's three tiles exceed
+        Triton's tensor numel), and the mask's lanes are all true either way."""
+        if self.real.inductor.generalized and entry.tensor_dim is None:
+            ones = ", ".join(["1"] * self.triton_tensor_ndim())
+            return f"{entry.mask_name()} = tl.full([{ones}], True, tl.int1)"
+        return super().create_constant_mask(entry)
+
+    def size_hints(self) -> dict[str, int]:
+        """A persistent generalized kernel's reduce trees are body constants,
+        so Inductor's heuristics see one reduction hint, the largest tile a
+        loop nest keeps live; a looped one keeps its two named trees."""
+        hints = super().size_hints()
+        plan = self.real.inductor
+        if plan.generalized and plan.persistent_hint is not None:
+            for p in [p for p in hints if prefix_is_reduction(p)]:
+                hints.pop(p)
+            hints["r0_"] = plan.persistent_hint
+        return hints
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
     # constructed; here Emitter.prologue writes them, per dim, into its Env.
@@ -270,7 +269,6 @@ class Emitter:
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
         self.k = Adapter(prog, nodes, real)
         self.prefix = self.k.prefixes
-        self.configs = real.configs
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d.kind != "grid"]
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
@@ -406,13 +404,9 @@ class Emitter:
         for helper in k.helper_functions:
             code.writeline("")
             code.splice(helper)
-        if self.real.inductor is not None:
-            decorator = k.heuristics_decorator(
-                size_hints, signature, triton_meta, inductor_meta
-            )
-        else:
-            decorator = self.tree_decorator(triton_meta, inductor_meta)
-        code.splice(decorator)
+        code.splice(
+            k.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
+        )
         code.writeline(
             f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):"
         )
@@ -423,37 +417,6 @@ class Emitter:
             code.splice(k._named_constant_defs)
             code.splice(body)
         return code.getvalue()
-
-    def tree_decorator(self, triton_meta: Any, inductor_meta: Any) -> str:
-        """The realization's configs over the blocks kernel_signature made
-        arguments (every block but a persistent dim's)."""
-        k = self.k
-        tunable = [
-            d
-            for d in self.p.dims
-            if d.axis is not None
-            and not (self.tree_of[d].is_reduction and k.persistent_reduction)
-        ]
-        cfgs = []
-        for c in self.configs:
-            cfg = {self.block_name(d): c.blocks[d.name] for d in tunable}
-            cfg.update(num_warps=c.num_warps, num_stages=c.num_stages)
-            cfgs.append(cfg)
-        inductor_meta = {
-            **inductor_meta,
-            "tiling_scores": {
-                self.prefix[d]: self.real.scores.get(d.name, 0) for d in self.p.dims
-            },
-        }
-        return f"""
-            @triton_heuristics.schedule_tree(
-                configs={cfgs!r},
-                filename=__file__,
-                triton_meta={triton_meta!r},
-                inductor_meta={inductor_meta!r}
-            )
-            @triton.jit
-        """
 
     def declare(self, prm: Param) -> None:
         # the argument a param is spelled with is fixed here: a read of a
@@ -998,8 +961,8 @@ class Emitter:
         if v in self.entered:
             return v
         if shape is None:
-            if self.real.inductor is None:
-                # a tree-realized kernel's dense tile spans other members' dims
+            if not k.parity:
+                # a generalized kernel's dense tile spans sibling loops' dims
                 return v
             shape = k.dense_size_list()
         shape = tuple(shape)
@@ -1158,4 +1121,4 @@ class Emitter:
             self.val[r] = self.val[arg]
 
 
-__all__ = ["Adapter", "Emitter", "assign_prefixes"]
+__all__ = ["Adapter", "Emitter"]
