@@ -812,6 +812,7 @@ class TestScheduleTreeParity(TestCase):
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
         self.assertEqual(w0, w1)
+        return codes0, codes1
 
     def _close(self, a, b):
         for x, y in zip(
@@ -1376,6 +1377,107 @@ class TestScheduleTreeParity(TestCase):
                     inside += checks(s.body)
         self.assertEqual(len(hoisted), 2, "check_bounds ahead of each reduce loop")
         self.assertEqual(inside, [], "a loop-invariant check left inside the loop")
+
+    # Size arguments are named in record order (Emitter.name_sizes): three
+    # shapes where the Emitter spells statements in another order than the
+    # bodies recorded them, each with two symbolic sizes so the order shows
+    # in the def line (`ks0, ks1`) and the wrapper call; _parity compares both
+
+    def _two_sizes(self, codes):
+        self.assertRegex("\n".join(codes), r"def triton_\w+\(.*\bks0, ks1\b")
+
+    def test_size_args_gptneo_hoisted_check_after_gather(self):
+        # GPTNeo infer: the token gather's bounds assert (in the loop) names
+        # the vocab rows first, the hoisted position check the table rows
+        # second
+        ids = torch.randint(0, 1000, (4, 128), device=GPU_TYPE)
+        wte = torch.randn(1000, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        wpe = torch.randn(130, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(2560, device=GPU_TYPE)
+        b = torch.randn(2560, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(wte, 0)
+        torch._dynamo.mark_dynamic(wpe, 0)
+
+        def fn(ids, wte, wpe, w, b):
+            pos = wpe[torch.arange(128, device=ids.device)]
+            return F.layer_norm((wte[ids] + pos).float(), (2560,), w, b)
+
+        _, codes = self._parity(
+            fn, (ids, wte, wpe, w, b), allowed=("merged_loop_invariant_assert",)
+        )
+        self._two_sizes(codes)
+
+    def test_size_args_hoisted_load_after_loop_load(self):
+        # a loop-invariant load with a symbolic stride (bias[:, :1] of a
+        # [rows, k] table) recorded after the row's load, whose symbolic row
+        # length is a stride: the tree hoists the bias load ahead of the loop
+        # and still names its size second
+        x = torch.randn(64, 4096, device=GPU_TYPE)
+        bias = torch.randn(64, 48, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        torch._dynamo.mark_dynamic(bias, 1)
+
+        def fn(x, bias):
+            y = x + bias[:, :1]
+            return y - y.mean(-1, keepdim=True)
+
+        _, codes = self._parity(fn, (x, bias))
+        self._two_sizes(codes)
+
+    def test_size_args_entry_named_at_first_use(self):
+        # a grid entry with a symbolic divisor (x0 = xindex % ks) is defined
+        # up front by the tree but named by Inductor at the first address
+        # using it; the first load here is reduction-only with a symbolic
+        # stride, so that stride is ks0 (the per-batch scale keeps the two
+        # grid dims apart: x1 = xindex // ks1)
+        x = torch.randn(6, 10, 512, device=GPU_TYPE)
+        w = torch.randn(512, 24, device=GPU_TYPE)
+        c = torch.randn(6, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        torch._dynamo.mark_dynamic(w, 1)
+
+        def fn(x, w, c):
+            return (w[:, 0] * x * c[:, None, None]).sum(-1)
+
+        _, codes = self._parity(fn, (x, w, c))
+        self._two_sizes(codes)
+
+    def test_size_args_misprediction_is_a_named_decline(self):
+        # the self-check: a dry pass that names nothing leaves every size to
+        # be named at emission, which the kernel reports and declines by name
+        from unittest import mock
+
+        from torch._inductor.schedule_tree import triton_emit
+
+        x = torch.randn(6, 10, 512, device=GPU_TYPE)
+        w = torch.randn(512, 24, device=GPU_TYPE)
+        c = torch.randn(6, device=GPU_TYPE)
+        y = torch.randn(64, 4096, device=GPU_TYPE)
+        bias = torch.randn(64, 48, device=GPU_TYPE)
+        for t in (x, w, y, bias):
+            torch._dynamo.mark_dynamic(t, 1)
+
+        def entry(x, w, c):
+            return (w[:, 0] * x * c[:, None, None]).sum(-1)
+
+        def hoisted(y, bias):
+            z = y + bias[:, :1]
+            return z - z.mean(-1, keepdim=True)
+
+        # emission order differs from record order in both shapes: without
+        # the dry pass every kernel declines
+        for fn, args in ((entry, (x, w, c)), (hoisted, (y, bias))):
+            with mock.patch.object(
+                triton_emit.Emitter, "name_sizes", lambda self: None
+            ):
+                _, _, _, shadow = self._run(fn, args, True)
+            self.assertTrue(shadow, shadow)
+            self.assertTrue(
+                all(
+                    s[0] == "fallback" and "size argument order" in s[2] for s in shadow
+                ),
+                shadow,
+            )
 
     def test_zz_gather_out_of_range_asserts(self):
         # the oracle cannot see a dropped assert (in-range inputs agree); a

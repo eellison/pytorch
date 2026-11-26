@@ -560,9 +560,9 @@ class _Recorder(DefaultHandler):
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
-        self.region.stmts.append(
-            Store(buf, index, value, mask, mode, reduction, self.in_reduction)
-        )
+        st = Store(buf, index, value, mask, mode, reduction, self.in_reduction)
+        st.seq = lw.prog.tick()
+        self.region.stmts.append(st)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value, reduction=True)

@@ -26,6 +26,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
@@ -36,6 +37,7 @@ from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..utils import (
     DelayReplaceLine,
+    generate_assert,
     IndentedBuffer,
     Placeholder,
     prefix_is_reduction,
@@ -149,6 +151,25 @@ class Env:
             b.clear()
 
 
+_SIZE_TYPES = (SymT.UNBACKED_INT, SymT.SIZE, SymT.PRECOMPUTED_SIZE, SymT.UNBACKED_FLOAT)
+_SPELLING_OPS = (
+    "index_expr",
+    "value_expr",
+    "check_bounds",
+    "indirect_indexing",
+    "load_seed",
+)
+
+
+def record_key(s: Any) -> Any:
+    """A statement's record position: its value's id, a Store's own tick."""
+    if isinstance(s, Store):
+        return s.seq
+    if isinstance(s, (Load, Op)):
+        return values(s.out)[0].id
+    return None
+
+
 class Adapter(TritonKernel):
     """TritonKernel hosting the ops handler, CSE, args and indexing for a
     Program; its range trees are the Program's dims, and its prologue, body
@@ -183,6 +204,32 @@ class Adapter(TritonKernel):
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
+        # size arguments are named in record order (Emitter.name_sizes): the
+        # record key of the statement being emitted, and where each size
+        # argument was first spelled, the self-check of that prediction
+        self.stmt_key: int | None = None
+        self.spelled: dict[Any, tuple[int, int]] = {}
+        self.spell_n = 0
+        self.predicted: list[Any] = []
+
+    def rename_indexing(self, index):
+        out = super().rename_indexing(index)
+        if not isinstance(index, (list, tuple)):
+            self.note_spelled(V.graph.sizevars.simplify(index).free_symbols)
+        return out
+
+    def note_spelled(self, keys: Any) -> None:
+        """Under a statement, the size arguments it spells (a size symbol, or
+        a seed offset's constant); the prologue and the dry pass note nothing."""
+        if self.stmt_key is None:
+            return
+        for key in sorted(keys, key=str):
+            if isinstance(key, sympy.Symbol) and not symbol_is_type(key, _SIZE_TYPES):
+                continue
+            self.spell_n += 1
+            at = (self.stmt_key, self.spell_n)
+            if key not in self.spelled or at < self.spelled[key]:
+                self.spelled[key] = at
 
     def construct_range_trees(
         self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim
@@ -254,6 +301,8 @@ class Adapter(TritonKernel):
             raise AssertionError("entries are emitted inside an Env")
         env = self.tree_env if entry.prefix in self.loop_prefixes else self.root
         if entry in env.emitted:
+            # Inductor names an entry's sizes at its first use, not up front
+            self.note_spelled(entry.expr.free_symbols)
             return
         env.emitted.add(entry)
         env.header.writeline(
@@ -341,6 +390,7 @@ class Emitter:
             for prm in sorted(p.params, key=lambda q: q.role != "in"):
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
+            self.name_sizes()
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
             k.root = k.tree_env = root
             self.prologue(root)
@@ -349,6 +399,14 @@ class Emitter:
                     self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
+            spelled = [
+                key for key, _ in sorted(k.spelled.items(), key=lambda kv: kv[1])
+            ]
+            if spelled != k.predicted:
+                raise NotImplementedError(
+                    f"schedule_tree: size argument order: named {k.predicted}, "
+                    f"spelled {spelled}"
+                )
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             k.active = OrderedSet(self.prefix.values())
@@ -450,6 +508,62 @@ class Emitter:
             pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
             raise NotImplementedError(f"schedule_tree: {prm.role} param {prm.name}")
+
+    def spelling(self, stmts: list[Any]) -> Any:
+        """The statements whose emission spells an address or a size."""
+        for s in stmts:
+            if isinstance(s, Loop):
+                yield from self.spelling(s.preamble)
+                yield from self.spelling(s.body)
+            elif isinstance(s, Masked):
+                yield from self.spelling(s.body)
+            elif isinstance(s, Load):
+                if not s.again:
+                    yield s
+            elif isinstance(s, Store) or (
+                isinstance(s, Op) and s.name in _SPELLING_OPS
+            ):
+                yield s
+
+    def name_sizes(self) -> None:
+        """Size arguments (`ks`) are named in record order, as Inductor names
+        them while walking the bodies, whatever order the Emitter spells the
+        statements in (a hoisted statement is spelled ahead of statements
+        recorded before it; entries are defined up front). A dry pass over
+        the spelling statements in record order drives TritonKernel's own
+        renaming (prepare_indexing: precompute and the entries of the index
+        in sorted order; rename_indexing: the index's sizes in sorted order)
+        on each statement's expressions into a scratch Env; the only
+        predicted condition is CSEProxy.indirect_indexing's. `source` checks
+        the names emission then spells against this prediction."""
+        k = self.k
+        scratch = Env(None, [d for d in self.p.dims if d.kind != "seq"])
+        k.root = k.tree_env = scratch
+        for s in sorted(self.spelling(self.p.body), key=record_key):
+            if isinstance(s, (Load, Store)):
+                index = s.index.xreplace(self.sub)
+                if isinstance(s, Store) and s.buf.role == "workspace":
+                    index = index + self.workspace[s.buf][2]
+                k.rename_indexing(k.prepare_indexing(index))
+            elif s.name in ("index_expr", "value_expr"):
+                k.rename_indexing(k.prepare_indexing(self.arg(s.args[0])))
+            elif s.name == "check_bounds":
+                k.rename_indexing(k.prepare_indexing(self.arg(s.kwargs["expr"])))
+                if s.kwargs["upper"]:
+                    k.rename_indexing(s.kwargs["size"])
+            elif s.name == "indirect_indexing":
+                # CSEProxy: the wrap-negative select spells the size through
+                # index_expr when the value may be negative, the bounds assert
+                # through check_bounds (a symbolic size always asserts upper)
+                size, b = s.kwargs["size"], s.args[0].bounds
+                if s.kwargs["wrap_neg"] and (b is None or b.lower < 0):
+                    k.rename_indexing(k.prepare_indexing(size))
+                if generate_assert(s.kwargs["check"]):
+                    k.rename_indexing(size)
+            elif s.name == "load_seed":
+                k.args.seed_offset("load_seed_offset", s.kwargs["offset"])
+        k.predicted = list(k.args.sizevars)
+        k.root = k.tree_env = None
 
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
         for s in stmts:
@@ -628,6 +742,15 @@ class Emitter:
 
     def _stmt(self, env: Env, s: Any) -> None:
         k = self.k
+        saved = k.stmt_key
+        k.stmt_key = record_key(s)
+        try:
+            self._emit(env, s)
+        finally:
+            k.stmt_key = saved
+
+    def _emit(self, env: Env, s: Any) -> None:
+        k = self.k
         if True:
             if isinstance(s, Op):
                 self.op(s)
@@ -690,6 +813,7 @@ class Emitter:
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
             # lifted to a kernel argument; not counted in num_load
             self.val[s.out] = V.ops.load_seed(s.args[0].name, s.kwargs["offset"])
+            self.k.note_spelled([sympy.Integer(s.kwargs["offset"])])
             return
         if s.name in ("rand", "randn", "randint64"):
             kw = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "ndim"}

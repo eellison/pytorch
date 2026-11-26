@@ -164,6 +164,10 @@ class Store:
     # issued inside a reduction's iteration space: the store's address sees
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
+    # record position (Program.tick, the clock Value ids come from): a Store
+    # defines no Value, and the order statements spell their addresses in
+    # names the kernel's size arguments
+    seq: int = -1
 
 
 @dataclasses.dataclass(eq=False)
@@ -388,9 +392,13 @@ class Program:
     indirect: dict[sympy.Symbol, Value] = dataclasses.field(default_factory=dict)
     _n: int = 0
 
-    def value(self) -> Value:
+    def tick(self) -> int:
+        """The record clock: Value ids, and a Store's `seq`."""
         self._n += 1
-        return Value(self._n)
+        return self._n
+
+    def value(self) -> Value:
+        return Value(self.tick())
 
     @property
     def grid(self) -> list[Dim]:
