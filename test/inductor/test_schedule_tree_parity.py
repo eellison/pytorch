@@ -146,7 +146,13 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # merged_loop_invariant_assert
     seen_asserts: set[str] = set()
     dup_asserts = 0
+    # a scalar (constant-address) load of a read-only input spelled again at
+    # the top level: Inductor's reload after a loop close (its CSE keeps the
+    # load's broadcast across the loop, not the load line) and the tree's
+    # one load: the counted rule merged_loop_invariant_load
+    scalar_reloads = 0
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
+    top = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
     out = []
     for l in lines:
         s = l.strip()
@@ -199,9 +205,12 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
             mr = _REDUCE_OP.match(md.group(2))
             if mr:
                 merged_reductions[mr.group(1)] += 1
-            mdl = re.match(r"^tl\.load\((in_ptr\d+) \+", md.group(2))
+            mdl = re.match(r"^tl\.load\((in_ptr\d+) \+ (\(\d+\)\))?", md.group(2))
             if mdl and mdl.group(1) not in stored_ptrs:
-                text_dup_loads += 1
+                if mdl.group(2) and indent == top == defs[md.group(2)][1]:
+                    scalar_reloads += 1
+                else:
+                    text_dup_loads += 1
             continue
         if (
             md
@@ -282,6 +291,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         n_red,
         text_dup_loads,
         dup_asserts,
+        scalar_reloads,
     )
 
 
@@ -388,13 +398,16 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0, r0, t0, a0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1, r1, t1, a1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0, r0, t0, a0, s0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1, r1, t1, a1, s1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
     if a0 != a1:
         rules["merged_loop_invariant_assert"] = abs(a0 - a1)
+    if s0 != s1:
+        rules["merged_loop_invariant_load"] = abs(s0 - s1)
+    h0, h1 = _fewer_loads(h0, s0), _fewer_loads(h1, s1)
     if d0 != d1:
         rules["merged_duplicate_load"] = abs(d0 - d1)
     if r0 != r1:
@@ -646,6 +659,36 @@ class TestParityClassifier(TestCase):
         self.assertFalse(r["semantic"], r["semantic"])
         self.assertTrue(classify(once, never)["semantic"])
         self.assertTrue(classify(twice, never)["semantic"])
+
+    def test_scalar_reload_after_loop_is_a_counted_rule(self):
+        # Inductor reloads a scalar input ahead of a second loop (the load
+        # line leaves its CSE at the loop close); the tree loads once. A
+        # second load of a non-scalar address, or one inside a loop, stays
+        # a visible duplicate
+        twice = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (0))",
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
+            "    tmp1 = tl.load(in_ptr1 + (xindex), xmask)",
+            "tmp2 = tl.load(in_ptr0 + (0))",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        once = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (0))",
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
+            "    tmp1 = tl.load(in_ptr1 + (xindex), xmask)",
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        r = classify(twice, once)
+        self.assertEqual(dict(r["rules"]), {"merged_loop_invariant_load": 1})
+        self.assertFalse(r["semantic"], r["semantic"])
+        self.assertTrue(r["head"])
+        inside = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (0))",
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
+            "    tmp1 = tl.load(in_ptr0 + (0))",
+            "tl.store(out_ptr0 + (xindex), tmp1, xmask)",
+        )
+        self.assertTrue(classify(inside, once)["semantic"])
 
     def test_grid_mask_where_is_a_counted_rule(self):
         a = _kernel(
@@ -1571,6 +1614,68 @@ class TestScheduleTreeParity(TestCase):
             if m.startswith("moves")
         ]
         self.assertTrue(any(m.count("size_default") == 2 for m in moves), moves)
+
+    # REALIZER_SHAPES.md arm 2: a pointwise epilogue over the reduce var's
+    # size that no access links to the reduction takes the reduce loop var
+    # (Inductor's numel == numel * rnumel); Inductor's second loop over r0_
+    # (looped) or the same tile (persistent) comes out identical
+
+    def test_epilogue_lm_loss_looped(self):
+        # the corpus's 20 LM-loss backward kernels: the epilogue re-iterates
+        # the vocab through reads nothing links (t[x], scalars, lsm[x, r])
+        N, Vb = 512, 32000
+        lsm = torch.randn(N, Vb, device=GPU_TYPE)
+        t = torch.randint(0, Vb, (N,), device=GPU_TYPE)
+        t[::7] = -100
+        g = torch.randn((), device=GPU_TYPE)
+
+        def fn(lsm, t, g):
+            valid = t != -100
+            n = valid.sum()
+            onehot = torch.arange(Vb, device=t.device)[None, :] == t[:, None]
+            grad = torch.where(valid[:, None], onehot.float() * (-g / n), 0.0)
+            return grad - torch.exp(lsm) * grad.sum(-1, keepdim=True)
+
+        # Inductor reloads the two scalars (g, n) ahead of its second loop
+        self._parity(fn, (lsm, t, g), allowed=("merged_loop_invariant_load",))
+        self._moved("size_default", "(r)")
+
+    def test_epilogue_embedding_layernorm(self):
+        # GPT-J / OPT / T5 infer: the LayerNorm epilogue's only r-read is the
+        # embedding gather (opaque), persistent and looped
+        for H in (768, 4096):
+            ids = torch.randint(0, 1000, (4, 32), device=GPU_TYPE)
+            wte = torch.randn(1000, H, device=GPU_TYPE, dtype=torch.bfloat16)
+            w = torch.randn(H, device=GPU_TYPE)
+            b = torch.randn(H, device=GPU_TYPE)
+
+            def fn(ids, wte, w, b):
+                return F.layer_norm(wte[ids].float(), (H,), w, b)
+
+            self._parity(fn, (ids, wte, w, b))
+            self._moved("size_default", "(r)")
+
+    def test_epilogue_pad_copy_inside_loop(self):
+        # BERT_pytorch #001: a numel * rnumel pointwise (the transposed copy
+        # of a padded-stride input) with no dependency on the sum beside it,
+        # placed inside the reduction loop as Inductor does
+        a = torch.randn(2048, 20032, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(a):
+            v = a[:, :20005]
+            return v.t().contiguous(), torch.exp(v.float().sum(0))
+
+        _, codes = self._parity(fn, (a,))
+        self._moved("size_default", "(r)")
+
+    def _moved(self, move, arm=""):
+        moves = [
+            m
+            for s in fusion.shadow_log
+            for m in (s.tree.split("\n") if s.tree else [])
+            if m.startswith("moves")
+        ]
+        self.assertTrue(any(f"{move}:" in m and arm in m for m in moves), moves)
 
     def test_zz_gather_out_of_range_asserts(self):
         # the oracle cannot see a dropped assert (in-range inputs agree); a

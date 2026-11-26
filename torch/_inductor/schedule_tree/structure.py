@@ -570,11 +570,17 @@ def default_align(
     reference's iter chain and its reduce chain against the reference's,
     digit by digit by flat place and size (`Cmp.eq`; a symbolic place it
     cannot prove is no match), an atom the anchor already shares with the
-    reference having to sit where the reference has it. A rename is per
-    loop var, applied to every holder; a component renames every candidate
-    the match names or nothing. Legality proves every in-kernel read on the
-    real indices after."""
-    aligned: list[str] = []
+    reference having to sit where the reference has it. A pointwise anchor
+    whose chain does not match the reference's iter chain may match its
+    iter chain followed by its reduce chain (Inductor's `numel == numel *
+    rnumel` with is_compatible: the reduce digits innermost), taking the
+    reduce loop vars; its placement, inside the reduction's loop or in a
+    sibling loop after it, is `_insert`'s and Inductor's node schedule's
+    as before. A rename is per loop var, applied to every holder; a
+    component renames every candidate the match names or nothing.
+    Legality proves every in-kernel read on the real indices after.
+    Returns (member, arm) pairs: the arm is "" or " (r)"."""
+    aligned: list[tuple[str, str]] = []
     if len(members) < 2 or any(m.bad for m in members):
         return aligned
     holders: dict[str, OrderedSet[str]] = collections.defaultdict(OrderedSet)
@@ -609,37 +615,46 @@ def default_align(
                 comp[a] = root
         for a in cands:
             comp[a] = root
+
+    def match(
+        chain: list[tuple[sympy.Expr, sympy.Expr, str]],
+        ref_chain: list[tuple[sympy.Expr, sympy.Expr, str]],
+        rename: dict[str, str],
+    ) -> bool:
+        if len(chain) != len(ref_chain):
+            return False
+        for (fp, q, a), (rfp, rq, ra) in zip(chain, ref_chain):
+            if not (cmp.eq(fp, rfp) and cmp.eq(q, rq)):
+                return False
+            if a in ref_atoms:
+                if a != ra:
+                    return False
+            elif rename.setdefault(a, ra) != ra:
+                return False
+        return True
+
+    rnumel = sympy.Mul(*[ref.ranges[v] for v in ref.reduce_vars])
+    mixed = ref_chains["reduce"] + [
+        (fp * rnumel, q, a) for fp, q, a in ref_chains["iter"]
+    ]
     for root in OrderedSet(comp.values()):
         anchor = by_name[root]
         rename: dict[str, str] = {}
         chains = _chains(anchor)
-        for role in ("iter", "reduce"):
-            chain, ref_chain = chains[role], ref_chains[role]
-            if not chain:
-                continue
-            if len(chain) != len(ref_chain):
-                rename = {}
-                break
-            for (fp, q, a), (rfp, rq, ra) in zip(chain, ref_chain):
-                if not (cmp.eq(fp, rfp) and cmp.eq(q, rq)):
-                    rename = {}
-                    break
-                if a in ref_atoms:
-                    if a != ra:
-                        rename = {}
-                        break
-                elif rename.setdefault(a, ra) != ra:
-                    rename = {}
-                    break
-            else:
-                continue
-            break
-        if not rename:
+        arm = ""
+        ok = match(chains["iter"], ref_chains["iter"], rename) and (
+            not chains["reduce"]
+            or match(chains["reduce"], ref_chains["reduce"], rename)
+        )
+        if not ok and not chains["reduce"] and ref_chains["reduce"]:
+            rename, arm = {}, " (r)"
+            ok = match(chains["iter"], mixed, rename)
+        if not ok or not rename:
             continue
         for m in members:
             if not any(a in rename for a in m.parallel + m.reduced):
                 continue
-            aligned.append(m.name)
+            aligned.append((m.name, arm))
             m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
             m.parallel = [rename.get(a, a) for a in m.parallel]
             m.reduced = [rename.get(a, a) for a in m.reduced]
@@ -928,7 +943,8 @@ class Kernel:
         named = {m.name: m for m in members}
         self.moves: list[str] = [f"split:{n}.{named[n].vars[i]}" for n, i in self.split]
         self.moves += [
-            f"size_default:{n}" for n in default_align(members, self.sizes, self.cmp)
+            f"size_default:{n}{arm}"
+            for n, arm in default_align(members, self.sizes, self.cmp)
         ]
         self.moves += [
             f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque

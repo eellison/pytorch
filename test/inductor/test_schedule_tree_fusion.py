@@ -1127,6 +1127,142 @@ split node var op1.d1 -> (l1[469], l0[64])
                 [m for m in k.moves if m.startswith("size_default")], [], k.show()
             )
 
+    def test_size_default_pointwise_into_reduction(self):
+        # REALIZER_SHAPES.md arm 2: a pointwise anchor whose flat chain is
+        # the reference's iter chain followed by its reduce chain takes the
+        # reduce loop var (Inductor's numel == numel * rnumel); no dependency
+        # clause, placement decides inside-the-loop vs after it
+        N, R = 512, 32000
+
+        def sdm(k):
+            return sorted(m for m in k.moves if m.startswith("size_default"))
+
+        with V.set_graph_handler(_FakeGraph()):
+            # LM loss: the pointwise's vocab digit is linked by nothing
+            k = Kernel(
+                [
+                    _node("op0", [(d0, N)], [(d1, R)], [("t", d0)], [("s", d0)], "sum"),
+                    _node(
+                        "op1",
+                        [(d0, N), (d1, R)],
+                        [],
+                        [("lsm", R * d0 + d1), ("t", d0), ("s", d0)],
+                        [("o", R * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(sdm(k), ["size_default:op1 (r)"])
+            self.assertEqual(
+                k.by_name["op1"].parallel,
+                k.by_name["op0"].parallel + k.by_name["op0"].reduced,
+            )
+            # BERT #001: a numel * rnumel pointwise with no dependency on the
+            # reduction, the padded stride leaving its x digit unlinked
+            k = Kernel(
+                [
+                    _node(
+                        "op797",
+                        [(d0, 20005), (d1, 2048)],
+                        [],
+                        [("buf1", d0 + 20032 * d1)],
+                        [("buf797", 2048 * d0 + d1)],
+                    ),
+                    _node(
+                        "op802",
+                        [(d0, 20005)],
+                        [(d1, 2048)],
+                        [("buf1", d0 + 20032 * d1)],
+                        [("buf802", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op803", [(d0, 20005)], [], [("buf802", d0)], [("buf803", d0)]
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(sdm(k), ["size_default:op797 (r)"])
+            self.assertEqual(
+                k.by_name["op797"].parallel,
+                k.by_name["op802"].parallel + k.by_name["op802"].reduced,
+            )
+            # partial link (mobilenet_v3's shape): the outer reduce digit linked
+            # through w, the inner one private; matched by flat place
+            k = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 672)],
+                        [(d1, 32), (d2, 49)],
+                        [("x", 1568 * d0 + 49 * d1 + d2), ("w", d1)],
+                        [("s", d0)],
+                        "sum",
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 672), (d1, 32), (d2, 49)],
+                        [],
+                        [("y", 1568 * d0 + 49 * d1 + d2), ("w", d1), ("s", d0)],
+                        [("o", 1568 * d0 + 49 * d1 + d2)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(sdm(k), ["size_default:op1 (r)"])
+            self.assertEqual(
+                k.by_name["op1"].parallel,
+                k.by_name["op0"].parallel + k.by_name["op0"].reduced,
+            )
+            # negative: a transposed epilogue (R outer, N inner) with no shared
+            # read; Inductor's is_compatible refuses it, so no rename at all
+            k = Kernel(
+                [
+                    _node("op0", [(d0, N)], [(d1, R)], [("t", d0)], [("s", d0)], "sum"),
+                    _node(
+                        "op1",
+                        [(d0, R), (d1, N)],
+                        [],
+                        [("w", N * d0 + d1), ("s", d1)],
+                        [("o", N * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertEqual(sdm(k), [], k.show())
+            # negative: the reference would need a split ((2N, R/2) against
+            # (N | R)): the residual, no rename
+            k = Kernel(
+                [
+                    _node("op0", [(d0, N)], [(d1, R)], [("t", d0)], [("s", d0)], "sum"),
+                    _node(
+                        "op1",
+                        [(d0, 2 * N), (d1, R // 2)],
+                        [],
+                        [("w", (R // 2) * d0 + d1)],
+                        [("o", (R // 2) * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertEqual(sdm(k), [], k.show())
+            # negative: a symbolic place Cmp.eq cannot prove: no rename, no guard
+            s0, s1 = sympy.symbols("s0 s1", integer=True, positive=True)
+            k = Kernel(
+                [
+                    _node(
+                        "op0", [(d0, N)], [(d1, s0)], [("t", d0)], [("s", d0)], "sum"
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, N), (d1, s1)],
+                        [],
+                        [("w", s1 * d0 + d1), ("s", d0)],
+                        [("o", s1 * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertEqual(sdm(k), [], k.show())
+            self.assertEqual(V.graph.sizevars.shape_env.guards, [])
+
     def test_size_default_respects_roles_and_links(self):
         # mix-order sum(0)/sum(1): both vars are linked through the parsed read
         # of x, nothing private, the default does not fire; a lonely member
