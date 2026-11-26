@@ -1713,6 +1713,23 @@ class TestScheduleTreeParity(TestCase):
         ]
         self.assertTrue(any(f"{move}:" in m and arm in m for m in moves), moves)
 
+    def test_maxpool_offsets_split_seed(self):
+        # REALIZER_SHAPES.md arm 3 (resnet18 / resnext50 / dp_cifar10): the
+        # training max-pool's values and offsets nodes iterate (N*C, H, W)
+        # while the channels-last copy of the values splits N*C into (N, C);
+        # the offsets node shares no buffer with the copy, so its 1024 digit
+        # spans the reference's 64 x 16 at the same flat place: a split seed,
+        # then the pieces align, and Inductor's (y 1024, x 3136) kernel comes
+        # out identical
+        x = torch.randn(16, 64, 112, 112, device=GPU_TYPE, requires_grad=True)
+
+        def fn(x):
+            v = F.max_pool2d(F.relu(x), 3, 2, 1)
+            return v.permute(0, 2, 3, 1).contiguous()
+
+        self._parity(fn, (x,))
+        self._moved("size_default", "(split 1024=16x64)")
+
     def test_zz_gather_out_of_range_asserts(self):
         # the oracle cannot see a dropped assert (in-range inputs agree); a
         # position past the symbolic row count must trap in the tree's kernel

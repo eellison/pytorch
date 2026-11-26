@@ -546,18 +546,22 @@ class _Points:
         return True
 
 
-def _chains(m: Member) -> dict[str, list[tuple[sympy.Expr, sympy.Expr, str]]]:
+Digit = tuple[sympy.Expr, sympy.Expr, str, sympy.Symbol, sympy.Expr]
+
+
+def _chains(m: Member) -> dict[str, list[Digit]]:
     """The member's flat digit chains per role, innermost digit first: (flat
-    place, size, atom), the flat place being the digit's place within its var
-    times the ranges of the inner vars of the same role (the node's row-major
-    index, as Inductor's is_compatible reads the node's ranges)."""
-    out: dict[str, list[tuple[sympy.Expr, sympy.Expr, str]]] = {}
+    place, size, atom, var, place within the var), the flat place being the
+    digit's place within its var times the ranges of the inner vars of the
+    same role (the node's row-major index, as Inductor's is_compatible reads
+    the node's ranges)."""
+    out: dict[str, list[Digit]] = {}
     for role, vs in (("iter", m.iter_vars), ("reduce", m.reduce_vars)):
-        chain: list[tuple[sympy.Expr, sympy.Expr, str]] = []
+        chain: list[Digit] = []
         inner: sympy.Expr = sympy.S.One
         for v in reversed(vs):
             for p, q in m.var_digits.get(v, []):
-                chain.append((p * inner, q / p, m.digit_atom[(v, p)]))
+                chain.append((p * inner, q / p, m.digit_atom[(v, p)], v, p))
             inner = inner * m.ranges[v]
         out[role] = chain
     return out
@@ -586,11 +590,19 @@ def default_align(
     sibling loop after it, is `_insert`'s and Inductor's node schedule's
     as before. A rename is per loop var, applied to every holder; a
     component renames every candidate the match names or nothing.
+    When no arm matches because one candidate digit spans a run of
+    reference digits at its flat place (resnet's max-pool `p0[1024]` against
+    `l0[64] x l1[16]`), the third arm asks for a split of that digit at the
+    first reference boundary: a seed `{(member, var position): place}` the
+    caller feeds back through `Kernel`'s split refinement, after which the
+    pieces match by flat place and size. Only the candidate is ever split;
+    a reference digit spanning several candidate digits is no match.
     Legality proves every in-kernel read on the real indices after.
-    Returns (member, arm) pairs: the arm is "" or " (r)"."""
+    Returns ((member, arm) pairs, the wanted split): the arm is "" or " (r)"."""
     aligned: list[tuple[str, str]] = []
+    wanted: dict[tuple[str, int], int] = {}
     if len(members) < 2 or any(m.bad for m in members):
-        return aligned
+        return aligned, wanted
     holders: dict[str, OrderedSet[str]] = collections.defaultdict(OrderedSet)
     for m in members:
         for a in m.parallel + m.reduced:
@@ -625,13 +637,11 @@ def default_align(
             comp[a] = root
 
     def match(
-        chain: list[tuple[sympy.Expr, sympy.Expr, str]],
-        ref_chain: list[tuple[sympy.Expr, sympy.Expr, str]],
-        rename: dict[str, str],
+        chain: list[Digit], ref_chain: list[Digit], rename: dict[str, str]
     ) -> bool:
         if len(chain) != len(ref_chain):
             return False
-        for (fp, q, a), (rfp, rq, ra) in zip(chain, ref_chain):
+        for (fp, q, a, _, _), (rfp, rq, ra, _, _) in zip(chain, ref_chain):
             if not (cmp.eq(fp, rfp) and cmp.eq(q, rq)):
                 return False
             if a in ref_atoms:
@@ -641,9 +651,28 @@ def default_align(
                 return False
         return True
 
+    def seed(anchor: Member, chain: list[Digit], ref_chain: list[Digit]) -> bool:
+        # the first candidate digit that spans whole reference digits from
+        # its flat place: cut it at the first boundary
+        j = 0
+        for fp, q, a, v, p in chain:
+            while j < len(ref_chain) and cmp.lt(ref_chain[j][0], fp):
+                j += 1
+            if j >= len(ref_chain) or not cmp.eq(ref_chain[j][0], fp):
+                return False
+            rq = ref_chain[j][1]
+            if cmp.eq(q, rq):
+                j += 1
+                continue
+            if a not in ref_atoms and cmp.lt(rq, q) and cmp.divides(rq, q):
+                wanted[(anchor.name, anchor.vars.index(v))] = p * rq
+                return True
+            return False
+        return False
+
     rnumel = sympy.Mul(*[ref.ranges[v] for v in ref.reduce_vars])
     mixed = ref_chains["reduce"] + [
-        (fp * rnumel, q, a) for fp, q, a in ref_chains["iter"]
+        (fp * rnumel, q, a, v, p) for fp, q, a, v, p in ref_chains["iter"]
     ]
     for root in OrderedSet(comp.values()):
         anchor = by_name[root]
@@ -657,7 +686,16 @@ def default_align(
         if not ok and not chains["reduce"] and ref_chains["reduce"]:
             rename, arm = {}, " (r)"
             ok = match(chains["iter"], mixed, rename)
-        if not ok or not rename:
+        if not ok:
+            # the third arm: a split seed, applied by the caller's refinement
+            for role in ("iter", "reduce"):
+                if chains[role] and seed(anchor, chains[role], ref_chains[role]):
+                    break
+            else:
+                if not chains["reduce"] and ref_chains["reduce"]:
+                    seed(anchor, chains["iter"], mixed)
+            continue
+        if not rename:
             continue
         for m in members:
             if not any(a in rename for a in m.parallel + m.reduced):
@@ -675,7 +713,7 @@ def default_align(
         for old, new in rename.items():
             holders[new] |= holders.pop(old)
             sizes.pop(old, None)
-    return aligned
+    return aligned, wanted
 
 
 def unify(
@@ -927,11 +965,13 @@ class Kernel:
         members: list[Member],
         split: dict[tuple[str, int], int] | None = None,
         grid_reduced: dict[str, sympy.Symbol] | None = None,
+        refined: OrderedSet[tuple[str, int]] | None = None,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
         re-planned body (the split move: the var is cut into (chunks,
-        within-chunk) atoms); `grid_reduced` names, per
+        within-chunk) atoms); the keys in `refined` are the size default's
+        own seeds (its third arm) and print as that move; `grid_reduced` names, per
         member, a reduce var whose outermost atom is a reduce level placed
         across programs: the member writes one partial per program and the
         level is finalized after the kernel (`finalize`, per atom; only the
@@ -940,6 +980,7 @@ class Kernel:
         self.cmp = Cmp()
         self.error: str | None = None
         self.split = dict(split or {})
+        self.refined: OrderedSet[tuple[str, int]] = OrderedSet(refined or ())
         written = OrderedSet(b for m in members for b in m.write_bufs)
         readers = collections.Counter(b for m in members for b in m.read_bufs)
         linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
@@ -952,11 +993,18 @@ class Kernel:
         # every move names itself: "Inductor + moves" is read off this list,
         # and a kernel with no moves must be Inductor's text (census rule)
         named = {m.name: m for m in members}
-        self.moves: list[str] = [f"split:{n}.{named[n].vars[i]}" for n, i in self.split]
-        self.moves += [
-            f"size_default:{n}{arm}"
-            for n, arm in default_align(members, self.sizes, self.cmp)
-        ]
+        self.moves: list[str] = []
+        for n, i in self.split:
+            m, v = named[n], named[n].vars[i]
+            if (n, i) in self.refined:
+                pieces = "x".join(
+                    str(q / p) for p, q in reversed(m.var_digits.get(v, []))
+                )
+                self.moves.append(f"size_default:{n} (split {m.ranges[v]}={pieces})")
+            else:
+                self.moves.append(f"split:{n}.{v}")
+        aligned, self.wanted_split = default_align(members, self.sizes, self.cmp)
+        self.moves += [f"size_default:{n}{arm}" for n, arm in aligned]
         self.moves += [
             f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque
         ]

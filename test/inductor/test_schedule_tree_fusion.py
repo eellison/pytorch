@@ -1395,6 +1395,56 @@ split node var op1.d1 -> (l1[469], l0[64])
                 k.by_name["B"].digit_atom[(q1, sympy.S.One)],
             )
 
+    def test_size_default_split_seed(self):
+        # REALIZER_SHAPES.md arm 3 (resnet18's max-pool + BN apply): op17's
+        # read of buf14 as [16, 64, 3136] splits op14's p0 into 64 x 16;
+        # op15 reads the same input but writes its own buffer, so its p0
+        # stays one digit of 1024. The default asks for the split at the
+        # first reference boundary; re-unified, the pieces match by flat
+        # place and the kernel is one grid
+        taps = [-113, -112, -111, -1, 0, 1, 111, 112, 113]
+        src = 12544 * d0 + 224 * d1 + 2 * d2
+        pool = [(d0, 1024), (d1, 56), (d2, 56)]
+
+        def members():
+            return [
+                _node(
+                    "op14",
+                    pool,
+                    [],
+                    [("buf13", src + t) for t in taps],
+                    [("buf14", 3136 * d0 + 56 * d1 + d2)],
+                ),
+                _node(
+                    "op15",
+                    pool,
+                    [],
+                    [("buf13", src + t) for t in taps],
+                    [("buf15", 3136 * d0 + 56 * d1 + d2)],
+                ),
+                _node(
+                    "op17",
+                    [(d0, 16), (d1, 64), (d2, 3136)],
+                    [],
+                    [("buf14", 200704 * d0 + 3136 * d1 + d2)],
+                    [("buf17", 200704 * d0 + d1 + 64 * d2)],
+                ),
+            ]
+
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(members())
+            self.assertEqual(k.wanted_split, {("op15", 0): 64}, k.show())
+            self.assertEqual([m for m in k.moves if m.startswith("size_default")], [])
+            k = Kernel(members(), k.wanted_split, None, OrderedSet(k.wanted_split))
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(k.wanted_split, {})
+            self.assertEqual(
+                sorted(m for m in k.moves if m.startswith("size_default")),
+                ["size_default:op15", "size_default:op15 (split 1024=16x64)"],
+            )
+            self.assertEqual(k.by_name["op15"].parallel, k.by_name["op14"].parallel)
+            self.assertEqual(len(k.grid), 4, k.show())
+
     def test_size_default_respects_roles_and_links(self):
         # mix-order sum(0)/sum(1): both vars are linked through the parsed read
         # of x, nothing private, the default does not fire; a lonely member

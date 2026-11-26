@@ -426,6 +426,7 @@ def plan_kernel(
     renames: dict[str, str] | None = None,
     codegen: bool = False,
     inductor_only: bool = False,
+    refined: OrderedSet[tuple[str, int]] | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -443,7 +444,16 @@ def plan_kernel(
         if m.bad:
             return None, f"{m.name}: {m.bad}"
     split = dict(split or {})
-    kernel = Kernel(members, split, grid_reduced)
+    refined = OrderedSet(refined or ())
+    kernel = Kernel(members, split, grid_reduced, refined)
+    # the size default's third arm: a candidate digit split at a reference
+    # boundary, then unified again (REALIZER_SHAPES.md)
+    for _ in range(4):
+        if kernel.error or not kernel.wanted_split:
+            break
+        split.update(kernel.wanted_split)
+        refined |= OrderedSet(kernel.wanted_split)
+        kernel = Kernel(members, split, grid_reduced, refined)
     n_opaque = sum(a.opaque for m in members for a in m.accesses)
     n_gathers = sum(a.indirect for m in members for a in m.accesses)
     n_rng = sum(1 for m in members if m.body is not None and m.body.has_op("load_seed"))
@@ -467,7 +477,7 @@ def plan_kernel(
                         real = res
                         break
                     split.update(res)
-                    kernel = Kernel(members, split, grid_reduced)
+                    kernel = Kernel(members, split, grid_reduced, refined)
                     if kernel.error:
                         return None, _why(
                             kernel.error, n_opaque, n_gathers, n_rng, n_alias
@@ -753,6 +763,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.plan.min_programs,
         node.plan.renames,
         codegen=True,
+        refined=node.plan.kernel.refined,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
