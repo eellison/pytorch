@@ -517,10 +517,18 @@ class _UF:
 
 
 class _Points:
-    """Breakpoints of one var or buffer: hard split places plus soft ends."""
+    """Breakpoints of one var or buffer: hard split places plus soft ends. A
+    var starts at its place 1; a buffer has no place of its own unless the
+    kernel writes it (the writer's stride-1 digit): an input's places are
+    only those its readers' terms and the split seeds put there, so a term
+    refines its var only where another access put a place inside its span
+    (INDEX_EXPR_DIGITS.md: the base point mapped through a term's `lo` was
+    splitting vars Inductor's range tree keeps whole)."""
 
     def __init__(self, top: sympy.Expr | None) -> None:
-        self.splits: OrderedSet[sympy.Expr] = OrderedSet([sympy.S.One])
+        self.splits: OrderedSet[sympy.Expr] = OrderedSet(
+            [sympy.S.One] if top is not None else []
+        )
         self.ends: OrderedSet[sympy.Expr] = OrderedSet()
         self.top = top  # the var's own range; None for buffers
 
@@ -676,7 +684,8 @@ def unify(
     split: dict[tuple[str, int], int] | None = None,
 ) -> dict[str, sympy.Expr]:
     """Refine members' vars and buffers into digits until all accesses agree;
-    union digits linked by an access. Fills each member's digits, atoms and
+    union digits linked by an access. An input has no place of its own (see
+    _Points). Fills each member's digits, atoms and
     roles; returns atom -> size. Members whose structure cannot be expressed
     (non-divisible chain, incomparable symbolic places, two digits of one var
     on one atom) get `bad` set."""
@@ -701,6 +710,8 @@ def unify(
     ]
     for _, a in acc:
         pts.setdefault(a.buf, _Points(None))
+        if a.buf in written:
+            pts[a.buf].splits.add(sympy.S.One)
 
     def hi_of(m: Member, t: Term) -> sympy.Expr:
         return t.hi if t.hi is not None else m.ranges[t.var]

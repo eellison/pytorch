@@ -1115,7 +1115,9 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertEqual(k.by_name["op7"].parallel, k.by_name["op5"].parallel)
             self.assertEqual(k.by_name["op9"].parallel, k.by_name["op8"].parallel)
-            self.assertEqual(len(k.grid), 4, k.show())
+            # Inductor's three node ranges: the table term no longer splits
+            # the lane var (an input has no place of its own)
+            self.assertEqual(len(k.grid), 3, k.show())
             # negative control: the k pair reads the table through d2 at the
             # position var's place (the shared atom sits elsewhere): no rename
             k = Kernel(
@@ -1262,6 +1264,136 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertEqual(sdm(k), [], k.show())
             self.assertEqual(V.graph.sizevars.shape_env.guards, [])
+
+    def test_input_has_no_base_point(self):
+        # INDEX_EXPR_DIGITS.md: a buffer written outside the kernel has no
+        # intrinsic place 1, so a term on an input refines its var only where
+        # another access put a place inside its span. The rotary table term
+        # (lo 2, hi 64 on a 256 var) and two flat readers of scale[p // 16]
+        # keep whole vars, as Inductor's range tree does; in-kernel buffers,
+        # a partial link and an aligned partner still split and link as before
+        from torch.utils._sympy.functions import FloorDiv as FD, ModularIndexing as MI
+
+        p0, p1, q0, q1 = sympy.symbols("p0 p1 q0 q1", integer=True, nonnegative=True)
+
+        def digits(k, name, v):
+            return [(str(p), str(q)) for p, q in k.by_name[name].var_digits[v]]
+
+        def sdm(k):
+            return sorted(m for m in k.moves if m.startswith("size_default"))
+
+        with V.set_graph_handler(_FakeGraph()):
+
+            def tab(v0, v1):
+                return [
+                    ("tab", 64 * v0 + MI(v1, 2, 32)),
+                    ("tab", 32 + 64 * v0 + MI(v1, 2, 32)),
+                ]
+
+            k = Kernel(
+                [
+                    _node(
+                        "A",
+                        [(p0, 128), (p1, 256)],
+                        [],
+                        tab(p0, p1),
+                        [("oa", 256 * p0 + p1)],
+                    ),
+                    _node(
+                        "B",
+                        [(p0, 128), (p1, 256)],
+                        [],
+                        tab(p0, p1),
+                        [("ob", 256 * p0 + p1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(digits(k, "A", p1), [("1", "256")])
+            self.assertEqual(digits(k, "B", p1), [("1", "256")])
+            self.assertEqual(sdm(k), ["size_default:B"])
+            k = Kernel(
+                [
+                    _node(
+                        "A",
+                        [(p0, 256)],
+                        [],
+                        [("scale", FD(p0, 16)), ("xa", p0)],
+                        [("oa", p0)],
+                    ),
+                    _node(
+                        "B",
+                        [(q0, 256)],
+                        [],
+                        [("scale", FD(q0, 16)), ("xb", q0)],
+                        [("ob", q0)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(digits(k, "A", p0), [("1", "256")])
+            self.assertEqual(digits(k, "B", q0), [("1", "256")])
+            self.assertEqual(sdm(k), ["size_default:B"])
+            # negative controls: an in-kernel producer keeps its place 1, so
+            # the consumer's p // 8 still splits p at 8
+            k = Kernel(
+                [
+                    _node("P", [(q0, 32)], [], [("x", q0)], [("s", q0)]),
+                    _node("C", [(p0, 256)], [], [("s", FD(p0, 8))], [("o", p0)]),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(digits(k, "C", p0), [("1", "8"), ("8", "256")])
+            # the partial link w[p % 64] against a (8, 32) partner: the partner's
+            # point 32 splits p and links the inner digits
+            k = Kernel(
+                [
+                    _node(
+                        "A",
+                        [(p0, 256)],
+                        [],
+                        [("w", MI(p0, 1, 64)), ("x", p0)],
+                        [("oa", p0)],
+                    ),
+                    _node(
+                        "B",
+                        [(q0, 8), (q1, 32)],
+                        [],
+                        [("w", 32 * q0 + q1), ("x", 32 * q0 + q1)],
+                        [("ob", 32 * q0 + q1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                k.by_name["A"].digit_atom[(p0, sympy.S.One)],
+                k.by_name["B"].digit_atom[(q1, sympy.S.One)],
+            )
+            # the rotary term against a (128, 32) partner reading the table
+            # densely: full alignment, the lane digit at 2 linked to the partner's
+            k = Kernel(
+                [
+                    _node(
+                        "A",
+                        [(p0, 128), (p1, 256)],
+                        [],
+                        tab(p0, p1),
+                        [("oa", 256 * p0 + p1)],
+                    ),
+                    _node(
+                        "B",
+                        [(q0, 128), (q1, 32)],
+                        [],
+                        [("tab", 64 * q0 + q1)],
+                        [("ob", 32 * q0 + q1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                k.by_name["A"].digit_atom[(p1, sympy.Integer(2))],
+                k.by_name["B"].digit_atom[(q1, sympy.S.One)],
+            )
 
     def test_size_default_respects_roles_and_links(self):
         # mix-order sum(0)/sum(1): both vars are linked through the parsed read

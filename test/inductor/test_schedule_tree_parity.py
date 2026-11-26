@@ -1575,6 +1575,42 @@ class TestScheduleTreeParity(TestCase):
 
         self._parity(fn, (torch.randn(64, 8192, device=GPU_TYPE),))
 
+    def _rotary(self, gathered):
+        B, S, D, R = 16, 128, 256, 64
+
+        def rot(x):
+            x1, x2 = x[..., ::2], x[..., 1::2]
+            return torch.stack((-x2, x1), -1).flatten(-2)
+
+        def fn(q, k, sincos, pos):
+            sc = sincos[pos] if gathered else sincos
+            sin = sc[:, : R // 2].repeat_interleave(2, -1)[None]
+            cos = sc[:, R // 2 :].repeat_interleave(2, -1)[None]
+
+            def apply(x):
+                xr, xp = x[..., :R], x[..., R:]
+                return torch.cat([xr * cos + rot(xr) * sin, xp], -1)
+
+            rq, rk = apply(q), apply(k)
+            t = lambda x: x.permute(1, 0, 2).contiguous()  # noqa: E731
+            return t(rq), t(rk), rq, rk
+
+        q = torch.randn(B, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        k = torch.randn(B, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        sincos = torch.randn(S, R, device=GPU_TYPE, dtype=torch.bfloat16)
+        pos = torch.arange(S, device=GPU_TYPE)
+        self._parity(fn, (q, k, sincos, pos))
+        self._moved("size_default")
+
+    def test_rotary_positional_table(self):
+        # INDEX_EXPR_DIGITS.md: the positional sin/cos table is an affine
+        # linking read whose (p // 2) % 32 term used to split the lane var at
+        # 2 through the buffer's base point, spelling the cat predicate
+        # `x0 % 2` through the tree's digits (GPT-J's 224 hunks). An input
+        # has no place of its own: the var stays whole, the text is Inductor's
+        # (test_rotary_pairs_coiterate is the gathered-table variant)
+        self._rotary(gathered=False)
+
     def test_rotary_pairs_coiterate(self):
         # REALIZER_SHAPES.md arm 1 (GPT-J's rotary): q and k rotated with one
         # gathered sin/cos table, each kept and copied transposed, so each
