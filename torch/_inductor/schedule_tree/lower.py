@@ -231,6 +231,35 @@ class _Recorder(DefaultHandler):
                     subs[sym] = first
         return expr.xreplace(subs) if subs else expr
 
+    def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
+        """Where a memory op on `expr` is issued: the outermost region that
+        binds the dims it spans (TritonKernel lifts loop-invariant loads out
+        of the loop), never under a predicate (a computed predicate is bound
+        where it was computed) and never above the region defining an
+        indirect value in `expr`. Returns the region and, when it is an
+        ancestor of the current one, the loop body the statement precedes."""
+        region = self.region
+        if self.pred is None:
+            while region.parent is not None and region.loop.dim not in span:
+                region = region.parent
+        chain = self.region.chain()
+        for sym in expr.free_symbols:
+            v = self.lw.prog.indirect.get(sym)
+            if v is not None and self.depth(v) > chain.index(region):
+                region = chain[self.depth(v)]
+        if region is self.region:
+            return region, None
+        return region, next(r for r in chain if r.parent is region)
+
+    def place(self, region: Region, stmt: Any) -> None:
+        """Append `stmt` to `region`, or to the preamble of the loop the
+        current region sits under when `region` is an ancestor."""
+        if region is self.region:
+            region.stmts.append(stmt)
+        else:
+            inner = next(r for r in self.region.chain() if r.parent is region)
+            region.before(inner, stmt)
+
     def check_bounds(self, expr: Any, size: Any, lower: bool, upper: bool) -> None:
         """ops.check_bounds: the kernel asserts a composite address is in
         range (a scatter's or a clamped gather's). An Op with the address as
@@ -239,7 +268,11 @@ class _Recorder(DefaultHandler):
         expr = self.canon(expr)
         self.lw.note_syms(expr, size)
         kw = {"expr": expr, "size": size, "lower": lower, "upper": upper}
-        self.lw.op(self.region, "check_bounds", (), kw)
+        # anchored as a load of that address would be: TritonKernel hoists a
+        # loop-invariant check ahead of the loop with the loads it belongs to
+        span = OrderedSet(self.index_dims(expr)) | self.lw.span_of(self.pred)
+        region, before = self.anchor(expr, span)
+        self.lw.op(region, "check_bounds", (), kw, before=before)
 
     def load_seed(self, name: str, offset: Any) -> Any:
         """ops.load_seed: the seed of a random op, a scalar read of the graph's
@@ -423,20 +456,7 @@ class _Recorder(DefaultHandler):
             # the range-tree masks only: the predicate is the region's
             mask = self.mask_for(dims)
             span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
-            # issued in the outermost region that binds its address and mask
-            # (TritonKernel lifts loop-invariant loads to the body); a computed
-            # predicate is bound where it was computed
-            region = self.region
-            if self.pred is None:
-                while region.parent is not None and region.loop.dim not in span:
-                    region = region.parent
-            # a gathered address is bound where its index value is defined,
-            # not only by the dims it varies along
-            chain = self.region.chain()
-            for sym in index.free_symbols:
-                v = lw.prog.indirect.get(sym)
-                if v is not None and self.depth(v) > chain.index(region):
-                    region = chain[self.depth(v)]
+            region, _ = self.anchor(index, span)
 
             fresh: dict[str, Any] = {}
             # a zero `other` of a direct-path body spells as the default
@@ -451,11 +471,7 @@ class _Recorder(DefaultHandler):
                 ld = Load(buf, index, mask, other, out, self.in_reduction)
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
-                if region is self.region:
-                    region.stmts.append(ld)
-                else:
-                    inner = next(r for r in self.region.chain() if r.parent is region)
-                    region.before(inner, ld)
+                self.place(region, ld)
                 lw.span[out] = span
                 out.dims, out.dtype = lw.ordered(span), buf.dtype
                 lw.region_of[id(out)] = region
@@ -474,11 +490,7 @@ class _Recorder(DefaultHandler):
                 rd = Load(
                     buf, index, mask, ld.other, out, self.in_reduction, again=True
                 )
-                if region is self.region:
-                    region.stmts.append(rd)
-                else:
-                    inner = next(r for r in self.region.chain() if r.parent is region)
-                    region.before(inner, rd)
+                self.place(region, rd)
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):

@@ -570,6 +570,20 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
             if isinstance(s, Op):
                 for a in s.args:
                     check_use(a, s.name)
+                if s.name == "check_bounds":
+                    # the checked address, like a Load's: its indirect symbols
+                    # bound and defined where the Op sits
+                    for sym in s.kwargs["expr"].free_symbols:
+                        if symbol_is_type(sym, SymT.INDIRECT):
+                            v = prog.indirect.get(sym)
+                            if v is None:
+                                problems.append(
+                                    f"check_bounds: unbound indirect symbol {sym}"
+                                )
+                            elif v not in defined:
+                                problems.append(
+                                    f"check_bounds: indirect {sym} used before {v}"
+                                )
                 vals = [a for a in s.args if isinstance(a, Value)]
                 if all(a in crossing for a in vals):
                     crossing.add(s.out)  # computed from indices and constants
@@ -755,7 +769,10 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             _print(s.body, lines, depth + 1)
         elif isinstance(s, Op):
             b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"
-            lines.append(f"{pad}{s.out} = {s.name}({', '.join(map(str, s.args))}){b}")
+            args = [str(a) for a in s.args]
+            if not args:  # an effect op: its data is in the kwargs
+                args = [f"{k}={v}" for k, v in s.kwargs.items()]
+            lines.append(f"{pad}{s.out} = {s.name}({', '.join(args)}){b}")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
             again = " (again)" if s.again else ""

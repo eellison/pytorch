@@ -20,7 +20,6 @@ takes the schedule_tree decorator.
 from __future__ import annotations
 
 import dataclasses
-import math
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -33,7 +32,6 @@ from torch.utils._triton import get_triton_version
 from .. import config, ir
 from ..codegen.common import CSEVariable, DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
-from ..codegen.simd_kernel_features import SIMDKernelFeatures
 from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..utils import (
@@ -42,7 +40,6 @@ from ..utils import (
     Placeholder,
     prefix_is_reduction,
     ScopedDict,
-    sympy_product,
     sympy_subs,
     triton_type,
 )
@@ -167,7 +164,6 @@ class Adapter(TritonKernel):
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
         self.tree_env: Env | None = None  # the env being emitted
         self.root: Env | None = None
-        inner = [d for d in prog.dims if d.kind != "grid"]
         # dims are named by Inductor's prefixes; numels and kwargs are the
         # realization's (Inductor's own, or its rules per loop path)
         self.prefixes = {d: d.name for d in prog.dims}
@@ -176,6 +172,13 @@ class Adapter(TritonKernel):
             self.prefixes[d] for d in prog.dims if d.kind == "seq"
         )
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
+        if config.triton.enable_pdl:
+            # TritonKernel writes the PDL wait and launch into buffers the
+            # Emitter does not bind (body, post_loop_combine); their place
+            # among the tree's sections is not designed
+            raise NotImplementedError(
+                "schedule_tree: programmatic dependent launch (PDL) placement"
+            )
         super().__init__(numels, **kwargs)
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
@@ -203,6 +206,16 @@ class Adapter(TritonKernel):
                 )
             )
         return trees
+
+    def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
+        """TritonKernel's section for a load or a bounds check: after the mask
+        or index value it depends on (compute), else with the loads. Hoisting
+        out of a loop is the program's decision (the Lowering's anchor), not
+        a buffer's: TritonKernel's `body` stays unbound here, and the Emitter
+        checks it empty."""
+        if indexing.has_indirect() or indexing.has_tmpmask():
+            return self.compute
+        return self.loads
 
     def create_constant_mask(self, entry: Any) -> str:
         """A scalar grid dim's all-true mask as a broadcastable [1, ..., 1]
@@ -568,16 +581,49 @@ class Emitter:
                 # the segment's own loads / compute / stores, then the loop's
                 # preamble in record order (TritonKernel's body writes while
                 # walking the loop's section), then the loop
-                env.flush()
+                self.flush(env)
                 for ps in s.preamble:
                     self.bind(env, True)
                     self._stmt(env, ps)
-                env.flush()
+                self.flush(env)
                 self.loop(env, s)
                 ordered = False
                 continue
             self.bind(env, ordered)
             self._stmt(env, s)
+        self.flush(env)
+
+    def flush(self, env: Env) -> None:
+        """Flush the env's sections, having checked that TritonKernel wrote
+        nothing into a buffer the Emitter does not splice: every
+        IndentedBuffer of the kernel's Env that is not one of this env's own
+        (by identity), and the kernel's prologue, must be empty. A non-empty
+        one is text already lost, an error."""
+        k = self.k
+        own = {
+            id(b)
+            for b in (
+                env.header,
+                env.loads,
+                env.compute,
+                env.stores,
+                env.combine,
+                env.post,
+                env.code,
+            )
+        }
+        unbound = [(f.name, getattr(k.env, f.name)) for f in dataclasses.fields(k.env)]
+        unbound.append(("prologue", k.prologue))
+        for name, buf in unbound:
+            if (
+                isinstance(buf, IndentedBuffer)
+                and id(buf) not in own
+                and buf.getvalue()
+            ):
+                raise AssertionError(
+                    f"schedule_tree: TritonKernel wrote to its unbound {name} buffer: "
+                    f"{buf.getvalue()[:200]!r}"
+                )
         env.flush()
 
     def _stmt(self, env: Env, s: Any) -> None:
@@ -1096,7 +1142,7 @@ class Emitter:
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
         k.active.discard(p)
-        env.flush()
+        self.flush(env)
         env.code.splice(inits)
         stages = ""
         if torch.version.hip and get_triton_version() > (3, 2):

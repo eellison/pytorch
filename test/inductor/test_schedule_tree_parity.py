@@ -141,6 +141,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # does): counted apart, adjusted alike, judged against the other side
     text_dup_loads = 0
     merged_reductions: collections.Counter[str] = collections.Counter()
+    # a loop-invariant assert Inductor writes once per segment (its CSE is
+    # invalidated at each loop close) and the tree once: the counted rule
+    # merged_loop_invariant_assert
+    seen_asserts: set[str] = set()
+    dup_asserts = 0
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
     out = []
     for l in lines:
@@ -206,6 +211,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
             defs.setdefault(md.group(2), (md.group(1), indent)) if md else None
         s = _canon_pointers(s)
         s = _canon_assert(s)
+        if s.startswith("tl.device_assert("):
+            if s in seen_asserts:
+                dup_asserts += 1
+                continue
+            seen_asserts.add(s)
         # the same address loaded again with only the eviction policy changed
         # (Inductor spells one address two ways across members and does not
         # CSE them): the counted rule merged_duplicate_load when only one side
@@ -264,7 +274,15 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # num_reduction counts ops.reduction calls on both sides (a cache hit
     # is still a call), so it is not touched: only the raw op count was
     n_red = sum(merged_reductions.values())
-    return head + sig, out, grid_wheres, merged_loads, n_red, text_dup_loads
+    return (
+        head + sig,
+        out,
+        grid_wheres,
+        merged_loads,
+        n_red,
+        text_dup_loads,
+        dup_asserts,
+    )
 
 
 def _canon_assert(s: str) -> str:
@@ -370,11 +388,13 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0, r0, t0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1, r1, t1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0, r0, t0, a0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1, r1, t1, a1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
+    if a0 != a1:
+        rules["merged_loop_invariant_assert"] = abs(a0 - a1)
     if d0 != d1:
         rules["merged_duplicate_load"] = abs(d0 - d1)
     if r0 != r1:
@@ -604,6 +624,28 @@ class TestParityClassifier(TestCase):
         self.assertEqual(dict(r["rules"]), {"merged_duplicate_load": 1})
         self.assertFalse(r["semantic"], r["semantic"])
         self.assertTrue(r["head"])
+
+    def test_repeated_assert_is_a_counted_rule_missing_assert_is_not(self):
+        twice = _kernel(
+            'tl.device_assert(xindex < 100, "index out of bounds: xindex < 100")',
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            'tl.device_assert(xindex < 100, "index out of bounds: xindex < 100")',
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        once = _kernel(
+            'tl.device_assert(xindex < 100, "index out of bounds: xindex < 100")',
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        never = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        r = classify(twice, once)
+        self.assertEqual(dict(r["rules"]), {"merged_loop_invariant_assert": 1})
+        self.assertFalse(r["semantic"], r["semantic"])
+        self.assertTrue(classify(once, never)["semantic"])
+        self.assertTrue(classify(twice, never)["semantic"])
 
     def test_grid_mask_where_is_a_counted_rule(self):
         a = _kernel(
@@ -1296,6 +1338,77 @@ class TestScheduleTreeParity(TestCase):
             return y.contiguous(), y
 
         self._parity(fn, (a, b, c, i0, i1))
+
+    def test_gather_bounds_check_hoisted(self):
+        # Blenderbot's position embedding under a symbolic row count: the row
+        # index is a plain index_expr, so IndexPropagation leaves
+        # check_bounds(x0, ks0) in both LayerNorm nodes; TritonKernel hoists
+        # the loop-invariant assert ahead of each node's reduction loop (two
+        # asserts, its CSE invalidated by the loop), the tree records the Op
+        # ahead of the loop and its text CSE keeps one: the named rule
+        tok = torch.randn(4, 128, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        pos_table = torch.randn(130, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(2560, device=GPU_TYPE, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(pos_table, 0)
+
+        def fn(tok, pos_table, w, b):
+            pos = pos_table[torch.arange(128, device=tok.device)]
+            return F.layer_norm((tok + pos).float(), (2560,), w.float(), b.float())
+
+        self._parity(
+            fn, (tok, pos_table, w, b), allowed=("merged_loop_invariant_assert",)
+        )
+
+        def checks(stmts):
+            return [
+                s
+                for s in stmts
+                if isinstance(s, loopir.Op) and s.name == "check_bounds"
+            ]
+
+        hoisted, inside = [], []
+        for prog in self._programs:
+            hoisted += checks(prog.body)
+            for s in prog.body:
+                if isinstance(s, loopir.Loop):
+                    hoisted += checks(s.preamble)
+                    inside += checks(s.body)
+        self.assertEqual(len(hoisted), 2, "check_bounds ahead of each reduce loop")
+        self.assertEqual(inside, [], "a loop-invariant check left inside the loop")
+
+    def test_zz_gather_out_of_range_asserts(self):
+        # the oracle cannot see a dropped assert (in-range inputs agree); a
+        # position past the symbolic row count must trap in the tree's kernel
+        # as it does in Inductor's. A device-side assert poisons the process,
+        # so each run is a subprocess
+        import subprocess
+        import sys
+
+        prog = """
+import torch, torch.nn.functional as F, torch._inductor.config as cfg
+tok = torch.randn(2, 128, 2560, device="cuda", dtype=torch.bfloat16)
+pos_table = torch.randn(96, 2560, device="cuda", dtype=torch.bfloat16)  # 96 rows, positions reach 127
+w = torch.randn(2560, device="cuda"); b = torch.randn(2560, device="cuda")
+torch._dynamo.mark_dynamic(pos_table, 0)
+def fn(tok, pos_table, w, b):
+    pos = pos_table[torch.arange(128, device=tok.device)]
+    return F.layer_norm((tok + pos).float(), (2560,), w, b)
+with cfg.patch({"triton.schedule_tree_fusion": %s, "triton.schedule_tree_mode": "replace"}):
+    out = torch.compile(fn, fullgraph=True)(tok, pos_table, w, b)
+    torch.cuda.synchronize()
+print("NO ASSERT")
+"""
+        for on in ("False", "True"):
+            r = subprocess.run(
+                [sys.executable, "-c", prog % on],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            text = r.stdout + r.stderr
+            self.assertIn("device-side assert", text, (on, text[-1500:]))
+            self.assertNotIn("NO ASSERT", r.stdout, on)
 
     @parametrize("name", ["upsample_bilinear", "positions_in_range", "unknown_sign"])
     def test_value_ranges(self, name):
