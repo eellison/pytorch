@@ -1860,17 +1860,17 @@ class TestLoopIR(TestCase):
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.float16), torch.float32)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.int8), torch.int32)
 
-    def test_loop_has_tail(self):
-        sv = SizeVarAllocator(ShapeEnv())
+    def test_loop_tail_is_a_mask_in_the_body(self):
+        # a loop dim has a tail iff a Mask of it is in the loop's body (the
+        # lowering writes one exactly when the realization says so); no
+        # stored bounds, no size-var proof
         d = loopir.Dim("r", 96, "seq", axis=0)
-        self.assertTrue(loopir.Loop(d).has_tail(sv))  # step unknown: conservative
-        self.assertFalse(loopir.Loop(d).has_tail(sv, step=32))
-        self.assertTrue(loopir.Loop(d).has_tail(sv, step=64))
-        self.assertFalse(loopir.Loop(d, lo=32, hi=96, step=64).has_tail(sv))
-        self.assertFalse(loopir.Loop(d, step=32).has_tail(sv))
+        lp = loopir.Loop(d)
+        self.assertFalse(lp.tailed())
+        lp.body.append(loopir.Mask(d, loopir.Value(1, torch.bool, (d,))))
+        self.assertTrue(lp.tailed())
 
     def test_verify_catches_carry_and_tail_errors(self):
-        sv = SizeVarAllocator(ShapeEnv())
         seq = loopir.Dim("a1", 96, "seq", axis=0)
         tile = loopir.Dim("a2", 256, "tile", axis=1)
         prog = loopir.Program("p", [seq, tile])
@@ -1892,22 +1892,26 @@ class TestLoopIR(TestCase):
         v.dims = (tile,)
         prog.body.insert(0, loopir.Op("constant", (1.0, torch.float32), {}, v))
         self.assertEqual(loopir.verify(prog), [])
-        # a tailed loop (step unknown) needs a guard on a yield spanning its dim
+        # a tailed loop (a Mask of its dim in the body) needs a guard on a
+        # yield spanning its dim
         out.dims = (seq, tile)
-        problems = loopir.verify(prog, sv)
+        problems = loopir.verify(prog)
         self.assertTrue(any("dims" in p for p in problems), problems)
         acc.dims = init.dims = res.dims = (seq, tile)
-        problems = loopir.verify(prog, sv)
+        mask = prog.value()
+        mask.dtype, mask.dims = torch.bool, (seq,)
+        lp.body.insert(0, loopir.Mask(seq, mask))
+        problems = loopir.verify(prog)
         self.assertEqual(problems, ["loop a1[96]: %4 has no tail guard"])
-        lp.body[0].mask = prog.value()
-        lp.body[0].mask.dtype = torch.bool
+        lp.body[1].mask = mask
+        self.assertEqual(loopir.verify(prog), [])
         # a loop dim's mask lives in that loop's body
-        prog.body.insert(0, loopir.Mask(seq, lp.body[0].mask))
+        prog.body.insert(0, lp.body.pop(0))
         self.assertEqual(
-            loopir.verify(prog, sv), ["mask %7: loop dim a1[96] outside its loop"]
+            loopir.verify(prog), ["mask %7: loop dim a1[96] outside its loop"]
         )
         lp.body.insert(0, prog.body.pop(0))
-        self.assertEqual(loopir.verify(prog, sv), [])
+        self.assertEqual(loopir.verify(prog), [])
 
     def test_block_minimums_per_prefix(self):
         # a tile level's block is pinned through inductor_meta["min_blocks"]
@@ -2103,15 +2107,10 @@ class TestLoopIR(TestCase):
         prog.body[-1].mode = "atomic_max"
         self.assertTrue(any("mode atomic_max" in p for p in loopir.verify(prog)))
 
-    def test_loop_map_and_index_offset(self):
+    def test_index_repr(self):
         d = loopir.Dim("a0", 64, "seq", axis=0)
         self.assertEqual(repr(loopir.Index("x0", d)), "x0=a0")
         self.assertEqual(repr(loopir.Index("x1", d, 8, 4)), "x1=(a0//8)%4")
-        self.assertEqual(repr(loopir.Index("x2", d, offset=32)), "x2=a0+32")
-        lp = loopir.Loop(d, step=16, map=(-1, 48))
-        self.assertIn("map (-1, 48)", str(loopir.Program("p", [d], body=[lp])))
-        with self.assertRaises(ValueError):
-            loopir.Loop(d, map=(2, 0))
 
     def test_tuple_statements_print(self):
         tile = loopir.Dim("a2", 256, "tile", axis=0)

@@ -292,8 +292,7 @@ class _Recorder(DefaultHandler):
             raise NotImplementedError(
                 f"schedule_tree: data-dependent random offset in ops.{name}"
             )
-        ndim = sum(d.axis is not None for d in self.lw.prog.dims)
-        return self.lw.op(self.region, name, args, {**kwargs, "ndim": ndim})
+        return self.lw.op(self.region, name, args, kwargs)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if name in ("scan", "sort", "bucketize", "partial_accumulate"):
@@ -936,8 +935,7 @@ class Lowering:
         m = None
         if self.real.tails[d.name]:
             m = self.prog.value()
-            pred = sympy.Lt(sympy.Symbol(d.name, integer=True), d.extent)
-            region.stmts.append(Mask(d, m, pred))
+            region.stmts.append(Mask(d, m))
             self.span[m] = OrderedSet([d])
             m.dims, m.dtype = (d,), torch.bool
             self.region_of[id(m)] = region

@@ -14,17 +14,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import symbol_is_type, SymT
-
-
-if TYPE_CHECKING:
-    from ..sizevars import SizeVarAllocator
 
 
 @dataclasses.dataclass(eq=False)
@@ -48,33 +44,28 @@ class Dim:
 
 @dataclasses.dataclass(eq=False)
 class Index:
-    """A loop index carved out of a dim: ((dim // divisor) % length) + offset.
-    Indices are the symbols the program's index expressions are written in;
-    several indices can share one dim (Inductor's x0 = xindex % 128,
-    x1 = xindex // 128). `offset` is a per-slot constant for a sub-range (a
-    peeled tail, a phase's slice); which block the dim's index visits at
-    counter k is the Loop's map, not the slot's."""
+    """A loop index carved out of a dim: (dim // divisor) % length. Indices
+    are the symbols the program's index expressions are written in; several
+    indices can share one dim (Inductor's x0 = xindex % 128,
+    x1 = xindex // 128). A per-slot sub-range offset comes with the peeling
+    pass, not before."""
 
     name: str
     dim: Dim
     divisor: sympy.Expr = sympy.S.One
     length: sympy.Expr | None = None  # None: the whole dim
-    offset: sympy.Expr = sympy.S.Zero
 
     def __post_init__(self) -> None:
         self.divisor = sympy.sympify(self.divisor)
         self.length = (
             self.dim.extent if self.length is None else sympy.sympify(self.length)
         )
-        self.offset = sympy.sympify(self.offset)
         self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
         if self.divisor == 1 and self.length == self.dim.extent:
-            s = f"{self.name}={self.dim.name}"
-        else:
-            s = f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
-        return s if self.offset == 0 else f"{s}+{self.offset}"
+            return f"{self.name}={self.dim.name}"
+        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -199,13 +190,10 @@ def lanes(mask: Value | None, pred: Value | None) -> tuple[Value, ...]:
 
 @dataclasses.dataclass(eq=False)
 class Mask:
-    """i1 tile: the lanes of `dim` inside its extent (its tail predicate).
-    `pred` is the relation the lanes satisfy, over the symbol named after the
-    dim (the dim's own index), for passes that reason about masks."""
+    """i1 tile: the lanes of `dim` inside its extent (its tail predicate)."""
 
     dim: Dim
     out: Value
-    pred: Any = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -247,15 +235,14 @@ class Fold:
 @dataclasses.dataclass(eq=False)
 class Loop:
     """loop dim iter(%arg = %init, ...) -> %result, ...: body ends with
-    yield; results are defined after the loop. The counter ascends over
-    [lo, hi) by step (scf.for); bounds default to the dim's whole extent
-    stepped by the emitter's block. Which block the dim's index visits at
-    counter k is `map` = (coef, base): index = base + coef*k + lane, default
-    (1, 0). A reversed loop is (-1, base) with base ceil-aligned,
-    step*ceil((hi-lo)/step) - step, so the partial block comes first and the
-    one-sided `index < hi` mask covers it. The rewrite that sets a map owns
-    the legality check for the carries it reorders; verify() is silent on
-    order."""
+    yield; results are defined after the loop. The counter ascends over the
+    dim's whole extent (scf.for over a blocked dim: the one departure from
+    scf.for, which is what lets Value.dims type the carries). A sub-range
+    (peeling) and a visiting order (reversal) are passes that add their
+    fields with their legality checks; nothing here anticipates them. The
+    loop dim has a tail iff a `Mask` of it is in the body (the lowering
+    writes one exactly when the realization says lanes past the extent
+    exist); then every yield spanning the dim is a masked fold (verify)."""
 
     dim: Dim
     iter_args: list[Value] = dataclasses.field(default_factory=list)
@@ -263,34 +250,14 @@ class Loop:
     body: list[Any] = dataclasses.field(default_factory=list)
     yields: list[Value] = dataclasses.field(default_factory=list)
     results: list[Value] = dataclasses.field(default_factory=list)
-    lo: sympy.Expr = sympy.S.Zero
-    hi: sympy.Expr | None = None  # None: the dim's extent
-    step: sympy.Expr | None = None  # None: the emitter's block for the dim
-    map: tuple[int, sympy.Expr] = (1, sympy.S.Zero)  # (coef in {+1, -1}, base)
-    stages: int | None = None  # pipelining depth; None: the backend's rule
     # statements anchored ahead of this loop by the lowering (loads hoisted
     # out of the body, the accumulator splats, mask conjunctions), in record
     # order: TritonKernel writes these to its body at encounter time while
     # walking the loop's section, after the preceding section's flush
     preamble: list[Any] = dataclasses.field(default_factory=list)
 
-    def __post_init__(self) -> None:
-        if self.map[0] not in (1, -1):
-            raise ValueError(f"Loop map coef must be +1 or -1, got {self.map[0]}")
-
-    def bounds(self) -> tuple[sympy.Expr, sympy.Expr]:
-        hi = self.dim.extent if self.hi is None else self.hi
-        return sympy.sympify(self.lo), sympy.sympify(hi)
-
-    def has_tail(self, sv: SizeVarAllocator, step: sympy.Expr | None = None) -> bool:
-        """Lanes past the trip count exist in some iteration: derived, never
-        stored, and conservative: an unknown or unprovable step counts as
-        tailed. The emitter's constant-mask rule is the same test."""
-        step = self.step if step is None else step
-        if step is None:
-            return True
-        lo, hi = self.bounds()
-        return not sv.statically_known_multiple_of(hi - lo, step)
+    def tailed(self) -> bool:
+        return any(isinstance(b, Mask) and b.dim is self.dim for b in self.body)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -473,12 +440,12 @@ def uses(stmts: list[Any]) -> Counter[Value]:
     return n
 
 
-def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
+def verify(prog: Program) -> list[str]:
     """The IR's rules as checks; returns the violations (empty when sound).
     Every use after its def along the region chain; Loop arities and carry
     dims equal across inits / iter args / yields; Reduce axes inside the
     value's dims; masks are i1; tail-guarded yields when the loop has a
-    tail (with `sv`); a Mask of a loop dim inside that loop; and the segment
+    tail (a Mask of its dim in its body); a Mask of a loop dim inside that loop; and the segment
     rule: a region is cut into segments at each Loop, and an op made in
     segment k is not used in segment k+1 (Inductor invalidates its CSE when
     a loop closes), except loads (its outside_loop_vars), masks and values
@@ -602,11 +569,6 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                             f"load_seed: {buf.name} is stored in the program"
                         )
                 elif s.name in ("rand", "randn", "randint64"):
-                    ndim = sum(d.axis is not None for d in prog.dims)
-                    if s.kwargs.get("ndim") != ndim:
-                        problems.append(
-                            f"{s.name} {s.out}: ndim {s.kwargs.get('ndim')} != program's {ndim}"
-                        )
                     off = s.args[1]
                     if not (isinstance(off, Value) and off.index_derived):
                         problems.append(
@@ -718,7 +680,9 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                     check_use(init, f"loop {s.dim} init")
                     if i.dims and init.dims and dims_of(i) != dims_of(init):
                         problems.append(f"loop {s.dim}: {i} dims != init {init} dims")
-                folds = {values(f.out)[0]: f for f in s.body if isinstance(f, Fold)}
+                folds = {
+                    o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)
+                }
                 defined.update(s.iter_args)
                 before = OrderedSet(made)
                 stored_in.append(OrderedSet())
@@ -732,7 +696,7 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                     check_use(y, f"loop {s.dim} yield")
                     if i.dims and y.dims and dims_of(i) != dims_of(y):
                         problems.append(f"loop {s.dim}: yield {y} dims != {i} dims")
-                    if sv is not None and s.has_tail(sv) and s.dim in y.dims:
+                    if s.tailed() and s.dim in y.dims:
                         f = folds.get(y)
                         if f is None or f.mask is None:
                             problems.append(f"loop {s.dim}: {y} has no tail guard")
@@ -762,11 +726,6 @@ def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
             iters = ", ".join(f"{a} = {i}" for a, i in zip(s.iter_args, s.inits))
             res = ", ".join(map(str, s.results))
             rng = ""
-            if s.lo != 0 or s.hi is not None or s.step is not None:
-                lo, hi = s.bounds()
-                rng = f" [{lo}, {hi}) step {s.step}"
-            if s.map != (1, 0):
-                rng += f" map {s.map}"
             if s.preamble:
                 lines.append(f"{pad}preamble of loop {s.dim}:")
                 _print(s.preamble, lines, depth + 1)

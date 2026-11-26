@@ -817,7 +817,7 @@ class Emitter:
             self.k.note_spelled([sympy.Integer(s.kwargs["offset"])])
             return
         if s.name in ("rand", "randn", "randint64"):
-            kw = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "ndim"}
+            kw = {kk: self.arg(v) for kk, v in s.kwargs.items()}
             self.val[s.out] = getattr(V.ops, s.name)(*args, **kw)
             return
         if s.name == "indirect_indexing":
