@@ -96,9 +96,6 @@ class Value:
     id: int
     dtype: torch.dtype | None = None
     dims: tuple[Dim, ...] = ()
-    # computed from indices and constants alone (record-time provenance): a
-    # random stream offset must be such a value, never data
-    index_derived: bool = False
     # Inductor's range for the value (ValueRanges; None = unknown): the
     # entry of the recording member's body in its BoundVars table, what
     # CSEProxy._bound_variable reads, so indirect_indexing's wrap-negative
@@ -406,6 +403,40 @@ class Program:
         return "\n".join(lines)
 
 
+def index_derived(prog: Program) -> OrderedSet[Value]:
+    """Values computed from indices and constants alone: an index_expr,
+    value_expr or constant over no gathered symbol, and any op over such
+    values only (never a load, a load_seed or a random op). A random
+    stream offset must be one (the lowering declines otherwise; verify
+    checks)."""
+    out: OrderedSet[Value] = OrderedSet()
+
+    def walk(stmts: list[Any]) -> None:
+        for s in stmts:
+            if isinstance(s, Op):
+                vals = [a for a in s.args if isinstance(a, Value)]
+                syms = OrderedSet(
+                    x
+                    for a in s.args
+                    if isinstance(a, sympy.Expr)
+                    for x in a.free_symbols
+                )
+                gathered = any(x in prog.indirect for x in syms)
+                if (
+                    s.name in ("index_expr", "value_expr", "constant") and not gathered
+                ) or (
+                    bool(vals)
+                    and all(v in out for v in vals)
+                    and s.name not in ("load_seed", "rand", "randn", "randint64")
+                ):
+                    out.add(s.out)
+            elif isinstance(s, (Loop, Masked)):
+                walk(s.body)
+
+    walk(prog.body)
+    return out
+
+
 def materialized(prog: Program) -> OrderedSet[str]:
     """Buffers the program both stores and loads (TritonKernel's
     must_keep_buffers: a kernel-local buffer read back is kept)."""
@@ -485,6 +516,7 @@ def verify(prog: Program) -> list[str]:
     # program's domain, readable at any index after it
     completed: OrderedSet[str] = OrderedSet()
     barriered: OrderedSet[str] = OrderedSet()  # buffers a barrier was issued for
+    derived = index_derived(prog)
     stored_in: list[OrderedSet[str]] = []  # per open loop, the storages it stores
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
@@ -590,7 +622,7 @@ def verify(prog: Program) -> list[str]:
                         )
                 elif s.name in ("rand", "randn", "randint64"):
                     off = s.args[1]
-                    if not (isinstance(off, Value) and off.index_derived):
+                    if not (isinstance(off, Value) and off in derived):
                         problems.append(
                             f"{s.name} {s.out}: offset {off} is not index-derived"
                         )

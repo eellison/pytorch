@@ -39,6 +39,7 @@ from .loopir import (
     Dim,
     Fold,
     Index,
+    index_derived,
     Load,
     Loop,
     Mask,
@@ -288,11 +289,9 @@ class _Recorder(DefaultHandler):
 
     def _rand(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         """ops.rand / randn / randint64: the stream position is the offset
-        value, which must come from indices alone; the tile dimensionality the
-        spelling depends on (rand4x for 1-D tiles, tl.rand otherwise) is
-        recorded on the op so verify() can hold the emitter to it."""
+        value, which must come from indices alone (`index_derived`)."""
         off = args[1]
-        if not (isinstance(off, Value) and off.index_derived):
+        if not (isinstance(off, Value) and off in index_derived(self.lw.prog)):
             raise NotImplementedError(
                 f"schedule_tree: data-dependent random offset in ops.{name}"
             )
@@ -907,20 +906,6 @@ class Lowering:
         self.span[out] = span
         out.dims = tuple(d for d in self.prog.dims if d in span)
         out.dtype = self.op_dtype(name, args, kwargs or {})
-        # provenance: indices, constants, and ops over index-derived values
-        # only; a gathered address is not (its symbol stands for data)
-        vals = [a for a in args if isinstance(a, Value)]
-        syms = OrderedSet(
-            x for a in args if isinstance(a, sympy.Expr) for x in a.free_symbols
-        )
-        gathered = any(x in self.prog.indirect for x in syms)
-        out.index_derived = (
-            name in ("index_expr", "value_expr", "constant") and not gathered
-        ) or (
-            bool(vals)
-            and all(v.index_derived for v in vals)
-            and name not in ("load_seed", "rand", "randn", "randint64")
-        )
         return out
 
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
