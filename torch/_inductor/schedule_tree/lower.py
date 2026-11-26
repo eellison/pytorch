@@ -456,7 +456,7 @@ class _Recorder(DefaultHandler):
             # the range-tree masks only: the predicate is the region's
             mask = self.mask_for(dims)
             span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
-            region, _ = self.anchor(index, span)
+            region, before = self.anchor(index, span)
 
             fresh: dict[str, Any] = {}
             # a zero `other` of a direct-path body spells as the default
@@ -481,7 +481,16 @@ class _Recorder(DefaultHandler):
             # body's default-other load hits an earlier direct-path load of the
             # same address only when the two spell the same)
             key = ("load", buf, index, mask, type(other).__name__, other)
-            out = self.cse(key, make, region)
+            if index.is_number:
+                # a scalar load is kept per segment, as an op: TritonKernel
+                # keeps its broadcast across a loop close (outside_loop_vars),
+                # not the load line, so the next loop's body loads it again
+                seg = (region.scope, lw.segment(region, before), key, self.pred)
+                out = lw.op_cache.get(seg)
+                if out is None:
+                    out = lw.op_cache[seg] = make()
+            else:
+                out = self.cse(key, make, region)
             if reload and lw.load_stmt[out] is not fresh.get("ld"):
                 # a repeated read-back of a stored buffer: one value, one more
                 # read, as every ops.load of it is TritonKernel's (a barrier

@@ -326,6 +326,7 @@ class Emitter:
         self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
     ) -> None:
         self.p = prog
+        self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -1002,6 +1003,8 @@ class Emitter:
         k._handle_pdl_before_access(code, name)
         v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
         k._handle_pdl_after_load(code, v)
+        if scalar:
+            self.scalar_loads.add(v)
         if v.use_count > 1:
             # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
             counts[name] -= 1
@@ -1256,6 +1259,19 @@ class Emitter:
             expr = f"tl.where({mask}, {new}, {acc})"
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
 
+    def close_loop_cse(self, env: Env) -> None:
+        """TritonKernel keeps a scalar load's broadcast across a loop close
+        (outside_loop_vars), not the load line: a later segment's load of it
+        is a fresh tl.load. The lowering records that load (a scalar load is
+        cached per segment); here its text leaves every enclosing scope's
+        CSE so the Emitter spells it again rather than hitting the first."""
+        e: Env | None = env
+        while e is not None:
+            d = e.scope.new_items if isinstance(e.scope, ScopedDict) else e.scope
+            for key in [key for key, v in d.items() if v in self.scalar_loads]:
+                del d[key]
+            e = e.parent
+
     def loop(self, env: Env, lp: Loop) -> None:
         """The loop body is built in a child env and spliced after the parent
         flushes, so anything the body defines in the parent (an entry of a
@@ -1279,6 +1295,7 @@ class Emitter:
             if ix.dim is d:
                 self.define_entry(ix)
         self.region(child, lp.body)
+        self.close_loop_cse(env)
         for arg, y in zip(lp.iter_args, lp.yields):
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")

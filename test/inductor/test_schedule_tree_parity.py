@@ -146,13 +146,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # merged_loop_invariant_assert
     seen_asserts: set[str] = set()
     dup_asserts = 0
-    # a scalar (constant-address) load of a read-only input spelled again at
-    # the top level: Inductor's reload after a loop close (its CSE keeps the
-    # load's broadcast across the loop, not the load line) and the tree's
-    # one load: the counted rule merged_loop_invariant_load
-    scalar_reloads = 0
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
-    top = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
     out = []
     for l in lines:
         s = l.strip()
@@ -205,12 +199,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
             mr = _REDUCE_OP.match(md.group(2))
             if mr:
                 merged_reductions[mr.group(1)] += 1
-            mdl = re.match(r"^tl\.load\((in_ptr\d+) \+ (\(\d+\)\))?", md.group(2))
+            mdl = re.match(r"^tl\.load\((in_ptr\d+) \+", md.group(2))
             if mdl and mdl.group(1) not in stored_ptrs:
-                if mdl.group(2) and indent == top == defs[md.group(2)][1]:
-                    scalar_reloads += 1
-                else:
-                    text_dup_loads += 1
+                text_dup_loads += 1
             continue
         if (
             md
@@ -291,7 +282,6 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         n_red,
         text_dup_loads,
         dup_asserts,
-        scalar_reloads,
     )
 
 
@@ -398,16 +388,13 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0, r0, t0, a0, s0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1, r1, t1, a1, s1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0, r0, t0, a0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1, r1, t1, a1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
     if a0 != a1:
         rules["merged_loop_invariant_assert"] = abs(a0 - a1)
-    if s0 != s1:
-        rules["merged_loop_invariant_load"] = abs(s0 - s1)
-    h0, h1 = _fewer_loads(h0, s0), _fewer_loads(h1, s1)
     if d0 != d1:
         rules["merged_duplicate_load"] = abs(d0 - d1)
     if r0 != r1:
@@ -660,11 +647,11 @@ class TestParityClassifier(TestCase):
         self.assertTrue(classify(once, never)["semantic"])
         self.assertTrue(classify(twice, never)["semantic"])
 
-    def test_scalar_reload_after_loop_is_a_counted_rule(self):
+    def test_scalar_reload_after_loop_is_visible(self):
         # Inductor reloads a scalar input ahead of a second loop (the load
-        # line leaves its CSE at the loop close); the tree loads once. A
-        # second load of a non-scalar address, or one inside a loop, stays
-        # a visible duplicate
+        # line leaves its CSE at the loop close; the broadcast stays). The
+        # lowering keeps a scalar load per segment for the same reason, so
+        # a one-sided reload is a real difference, not a counted rule
         twice = _kernel(
             "tmp0 = tl.load(in_ptr0 + (0))",
             "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
@@ -679,16 +666,8 @@ class TestParityClassifier(TestCase):
             "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
         )
         r = classify(twice, once)
-        self.assertEqual(dict(r["rules"]), {"merged_loop_invariant_load": 1})
-        self.assertFalse(r["semantic"], r["semantic"])
-        self.assertTrue(r["head"])
-        inside = _kernel(
-            "tmp0 = tl.load(in_ptr0 + (0))",
-            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
-            "    tmp1 = tl.load(in_ptr0 + (0))",
-            "tl.store(out_ptr0 + (xindex), tmp1, xmask)",
-        )
-        self.assertTrue(classify(inside, once)["semantic"])
+        self.assertEqual(dict(r["rules"]), {})
+        self.assertTrue(r["semantic"], r["semantic"])
 
     def test_grid_mask_where_is_a_counted_rule(self):
         a = _kernel(
@@ -1672,8 +1651,9 @@ class TestScheduleTreeParity(TestCase):
             grad = torch.where(valid[:, None], onehot.float() * (-g / n), 0.0)
             return grad - torch.exp(lsm) * grad.sum(-1, keepdim=True)
 
-        # Inductor reloads the two scalars (g, n) ahead of its second loop
-        self._parity(fn, (lsm, t, g), allowed=("merged_loop_invariant_load",))
+        # Inductor reloads the two scalars (g, n) ahead of its second loop; so
+        # does the lowering (a scalar load is kept per segment)
+        self._parity(fn, (lsm, t, g))
         self._moved("size_default", "(r)")
 
     def test_epilogue_embedding_layernorm(self):
