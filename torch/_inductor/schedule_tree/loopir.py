@@ -124,6 +124,7 @@ class Op:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     out: Value
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -142,6 +143,7 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # statement stands for the read itself, which TritonKernel spells as a
     # read-after-write barrier and a tl.load its text CSE then drops
     again: bool = False
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -155,10 +157,7 @@ class Store:
     # issued inside a reduction's iteration space: the store's address sees
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
-    # record position (Program.tick, the clock Value ids come from): a Store
-    # defines no Value, and the order statements spell their addresses in
-    # names the kernel's size arguments
-    seq: int = -1
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -180,6 +179,7 @@ class Masked:
     body: list[Any] = dataclasses.field(default_factory=list)
     result: Value | None = None
     direct: bool = False
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 def lanes(mask: Value | None, pred: Value | None) -> tuple[Value, ...]:
@@ -194,6 +194,7 @@ class Mask:
 
     dim: Dim
     out: Value
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -205,6 +206,7 @@ class Splat:
     value: Any
     dims: list[Dim]
     out: Any
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -218,6 +220,7 @@ class Reduce:
     value: Any
     axes: list[Dim]
     out: Any
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -230,6 +233,7 @@ class Fold:
     value: Any
     out: Any
     mask: Value | None = None
+    loc: int = -1  # record position (Program.tick); never read by verify
 
 
 @dataclasses.dataclass(eq=False)
@@ -255,6 +259,8 @@ class Loop:
     # order: TritonKernel writes these to its body at encounter time while
     # walking the loop's section, after the preceding section's flush
     preamble: list[Any] = dataclasses.field(default_factory=list)
+
+    loc: int = -1  # record position (Program.tick); never read by verify
 
     def tailed(self) -> bool:
         return any(isinstance(b, Mask) and b.dim is self.dim for b in self.body)
@@ -360,7 +366,7 @@ class Program:
     _n: int = 0
 
     def tick(self) -> int:
-        """The record clock: Value ids, and a Store's `seq`."""
+        """The record clock: Value ids and every statement's `loc`."""
         self._n += 1
         return self._n
 
@@ -396,6 +402,10 @@ class Program:
         return [d for d in self.dims if d in used]
 
     def __str__(self) -> str:
+        return self.text()
+
+    def text(self, loc: bool = False) -> str:
+        """The printout; with `loc`, each loop's record position (`@n`)."""
         lines = [f"program {self.name} grid {self.grid} dims {self.dims}"]
         if any(repr(i) != f"{i.name}={i.dim.name}" for i in self.indices):
             lines.append(f"  indices {self.indices}")
@@ -403,7 +413,7 @@ class Program:
         for d in self.dims:
             for b in d.bounds:
                 lines.append(f"  bound {d}: {b}")
-        _print(self.body, lines, 1)
+        _print(self.body, lines, 1, loc)
         return "\n".join(lines)
 
 
@@ -719,23 +729,23 @@ def _outs(x: Any) -> str:
     return ", ".join(map(str, values(x)))
 
 
-def _print(stmts: list[Any], lines: list[str], depth: int) -> None:
+def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) -> None:
     pad = "  " * depth
     for s in stmts:
         if isinstance(s, Loop):
             iters = ", ".join(f"{a} = {i}" for a, i in zip(s.iter_args, s.inits))
             res = ", ".join(map(str, s.results))
-            rng = ""
+            rng = f"  @{s.loc}" if loc else ""
             if s.preamble:
                 lines.append(f"{pad}preamble of loop {s.dim}:")
-                _print(s.preamble, lines, depth + 1)
-            lines.append(f"{pad}loop {s.dim}{rng} iter({iters}) -> {res}:")
-            _print(s.body, lines, depth + 1)
+                _print(s.preamble, lines, depth + 1, loc)
+            lines.append(f"{pad}loop {s.dim} iter({iters}) -> {res}:{rng}")
+            _print(s.body, lines, depth + 1, loc)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
         elif isinstance(s, Masked):
             d = " direct" if s.direct else ""
             lines.append(f"{pad}masked {s.pred} other={s.other}{d} -> {s.result}:")
-            _print(s.body, lines, depth + 1)
+            _print(s.body, lines, depth + 1, loc)
         elif isinstance(s, Op):
             b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"
             args = [str(a) for a in s.args]

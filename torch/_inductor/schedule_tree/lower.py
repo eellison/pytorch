@@ -403,7 +403,7 @@ class _Recorder(DefaultHandler):
                 ):
                     direct = False
         pred = self.conj([mask, self.pred])
-        m = Masked(pred, other, direct=direct)
+        m = Masked(pred, other, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
         saved.stmts.append(m)
         self.region = Region(m.body, saved, None, [], m)
@@ -467,7 +467,7 @@ class _Recorder(DefaultHandler):
             def make() -> Any:
                 lw.note_syms(index)
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                ld = Load(buf, index, mask, other, out, self.in_reduction, loc=out.id)
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
@@ -498,6 +498,7 @@ class _Recorder(DefaultHandler):
                 rd = Load(
                     buf, index, mask, ld.other, out, self.in_reduction, again=True
                 )
+                rd.loc = lw.prog.tick()
                 self.place(region, rd)
             return out
         value, store_index, _ = defined
@@ -569,7 +570,7 @@ class _Recorder(DefaultHandler):
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
         st = Store(buf, index, value, mask, mode, reduction, self.in_reduction)
-        st.seq = lw.prog.tick()
+        st.loc = lw.prog.tick()
         self.region.stmts.append(st)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
@@ -679,7 +680,9 @@ class _Recorder(DefaultHandler):
                 ]
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(Reduce(lrt, _one(vals), tile, _one(outs)))
+                self.region.stmts.append(
+                    Reduce(lrt, _one(vals), tile, _one(outs), loc=outs[0].id)
+                )
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
@@ -753,8 +756,10 @@ class _Recorder(DefaultHandler):
             tuple(prog.value() for _ in range(n)) for _ in range(4)
         )
         reds = tuple(prog.value() for _ in out_dtypes)
-        parent.before(body, Splat(_one(idents), dims, _one(inits)))
-        self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
+        parent.before(body, Splat(_one(idents), dims, _one(inits), loc=inits[0].id))
+        self.region.stmts.append(
+            Fold(rtype, _one(accs), _one(vals), _one(outs), mask, loc=outs[0].id)
+        )
         lp.iter_args.extend(accs)
         lp.inits.extend(inits)
         lp.yields.extend(outs)
@@ -775,7 +780,9 @@ class _Recorder(DefaultHandler):
             red.dims, red.dtype = self.lw.ordered(span[red]), dt
             where[id(red)] = parent
         self.region = parent
-        parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
+        parent.stmts.append(
+            Reduce(rtype, _one(ress), [lp.dim], _one(reds), loc=reds[0].id)
+        )
         return reds
 
 
@@ -880,7 +887,7 @@ class Lowering:
                     return hit
         out = self.prog.value()
         self.note_syms(*args)
-        stmt = Op(name, args, kwargs, out)
+        stmt = Op(name, args, kwargs, out, loc=out.id)
         if before is None:
             region.stmts.append(stmt)
         else:
@@ -931,7 +938,7 @@ class Lowering:
         m = None
         if self.real.tails[d.name]:
             m = self.prog.value()
-            region.stmts.append(Mask(d, m))
+            region.stmts.append(Mask(d, m, loc=m.id))
             self.span[m] = OrderedSet([d])
             m.dims, m.dtype = (d,), torch.bool
             self.region_of[id(m)] = region
@@ -1022,7 +1029,7 @@ class Lowering:
                     # another slot of the loop already open: no new loop
                     self._walk(ch.children, region, True)
                 elif dim.kind == "seq":
-                    lp = Loop(dim)
+                    lp = Loop(dim, loc=self.prog.tick())
                     region.stmts.append(lp)
                     body = Region(lp.body, region, lp, [dim])
                     self.define_mask(dim, body)

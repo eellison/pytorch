@@ -161,13 +161,9 @@ _SPELLING_OPS = (
 )
 
 
-def record_key(s: Any) -> Any:
-    """A statement's record position: its value's id, a Store's own tick."""
-    if isinstance(s, Store):
-        return s.seq
-    if isinstance(s, (Load, Op)):
-        return values(s.out)[0].id
-    return None
+def record_key(s: Any) -> int:
+    """A statement's record position (`loc`, from Program.tick)."""
+    return s.loc
 
 
 class Adapter(TritonKernel):
