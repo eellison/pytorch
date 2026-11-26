@@ -146,13 +146,6 @@ class Load:  # masked-off lanes do not access memory and read `other`
     other: Any
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
-    # issued under a predicate (ops.masked) with an address that does not span
-    # every active tree: the address is broadcast to the dense tile, as
-    # TritonKernel.indexing's need_dense (`dense`), or, when the address and
-    # the predicate are reduction-invariant, to its own row shape
-    # (`invariant`: TritonKernel._reduction_invariant_indexing_shape)
-    dense: bool = False
-    invariant: bool = False
     # a repeated ops.load of a buffer stored in this kernel: `out` is the
     # value the first read defined (record-time CSE keeps one value), the
     # statement stands for the read itself, which TritonKernel spells as a
@@ -403,15 +396,28 @@ class Program:
     def grid(self) -> list[Dim]:
         return [d for d in self.dims if d.kind == "grid"]
 
-    def index_dims(self, expr: sympy.Expr) -> list[Dim]:
+    def index_dims(self, expr: sympy.Expr, indirect: bool = True) -> list[Dim]:
         """Dims of the indices an expression uses, in program dim order; an
-        indirect symbol contributes the dims of the value it is bound to."""
+        indirect symbol contributes the dims of the value it is bound to
+        (`indirect=False`: the index symbols' dims alone, TritonKernel's view
+        of an address when it picks the range-tree masks of a predicated
+        load). The expression is read after simplification with the indices'
+        ranges, as TritonKernel reads an address: a node var split into atoms
+        leaves terms such as `i_l0 // 16` with i_l0 < 16 that name a dim the
+        address does not span (its mask would be one Inductor does not
+        write); the spelling the kernel records and emits is left as is."""
+        from ..virtualized import V
+
+        ranges = {i.sym: i.length for i in self.indices}
+        if expr.free_symbols & OrderedSet(ranges):
+            expr = V.graph.sizevars.simplify_with_ranges(expr, ranges)
         syms = expr.free_symbols
         used = OrderedSet(i.dim for i in self.indices if i.sym in syms)
-        for sym in syms:
-            v = self.indirect.get(sym)
-            if v is not None:
-                used.update(v.dims)
+        if indirect:
+            for sym in syms:
+                v = self.indirect.get(sym)
+                if v is not None:
+                    used.update(v.dims)
         return [d for d in self.dims if d in used]
 
     def __str__(self) -> str:

@@ -761,20 +761,15 @@ class Emitter:
             and (mask is None or tree_mask)
         ):
             # under an ops.masked predicate TritonKernel.indexing takes its
-            # own need_dense / reduction-invariant path and adds the predicate
-            # to the range-tree masks of the address; the program's lanes and
-            # its dense / invariant proofs must agree with what it infers
+            # own need_dense / reduction-invariant path (a layout spelling)
+            # and adds the predicate to the range-tree masks of the address;
+            # the masks it picks must be the program's lanes
             indexing = k.indexing(
                 index, block_ptr=False, allow_reduction_invariant_indexing=True
             )
             self._check_lanes(s, name, index, mask, pred, indexing)
         else:
-            # a dense Load takes TritonKernel.indexing's need_dense path: the
-            # address broadcast to the active trees' tile when it does not
-            # span them all (the program's mask stays the operand)
-            indexing = k.indexing(
-                index, override_mask=mask, block_ptr=False, dense_indexing=s.dense
-            )
+            indexing = k.indexing(index, override_mask=mask, block_ptr=False)
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
@@ -857,23 +852,16 @@ class Emitter:
         self.val[s.out] = v
 
     def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
-        """TritonKernel.indexing's masks and broadcast for a load under a
-        predicate against the program's: lanes(mask, pred), `dense`,
-        `invariant`. A disagreement is an Emitter inference contradicting the
-        IR, an error rather than a decline."""
-        k = self.k
+        """TritonKernel.indexing's masks for a load under a predicate against
+        the program's lanes(mask, pred). A disagreement is an Emitter
+        inference contradicting the IR, an error rather than a decline."""
         want = OrderedSet(str(mask).split(" & ")) if mask is not None else OrderedSet()
         want.add(str(pred))
         got = OrderedSet(str(m) for m in indexing.mask_vars)
-        bc = indexing.index_str.startswith("tl.broadcast_to(")
-        dense_shape = tuple(map(str, k.dense_size_list()))
-        dense = bc and tuple(map(str, indexing.expand_shape or ())) == dense_shape
-        invariant = bc and not dense
-        if got != want or dense != s.dense or invariant != s.invariant:
+        if got != want:
             raise AssertionError(
                 f"schedule_tree: load {name}[{index}]: TritonKernel.indexing masks "
-                f"{sorted(got)} dense={dense} invariant={invariant} vs program "
-                f"{sorted(want)} dense={s.dense} invariant={s.invariant}"
+                f"{sorted(got)} vs program {sorted(want)}"
             )
 
     def store(self, code: IndentedBuffer, s: Store) -> None:

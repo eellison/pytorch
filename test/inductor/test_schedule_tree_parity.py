@@ -136,6 +136,10 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         str, tuple[str, int]
     ] = {}  # load rhs sans eviction -> (name, indent)
     merged_loads = 0
+    # loads spelled identically twice (Inductor's CSE never writes these; a
+    # tree pair whose two spellings of one address collapse under the atoms
+    # does): counted apart, adjusted alike, judged against the other side
+    text_dup_loads = 0
     merged_reductions: collections.Counter[str] = collections.Counter()
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
     out = []
@@ -190,6 +194,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
             mr = _REDUCE_OP.match(md.group(2))
             if mr:
                 merged_reductions[mr.group(1)] += 1
+            mdl = re.match(r"^tl\.load\((in_ptr\d+) \+", md.group(2))
+            if mdl and mdl.group(1) not in stored_ptrs:
+                text_dup_loads += 1
             continue
         if (
             md
@@ -257,7 +264,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # num_reduction counts ops.reduction calls on both sides (a cache hit
     # is still a call), so it is not touched: only the raw op count was
     n_red = sum(merged_reductions.values())
-    return head + sig, out, grid_wheres, merged_loads, n_red
+    return head + sig, out, grid_wheres, merged_loads, n_red, text_dup_loads
 
 
 def _canon_assert(s: str) -> str:
@@ -347,13 +354,24 @@ def _hunks(a: list[str], b: list[str]) -> list[tuple[list[str], list[str]]]:
     return out
 
 
+def _fewer_loads(head: str, n: int) -> str:
+    if not n:
+        return head
+    head = re.sub(
+        r"\('tl\.load', (\d+)\)", lambda m: f"('tl.load', {int(m.group(1)) - n})", head
+    )
+    return re.sub(
+        r"'num_load': (\d+)", lambda m: f"'num_load': {int(m.group(1)) - n}", head
+    )
+
+
 def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     """{'head': bool (decorator, signature and raw op counts identical),
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0, r0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1, r1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, d0, r0, t0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, d1, r1, t1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
     if w0 != w1:
         rules["grid_mask_where"] = abs(w0 - w1)
@@ -362,6 +380,16 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     if r0 != r1:
         rules["merged_duplicate_reduction"] = abs(r0 - r1)
     semantic = list(_hunks(b0, b1))
+    # a load spelled identically twice on one side is a second load the other
+    # side does not have, unless the other side has the pair in two spellings
+    # (the named rule's case: the same address, one more load); only then do
+    # the load counts adjust for it, alike on both sides
+    if d0 + t0 == d1 + t1:
+        h0, h1 = _fewer_loads(h0, t0), _fewer_loads(h1, t1)
+    elif t0 != t1:
+        semantic.append(
+            ([f"duplicate load text x{t0}"], [f"duplicate load text x{t1}"])
+        )
     if h0 != h1:
         a, b = h0.splitlines(), h1.splitlines()
         semantic.append(([l for l in a if l not in b], [l for l in b if l not in a]))
@@ -556,6 +584,26 @@ class TestParityClassifier(TestCase):
         r = classify(two, one)
         self.assertFalse(r["head"])
         self.assertTrue(r["semantic"])
+
+    def test_duplicate_load_two_spellings_vs_one(self):
+        # Inductor spells one address two ways (the named rule's case); the
+        # tree's atoms spell the pair the same: the same two loads, the rule
+        two_ways = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (2*xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (xindex + xindex), xmask)",
+            "tmp2 = tmp0 + tmp1",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        same = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (2*xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (2*xindex), xmask)",
+            "tmp2 = tmp0 + tmp1",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        r = classify(two_ways, same)
+        self.assertEqual(dict(r["rules"]), {"merged_duplicate_load": 1})
+        self.assertFalse(r["semantic"], r["semantic"])
+        self.assertTrue(r["head"])
 
     def test_grid_mask_where_is_a_counted_rule(self):
         a = _kernel(
@@ -1225,6 +1273,29 @@ class TestScheduleTreeParity(TestCase):
         }
         fn, args = cases[name]
         self._parity(fn, args)
+
+    def test_gather_under_cat_predicate_is_dense(self):
+        # pytorch_unet's cat of a channels-last input with a gathered
+        # upsample branch, two output layouts (a y/x kernel over channels and
+        # pixels): the gather's own index spans y only, so TritonKernel
+        # broadcasts it to the dense tile under the cat's predicate; the
+        # gathered values' dims do not count for that decision (they do for
+        # the reduction-invariant one)
+        cl = torch.channels_last
+        a = torch.randn(1, 64, 20, 31, device=GPU_TYPE, dtype=torch.bfloat16).to(
+            memory_format=cl
+        )
+        b = torch.randn(1, 64, 10, 15, device=GPU_TYPE).to(memory_format=cl)
+        c = torch.randn(1, 64, 20, 30, device=GPU_TYPE).to(memory_format=cl)
+        i0 = torch.randint(0, 10, (20, 1), device=GPU_TYPE)
+        i1 = torch.randint(0, 15, (30,), device=GPU_TYPE)
+
+        def fn(a, b, c, i0, i1):
+            y = torch.cat([a.float(), F.pad(c + b[:, :, i0, i1], (0, 1))], 1)
+            y = y.to(torch.bfloat16)
+            return y.contiguous(), y
+
+        self._parity(fn, (a, b, c, i0, i1))
 
     @parametrize("name", ["upsample_bilinear", "positions_in_range", "unknown_sign"])
     def test_value_ranges(self, name):

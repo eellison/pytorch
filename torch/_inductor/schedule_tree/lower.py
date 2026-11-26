@@ -215,7 +215,10 @@ class _Recorder(DefaultHandler):
         to it, so a second member gathering through the same index records
         the same address and the gather and everything after it CSE, as
         Inductor's do through its store cache (else the welford behind an
-        embedding is lowered twice and num_reduction over-counts)."""
+        embedding is lowered twice and num_reduction over-counts). Two
+        members' spellings of one address (`x1 // 16` for a flat var, `x5`
+        for a split one) are not unified: Inductor keeps both loads and the
+        eviction policy of the first says so (TrOCR #006)."""
         if not isinstance(expr, sympy.Expr):
             return expr
         ind = self.lw.prog.indirect
@@ -402,25 +405,21 @@ class _Recorder(DefaultHandler):
         if defined is None:
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
-            dense = invariant = False
-            if (
-                self.pred is not None
-                and not index.is_number
-                and lw.real.inductor is not None
-            ):
+            if self.pred is not None and not index.is_number:
                 # TritonKernel.indexing's need_dense: under a load mask an index
-                # that does not span every active tree takes all their masks
-                # and is broadcast to the dense tile (a tree with no tail still
-                # counts: Inductor keys on its range trees, not on their masks),
-                # unless the address and the predicate are reduction-invariant
+                # whose own symbols (a gathered value's symbol is not one) do
+                # not span every active tree takes all their masks (a tree with
+                # no tail still counts: Inductor keys on its range trees, not
+                # on their masks), unless the address and the predicate are
+                # reduction-invariant, which sees the gathered values' dims as
+                # Inductor's block shapes do. The broadcast that goes with it
+                # is the Emitter's (TritonKernel.indexing's) spelling, not data
                 active = [
                     d for d in lw.prog.dims if self.in_reduction or d.kind == "grid"
                 ]
-                if any(d not in dims for d in active):
-                    if self.invariant(dims):
-                        invariant = True
-                    else:
-                        dims, dense = active, True
+                direct = lw.prog.index_dims(index, indirect=False)
+                if any(d not in direct for d in active) and not self.invariant(dims):
+                    dims = active
             # the range-tree masks only: the predicate is the region's
             mask = self.mask_for(dims)
             span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
@@ -449,9 +448,7 @@ class _Recorder(DefaultHandler):
             def make() -> Any:
                 lw.note_syms(index)
                 out = lw.prog.value()
-                ld = Load(
-                    buf, index, mask, other, out, self.in_reduction, dense, invariant
-                )
+                ld = Load(buf, index, mask, other, out, self.in_reduction)
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 if region is self.region:
