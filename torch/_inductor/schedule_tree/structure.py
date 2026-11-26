@@ -279,6 +279,7 @@ _SUPPORTED_REDUCTIONS = (
     "max",
     "min",
     "prod",
+    "any",
     "online_softmax_reduce",
     "welford_reduce",
     "welford_combine",

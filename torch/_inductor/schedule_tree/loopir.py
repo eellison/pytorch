@@ -697,6 +697,8 @@ def verify(prog: Program, sv: SizeVarAllocator | None = None) -> list[str]:
                 rt = RTYPES.get(s.rtype)
                 if rt is not None and len(values(s.out)) != rt.arity:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
+                if s.rtype == "any" and s.out.dtype not in (None, torch.bool):
+                    problems.append(f"any {s.out}: dtype {s.out.dtype}")
                 # a reduction's result outlives every later loop
                 # (TritonKernel.reduction's outside_loop_vars)
                 crossing.update(values(s.out))

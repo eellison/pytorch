@@ -1170,13 +1170,30 @@ class Emitter:
                 out_dtypes[0] if (last and d.kind == "tile") or len(outs) > 1 else None
             )
             out = None
+            src_dtype = vals[0].dtype
+            shape = tuple(
+                "1" if i == d.axis else x for i, x in enumerate(vals[0].shape)
+            )
             if arg and last:
-                shape = tuple(
-                    "1" if i == d.axis else x for i, x in enumerate(vals[0].shape)
-                )
                 out = tuple(k.cse.newvar(dtype=dt, shape=shape) for dt in out_dtypes)
+            elif src_dtype is torch.bool and not whole:
+                # TritonKernel.reduction's `src_dtype == torch.bool` branch: a
+                # bool loop accumulator is cast to int8 ahead of its final
+                # reduce (tl.reduce once refused int1) and the result var is
+                # typed bool, so no conversion follows; a spelling, not a move
+                if arg or len(vals) != 1:
+                    raise NotImplementedError(
+                        f"schedule_tree: bool loop result of {s.rtype}"
+                    )
+                acc = k.cse.generate(
+                    code,
+                    f"{vals[0]}.to(tl.int8)",
+                    dtype=torch.int8,
+                    shape=vals[0].shape,
+                )
+                vals, out = [acc], (k.cse.newvar(dtype=torch.bool, shape=shape),)
             res = k.reduce_tile(
-                code, s.rtype, vals[0].dtype, tuple(vals), dtype, d.axis, out, whole
+                code, s.rtype, src_dtype, tuple(vals), dtype, d.axis, out, whole
             )
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):

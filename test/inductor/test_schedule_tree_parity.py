@@ -1479,6 +1479,59 @@ class TestScheduleTreeParity(TestCase):
                 shadow,
             )
 
+    # `any` reductions (ANY_REDUCTION.md): an or-reduce over bool. Persistent
+    # kernels need nothing beyond the rtype; a looped one casts its bool
+    # accumulator to int8 ahead of the final reduce (TritonKernel.reduction's
+    # src_dtype == torch.bool branch), the result var typed bool
+
+    def _kernel_names(self, codes):
+        return re.findall(r"def (triton_\w+)\(", "\n".join(codes))
+
+    def test_any_safe_softmax_persistent(self):
+        # the corpus's 48 kernels: aten._safe_softmax's decomposition
+        # (Dynamo skips the op itself) with `all` as `~any(~x)`, the way the
+        # corpus kernels spell it (any / eq / logical_not / where / full
+        # beside prepare_softmax_online), in one persistent kernel
+        def fn(x):
+            out = torch.softmax(x, -1)
+            live = (x == float("-inf")).logical_not().any(-1, keepdim=True)
+            return torch.where(live.logical_not(), torch.zeros_like(out), out)
+
+        for dynamic in (False, True):
+            x = torch.randn(8, 12, 64, 512, device=GPU_TYPE)
+            x[0, 0, 0] = float("-inf")
+            x[1, 1, 1, ::2] = float("-inf")
+            _, codes = self._parity(fn, (x,), dynamic=dynamic)
+            names = self._kernel_names(codes)
+            self.assertTrue(
+                any("any" in n and "prepare_softmax_online" in n for n in names), names
+            )
+
+    def test_any_looped(self):
+        def fn(x):
+            return (x > 0).any(-1)
+
+        self._parity(fn, (torch.randn(64, 8192, device=GPU_TYPE),))
+        x = torch.randn(32, 2048, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._parity(fn, (x,))
+
+    def test_any_and_sum_split(self):
+        # two lowering-split reductions over one input: the tree keeps
+        # Inductor's three kernels (its own re-split declines `any`)
+        def fn(x):
+            return (x > 0).any(-1), x.sum(-1)
+
+        _, codes = self._parity(fn, (torch.randn(2, 1 << 20, device=GPU_TYPE),))
+        self.assertEqual(len(self._kernel_names(codes)), 3, self._kernel_names(codes))
+
+    def test_bool_amin_looped(self):
+        # amin over bool decomposes to `any`; the `== 0` epilogue reads the
+        # reduce var, which must be typed bool (no stray `(v != 0)`)
+        def fn(x):
+            return (x > 0).amin(-1)
+
+        self._parity(fn, (torch.randn(64, 8192, device=GPU_TYPE),))
+
     def test_zz_gather_out_of_range_asserts(self):
         # the oracle cannot see a dropped assert (in-range inputs agree); a
         # position past the symbolic row count must trap in the tree's kernel

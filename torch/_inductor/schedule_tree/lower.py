@@ -53,7 +53,7 @@ from .loopir import (
     Store,
     Value,
 )
-from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member
+from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member, splittable
 
 
 if TYPE_CHECKING:
@@ -542,7 +542,7 @@ class _Recorder(DefaultHandler):
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
             numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
             rtype, _ = lw.dtypes[value]
-            if rtype not in ("sum", "prod", "max", "min"):
+            if not splittable(rtype):
                 raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
             out = lw.renames.get(name, name)
             dtype = V.graph.get_dtype(out)
