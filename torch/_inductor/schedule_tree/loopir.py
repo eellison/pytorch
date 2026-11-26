@@ -172,7 +172,7 @@ class Masked:
     selects where(pred, result, full(other)) right after. A value made in
     the body is visible later only as `result` or inside another Masked body
     under the same `pred` (TritonKernel's CSE is keyed by the mask's name);
-    no Loop opens inside a Masked body and no Masked sits in a preamble."""
+    no Loop opens inside a Masked body."""
 
     pred: Value
     other: Any
@@ -254,11 +254,6 @@ class Loop:
     body: list[Any] = dataclasses.field(default_factory=list)
     yields: list[Value] = dataclasses.field(default_factory=list)
     results: list[Value] = dataclasses.field(default_factory=list)
-    # statements anchored ahead of this loop by the lowering (loads hoisted
-    # out of the body, the accumulator splats, mask conjunctions), in record
-    # order: TritonKernel writes these to its body at encounter time while
-    # walking the loop's section, after the preceding section's flush
-    preamble: list[Any] = dataclasses.field(default_factory=list)
 
     loc: int = -1  # record position (Program.tick); never read by verify
 
@@ -440,7 +435,6 @@ def uses(stmts: list[Any]) -> Counter[Value]:
             if s.mask is not None:
                 n[s.mask] += 1
         elif isinstance(s, Loop):
-            n += uses(s.preamble)
             n.update(s.inits)
             n += uses(s.body)
             n.update(s.yields)
@@ -464,7 +458,7 @@ def verify(prog: Program) -> list[str]:
     force (the body, a body nested in it, a later body under the same
     predicate) or once it is the result of a Masked under that predicate; the direct path's result is a Load carrying `other`
     and a where-path body's loads keep the default; no Loop inside, none
-    in a preamble."""
+    ahead of a loop."""
     problems: list[str] = []
     defined: OrderedSet[Value] = OrderedSet()
     load_of: dict[Value, Load] = {}  # load value -> its statement
@@ -512,7 +506,7 @@ def verify(prog: Program) -> list[str]:
     def dims_of(v: Value) -> tuple[Dim, ...]:
         return tuple(v.dims)
 
-    def walk(stmts: list[Any], loops: list[Loop], preamble: bool = False) -> None:
+    def walk(stmts: list[Any], loops: list[Loop]) -> None:
         sid = id(stmts)
         segs[sid] = 0
         for s in stmts:
@@ -520,8 +514,6 @@ def verify(prog: Program) -> list[str]:
                 check_use(s.pred, "masked")
                 if s.pred.dtype not in (None, torch.bool):
                     problems.append(f"masked {s.pred}: predicate is {s.pred.dtype}")
-                if preamble:
-                    problems.append(f"masked {s.pred}: inside a loop preamble")
                 if any(isinstance(b, Loop) for b in s.body):
                     problems.append(f"masked {s.pred}: a loop opens inside")
                 before = OrderedSet(made)
@@ -682,7 +674,6 @@ def verify(prog: Program) -> list[str]:
                 if rt is not None and len(values(s.out)) != rt.ncarry():
                     problems.append(f"fold {s.rtype} {s.out}: arity {rt.ncarry()}")
             elif isinstance(s, Loop):
-                walk(s.preamble, loops, True)  # defined ahead of the loop, outside it
                 n = len(s.iter_args)
                 if not (len(s.inits) == len(s.yields) == len(s.results) == n):
                     problems.append(f"loop {s.dim}: carry arity mismatch")
@@ -736,9 +727,6 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             iters = ", ".join(f"{a} = {i}" for a, i in zip(s.iter_args, s.inits))
             res = ", ".join(map(str, s.results))
             rng = f"  @{s.loc}" if loc else ""
-            if s.preamble:
-                lines.append(f"{pad}preamble of loop {s.dim}:")
-                _print(s.preamble, lines, depth + 1, loc)
             lines.append(f"{pad}loop {s.dim} iter({iters}) -> {res}:{rng}")
             _print(s.body, lines, depth + 1, loc)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")

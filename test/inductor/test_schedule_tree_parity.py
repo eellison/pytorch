@@ -1395,7 +1395,6 @@ class TestScheduleTreeParity(TestCase):
             hoisted += checks(prog.body)
             for s in prog.body:
                 if isinstance(s, loopir.Loop):
-                    hoisted += checks(s.preamble)
                     inside += checks(s.body)
         self.assertEqual(len(hoisted), 2, "check_bounds ahead of each reduce loop")
         self.assertEqual(inside, [], "a loop-invariant check left inside the loop")

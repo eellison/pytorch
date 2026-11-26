@@ -510,7 +510,6 @@ class Emitter:
         """The statements whose emission spells an address or a size."""
         for s in stmts:
             if isinstance(s, Loop):
-                yield from self.spelling(s.preamble)
                 yield from self.spelling(s.body)
             elif isinstance(s, Masked):
                 yield from self.spelling(s.body)
@@ -687,18 +686,29 @@ class Emitter:
         under a computed predicate stays in compute order."""
         looped = any(d.kind == "seq" for d in self.p.dims)
         ordered = env.parent is None and looped  # until the first loop
-        for s in stmts:
+        nxt: Loop | None = None  # the next loop of this region, if any
+        for i, s in enumerate(stmts):
             if isinstance(s, Loop):
-                # the segment's own loads / compute / stores, then the loop's
-                # preamble in record order (TritonKernel's body writes while
-                # walking the loop's section), then the loop
-                self.flush(env)
-                for ps in s.preamble:
-                    self.bind(env, True)
-                    self._stmt(env, ps)
                 self.flush(env)
                 self.loop(env, s)
-                ordered = False
+                ordered, nxt = False, None
+                continue
+            if nxt is None:
+                nxt = next((x for x in stmts[i:] if isinstance(x, Loop)), None)
+            if nxt is not None and s.loc > nxt.loc:
+                # recorded after the next loop opened and placed ahead of it
+                # (a hoisted load or check, an accumulator splat, a mask
+                # conjunction): the loop's section, in record order, after
+                # the segment's own loads / compute / stores (TritonKernel's
+                # body writes while walking the loop's section)
+                if (
+                    i == 0
+                    or stmts[i - 1].loc < nxt.loc
+                    or isinstance(stmts[i - 1], Loop)
+                ):
+                    self.flush(env)
+                self.bind(env, True)
+                self._stmt(env, s)
                 continue
             self.bind(env, ordered)
             self._stmt(env, s)

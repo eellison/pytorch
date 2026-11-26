@@ -145,10 +145,13 @@ class Region:
 
     def before(self, child: Region, stmt: Any) -> None:
         """Anchor `stmt` ahead of the loop whose body is `child` (a region
-        nested in this one): the loop's preamble, in record order."""
+        nested in this one): inserted in this region's statements right
+        before the Loop, so hoisted statements sit in the scope that defines
+        them, in record order; `loc` says they were recorded after the loop
+        opened, which is what the Emitter's section rule reads."""
         if child.loop is None:
             raise AssertionError("before(): the child region is not a loop body")
-        child.loop.preamble.append(stmt)
+        self.stmts.insert(self.stmts.index(child.loop), stmt)
 
 
 class _Recorder(DefaultHandler):
@@ -252,8 +255,8 @@ class _Recorder(DefaultHandler):
         return region, next(r for r in chain if r.parent is region)
 
     def place(self, region: Region, stmt: Any) -> None:
-        """Append `stmt` to `region`, or to the preamble of the loop the
-        current region sits under when `region` is an ancestor."""
+        """Append `stmt` to `region`, or ahead of the loop the current region
+        sits under when `region` is an ancestor."""
         if region is self.region:
             region.stmts.append(stmt)
         else:
