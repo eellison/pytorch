@@ -90,6 +90,8 @@ class ShadowRecord:
     tails: dict[str, bool] = dataclasses.field(default_factory=dict)
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     programs: int = 0
+    # the range self-check's (compared, agreed) counts (IR_PRIMITIVES step 8)
+    ranges_compared: tuple[int, int] = (0, 0)
     # lowering at codegen reproduced the fusion-time program text (None: the
     # kernel was lowered once)
     idempotent: bool | None = None
@@ -193,6 +195,9 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
+        ranges_compared=plan.emitter.ranges_compared
+        if plan.emitter is not None
+        else (0, 0),
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         mutations=sum(bool(m.mutates) for m in plan.members),
         aliases=sum(bool(m.alias_of) for m in plan.members),
@@ -436,9 +441,6 @@ def plan_kernel(
     generalized branch, so the node goes to Inductor's codegen; `min_programs`
     is the post-pass's policy, recorded on the Plan."""
     backend = _triton_backend(scheduler, snodes[0])
-    if codegen and backend is not None:
-        for s in snodes:
-            backend._prepare_loop_body(s._body)
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
@@ -500,6 +502,16 @@ def plan_kernel(
                     n_alias,
                     n_scatter,
                 )
+            # Inductor rewrites the body right before its codegen (int32
+            # strength reduction, index_expr -> value_expr where the value
+            # reaches data) and after its kernel's index-dtype guard
+            # (SIMDKernel.__init__ -> select_index_dtype, then
+            # _prepare_loop_body): the same order here, so the body's
+            # BoundVars and the narrowing see the guarded size ranges
+            # (RANGES_SNAPSHOT_REVIEW.md); idempotent on a prepared body
+            if backend is not None:
+                for s in snodes:
+                    backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             src = emitter.source()

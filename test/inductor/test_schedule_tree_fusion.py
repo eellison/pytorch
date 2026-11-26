@@ -1860,6 +1860,49 @@ class TestLoopIR(TestCase):
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.float16), torch.float32)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.int8), torch.int32)
 
+    def test_ranges_replays_value_range_analysis(self):
+        # IR_PRIMITIVES step 8: ranges(prog) is ValueRangeAnalysis over the
+        # IR: an index symbol ranges over [0, length), a constant is itself,
+        # an op combines its args, a load is unknown (absent)
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        d = loopir.Dim("a0", 64, "grid", axis=0)
+        ix = loopir.Index("l0", d)
+        prog = loopir.Program("p", [d], indices=[ix])
+        with V.set_graph_handler(_FakeGraph()):
+            i, c, s, ld = (prog.value() for _ in range(4))
+            buf = loopir.Param("in0", "in", torch.float32, [64], [1])
+            prog.body = [
+                loopir.Op("index_expr", (ix.sym, torch.int32), {}, i),
+                loopir.Op("constant", (3, torch.int32), {}, c),
+                loopir.Op("add", (i, c), {}, s),
+                loopir.Load(buf, ix.sym, None, 0.0, ld),
+            ]
+            rs = loopir.ranges(prog)
+        self.assertEqual(rs[i], ValueRanges(0, 63))
+        self.assertEqual(rs[c], ValueRanges(3, 3))
+        self.assertEqual(rs[s], ValueRanges(3, 66))
+        self.assertNotIn(ld, rs)
+
+    def test_ranges_reads_symbol_ranges_at_call_time(self):
+        # a symbolic Index length takes the shape env's range when ranges() is
+        # called: refined between two calls, the second call sees the
+        # refinement (evaluated under the kernel's guards, as BoundVars is)
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        d = loopir.Dim("a0", s0, "grid", axis=0)
+        ix = loopir.Index("l0", d)
+        prog = loopir.Program("p", [d], indices=[ix])
+        i = prog.value()
+        prog.body = [loopir.Op("index_expr", (ix.sym, torch.int64), {}, i)]
+        with V.set_graph_handler(_FakeGraph()):
+            env = V.graph.sizevars.shape_env
+            env.var_to_range[s0] = ValueRanges(2, 1000)
+            self.assertEqual(loopir.ranges(prog)[i], ValueRanges(0, 999))
+            env.var_to_range[s0] = ValueRanges(2, 100)
+            self.assertEqual(loopir.ranges(prog)[i], ValueRanges(0, 99))
+
     def test_loop_tail_is_a_mask_in_the_body(self):
         # a loop dim has a tail iff a Mask of it is in the loop's body (the
         # lowering writes one exactly when the realization says so); no

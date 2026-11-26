@@ -59,6 +59,7 @@ from .loopir import (
     Param,
     Partial,
     Program,
+    ranges,
     Reduce,
     Splat,
     Store,
@@ -324,6 +325,7 @@ class Emitter:
     ) -> None:
         self.p = prog
         self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
+        self.ranges_compared: tuple[int, int] = (0, 0)  # check_ranges
         self.cursor: tuple[list[Any], int] = ([], 0)  # statements being emitted
         self.nodes = list(nodes)
         self.real = real
@@ -390,6 +392,7 @@ class Emitter:
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
             self.name_sizes()
+            self.check_ranges()
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
             k.root = k.tree_env = root
             self.prologue(root)
@@ -521,6 +524,48 @@ class Emitter:
                 isinstance(s, Op) and s.name in _SPELLING_OPS
             ):
                 yield s
+
+    def check_ranges(self) -> None:
+        """The recorded ranges (Value.bounds, a copy of each member's
+        BoundVars) against ranges(prog), the replay over the IR, both
+        evaluated under the kernel's guards: every recorded range must equal
+        the replay, and a value a range reader consumes (indirect_indexing's
+        index, ops.masked's other) with no recorded range must have no
+        replayed one either (a replayed range there would elide an assert
+        Inductor emits). The replay replaces the field (IR_PRIMITIVES step
+        9) once this holds on the corpus; a disagreement declines by name
+        with the compared / agreed counts, so vacuity is visible."""
+        rs = ranges(self.p)
+        read: OrderedSet[Value] = OrderedSet()
+        bad: list[tuple[Any, str, Any, Any]] = []
+        compared = 0
+
+        def walk(stmts: list[Any]) -> None:
+            nonlocal compared
+            for s in stmts:
+                if isinstance(s, Op):
+                    if s.name == "indirect_indexing":
+                        read.add(s.args[0])
+                    elif s.name == "where" and s.kwargs.get("full"):
+                        read.add(s.args[1])
+                    if s.out.bounds is not None:
+                        compared += 1
+                        if rs.get(s.out) != s.out.bounds:
+                            bad.append((s.out, s.name, s.out.bounds, rs.get(s.out)))
+                    elif s.out in read and s.out in rs:
+                        compared += 1
+                        bad.append((s.out, s.name, None, rs[s.out]))
+                elif isinstance(s, (Loop, Masked)):
+                    walk(s.body)
+
+        walk(self.p.body)
+        self.ranges_compared = (compared, compared - len(bad))
+        if bad:
+            v, name, b, r = bad[0]
+            raise NotImplementedError(
+                f"schedule_tree: value ranges: {len(bad)} of {compared} compared "
+                f"differ from the replay, e.g. {v} = {name}: recorded {b}, replayed {r}"
+            )
 
     def name_sizes(self) -> None:
         """Size arguments (`ks`) are named in record order, as Inductor names

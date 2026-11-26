@@ -984,6 +984,63 @@ class TestScheduleTreeParity(TestCase):
         # a looped sum's order follows the autotuned block: close, not bitwise
         self._parity(fns[name], (x,), dynamic=name == "dyn", bitwise=name != "looped")
 
+        if name == "dyn":
+            # the rand offset's value_expr under a dynamic size: recorded
+            # (the member's BoundVars) and replayed (ranges) agree and are
+            # Inductor's own table, built after the kernel's int32-indexing
+            # guard bounded the size (RANGES_SNAPSHOT_REVIEW.md)
+            from torch.utils._sympy.value_ranges import ValueRanges
+
+            # (the replay agreed with the recorded range at emission, or
+            # check_ranges would have declined and _parity failed above)
+            seen = [
+                st.out.bounds
+                for prog in self._programs
+                for st in prog.body
+                if isinstance(st, loopir.Op) and st.name == "value_expr"
+            ]
+            self.assertTrue(seen)
+            for recorded in seen:
+                self.assertEqual(recorded, ValueRanges(0, 2147483646))
+
+    def test_rng_dyn_pre_guard_body_prep_declines(self):
+        # negative control for the ordering: a body prepared before the
+        # kernel's index-dtype guard (the old order: once at the top of
+        # plan_kernel, once in Member.from_scheduler_node) records the size's
+        # unguarded range, and the range self-check declines by name with
+        # the pair the review observed. Two preps as the old code did: the
+        # first's index_expr -> value_expr rewrite clears the body's cached
+        # BoundVars, the second builds it again, pre-guard, and nothing
+        # clears it after that
+        from unittest import mock
+
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.schedule_tree import structure
+
+        orig = structure.Member.from_scheduler_node
+
+        def early(snode):
+            SIMDScheduling._prepare_loop_body(snode._body)
+            SIMDScheduling._prepare_loop_body(snode._body)
+            return orig(snode)
+
+        x = torch.randn(4096, device=GPU_TYPE)
+        with mock.patch.object(
+            structure.Member, "from_scheduler_node", staticmethod(early)
+        ):
+            _, _, _, shadow = self._run(
+                lambda x: F.dropout(x, 0.5, training=True), (x,), True, True
+            )
+        self.assertTrue(shadow, shadow)
+        self.assertTrue(
+            all(
+                s[0] == "fallback"
+                and "recorded VR[0, int_oo], replayed VR[0, 2147483646]" in s[2]
+                for s in shadow
+            ),
+            shadow,
+        )
+
     @parametrize("name", ["persistent", "looped"])
     def test_rng_embedding_layer_norm(self, name):
         # GPT2/Deberta's embedding kernel: dropout(wte[ids] + wpe[pos]) saved

@@ -403,6 +403,86 @@ class Program:
         return "\n".join(lines)
 
 
+def ranges(prog: Program) -> dict[Value, Any]:
+    """Inductor's value ranges, replayed over the IR: ValueRangeAnalysis op by
+    op (what BoundVars runs over a node's FX body), with each Index's range
+    [0, length) for the index symbols, an indirect symbol's range that of its
+    value (set_indirect), loads, reductions, masks and random values
+    unknown, and an ops.masked result the body's (BoundVars.masked_subblock
+    does not union the other in). Unknown is left out of the dict. Size
+    symbols take the shape env's ranges at call time: evaluated under the
+    kernel's guards, as BoundVars is in Inductor (SIMDKernel.__init__ picks
+    the index dtype, then _prepare_loop_body builds the table)."""
+    from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+
+    from ..bounds import ValueRangeAnalysis
+    from ..virtualized import V
+
+    vra = ValueRangeAnalysis()
+    unknown = ValueRanges.unknown()
+    out: dict[Value, Any] = {}
+    shape_env = getattr(getattr(V.graph, "sizevars", None), "shape_env", None)
+    env: dict[Any, Any] = dict(getattr(shape_env, "var_to_range", None) or {})
+
+    def upper(v: Any) -> Any:
+        return bound_sympy(v, env).upper if isinstance(v, sympy.Expr) else v
+
+    syms: dict[Any, Any] = dict(env)
+    syms.update({ix.sym: ValueRanges(0, upper(ix.length) - 1) for ix in prog.indices})
+
+    def arg(a: Any) -> Any:
+        if isinstance(a, Value):
+            return out.get(a, unknown)
+        if isinstance(a, sympy.Expr) and not isinstance(a, sympy.Number):
+            return bound_sympy(a, syms)
+        return a
+
+    def walk(stmts: list[Any]) -> None:
+        for s in stmts:
+            if isinstance(s, Masked):
+                walk(s.body)
+            elif isinstance(s, (Loop,)):
+                walk(s.body)
+            elif isinstance(s, Op):
+                r = unknown
+                if s.name == "indirect_indexing":
+                    r = arg(s.args[0])
+                    for sym, v in prog.indirect.items():
+                        if v is s.out:
+                            syms[sym] = r
+                elif s.name == "where" and s.kwargs.get("full"):
+                    r = arg(s.args[1])
+                elif any(isinstance(a, Value) and a not in out for a in s.args):
+                    # BoundVars' unbounded_vars: a node dominated by a load,
+                    # reduction or masked body is unknown, never evaluated
+                    r = unknown
+                elif s.name in ("index_expr", "value_expr"):
+                    # BoundVars.get_index: the expression's bound, a constant's too
+                    expr = bound_sympy(sympy.sympify(s.args[0]), syms)
+                    r = getattr(vra, s.name)(expr, s.args[1])
+                elif s.name in (
+                    "index_expr",
+                    "value_expr",
+                    "constant",
+                    "to_dtype",
+                ) or hasattr(vra, s.name):
+                    try:
+                        args = [arg(a) for a in s.args]
+                        kw = {
+                            k: v
+                            for k, v in s.kwargs.items()
+                            if k not in ("full", "identity_dtype", "ndim")
+                        }
+                        r = getattr(vra, s.name)(*args, **kw)
+                    except NotImplementedError:
+                        r = unknown
+                if isinstance(r, ValueRanges) and r != unknown:
+                    out[s.out] = r
+
+    walk(prog.body)
+    return out
+
+
 def index_derived(prog: Program) -> OrderedSet[Value]:
     """Values computed from indices and constants alone: an index_expr,
     value_expr or constant over no gathered symbol, and any op over such

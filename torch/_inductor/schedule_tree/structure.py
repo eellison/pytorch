@@ -469,12 +469,6 @@ class Member:
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
-        # Inductor rewrites the body right before its own codegen (int32
-        # strength reduction, index_expr -> value_expr where the value reaches
-        # data, e.g. a random stream offset); lower what its codegen would see
-        from ..codegen.simd import SIMDScheduling
-
-        SIMDScheduling._prepare_loop_body(body)
         for op in ("scan", "sort", "bucketize", "partial_accumulate"):
             if body.has_op(op):
                 m.bad = m.bad or f"ops.{op}"
