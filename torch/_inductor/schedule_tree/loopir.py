@@ -167,15 +167,15 @@ class Masked:
     predicate, recorded ahead of the statement new mask first (mask_loads).
     A Load in the body touches lanes(mask, pred). `result` is the body's
     value: on the direct path (`direct`: every output of the body is a raw
-    load of a buffer the kernel does not produce) a Load carrying `other`;
-    else the body's loads keep the default `other` and the enclosing region
-    selects where(pred, result, full(other)) right after. A value made in
+    load of a buffer the kernel does not produce) a Load carrying the
+    body's `other`; else the body's loads keep the default `other` and the
+    enclosing region selects where(pred, result, full(other)) right after
+    (the `other` is on the Load or on that where: not a field here). A value made in
     the body is visible later only as `result` or inside another Masked body
     under the same `pred` (TritonKernel's CSE is keyed by the mask's name);
     no Loop opens inside a Masked body."""
 
     pred: Value
-    other: Any
     body: list[Any] = dataclasses.field(default_factory=list)
     result: Value | None = None
     direct: bool = False
@@ -537,11 +537,9 @@ def verify(prog: Program) -> list[str]:
                             problems.append(
                                 f"masked {s.pred}: where-path load {b.out} carries other={b.other}"
                             )
-                if s.direct and (
-                    ld is None or ld.other != (s.other or _default_other(ld))
-                ):
+                if s.direct and ld is None:
                     problems.append(
-                        f"masked {s.pred}: direct result {s.result} is not a load of other={s.other}"
+                        f"masked {s.pred}: direct result {s.result} is not a load"
                     )
                 continue
             if isinstance(s, Op):
@@ -732,7 +730,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
         elif isinstance(s, Masked):
             d = " direct" if s.direct else ""
-            lines.append(f"{pad}masked {s.pred} other={s.other}{d} -> {s.result}:")
+            lines.append(f"{pad}masked {s.pred}{d} -> {s.result}:")
             _print(s.body, lines, depth + 1, loc)
         elif isinstance(s, Op):
             b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"

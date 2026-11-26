@@ -112,6 +112,7 @@ class Region:
     loop: Loop | None  # the loop this region is the body of
     dims: list[Dim]  # bound at this level
     masked: Masked | None = None  # the ops.masked this region is the body of
+    other: Any = None  # a direct-path body's `other` (mask_loads(value=other))
 
     def chain(self) -> list[Region]:
         return (self.parent.chain() if self.parent else []) + [self]
@@ -177,7 +178,7 @@ class _Recorder(DefaultHandler):
         (TritonKernel's mask_loads(value=other)); None on the where path."""
         for r in reversed(self.region.chain()):
             if r.masked is not None:
-                return r.masked.other if r.masked.direct else None
+                return r.other if r.masked.direct else None
         return None
 
     def depth(self, v: Any) -> int:
@@ -406,10 +407,11 @@ class _Recorder(DefaultHandler):
                 ):
                     direct = False
         pred = self.conj([mask, self.pred])
-        m = Masked(pred, other, direct=direct, loc=self.lw.prog.tick())
+        m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
         saved.stmts.append(m)
         self.region = Region(m.body, saved, None, [], m)
+        self.region.other = other
         try:
             result = body()
         finally:

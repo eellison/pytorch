@@ -2009,9 +2009,7 @@ class TestLoopIR(TestCase):
             t.dims, t.dtype = (x,), torch.float32
         p0.dims, p0.dtype = (x,), torch.bool
         i = sympy.Symbol("i_l0")
-        m = loopir.Masked(
-            p0, 2.0, [loopir.Load(inp, i, None, 2.0, ld, False)], ld, True
-        )
+        m = loopir.Masked(p0, [loopir.Load(inp, i, None, 2.0, ld, False)], ld, True)
         prog.body = [
             loopir.Op("constant", (1.0, torch.float32), {}, c),
             loopir.Op("gt", (c, c), {}, p0),
@@ -2019,7 +2017,7 @@ class TestLoopIR(TestCase):
             loopir.Op("add", (ld, c), {}, out),
         ]
         self.assertEqual(loopir.verify(prog), [])
-        self.assertIn("masked %2 other=2.0 direct -> %3:", str(prog))
+        self.assertIn("masked %2 direct -> %3:", str(prog))
         m.body.append(loopir.Op("neg", (ld,), {}, inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
         problems = loopir.verify(prog)
@@ -2028,7 +2026,7 @@ class TestLoopIR(TestCase):
         )
         prog.body.pop()
         prog.body.append(
-            loopir.Masked(p0, 0.0, [loopir.Op("add", (inner, c), {}, out)], out)
+            loopir.Masked(p0, [loopir.Op("add", (inner, c), {}, out)], out)
         )
         self.assertEqual(loopir.verify(prog), [])  # same predicate: shared
         # a sibling body under a different predicate does not (TritonKernel's
@@ -2036,9 +2034,7 @@ class TestLoopIR(TestCase):
         q0 = prog.value()
         q0.dims, q0.dtype = (x,), torch.bool
         prog.body.append(loopir.Op("lt", (c, c), {}, q0))
-        prog.body.append(
-            loopir.Masked(q0, 0.0, [loopir.Op("neg", (inner,), {}, out)], out)
-        )
+        prog.body.append(loopir.Masked(q0, [loopir.Op("neg", (inner,), {}, out)], out))
         problems = loopir.verify(prog)
         self.assertTrue(
             any("outside its masked scope" in p for p in problems), problems
@@ -2049,21 +2045,22 @@ class TestLoopIR(TestCase):
         p1 = prog.value()
         p1.dims, p1.dtype = (x,), torch.bool
         m.body.append(loopir.Op("and_", (p0, p0), {}, p1))
-        m.body.append(
-            loopir.Masked(p1, 0.0, [loopir.Op("neg", (inner,), {}, out)], out)
-        )
+        m.body.append(loopir.Masked(p1, [loopir.Op("neg", (inner,), {}, out)], out))
         self.assertEqual(loopir.verify(prog), [])
         m.body.pop()
         m.body.pop()
         # the inner value escapes once a Masked under the predicate returns it
-        prog.body.append(loopir.Masked(p0, 0.0, [], inner, True))
+        prog.body.append(loopir.Masked(p0, [], inner, True))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
         problems = loopir.verify(prog)
         self.assertEqual([p for p in problems if "masked scope" in p], [])
         prog.body.pop()
         prog.body.pop()
-        m.body[0].other = 0.0
+        # the direct path's result must be a load (its `other` is the load's)
+        m.result = c
         self.assertTrue(any("direct result" in p for p in loopir.verify(prog)))
+        m.result = ld
+        m.body[0].other = 0.0
         m.direct = False
         self.assertEqual(loopir.verify(prog), [])
         m.body[0].other = 2.0
