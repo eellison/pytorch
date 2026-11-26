@@ -54,6 +54,7 @@ from .loopir import (
     Loop,
     Mask,
     Masked,
+    materialized,
     Op,
     Param,
     Partial,
@@ -323,6 +324,7 @@ class Emitter:
     ) -> None:
         self.p = prog
         self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
+        self.cursor: tuple[list[Any], int] = ([], 0)  # statements being emitted
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -379,7 +381,7 @@ class Emitter:
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
             k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
             k.num_reduction = p.n_reductions
-            k.must_keep_buffers |= p.materialized
+            k.must_keep_buffers |= materialized(p)
             # inputs first: a read of a storage the kernel also overwrites
             # (mutation) must get its own in_ptr, as it does in Inductor where
             # the reader node is codegen'd before the writer; KernelArgs.input
@@ -514,8 +516,7 @@ class Emitter:
             elif isinstance(s, Masked):
                 yield from self.spelling(s.body)
             elif isinstance(s, Load):
-                if not s.again:
-                    yield s
+                yield s
             elif isinstance(s, Store) or (
                 isinstance(s, Op) and s.name in _SPELLING_OPS
             ):
@@ -688,6 +689,7 @@ class Emitter:
         ordered = env.parent is None and looped  # until the first loop
         nxt: Loop | None = None  # the next loop of this region, if any
         for i, s in enumerate(stmts):
+            self.cursor = (stmts, i)
             if isinstance(s, Loop):
                 self.flush(env)
                 self.loop(env, s)
@@ -747,6 +749,21 @@ class Emitter:
                 )
         env.flush()
 
+    def load_buffer_of(self, name: str) -> IndentedBuffer:
+        """The section the next Load of `name` among the statements being
+        emitted goes to (`_emit`'s rule), `loads` when there is none."""
+        k = self.k
+        stmts, i = self.cursor
+        for s in stmts[i + 1 :]:
+            if isinstance(s, Load) and s.buf.name == name:
+                mask = self.val.get(s.mask) if s.mask is not None else None
+                env = k.tree_env
+                pure = mask is None or (env is not None and env.is_tree_mask(mask))
+                pure = pure and k._load_mask is None
+                gathered = any(x in self.p.indirect for x in s.index.free_symbols)
+                return k.loads if pure and not gathered else k.compute
+        return k.loads
+
     def _stmt(self, env: Env, s: Any) -> None:
         k = self.k
         saved = k.stmt_key
@@ -804,7 +821,8 @@ class Emitter:
         saved = k._load_mask
         k._load_mask = pv
         try:
-            for st in s.body:
+            for i, st in enumerate(s.body):
+                self.cursor = (s.body, i)
                 self._stmt(env, st)
         finally:
             k._load_mask = saved
@@ -816,6 +834,14 @@ class Emitter:
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
+        if s.name == "barrier":
+            # TritonKernel's read-after-write fence, written to the buffer the
+            # read it guards goes to (the next Load of the buffer in this
+            # region; loads otherwise), as TritonKernel.load's load_buffer
+            self.load_buffer_of(s.args[0].name).writeline(
+                DeferredLine(s.args[0].name, "tl.debug_barrier()")
+            )
+            return
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
             # lifted to a kernel argument; not counted in num_load
@@ -898,12 +924,6 @@ class Emitter:
         the buffer is loaded again later in the kernel."""
         k, name = self.k, s.buf.name
         ptr = self.ptr.get(s.buf) or k.args.input(name)
-        if s.again:
-            # TritonKernel.load for a repeated read of a stored buffer: the
-            # barrier is written, the tl.load line is a CSE hit (no new text,
-            # no num_load); the value is the first read's
-            code.writeline(DeferredLine(name, "tl.debug_barrier()"))
-            return
         # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
         # before counting it
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
@@ -1002,10 +1022,6 @@ class Emitter:
             line, dtype = line + ".to(tl.float32)", torch.float32
         if dtype == torch.bool and torch.version.hip is None and not unspec:
             line += ".to(tl.int1)"
-        if name in self.p.materialized:
-            # read-after-write of a buffer stored earlier in this kernel
-            # (TritonKernel's invalidated_stores barrier)
-            code.writeline(DeferredLine(name, "tl.debug_barrier()"))
         k._handle_pdl_before_access(code, name)
         v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
         k._handle_pdl_after_load(code, v)

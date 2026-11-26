@@ -138,11 +138,6 @@ class Load:  # masked-off lanes do not access memory and read `other`
     other: Any
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
-    # a repeated ops.load of a buffer stored in this kernel: `out` is the
-    # value the first read defined (record-time CSE keeps one value), the
-    # statement stands for the read itself, which TritonKernel spells as a
-    # read-after-write barrier and a tl.load its text CSE then drops
-    again: bool = False
     loc: int = -1  # record position (Program.tick); never read by verify
 
 
@@ -352,7 +347,6 @@ class Program:
     body: list[Any] = dataclasses.field(default_factory=list)
     partials: dict[str, Partial] = dataclasses.field(default_factory=dict)
     # kernel-local buffers read back from a sibling region: stored after all
-    materialized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
     n_reductions: int = 0  # ops.reduction calls (TritonKernel.num_reduction)
     # data-dependent index symbols (SymT.INDIRECT, from the body) and the
     # indirect_indexing Op value each is bound to; a Load index may mention
@@ -410,6 +404,25 @@ class Program:
                 lines.append(f"  bound {d}: {b}")
         _print(self.body, lines, 1, loc)
         return "\n".join(lines)
+
+
+def materialized(prog: Program) -> OrderedSet[str]:
+    """Buffers the program both stores and loads (TritonKernel's
+    must_keep_buffers: a kernel-local buffer read back is kept)."""
+    stored: OrderedSet[str] = OrderedSet()
+    loaded: OrderedSet[str] = OrderedSet()
+
+    def walk(stmts: list[Any]) -> None:
+        for s in stmts:
+            if isinstance(s, Store):
+                stored.add(s.buf.name)
+            elif isinstance(s, Load):
+                loaded.add(s.buf.name)
+            elif isinstance(s, (Loop, Masked)):
+                walk(s.body)
+
+    walk(prog.body)
+    return stored & loaded
 
 
 def uses(stmts: list[Any]) -> Counter[Value]:
@@ -471,6 +484,7 @@ def verify(prog: Program) -> list[str]:
     # storages stored inside a loop that has closed: complete for the
     # program's domain, readable at any index after it
     completed: OrderedSet[str] = OrderedSet()
+    barriered: OrderedSet[str] = OrderedSet()  # buffers a barrier was issued for
     stored_in: list[OrderedSet[str]] = []  # per open loop, the storages it stores
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
@@ -532,7 +546,7 @@ def verify(prog: Program) -> list[str]:
                     del scoped[s.result]
                 ld = load_of.get(s.result)
                 for b in s.body:
-                    if isinstance(b, Load) and not b.again and not s.direct:
+                    if isinstance(b, Load) and not s.direct:
                         if b.other != _default_other(b):
                             problems.append(
                                 f"masked {s.pred}: where-path load {b.out} carries other={b.other}"
@@ -543,6 +557,12 @@ def verify(prog: Program) -> list[str]:
                     )
                 continue
             if isinstance(s, Op):
+                if s.name == "barrier":
+                    # the read-after-write fence TritonKernel writes ahead of
+                    # a read of a buffer stored in the kernel (its
+                    # invalidated_stores); a load of such a storage needs one
+                    barriered.add(s.args[0].name)
+                    continue
                 for a in s.args:
                     check_use(a, s.name)
                 if s.name == "check_bounds":
@@ -581,8 +601,6 @@ def verify(prog: Program) -> list[str]:
             elif isinstance(s, Load):
                 st = s.buf.storage or s.buf.name
                 loaded.add(st)
-                if s.again and s.out not in defined:
-                    problems.append(f"load {s.out}: repeated read before the first")
                 if st in stored:
                     # the one legal read after a write: a kernel-local buffer
                     # stored in an earlier loop and read back at the index it
@@ -591,7 +609,7 @@ def verify(prog: Program) -> list[str]:
                     reload = (
                         not scattered
                         and wname == s.buf.name
-                        and s.buf.name in prog.materialized
+                        and s.buf.name in barriered
                         and (st in completed or sympy.expand(windex - s.index) == 0)
                     )
                     if not reload:
@@ -732,6 +750,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             d = " direct" if s.direct else ""
             lines.append(f"{pad}masked {s.pred}{d} -> {s.result}:")
             _print(s.body, lines, depth + 1, loc)
+        elif isinstance(s, Op) and s.name == "barrier":
+            lines.append(f"{pad}barrier {s.args[0]}")
         elif isinstance(s, Op):
             b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"
             args = [str(a) for a in s.args]
@@ -740,8 +760,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             lines.append(f"{pad}{s.out} = {s.name}({', '.join(args)}){b}")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
-            again = " (again)" if s.again else ""
-            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}{again}")
+            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}")
         elif isinstance(s, Store):
             m = "" if s.mask is None else f", mask={s.mask}"
             lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")

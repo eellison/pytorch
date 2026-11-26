@@ -1973,7 +1973,6 @@ class TestLoopIR(TestCase):
         s2 = loopir.Dim("a2", 31, "seq", axis=1)
         prog = loopir.Program("p", [x, s1, s2])
         buf = loopir.Param("buf0", "out", torch.float32, [64, 32], [32, 1])
-        prog.materialized.add("buf0")
         c, m1, m2, ld = (prog.value() for _ in range(4))
         c.dims, c.dtype = (x,), torch.float32
         ld.dims, ld.dtype = (x, s2), torch.float32
@@ -1987,6 +1986,7 @@ class TestLoopIR(TestCase):
             s2,
             body=[
                 loopir.Mask(s2, m2),
+                loopir.Op("barrier", (buf,), {}, prog.value()),
                 loopir.Load(buf, 32 * i0 + i2 + 1, m2, 0.0, ld, False),
             ],
         )

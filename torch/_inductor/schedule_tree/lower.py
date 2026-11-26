@@ -436,8 +436,8 @@ class _Recorder(DefaultHandler):
         reload = False
         if defined is not None and defined[2] not in self.region.chain():
             # defined in a sibling region (an earlier loop): the buffer is
-            # complete by now, so keep it and read it back
-            lw.materialized.add(name)
+            # complete by now, so keep it and read it back, a barrier ahead
+            # of every read (TritonKernel's invalidated_stores)
             defined, reload = None, True
         if defined is None:
             buf = lw.param(name, "in")
@@ -470,6 +470,8 @@ class _Recorder(DefaultHandler):
                 other = self.masked_other
 
             def make() -> Any:
+                if reload:
+                    lw.op(region, "barrier", (buf,), {}, before=before)
                 lw.note_syms(index)
                 out = lw.prog.value()
                 ld = Load(buf, index, mask, other, out, self.in_reduction, loc=out.id)
@@ -496,15 +498,10 @@ class _Recorder(DefaultHandler):
             else:
                 out = self.cse(key, make, region)
             if reload and lw.load_stmt[out] is not fresh.get("ld"):
-                # a repeated read-back of a stored buffer: one value, one more
-                # read, as every ops.load of it is TritonKernel's (a barrier
-                # ahead of each; the tl.load text its CSE then drops)
-                ld = lw.load_stmt[out]
-                rd = Load(
-                    buf, index, mask, ld.other, out, self.in_reduction, again=True
-                )
-                rd.loc = lw.prog.tick()
-                self.place(region, rd)
+                # a repeated read-back of a stored buffer: one value (the
+                # record-time CSE), one more barrier, as every ops.load of it
+                # is TritonKernel's (the tl.load text its CSE then drops)
+                lw.op(region, "barrier", (buf,), {}, before=before)
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
@@ -812,7 +809,6 @@ class Lowering:
         self.renames = dict(renames or {})
         # buffer -> (value, store index, region it was stored in)
         self.defs: dict[str, tuple[Any, sympy.Expr, Region]] = {}
-        self.materialized: OrderedSet[str] = OrderedSet()
         self.region_of: dict[int, Region] = {}  # id(Value) -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.dtypes: dict[Any, tuple[str, Any]] = {}
@@ -884,6 +880,8 @@ class Lowering:
             hash(key)
         except TypeError:
             key = None
+        if name == "barrier":
+            key = None  # an effect, one per read
         scope = (before or region).scope
         if key is not None:
             for r, seg in reversed(self.visible(scope)):
@@ -1014,7 +1012,6 @@ class Lowering:
         for d in root.dims:
             self.define_mask(d, root)
         self._walk(self.kernel.root, root, False)
-        self.prog.materialized = self.materialized
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
         index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
