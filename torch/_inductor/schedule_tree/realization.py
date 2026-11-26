@@ -556,7 +556,32 @@ def _realize_generalized(
     if n_r > 2 and not persistent:
         # a looped kernel's blocks are Inductor's reduction configs, which
         # name two reduce dims; a persistent kernel's are body constants
-        return None, f"{n_r} reduce trees in a looped kernel (Inductor names two)"
+        flag = (
+            ""
+            if config.triton.persistent_reductions
+            else " (persistent_reductions=False)"
+        )
+        return None, f"{n_r} reduce trees in a looped kernel{flag} (Inductor names two)"
+    # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
+    # is a split seed the caller refines with (as a grid boundary is); a
+    # boundary between levels changes nothing, the levels are the trees
+    for path in paths:
+        under = [m for m, p in placed if p == path[: len(p)]]
+        rnumel = sympy_product(kernel.sizes[a] for a in path)
+        sel = select_tiling(
+            kernel, grid, path, [m.snode for m in under], numel, rnumel, under
+        )
+        if sel is None:
+            continue
+        (path_tiling, _), _ = sel
+        r_trees = [
+            (p, sv.simplify(n))
+            for p, n in path_tiling.items()
+            if prefix_is_reduction(p)
+        ]
+        r_slots, split = _slots(kernel, path, r_trees)
+        if r_slots is None and split is not None:
+            return split, f"reduce tiling {path_tiling} cuts inside a level of {path}"
     if n_r > 4:
         return None, f"{n_r} reduce trees"
     # the grid: a single grid atom under a tile level is Inductor's scalar

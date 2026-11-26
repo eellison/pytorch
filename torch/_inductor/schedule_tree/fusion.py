@@ -123,7 +123,8 @@ _UNSUPPORTED = re.compile(
     r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
     r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
     r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms|PDL"
-    r"|reduce levels \(Inductor names two\)|programs after the split move"
+    r"|\d+ reduce trees|programs after the split move"
+    r"|sibling tile levels under a blocked grid|reduce tiling .* cuts inside a level"
 )
 _ILLEGAL = re.compile(
     r"write index|nonlinear write|write does not depend|write depends on|write strides?"
@@ -176,6 +177,7 @@ def _shadow_tree_record(
             cooperative=ip.cooperative,
             kwargs={k: str(v) for k, v in ip.kernel_kwargs.items() if k != "features"},
             min_blocks=dict(ip.min_blocks),
+            persistent_hint=ip.persistent_hint,
             generalized=ip.generalized,
         )
     return ShadowRecord(

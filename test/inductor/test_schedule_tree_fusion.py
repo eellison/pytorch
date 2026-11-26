@@ -1656,6 +1656,20 @@ class TestLoopIR(TestCase):
             loopir.Masked(p0, 0.0, [loopir.Op("add", (inner, c), {}, out)], out)
         )
         self.assertEqual(loopir.verify(prog), [])  # same predicate: shared
+        # a sibling body under a different predicate does not (TritonKernel's
+        # CSE keys on the mask's name: no hit across predicates)
+        q0 = prog.value()
+        q0.dims, q0.dtype = (x,), torch.bool
+        prog.body.append(loopir.Op("lt", (c, c), {}, q0))
+        prog.body.append(
+            loopir.Masked(q0, 0.0, [loopir.Op("neg", (inner,), {}, out)], out)
+        )
+        problems = loopir.verify(prog)
+        self.assertTrue(
+            any("outside its masked scope" in p for p in problems), problems
+        )
+        prog.body.pop()
+        prog.body.pop()
         # a body nested in the one that made the value sees it too
         p1 = prog.value()
         p1.dims, p1.dtype = (x,), torch.bool
