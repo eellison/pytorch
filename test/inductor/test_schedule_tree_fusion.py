@@ -170,7 +170,9 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(sum(n in tree for n in names), n_tree, (names, tree))
         for r in fusion.shadow_log:
             if r.program is not None:
-                self.assertEqual(loopir.verify(r.program), [], r.kernel_name)
+                self.assertEqual(
+                    loopir.verify(r.program, parity=True), [], r.kernel_name
+                )
             if r.idempotent is not None:
                 self.assertTrue(
                     r.idempotent, f"{r.kernel_name}: lowering is not idempotent"
@@ -388,7 +390,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([r.status for r in recs], ["tree_fused"])
         self.assertEqual(recs[0].realizer, "inductor-generalized")
         self.assertIn("xnumel = 1", codes[0])
-        self.assertEqual(loopir.verify(recs[0].program), [])
+        self.assertEqual(loopir.verify(recs[0].program, parity=True), [])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
@@ -1945,30 +1947,31 @@ class TestLoopIR(TestCase):
             loopir.Reduce("sum", res, [tile], red),
         ]
         undefined = ["fold sum: %3 used before its definition"]
-        self.assertEqual(loopir.verify(prog), undefined)
+        self.assertEqual(loopir.verify(prog, parity=True), undefined)
         v.dims = (tile,)
         prog.body.insert(0, loopir.Op("constant", (1.0, torch.float32), {}, v))
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         # a tailed loop (a Mask of its dim in the body) needs a guard on a
         # yield spanning its dim
         out.dims = (seq, tile)
-        problems = loopir.verify(prog)
+        problems = loopir.verify(prog, parity=True)
         self.assertTrue(any("dims" in p for p in problems), problems)
         acc.dims = init.dims = res.dims = (seq, tile)
         mask = prog.value()
         mask.dtype, mask.dims = torch.bool, (seq,)
         lp.body.insert(0, loopir.Mask(seq, mask))
-        problems = loopir.verify(prog)
+        problems = loopir.verify(prog, parity=True)
         self.assertEqual(problems, ["loop a1[96]: %4 has no tail guard"])
         lp.body[1].mask = mask
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         # a loop dim's mask lives in that loop's body
         prog.body.insert(0, lp.body.pop(0))
         self.assertEqual(
-            loopir.verify(prog), ["mask %7: loop dim a1[96] outside its loop"]
+            loopir.verify(prog, parity=True),
+            ["mask %7: loop dim a1[96] outside its loop"],
         )
         lp.body.insert(0, prog.body.pop(0))
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
 
     def test_block_minimums_per_prefix(self):
         # a tile level's block is pinned through inductor_meta["min_blocks"]
@@ -2048,11 +2051,13 @@ class TestLoopIR(TestCase):
             ],
         )
         prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         l1.body.append(l2.body.pop())  # read back inside the storing loop, shifted
         prog.body.pop()
         l1.body.insert(1, loopir.Mask(s2, m2))
-        self.assertTrue(any("read after" in p for p in loopir.verify(prog)))
+        self.assertTrue(
+            any("read after" in p for p in loopir.verify(prog, parity=True))
+        )
 
     def test_verify_masked_rules(self):
         # a value made in a Masked body is used later only as the result or
@@ -2073,11 +2078,11 @@ class TestLoopIR(TestCase):
             m,
             loopir.Op("add", (ld, c), {}, out),
         ]
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         self.assertIn("masked %2 direct -> %3:", str(prog))
         m.body.append(loopir.Op("neg", (ld,), {}, inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
-        problems = loopir.verify(prog)
+        problems = loopir.verify(prog, parity=True)
         self.assertTrue(
             any("outside its masked scope" in p for p in problems), problems
         )
@@ -2085,14 +2090,14 @@ class TestLoopIR(TestCase):
         prog.body.append(
             loopir.Masked(p0, [loopir.Op("add", (inner, c), {}, out)], out)
         )
-        self.assertEqual(loopir.verify(prog), [])  # same predicate: shared
+        self.assertEqual(loopir.verify(prog, parity=True), [])  # same predicate: shared
         # a sibling body under a different predicate does not (TritonKernel's
         # CSE keys on the mask's name: no hit across predicates)
         q0 = prog.value()
         q0.dims, q0.dtype = (x,), torch.bool
         prog.body.append(loopir.Op("lt", (c, c), {}, q0))
         prog.body.append(loopir.Masked(q0, [loopir.Op("neg", (inner,), {}, out)], out))
-        problems = loopir.verify(prog)
+        problems = loopir.verify(prog, parity=True)
         self.assertTrue(
             any("outside its masked scope" in p for p in problems), problems
         )
@@ -2103,28 +2108,34 @@ class TestLoopIR(TestCase):
         p1.dims, p1.dtype = (x,), torch.bool
         m.body.append(loopir.Op("and_", (p0, p0), {}, p1))
         m.body.append(loopir.Masked(p1, [loopir.Op("neg", (inner,), {}, out)], out))
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         m.body.pop()
         m.body.pop()
         # the inner value escapes once a Masked under the predicate returns it
         prog.body.append(loopir.Masked(p0, [], inner, True))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
-        problems = loopir.verify(prog)
+        problems = loopir.verify(prog, parity=True)
         self.assertEqual([p for p in problems if "masked scope" in p], [])
         prog.body.pop()
         prog.body.pop()
         # the direct path's result must be a load (its `other` is the load's)
         m.result = c
-        self.assertTrue(any("direct result" in p for p in loopir.verify(prog)))
+        self.assertTrue(
+            any("direct result" in p for p in loopir.verify(prog, parity=True))
+        )
         m.result = ld
         m.body[0].other = 0.0
         m.direct = False
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         m.body[0].other = 2.0
-        self.assertTrue(any("where-path load" in p for p in loopir.verify(prog)))
+        self.assertTrue(
+            any("where-path load" in p for p in loopir.verify(prog, parity=True))
+        )
         m.body[0].other = 0.0
         m.body.append(loopir.Loop(loopir.Dim("a1", 8, "seq", axis=1)))
-        self.assertTrue(any("a loop opens inside" in p for p in loopir.verify(prog)))
+        self.assertTrue(
+            any("a loop opens inside" in p for p in loopir.verify(prog, parity=True))
+        )
 
     def test_verify_scatter_storage_rules(self):
         # a scattered storage (gathered address or a store mode) is never
@@ -2142,24 +2153,32 @@ class TestLoopIR(TestCase):
             loopir.Op("indirect_indexing", (v,), {}, idx),
             loopir.Store(out, ind, v, None, "atomic_add"),
         ]
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         prog.body.append(loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
         self.assertTrue(
-            any("read after" in p for p in loopir.verify(prog)), loopir.verify(prog)
+            any("read after" in p for p in loopir.verify(prog, parity=True)),
+            loopir.verify(prog, parity=True),
         )
         prog.body.pop()
         prog.body.insert(0, loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
         self.assertTrue(
-            any("which the program loads" in p for p in loopir.verify(prog))
+            any(
+                "which the program loads" in p for p in loopir.verify(prog, parity=True)
+            )
         )
         prog.body.pop(0)
         prog.body.append(loopir.Store(out, sympy.Symbol("i_l0"), v, None, None))
         self.assertTrue(
-            any("stored again after a scatter" in p for p in loopir.verify(prog))
+            any(
+                "stored again after a scatter" in p
+                for p in loopir.verify(prog, parity=True)
+            )
         )
         prog.body.pop()
         prog.body[-1].mode = "atomic_max"
-        self.assertTrue(any("mode atomic_max" in p for p in loopir.verify(prog)))
+        self.assertTrue(
+            any("mode atomic_max" in p for p in loopir.verify(prog, parity=True))
+        )
 
     def test_index_repr(self):
         d = loopir.Dim("a0", 64, "seq", axis=0)
@@ -2175,7 +2194,7 @@ class TestLoopIR(TestCase):
             loopir.Splat((0.0, 0.0, 0.0), [tile], acc),
             loopir.Reduce("welford_combine", acc, [tile], out),
         ]
-        self.assertEqual(loopir.verify(prog), [])
+        self.assertEqual(loopir.verify(prog, parity=True), [])
         line = "%4, %5, %6 = welford_combine(%1, %2, %3, tile axes [a2[256]])"
         self.assertIn(line, str(prog))
 

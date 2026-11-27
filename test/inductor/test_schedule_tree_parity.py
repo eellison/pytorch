@@ -822,7 +822,7 @@ class TestScheduleTreeParity(TestCase):
             else:
                 self.assertEqual(x.float(), y.float(), rtol=1e-3, atol=1e-2)
         for prog in self._programs:
-            self.assertEqual(loopir.verify(prog), [])
+            self.assertEqual(loopir.verify(prog, parity=True), [])
         if expect_fallback:
             self.assertTrue(
                 all(s[0] == "fallback" and expect_fallback in s[2] for s in shadow),

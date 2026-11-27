@@ -571,13 +571,14 @@ def uses(stmts: list[Any]) -> Counter[Value]:
     return n
 
 
-def verify(prog: Program) -> list[str]:
+def verify(prog: Program, parity: bool = False) -> list[str]:
     """The IR's rules as checks; returns the violations (empty when sound).
     Every use after its def along the region chain; Loop arities and carry
     dims equal across inits / iter args / yields; Reduce axes inside the
     value's dims; masks are i1; tail-guarded yields when the loop has a
-    tail (a Mask of its dim in its body); a Mask of a loop dim inside that loop; and the segment
-    rule: a region is cut into segments at each Loop, and an op made in
+    tail (a Mask of its dim in its body); a Mask of a loop dim inside that
+    loop; and, with `parity` (text parity, not soundness), the segment rule:
+    a region is cut into segments at each Loop, and an op made in
     segment k is not used in segment k+1 (Inductor invalidates its CSE when
     a loop closes), except loads (its outside_loop_vars), masks and values
     computed from indices and constants alone (range-tree names). Masked:
@@ -625,7 +626,12 @@ def verify(prog: Program) -> list[str]:
             problems.append(f"{where}: {v} is used outside its masked scope")
         elif isinstance(v, Value) and v in escaped and v not in crossing:
             problems.append(f"{where}: {v} is used after the loop that made it")
-        elif isinstance(v, Value) and v in made and v not in crossing:
+        elif parity and isinstance(v, Value) and v in made and v not in crossing:
+            # text parity, not soundness: Inductor invalidates its CSE when a
+            # loop closes, so a value it would recompute in the next segment
+            # must be recorded again there (the lowering's segment-scoped
+            # CSE does that); a value defined before a loop is usable after
+            # it in any sound program
             sid, k = made[v]
             if sid in segs and segs[sid] != k:
                 problems.append(
