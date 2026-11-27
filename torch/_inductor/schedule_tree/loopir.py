@@ -14,13 +14,17 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import symbol_is_type, SymT
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @dataclasses.dataclass(eq=False)
@@ -499,6 +503,55 @@ def ranges(prog: Program) -> dict[Value, Any]:
     return out
 
 
+def walk(stmts: list[Any]) -> Iterator[Any]:
+    """Every statement of `stmts` and of the bodies nested in it, in program
+    order (a Loop or Masked ahead of its body)."""
+    for s in stmts:
+        yield s
+        if isinstance(s, (Loop, Masked)):
+            yield from walk(s.body)
+
+
+def defs(s: Any) -> tuple[Value, ...]:
+    """The Values a statement defines (a Loop: its results)."""
+    if isinstance(s, (Op, Load, Mask)):
+        return (s.out,)
+    if isinstance(s, (Splat, Reduce, Fold)):
+        return values(s.out)
+    if isinstance(s, Loop):
+        return tuple(s.results)
+    return ()
+
+
+def reads(s: Any) -> tuple[Value, ...]:
+    """The Values a statement reads, with multiplicity; a Loop reads its
+    inits and yields, a Masked its predicate (their bodies are statements of
+    their own: walk them)."""
+
+    def flat(x: Any) -> Iterator[Value]:
+        if isinstance(x, Value):
+            yield x
+        elif isinstance(x, (tuple, list)):
+            for y in x:
+                yield from flat(y)
+
+    if isinstance(s, Op):
+        return tuple(flat((s.args, tuple(s.kwargs.values()))))
+    if isinstance(s, Load):
+        return tuple(flat([s.mask]))
+    if isinstance(s, Store):
+        return tuple(flat([s.mask, s.value]))
+    if isinstance(s, Reduce):
+        return values(s.value)
+    if isinstance(s, Fold):
+        return values(s.acc) + values(s.value) + tuple(flat([s.mask]))
+    if isinstance(s, Loop):
+        return tuple(s.inits) + tuple(s.yields)
+    if isinstance(s, Masked):
+        return (s.pred,)
+    return ()
+
+
 def index_derived(prog: Program) -> OrderedSet[Value]:
     """Values computed from indices and constants alone: an index_expr,
     value_expr or constant over no gathered symbol, and any op over such
@@ -506,82 +559,35 @@ def index_derived(prog: Program) -> OrderedSet[Value]:
     stream offset must be one (the lowering declines otherwise; verify
     checks)."""
     out: OrderedSet[Value] = OrderedSet()
-
-    def walk(stmts: list[Any]) -> None:
-        for s in stmts:
-            if isinstance(s, Op):
-                vals = [a for a in s.args if isinstance(a, Value)]
-                syms = OrderedSet(
-                    x
-                    for a in s.args
-                    if isinstance(a, sympy.Expr)
-                    for x in a.free_symbols
-                )
-                gathered = any(x in prog.indirect for x in syms)
-                if (
-                    s.name in ("index_expr", "value_expr", "constant") and not gathered
-                ) or (
-                    bool(vals)
-                    and all(v in out for v in vals)
-                    and s.name not in ("load_seed", "rand", "randn", "randint64")
-                ):
-                    out.add(s.out)
-            elif isinstance(s, (Loop, Masked)):
-                walk(s.body)
-
-    walk(prog.body)
+    for s in walk(prog.body):
+        if not isinstance(s, Op):
+            continue
+        vals = [a for a in s.args if isinstance(a, Value)]
+        syms = OrderedSet(
+            x for a in s.args if isinstance(a, sympy.Expr) for x in a.free_symbols
+        )
+        gathered = any(x in prog.indirect for x in syms)
+        if (s.name in ("index_expr", "value_expr", "constant") and not gathered) or (
+            bool(vals)
+            and all(v in out for v in vals)
+            and s.name not in ("load_seed", "rand", "randn", "randint64")
+        ):
+            out.add(s.out)
     return out
 
 
 def materialized(prog: Program) -> OrderedSet[str]:
     """Buffers the program both stores and loads (TritonKernel's
     must_keep_buffers: a kernel-local buffer read back is kept)."""
-    stored: OrderedSet[str] = OrderedSet()
-    loaded: OrderedSet[str] = OrderedSet()
-
-    def walk(stmts: list[Any]) -> None:
-        for s in stmts:
-            if isinstance(s, Store):
-                stored.add(s.buf.name)
-            elif isinstance(s, Load):
-                loaded.add(s.buf.name)
-            elif isinstance(s, (Loop, Masked)):
-                walk(s.body)
-
-    walk(prog.body)
+    stmts = list(walk(prog.body))
+    stored = OrderedSet(s.buf.name for s in stmts if isinstance(s, Store))
+    loaded = OrderedSet(s.buf.name for s in stmts if isinstance(s, Load))
     return stored & loaded
 
 
 def uses(stmts: list[Any]) -> Counter[Value]:
     """How many times each Value is read in `stmts` (nested regions included)."""
-
-    def walk(x: Any) -> Any:
-        if isinstance(x, Value):
-            yield x
-        elif isinstance(x, (tuple, list)):
-            for y in x:
-                yield from walk(y)
-
-    n: Counter[Value] = Counter()
-    for s in stmts:
-        if isinstance(s, Op):
-            n.update(walk((s.args, tuple(s.kwargs.values()))))
-        elif isinstance(s, (Load, Store)):
-            n.update(walk([s.mask] + ([s.value] if isinstance(s, Store) else [])))
-        elif isinstance(s, Reduce):
-            n.update(values(s.value))
-        elif isinstance(s, Fold):
-            n.update(values(s.acc) + values(s.value))
-            if s.mask is not None:
-                n[s.mask] += 1
-        elif isinstance(s, Loop):
-            n.update(s.inits)
-            n += uses(s.body)
-            n.update(s.yields)
-        elif isinstance(s, Masked):
-            n[s.pred] += 1
-            n += uses(s.body)
-    return n
+    return Counter(v for s in walk(stmts) for v in reads(s))
 
 
 def verify(prog: Program, parity: bool = False) -> list[str]:
@@ -618,15 +624,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
-
-    def defs(s: Any) -> tuple[Value, ...]:
-        if isinstance(s, (Op, Load, Mask)):
-            return (s.out,)
-        if isinstance(s, (Splat, Reduce, Fold)):
-            return values(s.out)
-        if isinstance(s, Loop):
-            return tuple(s.results)
-        return ()
 
     segs: dict[int, int] = {}  # id(stmts) -> segment being walked
 
@@ -928,11 +925,14 @@ __all__ = [
     "Store",
     "Value",
     "default_other",
+    "defs",
     "index_derived",
     "lanes",
     "materialized",
     "ranges",
+    "reads",
     "uses",
     "values",
     "verify",
+    "walk",
 ]

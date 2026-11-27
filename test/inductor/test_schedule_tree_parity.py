@@ -1853,26 +1853,19 @@ print("NO ASSERT")
         with self._replays() as replays:
             self._parity(fn, args)
 
-        def ops(stmts):
-            for st in stmts:
-                if isinstance(st, loopir.Op):
-                    yield st
-                elif isinstance(st, (loopir.Loop, loopir.Masked)):
-                    yield from ops(st.body)
-
         # the range of each indirect index as the Emitter hands it to
         # TritonKernel (None: unknown, the select and the assert stay), and
         # the check_bounds flags Inductor decided from its own range
-        stmts = [st for prog, _ in replays for st in ops(prog.body)]
-        idx = [
-            rs.get(st.args[0])
+        ops = [
+            (st, rs)
             for prog, rs in replays
-            for st in ops(prog.body)
-            if st.name == "indirect_indexing"
+            for st in loopir.walk(prog.body)
+            if isinstance(st, loopir.Op)
         ]
+        idx = [rs.get(st.args[0]) for st, rs in ops if st.name == "indirect_indexing"]
         checks = [
             (st.kwargs["lower"], st.kwargs["upper"])
-            for st in stmts
+            for st, _ in ops
             if st.name == "check_bounds"
         ]
         if name == "upsample_bilinear":

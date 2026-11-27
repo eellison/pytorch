@@ -66,6 +66,7 @@ from .loopir import (
     uses,
     Value,
     values,
+    walk,
 )
 from .structure import FINALIZE_OPS
 
@@ -503,14 +504,8 @@ class Emitter:
 
     def spelling(self, stmts: list[Any]) -> Any:
         """The statements whose emission spells an address or a size."""
-        for s in stmts:
-            if isinstance(s, Loop):
-                yield from self.spelling(s.body)
-            elif isinstance(s, Masked):
-                yield from self.spelling(s.body)
-            elif isinstance(s, Load):
-                yield s
-            elif isinstance(s, Store) or (
+        for s in walk(stmts):
+            if isinstance(s, (Load, Store)) or (
                 isinstance(s, Op) and s.name in _SPELLING_OPS
             ):
                 yield s
@@ -556,22 +551,22 @@ class Emitter:
         k.root = k.tree_env = None
 
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
-        for s in stmts:
-            if isinstance(s, Loop):
-                self.loop_results.update(s.results)
-                folds = {
-                    o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)
-                }
-                for arg, init, y in zip(s.iter_args, s.inits, s.yields):
-                    name = f"_acc{self.nacc}"
-                    self.nacc += 1
-                    self.acc_name[arg] = name
-                    if n_uses[init] == 1:
-                        self.acc_name[init] = name
-                    f = folds.get(y)
-                    if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
-                        self.inplace_folds.add(y)
-                self.plan_loops(s.body, n_uses)
+        # accumulators are named in program order (`_acc{n}`): walk is
+        # pre-order, a loop ahead of the loops nested in it
+        for s in walk(stmts):
+            if not isinstance(s, Loop):
+                continue
+            self.loop_results.update(s.results)
+            folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
+            for arg, init, y in zip(s.iter_args, s.inits, s.yields):
+                name = f"_acc{self.nacc}"
+                self.nacc += 1
+                self.acc_name[arg] = name
+                if n_uses[init] == 1:
+                    self.acc_name[init] = name
+                f = folds.get(y)
+                if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
+                    self.inplace_folds.add(y)
 
     def call_kernel(self, name: str) -> None:
         self.k.call_kernel(name, deallocate_ws=False)
