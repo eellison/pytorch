@@ -634,7 +634,10 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
             problems.append(f"{where}: {v} used before its definition")
         elif isinstance(v, Value) and v in scoped and scoped[v] not in pred_stack:
             problems.append(f"{where}: {v} is used outside its masked scope")
-        elif isinstance(v, Value) and v in escaped and v not in crossing:
+        elif isinstance(v, Value) and v in escaped:
+            # soundness: nothing made in a loop body outlives the loop but
+            # its yields (`crossing` is the segment rule's exemption, not
+            # this one's: a body load or the loop dim's mask is gone too)
             problems.append(f"{where}: {v} is used after the loop that made it")
         elif parity and isinstance(v, Value) and v in made and v not in crossing:
             # text parity, not soundness: Inductor invalidates its CSE when a

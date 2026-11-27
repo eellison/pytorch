@@ -2052,6 +2052,10 @@ class TestLoopIR(TestCase):
         )
         prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
         self.assertEqual(loopir.verify(prog, parity=True), [])
+        # a load made in the loop body does not outlive the loop
+        prog.body.append(loopir.Op("mul", (ld, c), {}, prog.value()))
+        self.assertTrue(any("after the loop" in p for p in loopir.verify(prog)))
+        prog.body.pop()
         l1.body.append(l2.body.pop())  # read back inside the storing loop, shifted
         prog.body.pop()
         l1.body.insert(1, loopir.Mask(s2, m2))
