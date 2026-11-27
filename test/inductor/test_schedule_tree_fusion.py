@@ -11,7 +11,11 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.schedule_tree import fusion, loopir
-from torch._inductor.schedule_tree.legality import identity_map
+from torch._inductor.schedule_tree.legality import (
+    check_edge,
+    identity_map,
+    strided_write,
+)
 from torch._inductor.schedule_tree.structure import (
     _norm_div,
     Cmp,
@@ -417,6 +421,43 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(m.startswith("split:") for m in rec.moves), rec.moves)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_scan_fused_with_consumer(self):
+        # the tree fuses a scan with the pointwise reading its output at the
+        # same lane (the legality admission of a write along the reduced
+        # atom is load-bearing here, not Inductor's node set); the scan text
+        # is the same tl.associative_scan, so the output is bitwise the
+        # flag-off compile's
+        def f(x):
+            y = x.cumsum(1)
+            return y * 2 + 1
+
+        x = torch.randn(64, 512, device=GPU_TYPE)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(f)(x)
+        torch._dynamo.reset()
+        cfn = self._check(f, (x,), 1, 1, ref=ref)
+        self.assertTrue(torch.equal(cfn(x), ref))
+        rec = next(r for r in fusion.shadow_log if r.status != "fallback")
+        self.assertIn("scan sum(", rec.program.text())
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_scan_shift_consumer_not_fused(self):
+        # the shift reads the scan's output at another lane along the
+        # scanned atom: legality declines the pair by name (the post-pass
+        # logs a rejection, not a shadow record; assertLogs also fails when
+        # the pair is never tried), two kernels, numerics equal
+        def f(x):
+            y = x.cumsum(1)
+            return y[:, 1:] - y[:, :-1]
+
+        x = torch.randn(64, 512, device=GPU_TYPE)
+        with self.assertLogs(fusion.log, level="DEBUG") as cm:
+            self._check(f, (x,), 2, 2)
+        msgs = [r.getMessage() for r in cm.records if "rejected" in r.getMessage()]
+        want = "op0 + op1 rejected: op1 reads buf0 along op0's scanned atom l1 at another lane"
+        self.assertTrue(any(want in m for m in msgs), msgs)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_welford_looped(self):
         def f(x, w):
             mean = x.mean(-1, keepdim=True)
@@ -740,6 +781,105 @@ class TestScheduleTreeLegality(TestCase):
             ]
         )
         self.assertEqual(k.error is None, legal, k.error)
+
+    def _scan(self, consumer, rtype="custom"):
+        # a cumsum over rows of 512: a reduction member whose write addresses
+        # its reduce var (one element per lane)
+        producer = _node(
+            "op0",
+            [(d0, 32)],
+            [(d1, 512)],
+            [("x", 512 * d0 + d1)],
+            [("y", 512 * d0 + d1)],
+            rtype,
+        )
+        return self._kernel([producer, consumer])
+
+    def test_scan_write_identity_read(self):
+        # the consumer reads the scan's output at its own lane: a reduced
+        # write slot, identity maps, no recompute
+        k = self._scan(
+            _node(
+                "op1",
+                [(d0, 32), (d1, 512)],
+                [],
+                [("y", 512 * d0 + d1)],
+                [("z", 512 * d0 + d1)],
+            )
+        )
+        self.assertIsNone(k.error, k.error)
+        p, rmaps = k.read_maps[("op1", "y")]
+        self.assertTrue(all(identity_map(rm) for rm in rmaps.values()))
+        self.assertNotIn("recompute:op1.y", k.moves)
+        _, slots, _ = strided_write(p, 512 * d0 + d1, k.cmp)
+        self.assertEqual([a for _, _, a in slots], ["l1", "l0"])
+
+    def test_scan_write_shared_atom_pins_the_lane(self):
+        # under Inductor's node schedule the consumer sits in the scan's loop
+        # (the atom is shared): rule 3 pins the slot to the consumer's own
+        # digit, so a broadcast read of lane 5 declines
+        k = self._scan(
+            _node(
+                "op1",
+                [(d0, 32), (d1, 512)],
+                [],
+                [("y", 512 * d0 + 5)],
+                [("z", 512 * d0 + d1)],
+            )
+        )
+        shared = OrderedSet(["l0", "l1"])
+        err, _ = check_edge(k.by_name["op1"], k.by_name["op0"], "y", shared, k.cmp)
+        self.assertIn("at another program's coordinate on shared atom l1", err or "")
+        ok = _node(
+            "op2",
+            [(d0, 32), (d1, 512)],
+            [],
+            [("y", 512 * d0 + d1)],
+            [("z", 512 * d0 + d1)],
+        )
+        k = self._scan(ok)
+        err, _ = check_edge(k.by_name["op2"], k.by_name["op0"], "y", shared, k.cmp)
+        self.assertIsNone(err, err)
+
+    @parametrize(
+        "name,pw,index",
+        [
+            ("shift", [(d0, 32), (d1, 511)], 512 * d0 + d1 + 1),
+            ("fixed_lane", [(d0, 32)], 512 * d0 + 5),
+        ],
+        name_fn=lambda name, pw, index: name,
+    )
+    def test_scan_write_other_lane_declines(self, name, pw, index):
+        # the tree's own plan puts the consumer in a sibling loop (the atom is
+        # not shared); a read at any lane but its own would recompute a scan
+        write = d0 if len(pw) == 1 else 511 * d0 + d1
+        k = self._scan(_node("op1", pw, [], [("y", index)], [("z", write)]))
+        self.assertIn("along op0's scanned atom l1 at another lane", k.error or "")
+
+    def test_reduction_write_has_no_reduced_slot(self):
+        # a reduction's store addresses its parallel digits only
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 32)],
+                    [(d1, 512)],
+                    [("x", 512 * d0 + d1)],
+                    [("y", d0)],
+                    "sum",
+                ),
+                _node(
+                    "op1",
+                    [(d0, 32), (d1, 512)],
+                    [],
+                    [("y", d0)],
+                    [("z", 512 * d0 + d1)],
+                ),
+            ]
+        )
+        self.assertIsNone(k.error, k.error)
+        _, slots, _ = strided_write(k.by_name["op0"], d0, k.cmp)
+        self.assertEqual([a for _, _, a in slots], ["l0"])
 
     def _padded(self, consumer, write=5312 * d0 + d1):
         # a [204, 5304] intermediate at Inductor's padded stride 5312
@@ -2063,6 +2203,61 @@ class TestLoopIR(TestCase):
             self.assertEqual(rt.identity(torch.float32), ident, name)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.float16), torch.float32)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.int8), torch.int32)
+
+    def test_scan_rtype_names_the_combine(self):
+        # the lowering names a scan's combine by its trace against the rtype
+        # table: cumsum's ops.add is `sum`, cumprod's ops.mul is `prod`;
+        # logcumsumexp's helper and cummax's ties-right argmax are no entry
+        from torch._inductor import ir
+        from torch._inductor.schedule_tree.lower import scan_rtype
+        from torch._inductor.virtualized import ops as vops
+
+        self.assertEqual(scan_rtype(lambda a, b: (vops.add(a[0], b[0]),), 1), "sum")
+        self.assertEqual(scan_rtype(lambda a, b: (vops.mul(a[0], b[0]),), 1), "prod")
+        self.assertIsNone(scan_rtype(lambda a, b: (vops.add(vops.exp(a[0]), b[0]),), 1))
+        argmax = ir.get_reduction_combine_fn(
+            "argmax", torch.float32, arg_break_ties_left=False
+        )
+        self.assertIsNone(scan_rtype(argmax, 2))
+
+    def test_verify_scan_keeps_its_axis(self):
+        grid = loopir.Dim("x", 32, "grid", axis=0)
+        tile = loopir.Dim("r0_", 512, "tile", axis=1)
+        prog = loopir.Program("p", [grid, tile])
+        v, s, k, i, sk, si = (prog.value() for _ in range(6))
+        for x in (v, s, k, i, sk, si):
+            x.dtype, x.dims = torch.float32, (grid, tile)
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            loopir.Scan("sum", v, tile, s),
+            loopir.Op("constant", (2.0, torch.float32), {}, k),
+            loopir.Op("constant", (3.0, torch.float32), {}, i),
+            loopir.Sort((k, i), tile, (sk, si), False, False),
+        ]
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertIn("scan sum(%1, axis r0_[512])", prog.text())
+        s.dims = (grid,)  # a scan result that drops its axis is a Reduce
+        self.assertEqual(
+            loopir.verify(prog, parity=True),
+            [
+                "scan sum %2: %1 spans more than the result",
+                "scan sum %2: result drops r0_[512]",
+            ],
+        )
+        # a broadcast operand (x[:, None] scanned over r) is within the result
+        s.dims, v.dims = (grid, tile), (grid,)
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        other = loopir.Dim("r1_", 8, "tile", axis=2)
+        v.dims = (grid, tile, other)
+        self.assertEqual(
+            loopir.verify(prog, parity=True),
+            ["scan sum %2: %1 spans more than the result"],
+        )
+        v.dims = (grid, tile)
+        prog.body[1] = loopir.Scan("welford_reduce", v, tile, s)
+        self.assertEqual(
+            loopir.verify(prog, parity=True), ["scan welford_reduce %2: arity 3"]
+        )
 
     def test_ranges_replays_value_range_analysis(self):
         # IR_PRIMITIVES step 8: ranges(prog) is ValueRangeAnalysis over the

@@ -351,6 +351,8 @@ def _realize_inductor_shaped(
     if sum(prefix_is_reduction(p) for p in tiling) == 1:
         strict_rblock = features.strict_reduction_rblock()
     cooperative = kwargs.get("override_cooperative_reduction")
+    if cooperative is None and features.contains_op("scan"):
+        cooperative = False  # TritonScheduling.create_kernel_choices
     if cooperative is None:
         cooperative = (
             inside

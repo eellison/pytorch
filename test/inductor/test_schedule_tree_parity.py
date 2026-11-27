@@ -1740,6 +1740,116 @@ class TestScheduleTreeParity(TestCase):
 
         self._parity(fn, (torch.randn(64, 8192, device=GPU_TYPE),))
 
+    def test_scan_pos_ids_corpus(self):
+        # DistillGPT2 infer #000 op8 (triton_per_fused_cumsum_ne_slice_sub):
+        # a persistent cumsum over int64, one node; static and dynamic as
+        # the corpus class is
+        def fn(ids):
+            return torch.cumsum((ids[:, 1:] - ids[:, :-1]).ne(1), 1)
+
+        for dynamic in (False, True):
+            ids = torch.randint(0, 50257, (32, 513), device=GPU_TYPE)
+            _, codes = self._parity(fn, (ids,), dynamic=dynamic, bitwise=True)
+            names = self._kernel_names(codes)
+            self.assertTrue(any("cumsum" in n for n in names), names)
+
+    def test_scan_pos_ids_fused_epilogue(self):
+        # the HF pattern: cumsum(ne(ids, pad)) - 1, the scan and its
+        # pointwise consumer in one persistent kernel (the consumer reads the
+        # scan's full output at its own lane, in place)
+        def fn(ids):
+            return torch.cumsum(ids.ne(0), 1) - 1
+
+        ids = torch.randint(0, 5, (8, 1024), device=GPU_TYPE)
+        _, codes = self._parity(fn, (ids,), bitwise=True)
+        self.assertEqual(len(self._kernel_names(codes)), 1)
+
+    def test_scan_persistent_dtypes(self):
+        # fp32 and bf16 (computed and scanned in fp32, the store converts),
+        # and cumprod (the second named combine, `prod`)
+        self._parity(
+            lambda x: x.cumsum(-1),
+            (torch.randn(64, 1024, device=GPU_TYPE),),
+            bitwise=True,
+        )
+        x = torch.randn(64, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._parity(lambda x: x.cumsum(-1), (x,), bitwise=True)
+        self._parity(
+            lambda x: x.cumprod(-1),
+            (torch.randn(64, 1024, device=GPU_TYPE),),
+            bitwise=True,
+        )
+
+    def test_scan_broadcast_operand(self):
+        # the scanned value is [XBLOCK, 1] before TritonKernel.scan's
+        # broadcast: the operand spans a subset of the result's dims
+        def fn(x):
+            return x[:, None].expand(64, 512).cumsum(1)
+
+        self._parity(fn, (torch.randn(64, device=GPU_TYPE),), bitwise=True)
+
+    def test_scan_two_in_one_kernel(self):
+        # helpers are named per kernel in call order and deduped on text:
+        # cumsum + cumprod -> _triton_helper_fn_add0 and _mul1; two cumsums
+        # -> one _add0
+        x = torch.randn(64, 1024, device=GPU_TYPE)
+        _, codes = self._parity(
+            lambda x: (x.cumsum(-1), x.cumprod(-1)), (x,), bitwise=True
+        )
+        src = "\n".join(codes)
+        self.assertIn("_triton_helper_fn_add0", src)
+        self.assertIn("_triton_helper_fn_mul1", src)
+        _, codes = self._parity(
+            lambda x: (x.cumsum(-1), (x * 2).cumsum(-1)), (x,), bitwise=True
+        )
+        src = "\n".join(codes)
+        self.assertIn("_triton_helper_fn_add0", src)
+        self.assertNotIn("_triton_helper_fn_add1", src)
+
+    def test_scan_declines_by_name(self):
+        # a looped scan is Inductor's running-total carry (a per-step carry);
+        # a split scan is another kernel type; a combine that is no table
+        # rtype (cummax's ties-right argmax, logcumsumexp's helper) is named
+        self._parity(
+            lambda x: x.cumsum(-1),
+            (torch.randn(64, 8192, device=GPU_TYPE),),
+            expect_fallback="per-step carry",
+        )
+        codes, _ = self._parity(
+            lambda x: x.cumsum(-1),
+            (torch.randn(4, 1 << 20, device=GPU_TYPE),),
+            expect_fallback="TritonSplitScanKernel",
+        )
+        names = self._kernel_names(codes)
+        self.assertTrue(any(n.startswith("triton_spl_") for n in names), names)
+        self._parity(
+            lambda x: torch.cummax(x, -1),
+            (torch.randn(64, 1024, device=GPU_TYPE),),
+            expect_fallback="ops.scan combine",
+        )
+        self._parity(
+            lambda x: torch.logcumsumexp(x, -1),
+            (torch.randn(64, 1024, device=GPU_TYPE),),
+            expect_fallback="ops.scan combine",
+        )
+
+    def test_sort_argsort_rand(self):
+        # demucs train #000: argsort of rand(4, 4) along dim 0 (load_seed,
+        # rand, sort_with_index with rnumel since R0_BLOCK 4 < warp size,
+        # the int16 -> int64 index epilogue)
+        def fn(n):
+            return torch.argsort(torch.rand(n, n, device=GPU_TYPE), dim=0)
+
+        _, codes = self._parity(fn, (4,), bitwise=True)
+        self.assertTrue(any("sort" in n for n in self._kernel_names(codes)))
+
+    def test_sort_values_and_indices(self):
+        self._parity(
+            lambda x: torch.sort(x, -1),
+            (torch.randn(32, 256, device=GPU_TYPE),),
+            bitwise=True,
+        )
+
     def _rotary(self, gathered):
         B, S, D, R = 16, 128, 256, 64
 

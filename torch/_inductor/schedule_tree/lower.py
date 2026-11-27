@@ -51,6 +51,8 @@ from .loopir import (
     Program,
     Reduce,
     RTYPES,
+    Scan,
+    Sort,
     Splat,
     Store,
     Value,
@@ -282,7 +284,7 @@ class _Recorder(DefaultHandler):
         return self.lw.op(self.region, name, args, kwargs)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if name in ("scan", "sort", "bucketize", "partial_accumulate"):
+        if name in ("bucketize", "partial_accumulate"):
             raise NotImplementedError(f"schedule_tree: ops.{name}")
         args = tuple(self.canon(a) for a in args)
         if name in ("rand", "randn", "randint64"):
@@ -714,6 +716,78 @@ class _Recorder(DefaultHandler):
             self.lw.rtype_of[o] = rtype
         return _one(vals)
 
+    def along_axis(self, name: str) -> Dim:
+        """The one tile dim an ops.scan / ops.sort runs along: the member's
+        reduce dims must be a single persistent block (TritonKernel scans it
+        in one tl.associative_scan; across a loop it carries the running
+        total per step, the per-step carry the tree declines; sort is
+        persistent-only in Inductor) and no ops.masked predicate may be in
+        force (TritonKernel asserts)."""
+        reduced = self.leaf.reduced
+        if self.pred is not None:
+            raise NotImplementedError(f"schedule_tree: ops.{name} under ops.masked")
+        if any(d.kind == "seq" for d in reduced):
+            why = "per-step carry" if name == "scan" else "Inductor: persistent only"
+            raise NotImplementedError(
+                f"schedule_tree: ops.{name} across {reduced} ({why})"
+            )
+        if len(reduced) != 1:
+            raise NotImplementedError(
+                f"schedule_tree: ops.{name} over {len(reduced)} tile dims {reduced}"
+            )
+        return reduced[0]
+
+    def along(self, stmt: Any, outs: tuple[Value, ...], dtypes: Any) -> Any:
+        """Record an along-axis statement: its results are the dense tile
+        (TritonKernel broadcasts the operands to dense_size and the results
+        carry every range-tree mask), typed by the op's dtypes."""
+        prog = self.lw.prog
+        self.region.stmts.append(stmt)
+        dense = OrderedSet(d for d in prog.dims if d.axis is not None)
+        for o, dt in zip(outs, dtypes):
+            self.lw.span[o] = dense
+            o.dims, o.dtype = self.lw.ordered(dense), dt
+            self.lw.region_of[o] = self.region
+        return _one(outs)
+
+    def scan(self, dtypes: Any, combine_fn: Any, vals: Any) -> Any:
+        """ops.scan: an inclusive scan along the reduce dim with a named
+        combine (the rtype whose table combine traces as `combine_fn` does;
+        no callable reaches the IR). One Scan per (combine, operands) in the
+        region chain, as TritonKernel's cse_multiple keys the scan line."""
+        axis = self.along_axis("scan")
+        vals = tuple(vals)
+        rtype = scan_rtype(combine_fn, len(vals))
+        if rtype is None:
+            raise NotImplementedError(
+                f"schedule_tree: ops.scan combine {trace_combine(combine_fn, len(vals))[1]}"
+            )
+        # Inductor keys the scan line over the `.to(dtype)`'d operands
+        key = ("scan", id(axis), rtype, vals, tuple(dtypes))
+
+        def make() -> Any:
+            outs = tuple(self.lw.prog.value() for _ in vals)
+            stmt = Scan(rtype, _one(vals), axis, _one(outs))
+            return self.along(stmt, outs, dtypes)
+
+        out = self.cse(key, make)
+        return out if isinstance(out, tuple) else (out,)
+
+    def sort(self, dtypes: Any, vals: Any, stable: bool, descending: bool) -> Any:
+        """ops.sort: (keys, indices) sorted along the reduce dim."""
+        axis = self.along_axis("sort")
+        vals = tuple(vals)
+        if len(vals) != 2:
+            raise NotImplementedError(f"schedule_tree: ops.sort of {len(vals)} values")
+        key = ("sort", id(axis), vals, stable, descending)
+
+        def make() -> Any:
+            outs = tuple(self.lw.prog.value() for _ in vals)
+            stmt = Sort(vals, axis, outs, stable, descending)
+            return self.along(stmt, outs, dtypes)
+
+        return self.cse(key, make)
+
     def identity_outside(self, mask: Any, dtype: Any, value: Any, identity: Any) -> Any:
         """where(mask, value, identity) as TritonKernel.reduction spells it;
         the source dtype rides along for the identity's integer width."""
@@ -805,6 +879,45 @@ class _Recorder(DefaultHandler):
 def _one(t: tuple[Any, ...]) -> Any:
     """A 1-tuple as the scalar statement field, a longer one as is."""
     return t[0] if len(t) == 1 else t
+
+
+class _Trace(DefaultHandler):
+    def __init__(self) -> None:
+        self.ops: list[Any] = []
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        self.ops.append((name, args, tuple(sorted(kwargs.items()))))
+        return f"t{len(self.ops)}"
+
+
+def trace_combine(fn: Any, arity: int) -> tuple[Any, list[Any]]:
+    """The ops a scan combine calls over symbolic operands (what
+    TritonKernel._lift_helper spells into the helper), and its outputs."""
+    t = _Trace()
+    a = tuple(f"a{i}" for i in range(arity))
+    b = tuple(f"b{i}" for i in range(arity))
+    with V.set_ops_handler(t):
+        out = fn(a, b)
+    # unwrapped: an OpsValue's `==` is an ops.eq on the active handler
+    return tuple(getattr(o, "value", o) for o in out), t.ops
+
+
+def scan_rtype(combine_fn: Any, arity: int) -> str | None:
+    """The rtype whose combine `combine_fn` is: the first in RTYPES whose
+    REDUCTION_COMBINE_FN traces to the same ops (cumsum's `ops.add` is
+    `sum`'s, cumprod's `ops.mul` is `prod`'s); None names no rtype. RTYPES
+    order decides a tie: `sum` and `dot` both trace to `add`, `sum` first."""
+    want = trace_combine(combine_fn, arity)
+    for name, rt in RTYPES.items():
+        fn = ir.REDUCTION_COMBINE_FN.get(name)
+        if fn is None or rt.arity != arity:
+            continue
+        if (
+            trace_combine(lambda a, b: tuple(fn(x, y) for x, y in zip(a, b)), arity)
+            == want
+        ):
+            return name
+    return None
 
 
 class Lowering:

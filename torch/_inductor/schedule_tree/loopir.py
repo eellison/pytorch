@@ -262,6 +262,43 @@ class Fold:
 
 
 @dataclasses.dataclass(eq=False)
+class Scan:
+    """Inclusive scan along `axis` with the rtype's combine, every lane: the
+    counterpart of Reduce, whose result drops the axes; a scan's keeps every
+    dim of the value. The lowering gives the result the dense tile
+    (TritonKernel.scan broadcasts its operands to dense_size), so an operand
+    spans a subset of the result's dims. `value` and `out` are tuples for a
+    tuple rtype."""
+
+    rtype: str
+    value: Any
+    axis: Dim
+    out: Any
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
+
+
+@dataclasses.dataclass(eq=False)
+class Sort:
+    """(keys, indices) sorted along `axis` by key; the result keeps every dim
+    of the values."""
+
+    value: tuple[Value, Value]
+    axis: Dim
+    out: tuple[Value, Value]
+    stable: bool
+    descending: bool
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
+
+
+@dataclasses.dataclass(eq=False)
 class Loop:
     """loop dim iter(%arg = %init, ...) -> %result, ...: body ends with
     yield; results are defined after the loop. The counter ascends over the
@@ -491,7 +528,7 @@ def ranges(prog: Program) -> dict[Value, Any]:
                 walk(s.body)
             elif isinstance(s, (Load, Mask)):
                 dominated.add(s.out)
-            elif isinstance(s, (Splat, Fold, Reduce)):
+            elif isinstance(s, (Splat, Fold, Reduce, Scan, Sort)):
                 dominated.update(values(s.out))
             elif isinstance(s, Op):
                 r = unknown
@@ -535,7 +572,7 @@ def defs(s: Any) -> tuple[Value, ...]:
     """The Values a statement defines (a Loop: its results)."""
     if isinstance(s, (Op, Load, Mask)):
         return (s.out,)
-    if isinstance(s, (Splat, Reduce, Fold)):
+    if isinstance(s, (Splat, Reduce, Fold, Scan, Sort)):
         return values(s.out)
     if isinstance(s, Loop):
         return tuple(s.results)
@@ -560,7 +597,7 @@ def reads(s: Any) -> tuple[Value, ...]:
         return tuple(flat([s.mask]))
     if isinstance(s, Store):
         return tuple(flat([s.mask, s.value]))
-    if isinstance(s, Reduce):
+    if isinstance(s, (Reduce, Scan, Sort)):
         return values(s.value)
     if isinstance(s, Fold):
         return values(s.acc) + values(s.value) + tuple(flat([s.mask]))
@@ -849,6 +886,27 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 # a reduction's result outlives every later loop
                 # (TritonKernel.reduction's outside_loop_vars)
                 crossing.update(values(s.out))
+            elif isinstance(s, (Scan, Sort)):
+                what = f"scan {s.rtype}" if isinstance(s, Scan) else "sort"
+                outs = values(s.out)
+                # an operand may be broadcast along the axis (x[:, None]
+                # scanned over r): its dims are within the result's
+                for v in values(s.value):
+                    check_use(v, what)
+                    if (
+                        v.dims
+                        and outs[0].dims
+                        and not OrderedSet(v.dims) <= OrderedSet(outs[0].dims)
+                    ):
+                        problems.append(
+                            f"{what} {s.out}: {v} spans more than the result"
+                        )
+                for o in outs:
+                    if o.dims and s.axis not in o.dims:
+                        problems.append(f"{what} {s.out}: result drops {s.axis}")
+                n = RTYPES[s.rtype].arity if isinstance(s, Scan) else 2
+                if len(values(s.out)) != n or len(values(s.value)) != n:
+                    problems.append(f"{what} {s.out}: arity {n}")
             elif isinstance(s, Fold):
                 for v in values(s.acc) + values(s.value):
                     check_use(v, f"fold {s.rtype}")
@@ -943,6 +1001,13 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             m = "" if s.mask is None else f", mask={s.mask}"
             o, a, v = _outs(s.out), _outs(s.acc), _outs(s.value)
             lines.append(f"{pad}{o} = fold {s.rtype}({a}, {v}{m})")
+        elif isinstance(s, Scan):
+            o, v = _outs(s.out), _outs(s.value)
+            lines.append(f"{pad}{o} = scan {s.rtype}({v}, axis {s.axis})")
+        elif isinstance(s, Sort):
+            o, v = _outs(s.out), _outs(s.value)
+            flags = f"stable={s.stable}, descending={s.descending}"
+            lines.append(f"{pad}{o} = sort({v}, axis {s.axis}, {flags})")
 
 
 __all__ = [
@@ -962,6 +1027,8 @@ __all__ = [
     "Program",
     "RType",
     "Reduce",
+    "Scan",
+    "Sort",
     "Splat",
     "Store",
     "Value",

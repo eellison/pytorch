@@ -63,6 +63,8 @@ from .loopir import (
     Program,
     ranges,
     Reduce,
+    Scan,
+    Sort,
     Splat,
     Store,
     uses,
@@ -800,6 +802,8 @@ class Emitter:
             self.reduce(k.compute if whole else env.combine, s, whole)
         elif isinstance(s, Fold):
             self.fold(env, k.compute, s)
+        elif isinstance(s, (Scan, Sort)):
+            self.along(s)
         else:
             raise AssertionError(f"unknown statement {s!r}")
 
@@ -1276,6 +1280,26 @@ class Emitter:
             new = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
             expr = f"tl.where({mask}, {new}, {acc})"
         self.val[s.out] = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
+
+    def along(self, s: Scan | Sort) -> None:
+        """TritonKernel.scan / sort (they write to the kernel's compute
+        buffer): the scan's combine is the rtype's table combine, the raw fn
+        the lowering's cumsum / cumprod pass, so _lift_helper spells the same
+        helper."""
+        k = self.k
+        vals = tuple(self.val[v] for v in values(s.value))
+        dtypes = tuple(o.dtype for o in values(s.out))
+        if isinstance(s, Scan):
+            fn = ir.REDUCTION_COMBINE_FN[s.rtype]
+
+            def combine(a: Any, b: Any) -> Any:
+                return tuple(fn(x, y) for x, y in zip(a, b))
+
+            res = k.scan(dtypes, combine, vals)
+        else:
+            res = k.sort(dtypes, vals, s.stable, s.descending)
+        for o, r in zip(values(s.out), res):
+            self.val[o] = r
 
     def close_loop_cse(self, env: Env) -> None:
         """TritonKernel keeps a scalar load's broadcast across a loop close

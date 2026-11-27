@@ -133,7 +133,7 @@ _ILLEGAL = re.compile(
     r"|through a gathered index|through an opaque index|reads .* nonlinearly"
     r"|non-static offset|negative offset|non-digit-aligned|not decomposable"
     r"|fits no write slot|reads .* past atom|another program's coordinate"
-    r"|through a different digit|is not a parallel write dim|non-separable"
+    r"|through a different digit|is not a write dim|non-separable|at another lane"
     r"|breakpoint propagation|non-divisible|conflicting sizes|two digits of"
     r"|does not reduce|grid-reduced by .* but not split|placed before its producer"
     r"|finalized after the kernel|share storage|is overwritten|readers of the old value"

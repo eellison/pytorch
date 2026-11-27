@@ -289,6 +289,8 @@ _SUPPORTED_REDUCTIONS = (
     "argmin_value",
     "argmax_with_value",
     "argmin_with_value",
+    "custom",  # ir.Scan
+    "sort",  # ir.Sort
 )
 # Cross-program combine of a grid-reduced level, as the torch op the wrapper
 # finalize applies to the per-program partials. A reduction can be split across
@@ -469,7 +471,9 @@ class Member:
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
-        for op in ("scan", "sort", "bucketize", "partial_accumulate"):
+        if snode.is_split_scan():
+            m.bad = m.bad or "kernel type TritonSplitScanKernel"
+        for op in ("bucketize", "partial_accumulate"):
             if body.has_op(op):
                 m.bad = m.bad or f"ops.{op}"
         return m

@@ -108,8 +108,14 @@ def _linear(
 
 def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     """(w0, [(stride, size, atom)] ascending, [boundary i -> i+1 is dense])
-    if the write is an injective strided map of p's write digits, else an
-    error string."""
+    if the write is an injective strided map of p's write digits (rule 1:
+    its parallel digits, plus the reduced digits the index addresses; a scan
+    or sort writes along its reduced atom, a reduction's write never does),
+    else an error string. A reduced slot is pinned by rule 3 where the reader
+    shares the atom; where it does not, the read happens after the producer's
+    loop closed (a seq atom: the lowering's reload behind a barrier) or at the
+    identity index (a tile atom: the lowering's store-cache shortcut; any
+    other read of a scan recomputes a reduction, which it declines)."""
     syms = {
         _digit_sym("p", v, pl): (v, pl)
         for v, ds in p.var_digits.items()
@@ -130,7 +136,7 @@ def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
             if atom in p.parallel and not cmp.eq(size, 1):
                 return f"write does not depend on parallel atom {atom}"
             continue
-        if atom not in p.parallel:
+        if atom not in p.parallel and atom not in p.reduced:
             return f"write depends on non-parallel atom {atom}"
         if not cmp.leq(1, coefs[s]):
             return f"non-positive write stride on {atom}"
@@ -213,7 +219,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
             )
             if not size1:
                 return (
-                    f"{p.name}->{c.name} via {buf}: shared atom {a} is not a parallel write dim of {p.name}",
+                    f"{p.name}->{c.name} via {buf}: shared atom {a} is not a write dim of {p.name}",
                     maps,
                 )
     csyms = {
@@ -332,6 +338,23 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                         f"{c.name} reads {buf} on shared atom {atom} through a different digit",
                         maps,
                     )
+        for s, size, atom in slots:
+            # a reduced slot the consumer does not share: read at the
+            # consumer's own lane only (the identity term, as a sibling loop
+            # over the same atom reads it); any other lane would be a
+            # recompute of a scan, which the lowering declines, so legality
+            # says so itself
+            if atom in shared or atom not in p.reduced:
+                continue
+            ts = slot_terms[atom]
+            own = cmp.eq(slot_off[atom], 0) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
+            if own:
+                own = c.digit_atom[csyms[ts[0][0]]] == atom
+            if not own:
+                return (
+                    f"{c.name} reads {buf} along {p.name}'s scanned atom {atom} at another lane",
+                    maps,
+                )
         read_map: ReadMap = {}
         for group in groups:
             off_flat, parts_flat, rel = sympy.S.Zero, [], sympy.S.One
