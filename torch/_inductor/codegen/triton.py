@@ -7140,6 +7140,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 # no need to sum if XBLOCK == 1, or does that matter?
                 for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                     var = partial_accum.value
+                    if not self._has_constant_xmask():
+                        # lanes past xnumel in the last step hold the loads'
+                        # fill value, not the reduction's identity
+                        default = self._map_tuple_or_scalar(
+                            constant_repr,
+                            ir.Reduction.default_value(
+                                partial_accum.reduction_type, var.dtype
+                            ),
+                        )
+                        var = self.cse.generate(
+                            self.body,
+                            f"tl.where(xmask, {var}, {default})",
+                            dtype=var.dtype,
+                            shape=var.shape,
+                        )
                     name = f"accum{idx}"
                     combine_fn = ir.get_reduction_combine_fn(
                         partial_accum.reduction_type, torch.float

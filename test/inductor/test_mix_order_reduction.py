@@ -279,6 +279,47 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
+    @parametrize(
+        "shape, split_size, reduction",
+        [
+            ((8191, 1024), 128, "sum"),  # XBLOCK = RSPLIT_SIZE // 32 = 4
+            ((16383, 512), 16, "sum"),  # XBLOCK = 4 for rnumel <= 512
+            ((8191, 1024), 128, "prod"),
+        ],
+    )
+    def test_xmask_guards_partial_accumulate(self, shape, split_size, reduction):
+        """
+        With XBLOCK > 1 and xnumel % RSPLIT_SIZE % XBLOCK != 0, the last
+        program's final loop step has lanes past xnumel. The column partial
+        accumulated them: the loads return 0 there, so any summand that is
+        not 0 on a zero load ((x + 1), (x - 1) under prod) was wrong.
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        M, N = shape
+        if reduction == "sum":
+
+            def f(x):
+                return x.sum(dim=1), (x + 1).sum(dim=0)
+
+            # integer-valued floats: both sums are exact in fp32
+            x = torch.randint(0, 4, (M, N), device=GPU_TYPE).float()
+        else:
+
+            def f(x):
+                return x.sum(dim=1), (x - 1).prod(dim=0)
+
+            # every factor is 1; a masked lane contributes -1
+            x = torch.full((M, N), 2.0, device=GPU_TYPE)
+
+        with inductor_config.patch("triton.mix_order_reduction_split_size", split_size):
+            ref = f(x)
+            act, (code,) = utils.run_and_get_code(torch.compile(f), x)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertIn(f"'RSPLIT_SIZE': {split_size}", code)
+        self.assertEqual(act, ref, atol=0, rtol=0)
+
     def test_avoid_non_coalesced_access(self):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
