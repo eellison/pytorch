@@ -170,7 +170,7 @@ class _Recorder(DefaultHandler):
         a value from a sibling masked body under the same predicate (a CSE
         hit there) counts as the current region's."""
         chain = self.region.chain()
-        r = self.lw.region_of[id(v)]
+        r = self.lw.region_of[v]
         return chain.index(r) if r in chain else len(chain) - 1
 
     def indirect_indexing(
@@ -437,13 +437,13 @@ class _Recorder(DefaultHandler):
                     lw.op(region, "barrier", (buf,), {}, before=before)
                 lw.note_syms(index)
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction, loc=out.id)
+                ld = Load(buf, index, mask, other, out, self.in_reduction)
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
                 lw.span[out] = span
                 out.dims, out.dtype = lw.ordered(span), buf.dtype
-                lw.region_of[id(out)] = region
+                lw.region_of[out] = region
                 return out
 
             # keyed on the spelled `other` (TritonKernel's text CSE: a where-path
@@ -515,7 +515,7 @@ class _Recorder(DefaultHandler):
         if (hi := self.leaf.partial_over) is not None:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
             numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
-            rtype, _ = lw.dtypes[value]
+            rtype = lw.rtype_of[value]
             if not splittable(rtype):
                 raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
             out = lw.renames.get(name, name)
@@ -534,8 +534,16 @@ class _Recorder(DefaultHandler):
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
-        st = Store(buf, index, value, mask, mode, reduction, self.in_reduction)
-        st.loc = lw.prog.tick()
+        st = Store(
+            buf,
+            index,
+            value,
+            mask,
+            mode,
+            reduction,
+            self.in_reduction,
+            loc=lw.prog.tick(),
+        )
         self.region.stmts.append(st)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
@@ -553,7 +561,7 @@ class _Recorder(DefaultHandler):
         # a result carried across a loop is defined after it: the member
         # continues in the region that defines it (cache hit or miss alike)
         first = out[0] if isinstance(out, tuple) else out
-        self.region = self.lw.region_of.get(id(first), self.region)
+        self.region = self.lw.region_of.get(first, self.region)
         return out
 
     def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
@@ -645,9 +653,7 @@ class _Recorder(DefaultHandler):
                 ]
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(
-                    Reduce(lrt, _one(vals), tile, _one(outs), loc=outs[0].id)
-                )
+                self.region.stmts.append(Reduce(lrt, _one(vals), tile, _one(outs)))
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
@@ -655,13 +661,13 @@ class _Recorder(DefaultHandler):
                 for o, dt in zip(outs, ldt):
                     self.lw.span[o] = left
                     o.dims, o.dtype = self.lw.ordered(left), dt
-                    self.lw.region_of[id(o)] = self.region
+                    self.lw.region_of[o] = self.region
                 vals, done = outs, list(tile)
             else:
                 vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done)
                 done.append(level.dim)
-        for o, dt in zip(vals, out_dtypes):
-            self.lw.dtypes[o] = (rtype, dt)
+        for o in vals:
+            self.lw.rtype_of[o] = rtype
         return _one(vals)
 
     def identity_outside(self, mask: Any, dtype: Any, value: Any, identity: Any) -> Any:
@@ -721,10 +727,8 @@ class _Recorder(DefaultHandler):
             tuple(prog.value() for _ in range(n)) for _ in range(4)
         )
         reds = tuple(prog.value() for _ in out_dtypes)
-        parent.before(body, Splat(_one(idents), dims, _one(inits), loc=inits[0].id))
-        self.region.stmts.append(
-            Fold(rtype, _one(accs), _one(vals), _one(outs), mask, loc=outs[0].id)
-        )
+        parent.before(body, Splat(_one(idents), dims, _one(inits)))
+        self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
         lp.iter_args.extend(accs)
         lp.inits.extend(inits)
         lp.yields.extend(outs)
@@ -738,16 +742,14 @@ class _Recorder(DefaultHandler):
             span[out] = span[res] = span[acc] | vspan
             for v in (init, acc, out, res):
                 v.dims, v.dtype = self.lw.ordered(span[v]), dt
-            where[id(init)] = where[id(res)] = parent
-            where[id(acc)] = where[id(out)] = body
+            where[init] = where[res] = parent
+            where[acc] = where[out] = body
         for red, dt in zip(reds, out_dtypes):
             span[red] = span[ress[0]] - OrderedSet([lp.dim])
             red.dims, red.dtype = self.lw.ordered(span[red]), dt
-            where[id(red)] = parent
+            where[red] = parent
         self.region = parent
-        parent.stmts.append(
-            Reduce(rtype, _one(ress), [lp.dim], _one(reds), loc=reds[0].id)
-        )
+        parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
         return reds
 
 
@@ -772,9 +774,9 @@ class Lowering:
         self.renames = dict(renames or {})
         # buffer -> (value, store index, region it was stored in)
         self.defs: dict[str, tuple[Any, sympy.Expr, Region]] = {}
-        self.region_of: dict[int, Region] = {}  # id(Value) -> region defining it
+        self.region_of: dict[Any, Region] = {}  # Value -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
-        self.dtypes: dict[Any, tuple[str, Any]] = {}
+        self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
         self.leaves: dict[str, Leaf] = {}
@@ -853,14 +855,14 @@ class Lowering:
                     return hit
         out = self.prog.value()
         self.note_syms(*args)
-        stmt = Op(name, args, kwargs, out, loc=out.id)
+        stmt = Op(name, args, kwargs, out)
         if before is None:
             region.stmts.append(stmt)
         else:
             region.before(before, stmt)
         if key is not None:
             self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
-        self.region_of[id(out)] = region
+        self.region_of[out] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:
             if isinstance(a, sympy.Expr):
@@ -890,10 +892,10 @@ class Lowering:
         m = None
         if self.real.tails[d.name]:
             m = self.prog.value()
-            region.stmts.append(Mask(d, m, loc=m.id))
+            region.stmts.append(Mask(d, m))
             self.span[m] = OrderedSet([d])
             m.dims, m.dtype = (d,), torch.bool
-            self.region_of[id(m)] = region
+            self.region_of[m] = region
         for b in d.bounds:
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
             if b.rhs.is_number:

@@ -112,7 +112,11 @@ class Op:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     out: Value
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -126,7 +130,11 @@ class Load:  # masked-off lanes do not access memory and read `other`
     other: Any
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -140,7 +148,7 @@ class Store:
     # issued inside a reduction's iteration space: the store's address sees
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick), set by the lowering
 
 
 @dataclasses.dataclass(eq=False)
@@ -162,7 +170,7 @@ class Masked:
     body: list[Any] = dataclasses.field(default_factory=list)
     result: Value | None = None
     direct: bool = False
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick), set by the lowering
 
 
 def lanes(mask: Value | None, pred: Value | None) -> tuple[Value, ...]:
@@ -177,7 +185,11 @@ class Mask:
 
     dim: Dim
     out: Value
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -189,7 +201,11 @@ class Splat:
     value: Any
     dims: list[Dim]
     out: Any
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -203,7 +219,11 @@ class Reduce:
     value: Any
     axes: list[Dim]
     out: Any
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -216,7 +236,11 @@ class Fold:
     value: Any
     out: Any
     mask: Value | None = None
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick); the first out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = values(self.out)[0].id
 
 
 @dataclasses.dataclass(eq=False)
@@ -238,7 +262,7 @@ class Loop:
     yields: list[Value] = dataclasses.field(default_factory=list)
     results: list[Value] = dataclasses.field(default_factory=list)
 
-    loc: int = -1  # record position (Program.tick); never read by verify
+    loc: int = -1  # record position (Program.tick), set by the lowering
 
     def tailed(self) -> bool:
         return any(isinstance(b, Mask) and b.dim is self.dim for b in self.body)

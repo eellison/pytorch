@@ -854,28 +854,29 @@ class Emitter:
                     self.sub[body_sym] = sym
             self.val[s.out] = sym
             return
-        if s.name == "where" and not isinstance(s.args[2], Value):
+        if s.kwargs.get("full"):
+            # ops.masked's other (a constant), as TritonKernel.masked
             v = args[1]
-            if s.kwargs.get("full"):  # ops.masked's other, as TritonKernel.masked
-                if v.bounds.is_bool:
-                    args[2] = bool(args[2])
-                args[2] = self.k.cse.generate(
-                    self.k.compute,
-                    f"tl.full({v}.shape, {constant_repr(args[2])}, {v}.dtype)",
-                    dtype=v.dtype,
-                    shape=v.shape,
-                )
-            else:  # a reduction identity, inline as TritonKernel.reduction
-                v = self.entering(self.k.compute, v)
-                c = _identity_for(args[2], s.kwargs["identity_dtype"], v.dtype)
-                self.val[s.out] = self.k.cse.generate(
-                    self.k.compute,
-                    f"tl.where({args[0]}, {v}, {constant_repr(c)})",
-                    dtype=v.dtype,
-                    shape=v.shape,
-                )
-                self.entered.add(self.val[s.out])
-                return
+            if v.bounds.is_bool:
+                args[2] = bool(args[2])
+            args[2] = self.k.cse.generate(
+                self.k.compute,
+                f"tl.full({v}.shape, {constant_repr(args[2])}, {v}.dtype)",
+                dtype=v.dtype,
+                shape=v.shape,
+            )
+        elif "identity_dtype" in s.kwargs:
+            # a reduction identity (a constant), inline as TritonKernel.reduction
+            v = self.entering(self.k.compute, args[1])
+            c = _identity_for(args[2], s.kwargs["identity_dtype"], v.dtype)
+            self.val[s.out] = self.k.cse.generate(
+                self.k.compute,
+                f"tl.where({args[0]}, {v}, {constant_repr(c)})",
+                dtype=v.dtype,
+                shape=v.shape,
+            )
+            self.entered.add(self.val[s.out])
+            return
         env = self.k.tree_env
         if (
             s.name == "and_"
