@@ -373,6 +373,11 @@ class Program:
     body: list[Any] = dataclasses.field(default_factory=list)
     partials: dict[str, Partial] = dataclasses.field(default_factory=dict)
     n_reductions: int = 0  # ops.reduction calls (TritonKernel.num_reduction)
+    # kernel metadata, as n_reductions: a looped reduction TritonKernel's
+    # scalar-accumulator rule applies to (plain, argreduce, or an online
+    # softmax of a row tile); the Emitter checks the SCALAR_ACCUMULATORS hint
+    # it derives from the IR against use_scalar_accumulators with it
+    scalar_eligible: bool = False
     # data-dependent index symbols (SymT.INDIRECT, from the body) and the
     # indirect_indexing Op value each is bound to; a Load index may mention
     # them, a Store index may not (gathered writes decline)

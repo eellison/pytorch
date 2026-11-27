@@ -175,6 +175,7 @@ def _shadow_tree_record(
             no_x_dim=ip.no_x_dim,
             strict_rblock=ip.strict_rblock,
             cooperative=ip.cooperative,
+            scalar_accumulators=ip.scalar_accumulators,
             kwargs={k: str(v) for k, v in ip.kernel_kwargs.items() if k != "features"},
             min_blocks=dict(ip.min_blocks),
             persistent_hint=ip.persistent_hint,

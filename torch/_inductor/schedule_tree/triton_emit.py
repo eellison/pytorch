@@ -35,6 +35,7 @@ from ..codegen.common import CSEVariable, DeferredLine
 from ..codegen.simd import constant_repr, IterationRangesRoot
 from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
+from ..runtime.hints import AutotuneHint
 from ..utils import (
     DelayReplaceLine,
     generate_assert,
@@ -337,7 +338,6 @@ class Emitter:
         self.acc_name: dict[Value, str] = {}
         self.nacc = 0
         self.inplace_folds: OrderedSet[Value] = OrderedSet()
-        self.loop_results: OrderedSet[Value] = OrderedSet()
         self.entered: OrderedSet[Any] = (
             OrderedSet()
         )  # values broadcast on reduction entry
@@ -392,6 +392,16 @@ class Emitter:
                     self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
+            # the per-step carries the lowering built (the hint is read off
+            # them) against the decision TritonKernel takes on the same
+            # features: a full-tile carry under use_scalar_accumulators, or
+            # the reverse, is caught here, not by the census
+            hinted = AutotuneHint.SCALAR_ACCUMULATORS in k.autotune_hints
+            if k.parity and hinted != (k.use_scalar_accumulators and p.scalar_eligible):
+                raise AssertionError(
+                    f"schedule_tree: per-step carries {hinted}, "
+                    f"use_scalar_accumulators {k.use_scalar_accumulators}"
+                )
             spelled = [
                 key for key, _ in sorted(k.spelled.items(), key=lambda kv: kv[1])
             ]
@@ -556,7 +566,6 @@ class Emitter:
         for s in walk(stmts):
             if not isinstance(s, Loop):
                 continue
-            self.loop_results.update(s.results)
             folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
             for arg, init, y in zip(s.iter_args, s.inits, s.yields):
                 name = f"_acc{self.nacc}"
@@ -783,11 +792,12 @@ class Emitter:
         elif isinstance(s, Splat):
             self.splat(k.compute, s)
         elif isinstance(s, Reduce):
-            # a loop's result is reduced right after the loop (TritonKernel's
+            # a loop's results are reduced right after the loop (TritonKernel's
             # post_loop_combine), before the reduction stores and this
-            # region's loads
-            seq = all(d.kind == "seq" for d in s.axes)
-            self.reduce(env.combine if seq else k.compute, s)
+            # region's loads; a whole tile (a persistent row, a per-step
+            # chunk inside the loop over its dim) with the compute
+            whole = not self.collapses(env, s)
+            self.reduce(k.compute if whole else env.combine, s, whole)
         elif isinstance(s, Fold):
             self.fold(env, k.compute, s)
         else:
@@ -814,6 +824,9 @@ class Emitter:
             )
 
     def op(self, s: Op) -> None:
+        """One ops-handler call through TritonKernel; the IR's own forms
+        (barrier, load_seed, indirect_indexing, a reduction identity or
+        ops.masked `where`, a tree-mask conjunction) are spelled here."""
         args = [self.arg(a) for a in s.args]
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
@@ -848,13 +861,21 @@ class Emitter:
             )
         elif "identity_dtype" in s.kwargs:
             # a reduction identity (a constant), inline as TritonKernel.reduction
-            v = self.entering(self.k.compute, args[1])
-            c = _identity_for(args[2], s.kwargs["identity_dtype"], v.dtype)
+            v = args[1]
+            if isinstance(v, CSEVariable):
+                v = self.entering(self.k.compute, v)
+                dtype, shape = v.dtype, v.shape
+            else:
+                # a literal lane weight (where_cond("1.0", "0.0")), the
+                # value's shape and dtype as the lowering typed it
+                dtype, shape = s.out.dtype, self.tile_shape(list(s.out.dims))
+                v = constant_repr(v)
+            c = _identity_for(args[2], s.kwargs["identity_dtype"], dtype)
             self.val[s.out] = self.k.cse.generate(
                 self.k.compute,
                 f"tl.where({args[0]}, {v}, {constant_repr(c)})",
-                dtype=v.dtype,
-                shape=v.shape,
+                dtype=dtype,
+                shape=shape,
             )
             self.entered.add(self.val[s.out])
             return
@@ -1130,15 +1151,26 @@ class Emitter:
             return V.ops.to_dtype(v, torch.float32)
         return v
 
-    def reduce(self, code: IndentedBuffer, s: Reduce) -> None:
+    def collapses(self, env: Env, s: Reduce) -> bool:
+        """A Reduce over a loop dim placed after that loop collapses its
+        results; one inside the loop (a per-step chunk) or over tile dims
+        reduces a whole tile."""
+        inside: list[Dim] = []
+        e: Env | None = env
+        while e is not None:
+            if e.loop is not None:
+                inside.append(e.loop.dim)
+            e = e.parent
+        return any(d.kind == "seq" and d not in inside for d in s.axes)
+
+    def reduce(self, code: IndentedBuffer, s: Reduce, whole: bool) -> None:
         """TritonKernel.reduce_tile per axis, innermost first; a small-float
         reduction is computed and returned in float32 (the store converts).
-        A Reduce over fresh values (not loop results) is a whole-tile
-        reduce, which is when an argreduce's two-pass helper pays off."""
+        A whole-tile reduce casts to the result dtype inline and is when an
+        argreduce's two-pass helper pays off."""
         from ..codegen.triton import ARG_REDUCTION_TYPES
 
         k = self.k
-        whole = not any(v in self.loop_results for v in values(s.value))
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         if whole:
             vals = [self.entering(code, v) for v in vals]
@@ -1158,9 +1190,7 @@ class Emitter:
         for d in dims:
             last = d is dims[-1]
             # TritonKernel's final_reduction casts the result inline
-            dtype = (
-                out_dtypes[0] if (last and d.kind == "tile") or len(outs) > 1 else None
-            )
+            dtype = out_dtypes[0] if (last and whole) or len(outs) > 1 else None
             out = None
             src_dtype = vals[0].dtype
             shape = tuple(
@@ -1190,6 +1220,9 @@ class Emitter:
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):
             self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
+            # a reduce result is never re-broadcast (a per-step chunk enters
+            # its Fold as is, TritonKernel folds the chunk unbroadcast)
+            self.entered.add(self.val[o])
 
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
@@ -1295,7 +1328,18 @@ class Emitter:
             env.code.splice(child.code)
         self.bind(env)
         for arg, r in zip(lp.iter_args, lp.results):
-            self.val[r] = self.val[arg]
+            v = self.val[arg]
+            if d not in r.dims:
+                # a per-step carry is final: TritonKernel names it after the
+                # loop (post_loop_combine's `result = acc`, in reduction
+                # order; a full-tile Reduce's lines would follow in loc order,
+                # but no kernel mixes the two under the scalar gate) and hints
+                # the autotuner; a full-tile carry feeds its Reduce by name
+                out = k.cse.newvar(dtype=v.dtype, shape=v.shape)
+                env.combine.writeline(f"{out} = {v}")
+                k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
+                v = out
+            self.val[r] = v
 
 
 __all__ = ["Adapter", "Emitter"]

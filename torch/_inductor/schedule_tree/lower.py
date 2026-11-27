@@ -571,7 +571,11 @@ class _Recorder(DefaultHandler):
         Value per component; an argreduce carries (value, lane index) and
         outputs the component(s) its kind names, so its inner levels use the
         `_with_value` form."""
-        from ..codegen.triton import _argreduce_kind, ARG_REDUCTION_TYPES
+        from ..codegen.triton import (
+            _argreduce_kind,
+            ARG_REDUCTION_TYPES,
+            PLAIN_REDUCTION_TYPES,
+        )
 
         prog, reduced, rt = self.lw.prog, self.leaf.reduced, RTYPES[rtype]
         tile = [d for d in reduced if d.kind == "tile"]
@@ -591,12 +595,35 @@ class _Recorder(DefaultHandler):
             dx = self._default("sub", (value, mean), {})
             m2 = self.reduction(dtype, dtype, "sum", self._default("mul", (dx, dx), {}))
             return mean, m2, rnumel
-        levels: list[Any] = (["tile"] if tile else []) + seq
+        arg = rtype in ARG_REDUCTION_TYPES
+        # TritonKernel.reduction's scalar_loop / scalar_online_softmax: under
+        # use_scalar_accumulators a plain reduction, or an online softmax of a
+        # row tile (not of split partials), carries per step. Its argreduce
+        # (scalar_argreduce) reduces the chunk with the two-pass first-index
+        # helper, which the chunk Reduce's rtype does not name: declined.
+        eligible = seq and (
+            rtype in PLAIN_REDUCTION_TYPES
+            or arg
+            or (rtype == "online_softmax_reduce" and len(vals) == 1)
+        )
+        prog.scalar_eligible |= bool(eligible)
+        per_step = eligible and self.lw.real.inductor.scalar_accumulators
+        if per_step and arg:
+            raise NotImplementedError("schedule_tree: per-step carry of an argreduce")
+        # a level is a list of dims (a whole-tile Reduce over them) or a Loop
+        # (a carry across it); per step, the loop's own dim is reduced as a
+        # chunk inside its body first, so the carry does not span it
+        levels: list[Any] = [tile] if tile else []
+        for lp in seq:
+            levels += [[lp.dim], lp] if per_step else [lp]
         if rtype == "welford_reduce" and len(levels) > 1:
             raise NotImplementedError(
                 "schedule_tree: welford across tile and loop levels"
             )
-        arg = rtype in ARG_REDUCTION_TYPES
+        if per_step and rtype == "online_softmax_reduce":
+            # each lane's partial is (x, 1): the step's (max, sum) is the
+            # pair's reduce, masked to the identity (-inf, 0)
+            vals = (value, 1.0)
         if arg:
             idx_dtype = self.lw.real.index_dtype
             if len(vals) == 2:  # lowering.py's logical index (several reduced vars)
@@ -636,7 +663,7 @@ class _Recorder(DefaultHandler):
             last = i == len(levels) - 1
             lrt = rtype if last or not arg else mid_rtype
             ldt = out_dtypes if last or not arg else mid_dtypes
-            if level == "tile":
+            if isinstance(level, list):
                 # as TritonKernel.reduction: the mask of every dim the member
                 # iterates (the grid's too) and the load predicate keep the lanes
                 # outside its range at the identity; a lane index stays unmasked
@@ -644,26 +671,42 @@ class _Recorder(DefaultHandler):
                     ix.dim for _, _, slots in self.leaf.vars for ix in slots
                 )
                 mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
+                if mask is None and any(d.kind == "seq" for d in level):
+                    # TritonKernel spells a scalar `1.0` lane weight into
+                    # online_softmax_reduce here; a Reduce input is a Value
+                    raise NotImplementedError(
+                        "schedule_tree: per-step carry without a step mask"
+                    )
                 idents = ir.Reduction.default_value(rtype, src_dtype)
                 idents = (
                     tuple(idents) if isinstance(idents, (tuple, list)) else (idents,)
                 )
-                masked = [
-                    self.identity_outside(mask, src_dtype, v, c)
-                    for v, c in zip(vals, idents)
-                ]
+                masked = []
+                for v, c in zip(vals, idents):
+                    if isinstance(v, Value):
+                        masked.append(self.identity_outside(mask, src_dtype, v, c))
+                        continue
+                    # a literal lane weight: a tile at the value's shape and
+                    # dtype (TritonKernel's where_cond("1.0", "0.0") claims
+                    # value.shape), its identity spelled as the same literal kind
+                    w = self.identity_outside(mask, src_dtype, v, type(v)(c))
+                    self.lw.span[w] = OrderedSet(self.lw.span_of(vals[0]))
+                    w.dims = self.lw.ordered(self.lw.span[w])
+                    w.dtype = _acc_upcast(src_dtype)
+                    masked.append(w)
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(Reduce(lrt, _one(vals), tile, _one(outs)))
+                self.region.stmts.append(Reduce(lrt, _one(vals), level, _one(outs)))
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
-                left -= OrderedSet(tile)
+                left -= OrderedSet(level)
                 for o, dt in zip(outs, ldt):
                     self.lw.span[o] = left
                     o.dims, o.dtype = self.lw.ordered(left), dt
                     self.lw.region_of[o] = self.region
-                vals, done = outs, list(tile)
+                vals = outs
+                done.extend(level)
             else:
                 vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done)
                 done.append(level.dim)
@@ -690,10 +733,12 @@ class _Recorder(DefaultHandler):
     ) -> tuple[Any, ...]:
         """Accumulate `vals` across `lp` as explicit iter args, one per carried
         component: identity splats before the loop over the dims the values
-        still span (not the `done` dims they were already reduced over), a
-        Fold in the body yielded back, and the reduction over the loop axis
-        of the results after the loop. Recording continues in the loop's
-        parent region."""
+        still span (not the `done` dims they were already reduced over) and a
+        Fold in the body yielded back. A carry spanning the loop dim is
+        tail-guarded (the Fold is masked) and reduced over the loop axis after
+        the loop; one that does not (the loop dim is `done`: a per-step
+        chunk was reduced in the body) is unmasked and final. Recording
+        continues in the loop's parent region."""
         from ..codegen.triton import ARG_REDUCTION_TYPES
 
         prog, rt = self.lw.prog, RTYPES[rtype]
@@ -718,9 +763,10 @@ class _Recorder(DefaultHandler):
             and not any(d is x for x in done)
             and (d.kind != "seq" or any(d is l.dim for l in inside))
         ]
+        carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
         # `acc = where(mask, acc + v, acc)`; bit-exact with it under fp fusion)
-        mask = self.mask_for(dims)
+        mask = self.mask_for(dims) if carried else None
         parent = body.parent
         if parent is None:
             raise AssertionError("a loop body has a parent region")
@@ -745,11 +791,13 @@ class _Recorder(DefaultHandler):
                 v.dims, v.dtype = self.lw.ordered(span[v]), dt
             where[init] = where[res] = parent
             where[acc] = where[out] = body
+        self.region = parent
+        if not carried:
+            return ress
         for red, dt in zip(reds, out_dtypes):
             span[red] = span[ress[0]] - OrderedSet([lp.dim])
             red.dims, red.dtype = self.lw.ordered(span[red]), dt
             where[red] = parent
-        self.region = parent
         parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
         return reds
 

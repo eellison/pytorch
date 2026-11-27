@@ -472,6 +472,79 @@ def t5_softmax_bwd(scores, bias_qkh, mx, s, gp):
     return e, (gp * e).sum(-1, keepdim=True)
 
 
+def _scalar_cases():
+    """Looped online-softmax kernels Inductor carries per step
+    (use_scalar_accumulators): (fn, args, dynamic dims)."""
+    d, bf = GPU_TYPE, torch.bfloat16
+    r = torch.randn
+    return {
+        # the corpus kernel: softmax over the vocabulary of bf16 logits
+        # (AlbertForMaskedLM / DistillGPT2 infer); xmask constant (8 * 512)
+        "softmax_bf16_vocab": (
+            lambda x: torch.softmax(x.float(), -1),
+            (r(8, 512, 30000, device=d, dtype=bf),),
+            False,
+        ),
+        # a symbolic batch and vocabulary: the loop extent is an argument
+        "softmax_bf16_vocab_dynamic": (
+            lambda x: torch.softmax(x.float(), -1),
+            (r(8, 512, 30000, device=d, dtype=bf),),
+            (0, 2),
+        ),
+        # the train graphs' kernel: log_softmax, the `log` node fused
+        "log_softmax_bf16_vocab": (
+            lambda x: torch.log_softmax(x.float(), -1),
+            (r(2, 1024, 50265, device=d, dtype=bf),),
+            False,
+        ),
+        # cross entropy over a sliced vocabulary (the `slice` kernels)
+        "cross_entropy_bf16_slice": (
+            lambda x, t: F.cross_entropy(x[:, :-1].float().reshape(-1, x.shape[-1]), t),
+            (
+                r(2, 1025, 32128, device=d, dtype=bf),
+                torch.randint(0, 32128, (2048,), device=d),
+            ),
+            False,
+        ),
+        # plain reductions beside the softmax take the same per-step carry
+        "log_softmax_and_sum": (
+            lambda x: (torch.log_softmax(x, -1), x.sum(-1)),
+            (r(64, 8192, device=d),),
+            False,
+        ),
+        "log_softmax_and_amax": (
+            lambda x: (torch.log_softmax(x, -1), x.amax(-1)),
+            (r(64, 8192, device=d),),
+            False,
+        ),
+        # a bf16 plain reduction beside the bf16 softmax: upcast at entry
+        "bf16_sum_beside_softmax": (
+            lambda x: (torch.log_softmax(x.float(), -1), x.sum(-1)),
+            (r(64, 8192, device=d, dtype=bf),),
+            False,
+        ),
+        # two online softmaxes in one kernel (Inductor's sweep admits 1 or 2)
+        "two_online_softmax": (
+            lambda x: (torch.log_softmax(x, -1), torch.log_softmax(2 * x, -1)),
+            (r(64, 8192, device=d),),
+            False,
+        ),
+        # rnumel % 65536 == 0: the step mask is xmask alone, the lane
+        # weights span the value's dims
+        "x_mask_only": (
+            lambda x: torch.log_softmax(x, -1),
+            (r(1000, 65536, device=d),),
+            False,
+        ),
+        # (64, 65536): Inductor splits the reduction instead (full-tile path)
+        "small_x_split": (
+            lambda x: torch.log_softmax(x, -1),
+            (r(64, 65536, device=d),),
+            False,
+        ),
+    }
+
+
 def _fixtures():
     d = GPU_TYPE
     r = torch.randn
@@ -783,8 +856,9 @@ class TestScheduleTreeParity(TestCase):
         KERNELS.clear()
         fusion.shadow_log.clear()
         torch._dynamo.reset()
-        if dynamic:
-            torch._dynamo.mark_dynamic(args[0], 0)
+        if dynamic:  # True: dim 0 of the first input; or the dims to mark
+            for dim in (0,) if dynamic is True else dynamic:
+                torch._dynamo.mark_dynamic(args[0], dim)
         with inductor_config.patch(
             {
                 "triton.unique_kernel_names": True,
@@ -872,12 +946,49 @@ class TestScheduleTreeParity(TestCase):
             (torch.randn(64, 8192, device=GPU_TYPE),),
         )
 
-    def test_scalar_accumulators_fallback(self):
-        # Inductor carries per step here; the tree declines by name
+    @parametrize("dynamic", [False, True])
+    def test_scalar_accumulators(self, dynamic):
+        # Inductor carries the online softmax per step here
+        # (use_scalar_accumulators): a [XBLOCK, 1] carry, the step's tile
+        # reduced in the body, the SCALAR_ACCUMULATORS hint
         self._parity(
             lambda x: torch.log_softmax(x, -1),
             (torch.randn(64, 8192, device=GPU_TYPE),),
-            expect_fallback="per-step carry",
+            dynamic=dynamic,
+        )
+        prog = next(p for p in self._programs if loopir.verify(p, parity=True) == [])
+        loop = next(s for s in prog.body if isinstance(s, loopir.Loop) and s.yields)
+        y = loop.yields[0]
+        self.assertNotIn(loop.dim, y.dims)
+        # the tail rule is vacuous for a per-step carry because its yields do
+        # not span the loop dim; a yield that did would need a masked fold
+        y.dims = (*y.dims, loop.dim)
+        self.assertIn(
+            f"loop {loop.dim}: {y} has no tail guard", loopir.verify(prog, parity=True)
+        )
+
+    @parametrize("name", list(_scalar_cases()))
+    def test_scalar_accumulators_case(self, name):
+        fn, args, dynamic = _scalar_cases()[name]
+        self._parity(fn, args, dynamic=dynamic)
+
+    def test_scalar_accumulators_argreduce_fallback(self):
+        # scalar_argreduce reduces the chunk with the two-pass first-index
+        # helper, which the chunk Reduce's rtype does not name: declined
+        self._parity(
+            lambda x: (torch.log_softmax(x, -1), x.argmax(-1)),
+            (torch.randn(64, 8192, device=GPU_TYPE),),
+            expect_fallback="per-step carry of an argreduce",
+        )
+
+    def test_scalar_accumulators_no_step_mask_fallback(self):
+        # xnumel % 4096 == 0 and rnumel % 65536 == 0: no step mask at all;
+        # Inductor's own kernel feeds a scalar `1.0` weight into
+        # online_softmax_reduce (it compiles and runs, as this test shows)
+        self._parity(
+            lambda x: torch.softmax(x.float(), -1),
+            (torch.randn(4096, 65536, device=GPU_TYPE, dtype=torch.bfloat16),),
+            expect_fallback="per-step carry without a step mask",
         )
 
     def test_dynamic_shapes(self):

@@ -83,6 +83,10 @@ class InductorPlan:
     # live (sibling nests are sequential), the one reduction hint Inductor's
     # persistent heuristics are given
     persistent_hint: int | None = None
+    # TritonKernel.use_scalar_accumulators: every plain / online softmax
+    # reduction of this looped kernel carries per step (reduced in the body,
+    # a [.., 1] carry), not a full step tile collapsed after the loop
+    scalar_accumulators: bool = False
 
 
 @dataclasses.dataclass
@@ -368,16 +372,17 @@ def _realize_inductor_shaped(
                 features.with_tiling_scores(scores), False
             )
         )
+    scalar = False
     if inside and not persistent:
-        # Inductor carries per step here (reduce in the body, unmasked fold);
-        # the lowering builds the full-tile carry only
+        # Inductor's strict loop carries sum / prod per step with a tree
+        # order inside the step (Reduce.order=tree, reserved); the lowering
+        # builds the full-tile carry only
         if strict_rblock is not None:
             return None, "per-step carry (strict reduction loop)"
         from ..codegen.triton import scalar_accumulators
 
         n_red = sum(prefix_is_reduction(p) for p in tiling)
-        if scalar_accumulators(features, scores, n_red, False, False):
-            return None, "per-step carry (scalar accumulators)"
+        scalar = scalar_accumulators(features, scores, n_red, False, False)
     numels = {p: sv.simplify(n) for p, n in tiling.items()}
     layout = range_tree_layout(numels, no_r_dim=not inside, no_x_dim=False)
     pw_trees = [(p, numels[p]) for p, _, _ in layout if not prefix_is_reduction(p)]
@@ -429,6 +434,7 @@ def _realize_inductor_shaped(
         mismatch,
         strict_rblock=strict_rblock,
         cooperative=bool(cooperative),
+        scalar_accumulators=scalar,
     )
     real = Realization(list(dims.values()), indices, programs, tails, plan)
     real.index_dtype = features.select_index_dtype()
@@ -561,7 +567,10 @@ def _realize_generalized(
             if config.triton.persistent_reductions
             else " (persistent_reductions=False)"
         )
-        return None, f"{n_r} loop nests on distinct atoms in a looped kernel{flag} (Inductor names two reduce trees)"
+        return (
+            None,
+            f"{n_r} loop nests on distinct atoms in a looped kernel{flag} (Inductor names two reduce trees)",
+        )
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
     # is a split seed the caller refines with (as a grid boundary is); a
     # boundary between levels changes nothing, the levels are the trees

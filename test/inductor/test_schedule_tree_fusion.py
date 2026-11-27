@@ -495,6 +495,15 @@ class TestScheduleTreeFusion(TestCase):
 
         self._check(f, (torch.randn(64, 8192, device=GPU_TYPE),), 1, 1)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_online_softmax_scalar_accumulators(self):
+        # Inductor's per-step carry (use_scalar_accumulators): the chunk is
+        # reduced in the body, the sum beside it takes the same path
+        def f(x):
+            return torch.log_softmax(x, -1), x.sum(-1)
+
+        self._check(f, (torch.randn(64, 8192, device=GPU_TYPE),), 1, 1)
+
     def test_seq_and_tile_reduce(self):
         # one member reduces a2 (tile) under the a1 loop, the other reduces a1
         # and a2: the a1 accumulator must not span the a2 axis, or the lanes
