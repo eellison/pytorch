@@ -101,7 +101,6 @@ class Env:
     ancestors."""
 
     parent: Env | None
-    dims: list[Dim]  # bound at this level
     loop: Loop | None = None  # the loop this env is the body of
     code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     combine: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
@@ -118,11 +117,6 @@ class Env:
         if self.scope is None:
             self.scope = {} if self.parent is None else ScopedDict(self.parent.scope)
 
-    @property
-    def active(self) -> list[Dim]:
-        """Dims bound in this env and its ancestors."""
-        return (self.parent.active if self.parent else []) + self.dims
-
     def mask_names(self) -> OrderedSet[str]:
         """The range-tree masks bound in this env and its ancestors."""
         out = self.parent.mask_names() if self.parent else OrderedSet()
@@ -135,9 +129,6 @@ class Env:
         return v is not None and all(
             n in self.mask_names() for n in str(v).split(" & ")
         )
-
-    def chain(self) -> list[Env]:
-        return (self.parent.chain() if self.parent else []) + [self]
 
     def flush(self) -> None:
         bufs = (
@@ -161,11 +152,6 @@ _SPELLING_OPS = (
     "indirect_indexing",
     "load_seed",
 )
-
-
-def record_key(s: Any) -> int:
-    """A statement's record position (`loc`, from Program.tick)."""
-    return s.loc
 
 
 class Adapter(TritonKernel):
@@ -325,7 +311,6 @@ class Emitter:
     ) -> None:
         self.p = prog
         self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
-        self.ranges_compared: tuple[int, int] = (0, 0)  # check_ranges
         self.cursor: tuple[list[Any], int] = ([], 0)  # statements being emitted
         self.nodes = list(nodes)
         self.real = real
@@ -398,7 +383,7 @@ class Emitter:
             # TritonKernel's variables under the Emitter
             self.rs = ranges(self.p)
             self.name_sizes()
-            root = Env(None, [d for d in p.dims if d.kind != "seq"])
+            root = Env(None)
             k.root = k.tree_env = root
             self.prologue(root)
             for ix in p.indices:
@@ -542,9 +527,9 @@ class Emitter:
         predicted condition is CSEProxy.indirect_indexing's. `source` checks
         the names emission then spells against this prediction."""
         k = self.k
-        scratch = Env(None, [d for d in self.p.dims if d.kind != "seq"])
+        scratch = Env(None)
         k.root = k.tree_env = scratch
-        for s in sorted(self.spelling(self.p.body), key=record_key):
+        for s in sorted(self.spelling(self.p.body), key=lambda s: s.loc):
             if isinstance(s, (Load, Store)):
                 index = s.index.xreplace(self.sub)
                 if isinstance(s, Store) and s.buf.role == "workspace":
@@ -775,7 +760,7 @@ class Emitter:
     def _stmt(self, env: Env, s: Any) -> None:
         k = self.k
         saved = k.stmt_key
-        k.stmt_key = record_key(s)
+        k.stmt_key = s.loc
         try:
             self._emit(env, s)
         finally:
@@ -783,41 +768,40 @@ class Emitter:
 
     def _emit(self, env: Env, s: Any) -> None:
         k = self.k
-        if True:
-            if isinstance(s, Op):
-                self.op(s)
-            elif isinstance(s, Load):
-                # a load under a computed mask or an ops.masked predicate
-                # follows the mask (TritonKernel.get_load_buffer's tmpmask), a
-                # gather its index value (TritonKernel.indirect_load)
-                pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
-                pure = pure and k._load_mask is None
-                gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-                self.load(k.loads if pure and not gathered else k.compute, s)
-            elif isinstance(s, Masked):
-                self.masked(env, s)
-            elif isinstance(s, Store):
-                # TritonKernel's post_loop_store: a reduction node's store comes
-                # last in a persistent kernel and right after the post-loop
-                # reduces (before the outside nodes) in a looped one
-                buf = k.stores
-                if s.reduction and k.parity:
-                    buf = env.post if k.persistent_reduction else env.header
-                self.store(buf, s)
-            elif isinstance(s, Mask):
-                self.mask(env, s)
-            elif isinstance(s, Splat):
-                self.splat(k.compute, s)
-            elif isinstance(s, Reduce):
-                # a loop's result is reduced right after the loop (TritonKernel's
-                # post_loop_combine), before the reduction stores and this
-                # region's loads
-                seq = all(d.kind == "seq" for d in s.axes)
-                self.reduce(env.combine if seq else k.compute, s)
-            elif isinstance(s, Fold):
-                self.fold(env, k.compute, s)
-            else:
-                raise AssertionError(f"unknown statement {s!r}")
+        if isinstance(s, Op):
+            self.op(s)
+        elif isinstance(s, Load):
+            # a load under a computed mask or an ops.masked predicate
+            # follows the mask (TritonKernel.get_load_buffer's tmpmask), a
+            # gather its index value (TritonKernel.indirect_load)
+            pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
+            pure = pure and k._load_mask is None
+            gathered = any(x in self.p.indirect for x in s.index.free_symbols)
+            self.load(k.loads if pure and not gathered else k.compute, s)
+        elif isinstance(s, Masked):
+            self.masked(env, s)
+        elif isinstance(s, Store):
+            # TritonKernel's post_loop_store: a reduction node's store comes
+            # last in a persistent kernel and right after the post-loop
+            # reduces (before the outside nodes) in a looped one
+            buf = k.stores
+            if s.reduction and k.parity:
+                buf = env.post if k.persistent_reduction else env.header
+            self.store(buf, s)
+        elif isinstance(s, Mask):
+            self.mask(env, s)
+        elif isinstance(s, Splat):
+            self.splat(k.compute, s)
+        elif isinstance(s, Reduce):
+            # a loop's result is reduced right after the loop (TritonKernel's
+            # post_loop_combine), before the reduction stores and this
+            # region's loads
+            seq = all(d.kind == "seq" for d in s.axes)
+            self.reduce(env.combine if seq else k.compute, s)
+        elif isinstance(s, Fold):
+            self.fold(env, k.compute, s)
+        else:
+            raise AssertionError(f"unknown statement {s!r}")
 
     def masked(self, env: Env, s: Masked) -> None:
         """TritonKernel.mask_loads: the body's statements see the predicate
@@ -855,10 +839,6 @@ class Emitter:
             # lifted to a kernel argument; not counted in num_load
             self.val[s.out] = V.ops.load_seed(s.args[0].name, s.kwargs["offset"])
             self.k.note_spelled([sympy.Integer(s.kwargs["offset"])])
-            return
-        if s.name in ("rand", "randn", "randint64"):
-            kw = {kk: self.arg(v) for kk, v in s.kwargs.items()}
-            self.val[s.out] = getattr(V.ops, s.name)(*args, **kw)
             return
         if s.name == "indirect_indexing":
             # through the kernel's CSEProxy: Inductor's wrap-negative where,
@@ -1308,7 +1288,7 @@ class Emitter:
                 inits.writeline(f"{name} = {v}")
                 v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
             self.val[arg] = v
-        child = Env(env, [d], lp)
+        child = Env(env, lp)
         k.active.add(p)
         self.bind(child)
         k.iteration_ranges_codegen_header(tree, child.header)

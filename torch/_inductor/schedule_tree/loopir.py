@@ -246,6 +246,7 @@ class Loop:
 
 @dataclasses.dataclass(frozen=True)
 class RType:
+    name: str
     arity: int
     commutative: bool  # order of combination is free (up to float rounding)
     acc_dtypes: Any  # (src dtype) -> accumulator dtype(s)
@@ -257,8 +258,6 @@ class RType:
         from ..ir import Reduction
 
         return Reduction.default_accumulator(self.name, dtype)
-
-    name: str = ""
 
     def ncarry(self) -> int:
         return self.carry or self.arity
@@ -287,33 +286,30 @@ def _softmax(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     return (_acc_upcast(dtype),) * 2
 
 
-def _rtype(
-    name: str, arity: int, commutative: bool, acc_dtypes: Any, carry: int = 0
-) -> RType:
-    return RType(arity, commutative, acc_dtypes, carry, name)
-
+# Op kwargs that are the IR's own markers, not operands of the op
+IR_KWARGS = ("full", "identity_dtype")
 
 # rtype -> arity, commutativity, accumulator dtype rule; identities come from
 # ir.Reduction.default_accumulator (a unit test pins the arities against it)
 RTYPES: dict[str, RType] = {
-    "sum": _rtype("sum", 1, True, _acc_upcast),
-    "prod": _rtype("prod", 1, True, _acc_upcast),
-    "dot": _rtype("dot", 1, True, _acc_upcast),
-    "xor_sum": _rtype("xor_sum", 1, True, _acc_upcast),
-    "any": _rtype("any", 1, True, lambda d: torch.bool),
-    "max": _rtype("max", 1, True, _acc_upcast),
-    "min": _rtype("min", 1, True, _acc_upcast),
-    "fmax": _rtype("fmax", 1, True, _acc_upcast),
+    "sum": RType("sum", 1, True, _acc_upcast),
+    "prod": RType("prod", 1, True, _acc_upcast),
+    "dot": RType("dot", 1, True, _acc_upcast),
+    "xor_sum": RType("xor_sum", 1, True, _acc_upcast),
+    "any": RType("any", 1, True, lambda d: torch.bool),
+    "max": RType("max", 1, True, _acc_upcast),
+    "min": RType("min", 1, True, _acc_upcast),
+    "fmax": RType("fmax", 1, True, _acc_upcast),
     # the lower index wins a tie: the combine is not commutative
-    "argmax": _rtype("argmax", 1, False, lambda d: torch.int64, carry=2),
-    "argmin": _rtype("argmin", 1, False, lambda d: torch.int64, carry=2),
-    "argmax_value": _rtype("argmax_value", 1, False, _acc_upcast, carry=2),
-    "argmin_value": _rtype("argmin_value", 1, False, _acc_upcast, carry=2),
-    "argmax_with_value": _rtype("argmax_with_value", 2, False, _value_index),
-    "argmin_with_value": _rtype("argmin_with_value", 2, False, _value_index),
-    "welford_reduce": _rtype("welford_reduce", 3, True, _welford),
-    "welford_combine": _rtype("welford_combine", 3, True, _welford),
-    "online_softmax_reduce": _rtype("online_softmax_reduce", 2, True, _softmax),
+    "argmax": RType("argmax", 1, False, lambda d: torch.int64, carry=2),
+    "argmin": RType("argmin", 1, False, lambda d: torch.int64, carry=2),
+    "argmax_value": RType("argmax_value", 1, False, _acc_upcast, carry=2),
+    "argmin_value": RType("argmin_value", 1, False, _acc_upcast, carry=2),
+    "argmax_with_value": RType("argmax_with_value", 2, False, _value_index),
+    "argmin_with_value": RType("argmin_with_value", 2, False, _value_index),
+    "welford_reduce": RType("welford_reduce", 3, True, _welford),
+    "welford_combine": RType("welford_combine", 3, True, _welford),
+    "online_softmax_reduce": RType("online_softmax_reduce", 2, True, _softmax),
 }
 
 
@@ -334,7 +330,6 @@ class Program:
     indices: list[Index] = dataclasses.field(default_factory=list)
     body: list[Any] = dataclasses.field(default_factory=list)
     partials: dict[str, Partial] = dataclasses.field(default_factory=dict)
-    # kernel-local buffers read back from a sibling region: stored after all
     n_reductions: int = 0  # ops.reduction calls (TritonKernel.num_reduction)
     # data-dependent index symbols (SymT.INDIRECT, from the body) and the
     # indirect_indexing Op value each is bound to; a Load index may mention
@@ -466,16 +461,10 @@ def ranges(prog: Program) -> dict[Value, Any]:
                     # BoundVars.get_index: the expression's bound, a constant's too
                     expr = bound_sympy(sympy.sympify(s.args[0]), syms)
                     r = getattr(vra, s.name)(expr, s.args[1])
-                elif s.name in ("load_seed", "rand", "randn", "randint64"):
-                    r = unknown
-                elif hasattr(vra, s.name):
+                else:
                     try:
                         args = [arg(a) for a in s.args]
-                        kw = {
-                            k: v
-                            for k, v in s.kwargs.items()
-                            if k not in ("full", "identity_dtype", "ndim")
-                        }
+                        kw = {k: v for k, v in s.kwargs.items() if k not in IR_KWARGS}
                         r = getattr(vra, s.name)(*args, **kw)
                     except NotImplementedError:
                         r = unknown
@@ -638,9 +627,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     f"{where}: {v} made in segment {k} is used in segment {segs[sid]}"
                 )
 
-    def dims_of(v: Value) -> tuple[Dim, ...]:
-        return tuple(v.dims)
-
     def walk(stmts: list[Any], loops: list[Loop]) -> None:
         sid = id(stmts)
         segs[sid] = 0
@@ -668,7 +654,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 ld = load_of.get(s.result)
                 for b in s.body:
                     if isinstance(b, Load) and not s.direct:
-                        if b.other != _default_other(b):
+                        if b.other != default_other(b.buf.dtype):
                             problems.append(
                                 f"masked {s.pred}: where-path load {b.out} carries other={b.other}"
                             )
@@ -816,7 +802,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     problems.append(f"loop {s.dim}: carry arity mismatch")
                 for i, init in zip(s.iter_args, s.inits):
                     check_use(init, f"loop {s.dim} init")
-                    if i.dims and init.dims and dims_of(i) != dims_of(init):
+                    if i.dims and init.dims and i.dims != init.dims:
                         problems.append(f"loop {s.dim}: {i} dims != init {init} dims")
                 folds = {
                     o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)
@@ -832,7 +818,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 crossing.update(s.results)
                 for i, y in zip(s.iter_args, s.yields):
                     check_use(y, f"loop {s.dim} yield")
-                    if i.dims and y.dims and dims_of(i) != dims_of(y):
+                    if i.dims and y.dims and i.dims != y.dims:
                         problems.append(f"loop {s.dim}: yield {y} dims != {i} dims")
                     if s.tailed() and s.dim in y.dims:
                         f = folds.get(y)
@@ -847,10 +833,9 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     return problems
 
 
-def _default_other(ld: Load) -> Any:
+def default_other(dtype: Any) -> Any:
     """The `other` a load spells with no ops.masked value: TritonKernel.load's."""
-    dt = ld.buf.dtype
-    return 0.0 if dt is not None and dt.is_floating_point else 0
+    return 0.0 if dtype is not None and dtype.is_floating_point else 0
 
 
 def _outs(x: Any) -> str:
@@ -900,6 +885,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
 
 
 __all__ = [
+    "IR_KWARGS",
     "RTYPES",
     "Dim",
     "Fold",
@@ -912,11 +898,16 @@ __all__ = [
     "Param",
     "Partial",
     "Program",
+    "RType",
     "Reduce",
     "Splat",
     "Store",
     "Value",
+    "default_other",
+    "index_derived",
     "lanes",
+    "materialized",
+    "ranges",
     "uses",
     "values",
     "verify",

@@ -34,10 +34,12 @@ from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
     _acc_upcast,
+    default_other,
     Dim,
     Fold,
     Index,
     index_derived,
+    IR_KWARGS,
     Load,
     Loop,
     Mask,
@@ -101,7 +103,6 @@ class Region:
     stmts: list[Any]  # prog.body, Loop.body or Masked.body
     parent: Region | None
     loop: Loop | None  # the loop this region is the body of
-    dims: list[Dim]  # bound at this level
     masked: Masked | None = None  # the ops.masked this region is the body of
     other: Any = None  # a direct-path body's `other` (mask_loads(value=other))
 
@@ -128,10 +129,6 @@ class Region:
         return r
 
     @property
-    def active(self) -> list[Dim]:
-        return [d for r in self.chain() for d in r.dims]
-
-    @property
     def loops(self) -> list[Loop]:
         return [r.loop for r in self.chain() if r.loop is not None]
 
@@ -153,10 +150,6 @@ class _Recorder(DefaultHandler):
         self.lw, self.leaf, self.region = lw, leaf, region
         self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
-
-    @property
-    def loops(self) -> list[Loop]:
-        return self.region.loops
 
     @property
     def pred(self) -> Any:
@@ -380,7 +373,7 @@ class _Recorder(DefaultHandler):
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
         saved.stmts.append(m)
-        self.region = Region(m.body, saved, None, [], m)
+        self.region = Region(m.body, saved, None, m)
         self.region.other = other
         try:
             result = body()
@@ -435,7 +428,7 @@ class _Recorder(DefaultHandler):
             fresh: dict[str, Any] = {}
             # a zero `other` of a direct-path body spells as the default
             # (TritonKernel.load: `if self._load_other:`)
-            other = 0.0 if buf.dtype.is_floating_point else 0
+            other = default_other(buf.dtype)
             if self.masked_other:
                 other = self.masked_other
 
@@ -573,7 +566,7 @@ class _Recorder(DefaultHandler):
 
         prog, reduced, rt = self.lw.prog, self.leaf.reduced, RTYPES[rtype]
         tile = [d for d in reduced if d.kind == "tile"]
-        seq = [lp for lp in reversed(self.loops) if lp.dim in reduced]
+        seq = [lp for lp in reversed(self.region.loops) if lp.dim in reduced]
         vals = value if isinstance(value, tuple) else (value,)
         if not seq and rtype == "online_softmax_reduce" and len(vals) == 1:
             # all rows are in registers: TritonKernel's two-pass fallback
@@ -885,7 +878,7 @@ class Lowering:
         rule = getattr(DtypePropagationOpsHandler(), name, None)
         if rule is None:
             return None
-        kw = {k: v for k, v in kwargs.items() if k not in ("full", "identity_dtype")}
+        kw = {k: v for k, v in kwargs.items() if k not in IR_KWARGS}
         try:
             return rule(*args, **kw)
         except (TypeError, AttributeError, KeyError):
@@ -962,11 +955,10 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
-        root = Region(
-            self.prog.body, None, None, [d for d in self.prog.dims if d.kind != "seq"]
-        )
-        for d in root.dims:
-            self.define_mask(d, root)
+        root = Region(self.prog.body, None, None)
+        for d in self.prog.dims:
+            if d.kind != "seq":
+                self.define_mask(d, root)
         self._walk(self.kernel.root, root, False)
         for d in self.prog.dims:
             self.note_syms(d.extent, *d.bounds)
@@ -989,7 +981,7 @@ class Lowering:
                 elif dim.kind == "seq":
                     lp = Loop(dim, loc=self.prog.tick())
                     region.stmts.append(lp)
-                    body = Region(lp.body, region, lp, [dim])
+                    body = Region(lp.body, region, lp)
                     self.define_mask(dim, body)
                     self._walk(ch.children, body, True)
                 else:  # tile atoms add a tensor axis, not a loop

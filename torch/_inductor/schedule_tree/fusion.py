@@ -90,8 +90,6 @@ class ShadowRecord:
     tails: dict[str, bool] = dataclasses.field(default_factory=dict)
     dims: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     programs: int = 0
-    # the range self-check's (compared, agreed) counts (IR_PRIMITIVES step 8)
-    ranges_compared: tuple[int, int] = (0, 0)
     # lowering at codegen reproduced the fusion-time program text (None: the
     # kernel was lowered once)
     idempotent: bool | None = None
@@ -195,9 +193,6 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         tree=plan.kernel.show(),
         program=plan.emitter.p if plan.emitter is not None else None,
-        ranges_compared=plan.emitter.ranges_compared
-        if plan.emitter is not None
-        else (0, 0),
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         mutations=sum(bool(m.mutates) for m in plan.members),
         aliases=sum(bool(m.alias_of) for m in plan.members),
