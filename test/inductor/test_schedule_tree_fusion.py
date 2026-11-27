@@ -2046,11 +2046,33 @@ class TestLoopIR(TestCase):
             s2,
             body=[
                 loopir.Mask(s2, m2),
-                loopir.Op("barrier", (buf,), {}, prog.value()),
+                loopir.Barrier(buf, 32 * i0 + i2 + 1, m2),
                 loopir.Load(buf, 32 * i0 + i2 + 1, m2, 0.0, ld, False),
             ],
         )
         prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertIn("barrier buf0[32*i_l0 + i_l2 + 1], mask=%", prog.text())
+        # a repeated read-back of the same value is a fence alone (the Load
+        # is the record-time CSE's), here under an ops.masked predicate as
+        # the second of two bodies under one pred (BARRIER_STATEMENT.md)
+        pv, rv = prog.value(), prog.value()
+        pv.dims, pv.dtype = (s2,), torch.bool
+        rv.dims, rv.dtype = (x, s2), torch.float32
+        l2.body.append(loopir.Op("constant", (True, torch.bool), {}, pv))
+        fence = loopir.Barrier(buf, 32 * i0 + i2 + 1, m2)
+        again = loopir.Masked(pv, [fence, loopir.Op("mul", (ld, c), {}, rv)], rv)
+        l2.body.append(again)
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        # a fence for a read nobody makes (another mask), and a read-back
+        # without its fence, are both reported
+        again.body[0] = loopir.Barrier(buf, 32 * i0 + i2 + 1, m1)
+        self.assertTrue(any("no read-back" in p for p in loopir.verify(prog)))
+        l2.body.pop()
+        l2.body.pop()
+        del l2.body[1]  # the first read-back's fence
+        self.assertTrue(any("read after" in p for p in loopir.verify(prog)))
+        l2.body.insert(1, loopir.Barrier(buf, 32 * i0 + i2 + 1, m2))
         self.assertEqual(loopir.verify(prog, parity=True), [])
         # a load made in the loop body does not outlive the loop
         prog.body.append(loopir.Op("mul", (ld, c), {}, prog.value()))

@@ -47,6 +47,7 @@ from ..utils import (
 )
 from ..virtualized import V
 from .loopir import (
+    Barrier,
     Dim,
     Fold,
     Index,
@@ -312,7 +313,6 @@ class Emitter:
     ) -> None:
         self.p = prog
         self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
-        self.cursor: tuple[list[Any], int] = ([], 0)  # statements being emitted
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -677,7 +677,6 @@ class Emitter:
         ordered = env.parent is None and looped  # until the first loop
         nxt: Loop | None = None  # the next loop of this region, if any
         for i, s in enumerate(stmts):
-            self.cursor = (stmts, i)
             if isinstance(s, Loop):
                 self.flush(env)
                 self.loop(env, s)
@@ -737,20 +736,17 @@ class Emitter:
                 )
         env.flush()
 
-    def load_buffer_of(self, name: str) -> IndentedBuffer:
-        """The section the next Load of `name` among the statements being
-        emitted goes to (`_emit`'s rule), `loads` when there is none."""
+    def load_section(self, env: Env, index: Any, mask: Any) -> IndentedBuffer:
+        """TritonKernel.get_load_buffer: a read under a computed mask or an
+        ops.masked predicate follows the mask (the tmpmask case), a gather
+        its index value (indirect_load); `loads` otherwise. A hoisted read
+        is placed ahead of its loop by the lowering and bound to the env's
+        header, where the three sections are one."""
         k = self.k
-        stmts, i = self.cursor
-        for s in stmts[i + 1 :]:
-            if isinstance(s, Load) and s.buf.name == name:
-                mask = self.val.get(s.mask) if s.mask is not None else None
-                env = k.tree_env
-                pure = mask is None or (env is not None and env.is_tree_mask(mask))
-                pure = pure and k._load_mask is None
-                gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-                return k.loads if pure and not gathered else k.compute
-        return k.loads
+        pure = mask is None or env.is_tree_mask(self.val[mask])
+        pure = pure and k._load_mask is None
+        gathered = any(x in self.p.indirect for x in index.free_symbols)
+        return k.loads if pure and not gathered else k.compute
 
     def _stmt(self, env: Env, s: Any) -> None:
         k = self.k
@@ -766,13 +762,12 @@ class Emitter:
         if isinstance(s, Op):
             self.op(s)
         elif isinstance(s, Load):
-            # a load under a computed mask or an ops.masked predicate
-            # follows the mask (TritonKernel.get_load_buffer's tmpmask), a
-            # gather its index value (TritonKernel.indirect_load)
-            pure = s.mask is None or env.is_tree_mask(self.val[s.mask])
-            pure = pure and k._load_mask is None
-            gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-            self.load(k.loads if pure and not gathered else k.compute, s)
+            self.load(self.load_section(env, s.index, s.mask), s)
+        elif isinstance(s, Barrier):
+            # TritonKernel's read-after-write fence, in the section of the
+            # read it guards (TritonKernel.load writes it to load_buffer)
+            code = self.load_section(env, s.index, s.mask)
+            code.writeline(DeferredLine(s.buf.name, "tl.debug_barrier()"))
         elif isinstance(s, Masked):
             self.masked(env, s)
         elif isinstance(s, Store):
@@ -808,8 +803,7 @@ class Emitter:
         saved = k._load_mask
         k._load_mask = pv
         try:
-            for i, st in enumerate(s.body):
-                self.cursor = (s.body, i)
+            for st in s.body:
                 self._stmt(env, st)
         finally:
             k._load_mask = saved
@@ -821,14 +815,6 @@ class Emitter:
 
     def op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
-        if s.name == "barrier":
-            # TritonKernel's read-after-write fence, written to the buffer the
-            # read it guards goes to (the next Load of the buffer in this
-            # region; loads otherwise), as TritonKernel.load's load_buffer
-            self.load_buffer_of(s.args[0].name).writeline(
-                DeferredLine(s.args[0].name, "tl.debug_barrier()")
-            )
-            return
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
             # lifted to a kernel argument; not counted in num_load

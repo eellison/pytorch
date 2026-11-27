@@ -34,6 +34,7 @@ from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
     _acc_upcast,
+    Barrier,
     default_other,
     Dim,
     Fold,
@@ -434,7 +435,7 @@ class _Recorder(DefaultHandler):
 
             def make() -> Any:
                 if reload:
-                    lw.op(region, "barrier", (buf,), {}, before=before)
+                    self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
                 lw.note_syms(index)
                 out = lw.prog.value()
                 ld = Load(buf, index, mask, other, out, self.in_reduction)
@@ -462,9 +463,9 @@ class _Recorder(DefaultHandler):
                 out = self.cse(key, make, region)
             if reload and lw.load_stmt[out] is not fresh.get("ld"):
                 # a repeated read-back of a stored buffer: one value (the
-                # record-time CSE), one more barrier, as every ops.load of it
+                # record-time CSE), one more fence, as every ops.load of it
                 # is TritonKernel's (the tl.load text its CSE then drops)
-                lw.op(region, "barrier", (buf,), {}, before=before)
+                self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
@@ -845,8 +846,6 @@ class Lowering:
             hash(key)
         except TypeError:
             key = None
-        if name == "barrier":
-            key = None  # an effect, one per read
         scope = (before or region).scope
         if key is not None:
             for r, seg in reversed(self.visible(scope)):
