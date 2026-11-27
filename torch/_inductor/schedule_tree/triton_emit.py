@@ -52,6 +52,7 @@ from .loopir import (
     Dim,
     Fold,
     Index,
+    IR_KWARGS,
     Load,
     Loop,
     Mask,
@@ -798,8 +799,7 @@ class Emitter:
             # post_loop_combine), before the reduction stores and this
             # region's loads; a whole tile (a persistent row, a per-step
             # chunk inside the loop over its dim) with the compute
-            whole = not self.collapses(env, s)
-            self.reduce(k.compute if whole else env.combine, s, whole)
+            self.reduce(env, s)
         elif isinstance(s, Fold):
             self.fold(env, k.compute, s)
         elif isinstance(s, (Scan, Sort)):
@@ -897,7 +897,7 @@ class Emitter:
                 " & ".join(sorted(names)), ValueRanges.unknown(), torch.bool, shape
             )
             return
-        kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
+        kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk not in IR_KWARGS}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
         v = self.val[s.out]
         r = self.rs.get(s.out)
@@ -906,7 +906,7 @@ class Emitter:
             # indirect_indexing / check_bounds / masked read it (CSEProxy's
             # _bound_variable finds no node under the Emitter)
             v.bounds = v.bounds.tighten(r)
-        if s.name == "where" and s.kwargs.get("full"):
+        if s.kwargs.get("full"):
             # TritonKernel.masked: the predicate is not a mask of the result
             # (it would otherwise ride along into every address computed from
             # it: a gathered store's or a bounds check's mask)
@@ -1167,7 +1167,7 @@ class Emitter:
             e = e.parent
         return any(d.kind == "seq" and d not in inside for d in s.axes)
 
-    def reduce(self, code: IndentedBuffer, s: Reduce, whole: bool) -> None:
+    def reduce(self, env: Env, s: Reduce) -> None:
         """TritonKernel.reduce_tile per axis, innermost first; a small-float
         reduction is computed and returned in float32 (the store converts).
         A whole-tile reduce casts to the result dtype inline and is when an
@@ -1175,6 +1175,8 @@ class Emitter:
         from ..codegen.triton import ARG_REDUCTION_TYPES
 
         k = self.k
+        whole = not self.collapses(env, s)
+        code = k.compute if whole else env.combine
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         if whole:
             vals = [self.entering(code, v) for v in vals]

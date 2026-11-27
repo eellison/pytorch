@@ -367,6 +367,8 @@ def _softmax(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
 
 # Op kwargs that are the IR's own markers, not operands of the op
 IR_KWARGS = ("full", "identity_dtype")
+# the random stream ops (their offset is index-derived, their value unknown)
+RANDOM_OPS = ("rand", "randn", "randint64")
 
 # rtype -> arity, commutativity, accumulator dtype rule; identities come from
 # ir.Reduction.default_accumulator (a unit test pins the arities against it)
@@ -626,7 +628,8 @@ def index_derived(prog: Program) -> OrderedSet[Value]:
         if (s.name in ("index_expr", "value_expr", "constant") and not gathered) or (
             bool(vals)
             and all(v in out for v in vals)
-            and s.name not in ("load_seed", "rand", "randn", "randint64")
+            and s.name != "load_seed"
+            and s.name not in RANDOM_OPS
         ):
             out.add(s.out)
     return out
@@ -789,7 +792,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         problems.append(
                             f"load_seed: {buf.name} is stored in the program"
                         )
-                elif s.name in ("rand", "randn", "randint64"):
+                elif s.name in RANDOM_OPS:
                     off = s.args[1]
                     if not (isinstance(off, Value) and off in derived):
                         problems.append(
@@ -904,6 +907,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 for o in outs:
                     if o.dims and s.axis not in o.dims:
                         problems.append(f"{what} {s.out}: result drops {s.axis}")
+                if s.axis.kind == "seq":
+                    problems.append(f"{what} {s.out}: along a loop dim {s.axis}")
                 n = RTYPES[s.rtype].arity if isinstance(s, Scan) else 2
                 if len(values(s.out)) != n or len(values(s.value)) != n:
                     problems.append(f"{what} {s.out}: arity {n}")
@@ -978,11 +983,10 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             m = "" if s.mask is None else f", mask={s.mask}"
             lines.append(f"{pad}barrier {s.buf}[{s.index}]{m}")
         elif isinstance(s, Op):
-            b = ""
             args = [str(a) for a in s.args]
             if not args:  # an effect op: its data is in the kwargs
                 args = [f"{k}={v}" for k, v in s.kwargs.items()]
-            lines.append(f"{pad}{s.out} = {s.name}({', '.join(args)}){b}")
+            lines.append(f"{pad}{s.out} = {s.name}({', '.join(args)})")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
             lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}")
@@ -1012,6 +1016,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
 
 __all__ = [
     "IR_KWARGS",
+    "RANDOM_OPS",
     "RTYPES",
     "Barrier",
     "Dim",

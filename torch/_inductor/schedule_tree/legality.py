@@ -321,36 +321,28 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
             groups.append(list(range(i, j + 1)))
             i = j + 1
         for s, size, atom in slots:
+            # a shared slot, or a reduced slot the consumer does not share, is
+            # read at the consumer's own lane only: the identity term through
+            # the same digit (a sibling loop over the same atom reads it so;
+            # any other lane would be a recompute of a scan, which the
+            # lowering declines, so legality says so itself)
+            if atom not in shared and atom not in p.reduced:
+                continue
+            ts = slot_terms[atom]
+            pinned = cmp.eq(slot_off[atom], 0) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
+            same_digit = pinned and c.digit_atom[csyms[ts[0][0]]] == atom
             if atom in shared:
-                ts = slot_terms[atom]
-                if (
-                    not cmp.eq(slot_off[atom], 0)
-                    or len(ts) != 1
-                    or not cmp.eq(ts[0][1], 1)
-                ):
+                if not pinned:
                     return (
                         f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}",
                         maps,
                     )
-                v, pl = csyms[ts[0][0]]
-                if c.digit_atom[(v, pl)] != atom:
+                if not same_digit:
                     return (
                         f"{c.name} reads {buf} on shared atom {atom} through a different digit",
                         maps,
                     )
-        for s, size, atom in slots:
-            # a reduced slot the consumer does not share: read at the
-            # consumer's own lane only (the identity term, as a sibling loop
-            # over the same atom reads it); any other lane would be a
-            # recompute of a scan, which the lowering declines, so legality
-            # says so itself
-            if atom in shared or atom not in p.reduced:
-                continue
-            ts = slot_terms[atom]
-            own = cmp.eq(slot_off[atom], 0) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
-            if own:
-                own = c.digit_atom[csyms[ts[0][0]]] == atom
-            if not own:
+            elif not same_digit:
                 return (
                     f"{c.name} reads {buf} along {p.name}'s scanned atom {atom} at another lane",
                     maps,

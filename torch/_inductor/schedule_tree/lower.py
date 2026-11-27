@@ -49,6 +49,7 @@ from .loopir import (
     Param,
     Partial,
     Program,
+    RANDOM_OPS,
     Reduce,
     RTYPES,
     Scan,
@@ -284,10 +285,8 @@ class _Recorder(DefaultHandler):
         return self.lw.op(self.region, name, args, kwargs)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if name in ("bucketize", "partial_accumulate"):
-            raise NotImplementedError(f"schedule_tree: ops.{name}")
         args = tuple(self.canon(a) for a in args)
-        if name in ("rand", "randn", "randint64"):
+        if name in RANDOM_OPS:
             return self._rand(name, args, kwargs)
         return self.lw.op(self.region, name, args, kwargs)
 
@@ -444,10 +443,7 @@ class _Recorder(DefaultHandler):
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
-                lw.span[out] = span
-                out.dims, out.dtype = lw.ordered(span), buf.dtype
-                lw.region_of[out] = region
-                return out
+                return lw.define(out, span, buf.dtype, region)
 
             # keyed on the spelled `other` (TritonKernel's text CSE: a where-path
             # body's default-other load hits an earlier direct-path load of the
@@ -463,7 +459,7 @@ class _Recorder(DefaultHandler):
                     out = lw.op_cache[seg] = make()
             else:
                 out = self.cse(key, make, region)
-            if reload and lw.load_stmt[out] is not fresh.get("ld"):
+            if reload and "ld" not in fresh:
                 # a repeated read-back of a stored buffer: one value (the
                 # record-time CSE), one more fence, as every ops.load of it
                 # is TritonKernel's (the tl.load text its CSE then drops)
@@ -558,8 +554,7 @@ class _Recorder(DefaultHandler):
         # part of its key: torch.max's values and indices nodes share one);
         # counted per call, as CSEProxy.reduction counts num_reduction
         self.lw.prog.n_reductions += 1
-        dims = tuple(id(d) for d in self.leaf.reduced)
-        key = ("reduction", dims, rtype, src_dtype, value)
+        key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
         # a result carried across a loop is defined after it: the member
         # continues in the region that defines it (cache hit or miss alike)
@@ -692,9 +687,10 @@ class _Recorder(DefaultHandler):
                     # dtype (TritonKernel's where_cond("1.0", "0.0") claims
                     # value.shape), its identity spelled as the same literal kind
                     w = self.identity_outside(mask, src_dtype, v, type(v)(c))
-                    self.lw.span[w] = OrderedSet(self.lw.span_of(vals[0]))
-                    w.dims = self.lw.ordered(self.lw.span[w])
-                    w.dtype = _acc_upcast(src_dtype)
+                    wspan = OrderedSet(self.lw.span_of(vals[0]))
+                    self.lw.define(
+                        w, wspan, _acc_upcast(src_dtype), self.lw.region_of[w]
+                    )
                     masked.append(w)
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
@@ -704,9 +700,7 @@ class _Recorder(DefaultHandler):
                     left |= self.lw.span_of(v)
                 left -= OrderedSet(level)
                 for o, dt in zip(outs, ldt):
-                    self.lw.span[o] = left
-                    o.dims, o.dtype = self.lw.ordered(left), dt
-                    self.lw.region_of[o] = self.region
+                    self.lw.define(o, left, dt, self.region)
                 vals = outs
                 done.extend(level)
             else:
@@ -745,9 +739,7 @@ class _Recorder(DefaultHandler):
         self.region.stmts.append(stmt)
         dense = OrderedSet(d for d in prog.dims if d.axis is not None)
         for o, dt in zip(outs, dtypes):
-            self.lw.span[o] = dense
-            o.dims, o.dtype = self.lw.ordered(dense), dt
-            self.lw.region_of[o] = self.region
+            self.lw.define(o, dense, dt, self.region)
         return _one(outs)
 
     def scan(self, dtypes: Any, combine_fn: Any, vals: Any) -> Any:
@@ -763,7 +755,7 @@ class _Recorder(DefaultHandler):
                 f"schedule_tree: ops.scan combine {trace_combine(combine_fn, len(vals))[1]}"
             )
         # Inductor keys the scan line over the `.to(dtype)`'d operands
-        key = ("scan", id(axis), rtype, vals, tuple(dtypes))
+        key = ("scan", axis, rtype, vals, tuple(dtypes))
 
         def make() -> Any:
             outs = tuple(self.lw.prog.value() for _ in vals)
@@ -779,7 +771,7 @@ class _Recorder(DefaultHandler):
         vals = tuple(vals)
         if len(vals) != 2:
             raise NotImplementedError(f"schedule_tree: ops.sort of {len(vals)} values")
-        key = ("sort", id(axis), vals, stable, descending)
+        key = ("sort", axis, vals, stable, descending)
 
         def make() -> Any:
             outs = tuple(self.lw.prog.value() for _ in vals)
@@ -854,24 +846,22 @@ class _Recorder(DefaultHandler):
         lp.inits.extend(inits)
         lp.yields.extend(outs)
         lp.results.extend(ress)
-        span, where = self.lw.span, self.lw.region_of
+        span = self.lw.span
         vspan = self.lw.span_of(mask)
         for v in vals:
             vspan |= self.lw.span_of(v)
+        define = self.lw.define
         for init, acc, out, res, dt in zip(inits, accs, outs, ress, accd):
-            span[init] = span[acc] = OrderedSet(dims)
-            span[out] = span[res] = span[acc] | vspan
-            for v in (init, acc, out, res):
-                v.dims, v.dtype = self.lw.ordered(span[v]), dt
-            where[init] = where[res] = parent
-            where[acc] = where[out] = body
+            carry, step = OrderedSet(dims), OrderedSet(dims) | vspan
+            define(init, carry, dt, parent)
+            define(acc, carry, dt, body)
+            define(out, step, dt, body)
+            define(res, step, dt, parent)
         self.region = parent
         if not carried:
             return ress
         for red, dt in zip(reds, out_dtypes):
-            span[red] = span[ress[0]] - OrderedSet([lp.dim])
-            red.dims, red.dtype = self.lw.ordered(span[red]), dt
-            where[red] = parent
+            define(red, span[ress[0]] - OrderedSet([lp.dim]), dt, parent)
         parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
         return reds
 
@@ -958,6 +948,16 @@ class Lowering:
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
         self.prog = Program(name, real.dims, indices=list(real.indices.values()))
+
+    def define(
+        self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
+    ) -> Value:
+        """Type a Value: the dims it varies along (`span`, scalar grid dims
+        included), its tile axes (`dims`), dtype and defining region."""
+        self.span[v] = span
+        v.dims, v.dtype = self.ordered(span), dtype
+        self.region_of[v] = region
+        return v
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
