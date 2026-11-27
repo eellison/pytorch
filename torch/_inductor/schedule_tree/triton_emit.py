@@ -391,8 +391,13 @@ class Emitter:
             for prm in sorted(p.params, key=lambda q: q.role != "in"):
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
+            # Inductor's value ranges, replayed over the IR once, here, under
+            # the kernel's guards (TritonKernel.__init__ has picked the index
+            # dtype, as before BoundVars in Inductor): what CSEProxy's
+            # indirect_indexing / check_bounds / masked read off
+            # TritonKernel's variables under the Emitter
+            self.rs = ranges(self.p)
             self.name_sizes()
-            self.check_ranges()
             root = Env(None, [d for d in p.dims if d.kind != "seq"])
             k.root = k.tree_env = root
             self.prologue(root)
@@ -525,48 +530,6 @@ class Emitter:
             ):
                 yield s
 
-    def check_ranges(self) -> None:
-        """The recorded ranges (Value.bounds, a copy of each member's
-        BoundVars) against ranges(prog), the replay over the IR, both
-        evaluated under the kernel's guards: every recorded range must equal
-        the replay, and a value a range reader consumes (indirect_indexing's
-        index, ops.masked's other) with no recorded range must have no
-        replayed one either (a replayed range there would elide an assert
-        Inductor emits). The replay replaces the field (IR_PRIMITIVES step
-        9) once this holds on the corpus; a disagreement declines by name
-        with the compared / agreed counts, so vacuity is visible."""
-        rs = ranges(self.p)
-        read: OrderedSet[Value] = OrderedSet()
-        bad: list[tuple[Any, str, Any, Any]] = []
-        compared = 0
-
-        def walk(stmts: list[Any]) -> None:
-            nonlocal compared
-            for s in stmts:
-                if isinstance(s, Op):
-                    if s.name == "indirect_indexing":
-                        read.add(s.args[0])
-                    elif s.name == "where" and s.kwargs.get("full"):
-                        read.add(s.args[1])
-                    if s.out.bounds is not None:
-                        compared += 1
-                        if rs.get(s.out) != s.out.bounds:
-                            bad.append((s.out, s.name, s.out.bounds, rs.get(s.out)))
-                    elif s.out in read and s.out in rs:
-                        compared += 1
-                        bad.append((s.out, s.name, None, rs[s.out]))
-                elif isinstance(s, (Loop, Masked)):
-                    walk(s.body)
-
-        walk(self.p.body)
-        self.ranges_compared = (compared, compared - len(bad))
-        if bad:
-            v, name, b, r = bad[0]
-            raise NotImplementedError(
-                f"schedule_tree: value ranges: {len(bad)} of {compared} compared "
-                f"differ from the replay, e.g. {v} = {name}: recorded {b}, replayed {r}"
-            )
-
     def name_sizes(self) -> None:
         """Size arguments (`ks`) are named in record order, as Inductor names
         them while walking the bodies, whatever order the Emitter spells the
@@ -597,7 +560,7 @@ class Emitter:
                 # CSEProxy: the wrap-negative select spells the size through
                 # index_expr when the value may be negative, the bounds assert
                 # through check_bounds (a symbolic size always asserts upper)
-                size, b = s.kwargs["size"], s.args[0].bounds
+                size, b = s.kwargs["size"], self.rs.get(s.args[0])
                 if s.kwargs["wrap_neg"] and (b is None or b.lower < 0):
                     k.rename_indexing(k.prepare_indexing(size))
                 if generate_assert(s.kwargs["check"]):
@@ -950,11 +913,12 @@ class Emitter:
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk != "full"}
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
         v = self.val[s.out]
-        if s.out.bounds is not None and isinstance(v, CSEVariable):
-            # the recorded range reaches TritonKernel's variable before
+        r = self.rs.get(s.out)
+        if r is not None and isinstance(v, CSEVariable):
+            # the replayed range reaches TritonKernel's variable before
             # indirect_indexing / check_bounds / masked read it (CSEProxy's
             # _bound_variable finds no node under the Emitter)
-            v.bounds = v.bounds.tighten(s.out.bounds)
+            v.bounds = v.bounds.tighten(r)
         if s.name == "where" and s.kwargs.get("full"):
             # TritonKernel.masked: the predicate is not a mask of the result
             # (it would otherwise ride along into every address computed from

@@ -96,15 +96,6 @@ class Value:
     id: int
     dtype: torch.dtype | None = None
     dims: tuple[Dim, ...] = ()
-    # Inductor's range for the value (ValueRanges; None = unknown): the
-    # entry of the recording member's body in its BoundVars table, what
-    # CSEProxy._bound_variable reads, so indirect_indexing's wrap-negative
-    # select and bounds assert follow Inductor's own data. The claim holds on
-    # the active lanes of `bounds_src`'s domain (a masked-off lane may hold
-    # any value, as in Inductor); a value two members share carries the
-    # intersection
-    bounds: Any = None
-    bounds_src: str | None = None
 
     def __repr__(self) -> str:
         return f"%{self.id}"
@@ -877,7 +868,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
         elif isinstance(s, Op) and s.name == "barrier":
             lines.append(f"{pad}barrier {s.args[0]}")
         elif isinstance(s, Op):
-            b = "" if s.out.bounds is None else f"  # in {s.out.bounds}"
+            b = ""
             args = [str(a) for a in s.args]
             if not args:  # an effect op: its data is in the kwargs
                 args = [f"{k}={v}" for k, v in s.kwargs.items()]

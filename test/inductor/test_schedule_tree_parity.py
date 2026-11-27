@@ -7,6 +7,7 @@ named perf-neutral rewrite rule. The wrapper's call body is diffed too.
 `classify` is importable by the corpus analysis."""
 
 import collections
+import contextlib
 import difflib
 import re
 import unittest
@@ -17,7 +18,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.codegen.triton import TritonScheduling
-from torch._inductor.schedule_tree import fusion, loopir
+from torch._inductor.schedule_tree import fusion, loopir, triton_emit
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -764,6 +765,20 @@ class TestScheduleTreeParity(TestCase):
         TritonScheduling.define_kernel = _define_kernel
         self.addCleanup(setattr, TritonScheduling, "define_kernel", _orig_define_kernel)
 
+    @contextlib.contextmanager
+    def _replays(self):
+        # the Emitter's ranges(prog), captured at emission (a dynamic size's
+        # shape env is gone after the compile)
+        seen = []
+
+        def capture(prog):
+            rs = loopir.ranges(prog)
+            seen.append((prog, rs))
+            return rs
+
+        with unittest.mock.patch.object(triton_emit, "ranges", capture):
+            yield seen
+
     def _run(self, fn, args, on, dynamic=False):
         KERNELS.clear()
         fusion.shadow_log.clear()
@@ -982,40 +997,42 @@ class TestScheduleTreeParity(TestCase):
         }
         x = torch.randn(*shapes.get(name, (4096,)), device=GPU_TYPE)
         # a looped sum's order follows the autotuned block: close, not bitwise
-        self._parity(fns[name], (x,), dynamic=name == "dyn", bitwise=name != "looped")
+        with self._replays() as replays:
+            self._parity(
+                fns[name], (x,), dynamic=name == "dyn", bitwise=name != "looped"
+            )
 
         if name == "dyn":
-            # the rand offset's value_expr under a dynamic size: recorded
-            # (the member's BoundVars) and replayed (ranges) agree and are
+            # the rand offset's value_expr under a dynamic size: the replay is
             # Inductor's own table, built after the kernel's int32-indexing
-            # guard bounded the size (RANGES_SNAPSHOT_REVIEW.md)
+            # guard bounded the size (RANGES_SNAPSHOT.md)
             from torch.utils._sympy.value_ranges import ValueRanges
 
-            # (the replay agreed with the recorded range at emission, or
-            # check_ranges would have declined and _parity failed above)
             seen = [
-                st.out.bounds
-                for prog in self._programs
+                rs[st.out]
+                for prog, rs in replays
                 for st in prog.body
                 if isinstance(st, loopir.Op) and st.name == "value_expr"
             ]
             self.assertTrue(seen)
-            for recorded in seen:
-                self.assertEqual(recorded, ValueRanges(0, 2147483646))
+            for r in seen:
+                self.assertEqual(r, ValueRanges(0, 2147483646))
 
-    def test_rng_dyn_pre_guard_body_prep_declines(self):
-        # negative control for the ordering: a body prepared before the
+    def test_rng_dyn_pre_guard_body_prep_is_harmless(self):
+        # the ordering RANGES_SNAPSHOT.md found: a body prepared before the
         # kernel's index-dtype guard (the old order: once at the top of
-        # plan_kernel, once in Member.from_scheduler_node) records the size's
-        # unguarded range, and the range self-check declines by name with
-        # the pair the review observed. Two preps as the old code did: the
+        # plan_kernel, once in Member.from_scheduler_node; two preps, the
         # first's index_expr -> value_expr rewrite clears the body's cached
-        # BoundVars, the second builds it again, pre-guard, and nothing
-        # clears it after that
+        # BoundVars, the second builds it again, pre-guard) left the size's
+        # unguarded range [0, int_oo] in the member's table. The tree no
+        # longer reads that table (ranges() runs in Emitter.source under the
+        # guards), so the same early preps change nothing: the kernel is
+        # realized and the replay is the guarded range
         from unittest import mock
 
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch._inductor.schedule_tree import structure
+        from torch.utils._sympy.value_ranges import ValueRanges
 
         orig = structure.Member.from_scheduler_node
 
@@ -1025,21 +1042,23 @@ class TestScheduleTreeParity(TestCase):
             return orig(snode)
 
         x = torch.randn(4096, device=GPU_TYPE)
-        with mock.patch.object(
+        prep = mock.patch.object(
             structure.Member, "from_scheduler_node", staticmethod(early)
-        ):
+        )
+        with prep, self._replays() as replays:
             _, _, _, shadow = self._run(
                 lambda x: F.dropout(x, 0.5, training=True), (x,), True, True
             )
-        self.assertTrue(shadow, shadow)
-        self.assertTrue(
-            all(
-                s[0] == "fallback"
-                and "recorded VR[0, int_oo], replayed VR[0, 2147483646]" in s[2]
-                for s in shadow
-            ),
-            shadow,
-        )
+        self.assertTrue(shadow and all(s[0] == "tree" for s in shadow), shadow)
+        seen = [
+            rs[st.out]
+            for prog, rs in replays
+            for st in prog.body
+            if isinstance(st, loopir.Op) and st.name == "value_expr"
+        ]
+        self.assertTrue(seen)
+        for r in seen:
+            self.assertEqual(r, ValueRanges(0, 2147483646))
 
     @parametrize("name", ["persistent", "looped"])
     def test_rng_embedding_layer_norm(self, name):
@@ -1802,9 +1821,8 @@ print("NO ASSERT")
     @parametrize("name", ["upsample_bilinear", "positions_in_range", "unknown_sign"])
     def test_value_ranges(self, name):
         # Inductor's per-node ranges decide indirect_indexing's wrap-negative
-        # select and its bounds assert; the tree records them on its Values
-        # (per member, from the body's BoundVars table) and hands them to
-        # TritonKernel's variables
+        # select and its bounds assert; the tree replays them over the IR
+        # (ranges) and hands them to TritonKernel's variables
         x = torch.randn(2, 3, 16, 16, device=GPU_TYPE)
         w = torch.randn(2050, 32, device=GPU_TYPE)
         idx = torch.randint(-5, 5, (64,), device=GPU_TYPE)
@@ -1832,16 +1850,43 @@ print("NO ASSERT")
             "unknown_sign": (unknown_sign, (w, idx)),
         }
         fn, args = cases[name]
-        self._parity(fn, args)
-        ranged = [
-            s.out
-            for prog in self._programs
-            for s in prog.body
-            if isinstance(s, loopir.Op) and s.out.bounds is not None
+        with self._replays() as replays:
+            self._parity(fn, args)
+
+        def ops(stmts):
+            for st in stmts:
+                if isinstance(st, loopir.Op):
+                    yield st
+                elif isinstance(st, (loopir.Loop, loopir.Masked)):
+                    yield from ops(st.body)
+
+        # the range of each indirect index as the Emitter hands it to
+        # TritonKernel (None: unknown, the select and the assert stay), and
+        # the check_bounds flags Inductor decided from its own range
+        stmts = [st for prog, _ in replays for st in ops(prog.body)]
+        idx = [
+            rs.get(st.args[0])
+            for prog, rs in replays
+            for st in ops(prog.body)
+            if st.name == "indirect_indexing"
         ]
-        if name != "unknown_sign":
-            self.assertTrue(ranged)
-            self.assertTrue(all(v.bounds_src for v in ranged))
+        checks = [
+            (st.kwargs["lower"], st.kwargs["upper"])
+            for st in stmts
+            if st.name == "check_bounds"
+        ]
+        if name == "upsample_bilinear":
+            self.assertTrue(idx)
+            self.assertTrue(all(r is not None and r.lower >= 0 for r in idx), idx)
+        elif name == "positions_in_range":
+            # Inductor folded the arange round trip into a direct index: no
+            # indirect_indexing, a check_bounds with both asserts elided
+            self.assertEqual(idx, [])
+            self.assertTrue(checks)
+            self.assertEqual(checks, [(False, False)] * len(checks))
+        else:
+            self.assertTrue(idx)
+            self.assertEqual(idx, [None] * len(idx))
 
     @parametrize("dynamic", [False, True])
     def test_batch_norm_training_mutation(self, dynamic):

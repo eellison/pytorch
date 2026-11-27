@@ -17,7 +17,6 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -26,13 +25,12 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
-from torch.utils._sympy.value_ranges import ValueRanges
 
 from .. import ir
 from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
 from ..utils import sympy_index_symbol_with_prefix, sympy_subs
-from ..virtualized import NullHandler, V
+from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
     _acc_upcast,
@@ -74,14 +72,6 @@ class Leaf:
     @property
     def name(self) -> str:
         return self.member.name
-
-    @functools.cached_property
-    def bounds(self) -> dict[Any, Any]:
-        """Inductor's ranges for this member's body: BoundVars over its FX
-        graph at the member's own domain, keyed by node (what TritonKernel
-        gets from set_current_node). A recompute replays the producer's body
-        under the producer's leaf, so it reads the producer's table."""
-        return self.member.body.bounds().get_bounds()
 
     @property
     def reduced(self) -> list[Dim]:
@@ -303,26 +293,7 @@ class _Recorder(DefaultHandler):
         args = tuple(self.canon(a) for a in args)
         if name in ("rand", "randn", "randint64"):
             return self._rand(name, args, kwargs)
-        return self.ranged(name, self.lw.op(self.region, name, args, kwargs))
-
-    def ranged(self, name: str, out: Any) -> Any:
-        """Inductor's range for the value the body's current node makes
-        (CSEProxy._bound_variable: the node's entry in the member's bounds
-        table when the node is this op, unknown otherwise), recorded on the
-        Value; a record-time CSE hit tightens, as CSE.generate does on a text
-        hit. Values the recorder makes on its own (no node) stay unknown."""
-        interp = V.interpreter
-        node = None if isinstance(interp, NullHandler) else interp.current_node
-        if node is None or node.target != name:
-            return out
-        b = self.leaf.bounds.get(node)
-        if b is None or b == ValueRanges.unknown():
-            return out
-        if out.bounds is None:
-            out.bounds, out.bounds_src = b, self.leaf.name
-        else:
-            out.bounds = out.bounds.tighten(b)
-        return out
+        return self.lw.op(self.region, name, args, kwargs)
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
 
