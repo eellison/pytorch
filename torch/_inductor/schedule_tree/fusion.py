@@ -128,7 +128,8 @@ _UNSUPPORTED = re.compile(
 )
 _ILLEGAL = re.compile(
     r"write index|nonlinear write|write does not depend|write depends on|write strides?"
-    r"|write not dense|writes .* \d+ times|a scatter of|has no indexed read"
+    r"|write not dense|between the write's strides|writes .* \d+ times|a scatter of"
+    r"|has no indexed read"
     r"|through a gathered index|through an opaque index|reads .* nonlinearly"
     r"|non-static offset|negative offset|non-digit-aligned|not decomposable"
     r"|fits no write slot|reads .* past atom|another program's coordinate"

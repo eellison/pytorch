@@ -1870,6 +1870,72 @@ class TestScheduleTreeParity(TestCase):
         _, codes = self._parity(fn, (a,))
         self._moved("size_default", "(r)")
 
+    @parametrize(
+        "name",
+        ["bert", "pw_realized", "layer_norm_tokens", "layer_norm_live", "view3d"],
+    )
+    def test_nondense_write(self, name):
+        # NONDENSE_WRITES.md: an intermediate at Inductor's padded stride
+        # written by one member and read back at the same index by another;
+        # Inductor fuses on index equality, legality decodes the padded write
+        r = torch.randn
+        d = GPU_TYPE
+        if name == "bert":
+            # BERT_pytorch #001 kernel 0: the softmax backward cast to bf16,
+            # reshaped and padded for an mm (pad_mm's 4-entry pad realizes it,
+            # the cat copies it into the pad buffer, both at stride 20032)
+            x, s = r(16, 128, 20005, device=d), r(16, 128, 20005, device=d)
+            w = r(20008, 768, device=d, dtype=torch.bfloat16)
+
+            def fn(x, s, w):
+                y = (x - torch.exp(s) * x.sum(-1, keepdim=True)).to(torch.bfloat16)
+                return F.pad(y.reshape(2048, 20005), (0, 3, 0, 0)) @ w
+
+            self._parity(fn, (x, s, w))
+            self._moved("size_default", "(r)")
+        elif name == "pw_realized":
+            # pyhpc: a pointwise intermediate realized for an extern consumer
+            # ([204, 5304] at stride 5312) read back by the pointwise beside it
+            x, w = r(204, 5304, device=d), r(5304, 32, device=d)
+
+            def fn(x, w):
+                t = x * 2 + 1
+                return t @ w, torch.sin(t)
+
+            self._parity(fn, (x, w))
+            self._moved("size_default")
+        elif name in ("layer_norm_tokens", "layer_norm_live"):
+            # vit / convnextv2: the layer norm's mean and rstd are [2, 1370]
+            # at stride 1376, stored by the welford member and read back by
+            # the apply; `live` feeds the mean to an mm so its padded store
+            # stays in the kernel (a graph output would get eager's strides)
+            x, w, b = r(2, 1370, 768, device=d), r(768, device=d), r(768, device=d)
+            if name == "layer_norm_live":
+                w2 = r(1370, 16, device=d)
+
+                def fn(x, w, b, w2):
+                    out, mean, _ = torch.native_layer_norm(x, (768,), w, b, 1e-5)
+                    return out, mean.squeeze(-1) @ w2
+
+                self._parity(fn, (x, w, b, w2))
+            else:
+
+                def fn(x, w, b):
+                    return F.layer_norm(x, (768,), w, b)
+
+                self._parity(fn, (x, w, b))
+        else:
+            # demucs: a (4, 8, 1500) reduction result at strides (12032, 1504,
+            # 1), the middle boundary dense, read through a (32, 1500) view
+            x, bias = r(4, 8, 1500, 64, device=d), r(8, device=d)
+
+            def fn(x, bias):
+                t = x.sum(-1) + bias[None, :, None]
+                return torch.sigmoid(t.view(32, 1500))
+
+            self._parity(fn, (x, bias))
+            self._moved("size_default")
+
     def _moved(self, move, arm=""):
         moves = [
             m

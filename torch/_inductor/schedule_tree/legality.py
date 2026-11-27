@@ -5,15 +5,24 @@ every element it reads was written by the same program in the same iteration
 of every loop the two share. Proven arithmetically on the affine-after-split
 form (no solver; unproven = reject):
 
-  1. the producer's write index, in its digit symbols, is a dense mixed-radix
-     encoding of its parallel atoms: strides 1, n0, n0*n1, ...;
+  1. the producer's write index, in its digit symbols, is an injective strided
+     map from its write digits to storage: every parallel digit (a size-1
+     digit may be absent), plus any reduced digit the index addresses (a scan
+     or sort writes one element per lane; a reduction's write addresses none
+     and its value is the loop's result). Strides ascend and each is at least
+     the previous slot's stride times its size; a padded layout leaves gaps
+     between slots, a dense one has none;
   2. every consumer read index, in the consumer's digit symbols, decomposes
-     term by term into those radix slots (coefficient = k * slot stride,
-     0 <= k) with a static offset, and no slot overflows its size given the
-     digit ranges (interval bound per slot => the whole read stays inside
-     the write and decodes without carries);
-  3. for every shared atom the decoded slot coordinate is exactly the
-     consumer's own digit on that atom (one term, k = 1, offset 0).
+     term by term into those slots (coefficient = k * slot stride, 0 <= k)
+     with a static offset that the strides absorb exactly, and no slot
+     overflows its size given the digit ranges (interval bound per slot => the
+     whole read stays inside the written elements and decodes without
+     carries); a term may span consecutive slots only across dense boundaries;
+  3. a slot on a shared loop var is pinned to the consumer's own digit on that
+     var (one term, k = 1, offset 0); a slot on a reduced loop var the consumer
+     does not share is readable only after the producer's loop closes, which
+     the lowering's sibling-region reload (barrier) provides and verify()
+     checks.
 
 Symbolic strides and sizes go through sizevars facts (structure.Cmp).
 """
@@ -97,9 +106,10 @@ def _linear(
     return expr.xreplace(dict.fromkeys(syms, 0)), coefs
 
 
-def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
-    """(w0, [(stride, size, atom)] ascending) if the write is a dense bijection
-    from p's parallel digits, else an error string."""
+def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
+    """(w0, [(stride, size, atom)] ascending, [boundary i -> i+1 is dense])
+    if the write is an injective strided map of p's write digits, else an
+    error string."""
     syms = {
         _digit_sym("p", v, pl): (v, pl)
         for v, ds in p.var_digits.items()
@@ -129,12 +139,14 @@ def dense_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     if strides is None:
         return "incomparable write strides"
     slots.sort(key=lambda t: strides.index(t[0]))
-    numel = sympy.S.One
+    below = sympy.S.One  # one past the span of the lower slots
+    dense = []
     for s, size, atom in slots:
-        if not cmp.eq(s, numel):
-            return f"write not dense at loop var {atom} (stride {s}, expected {numel})"
-        numel = cmp.sv.simplify(numel * size)
-    return w0, slots
+        if not cmp.leq(below, s):
+            return f"write strides not provably disjoint at loop var {atom} (stride {s} below {below})"
+        dense.append(cmp.eq(below, s))
+        below = cmp.sv.simplify(s * size)
+    return w0, slots, dense[1:]
 
 
 # read map: producer atom -> (offset, [(consumer atom, k)], div, mod); the
@@ -187,10 +199,10 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         return f"{c.name} reads {buf} through a gathered index", maps
     if any(rd.opaque for rd in rdeps):
         return f"{c.name} reads {buf} through an opaque index", maps
-    dense = dense_write(p, wdeps[0].index, cmp)
-    if isinstance(dense, str):
-        return f"{p.name}->{c.name} via {buf}: {dense}", maps
-    w0, slots = dense
+    strided = strided_write(p, wdeps[0].index, cmp)
+    if isinstance(strided, str):
+        return f"{p.name}->{c.name} via {buf}: {strided}", maps
+    w0, slots, dense = strided
     slot_atoms = OrderedSet(atom for _, _, atom in slots)
     for a in shared:
         if a not in slot_atoms:
@@ -247,6 +259,11 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                     f"{c.name} reads {buf}: offset {off} not decomposable over symbolic stride {s}",
                     maps,
                 )
+        if not cmp.eq(rem, 0):
+            return (
+                f"{c.name} reads {buf} between the write's strides (offset {off})",
+                maps,
+            )
         for sym, coef in coefs.items():
             # home slot: the largest write stride dividing the coefficient; the
             # per-slot bound below rejects overflow into the next slot
@@ -264,7 +281,8 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
 
         # a consumer term whose extent spans several producer digits is checked
         # against the merged (flattened) size of consecutive slots; a shared slot
-        # never merges (it must carry the program's own coordinate exactly)
+        # never merges (it must carry the program's own coordinate exactly), nor
+        # does a slot across a padded boundary (the gap is never written)
         def term_hi(atom: str) -> sympy.Expr:
             hi = slot_off[atom]
             for sym, k in slot_terms[atom]:
@@ -287,6 +305,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                     j + 1 >= len(slots)
                     or slots[j][2] in shared
                     or slots[j + 1][2] in shared
+                    or not dense[j]
                 ):
                     return (
                         f"{c.name} reads {buf} past atom {slots[j][2]} of {p.name} (max {hi} >= {rel})",
@@ -333,4 +352,4 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     return None, maps
 
 
-__all__ = ["check_edge", "dense_write", "digitize"]
+__all__ = ["check_edge", "digitize", "strided_write"]

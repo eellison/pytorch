@@ -11,6 +11,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.schedule_tree import fusion, loopir
+from torch._inductor.schedule_tree.legality import identity_map
 from torch._inductor.schedule_tree.structure import (
     _norm_div,
     Cmp,
@@ -739,6 +740,198 @@ class TestScheduleTreeLegality(TestCase):
             ]
         )
         self.assertEqual(k.error is None, legal, k.error)
+
+    def _padded(self, consumer, write=5312 * d0 + d1):
+        # a [204, 5304] intermediate at Inductor's padded stride 5312
+        producer = _node(
+            "op0", [(d0, 204), (d1, 5304)], [], [("x", 5304 * d0 + d1)], [("y", write)]
+        )
+        return self._kernel([producer, consumer])
+
+    def test_padded_write_identity(self):
+        # pyhpc / BERT: read back at the write's own index; identity map on
+        # both slots, the padded digit linked by the size default
+        k = self._padded(
+            _node(
+                "op1",
+                [(d0, 204), (d1, 5304)],
+                [],
+                [("y", 5312 * d0 + d1)],
+                [("z", 5304 * d0 + d1)],
+            )
+        )
+        self.assertIsNone(k.error, k.error)
+        _, rmaps = k.read_maps[("op1", "y")]
+        self.assertTrue(all(identity_map(rm) for rm in rmaps.values()))
+        self.assertNotIn("recompute:op1.y", k.moves)
+
+    @parametrize(
+        "name,pw,index",
+        [
+            ("dense_view", [(d0, 204), (d1, 5304)], 5304 * d0 + d1),
+            ("padded_width", [(d0, 204), (d1, 5312)], 5312 * d0 + d1),
+            ("subrange_into_gap", [(d0, 204), (d1, 5300)], 5312 * d0 + d1 + 8),
+            ("flat", [(d0, 204 * 5312)], d0),
+        ],
+        name_fn=lambda name, pw, index: name,
+    )
+    def test_padded_write_reads_gap(self, name, pw, index):
+        # the gap is never written: a read decoded into it exceeds the slot
+        # below the padded boundary, which no longer merges with the next
+        write = d0 if len(pw) == 1 else pw[1][1] * d0 + d1
+        k = self._padded(_node("op1", pw, [], [("y", index)], [("z", write)]))
+        self.assertIn("reads y past atom l1", k.error or "")
+
+    def test_padded_write_subrange(self):
+        # columns [8, 5304) of the padded buffer: legal, a recompute map with
+        # the offset on the column slot
+        k = self._padded(
+            _node(
+                "op1",
+                [(d0, 204), (d1, 5296)],
+                [],
+                [("y", 5312 * d0 + d1 + 8)],
+                [("z", 5296 * d0 + d1)],
+            )
+        )
+        self.assertIsNone(k.error, k.error)
+        self.assertIn("recompute:op1.y", k.moves)
+        _, rmaps = k.read_maps[("op1", "y")]
+        (rm,) = rmaps.values()
+        self.assertEqual(sorted(str(off) for off, _, _, _ in rm.values()), ["0", "8"])
+
+    def test_padded_write_flat_dense_merges(self):
+        # the dense counterpart of the flat consumer: both slots merge
+        k = self._padded(
+            _node("op1", [(d0, 204 * 5304)], [], [("y", d0)], [("z", d0)]),
+            write=5304 * d0 + d1,
+        )
+        self.assertIsNone(k.error, k.error)
+
+    def test_padded_write_view3d(self):
+        # demucs: a (4, 8, 1500) write at strides (12032, 1504, 1), the middle
+        # boundary dense, read through a (32, 1500) view
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 4), (d1, 8), (d2, 1500)],
+                    [],
+                    [("x", 12000 * d0 + 1500 * d1 + d2)],
+                    [("y", 12032 * d0 + 1504 * d1 + d2)],
+                ),
+                _node(
+                    "op1",
+                    [(d0, 32), (d1, 1500)],
+                    [],
+                    [("y", 1504 * d0 + d1)],
+                    [("z", 1500 * d0 + d1)],
+                ),
+            ]
+        )
+        self.assertIsNone(k.error, k.error)
+        _, rmaps = k.read_maps[("op1", "y")]
+        self.assertTrue(all(identity_map(rm) for rm in rmaps.values()))
+
+    def test_padded_write_stride2(self):
+        # a stride-2 innermost write: the same addresses decode, an odd offset
+        # falls between the strides, a unit-stride read fits no slot
+        def pair(read):
+            return self._kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 64), (d1, 100)],
+                        [],
+                        [("x", 100 * d0 + d1)],
+                        [("y", 256 * d0 + 2 * d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 64), (d1, 100)],
+                        [],
+                        [("y", read)],
+                        [("z", 100 * d0 + d1)],
+                    ),
+                ]
+            )
+
+        self.assertIsNone(pair(256 * d0 + 2 * d1).error)
+        self.assertIn(
+            "between the write's strides (offset 1)", pair(256 * d0 + 2 * d1 + 1).error
+        )
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 64), (d1, 100)],
+                    [],
+                    [("x", 100 * d0 + d1)],
+                    [("y", 256 * d0 + 2 * d1)],
+                ),
+                _node(
+                    "op1",
+                    [(d0, 64), (d1, 200)],
+                    [],
+                    [("y", 256 * d0 + d1)],
+                    [("z", 200 * d0 + d1)],
+                ),
+            ]
+        )
+        self.assertIn("fits no write slot", k.error)
+
+    def test_padded_write_overlap(self):
+        # strides below the span of the lower slot: not injective, by name
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 64), (d1, 8)],
+                    [],
+                    [("x", 8 * d0 + d1)],
+                    [("y", 4 * d0 + d1)],
+                ),
+                _node(
+                    "op1",
+                    [(d0, 64), (d1, 8)],
+                    [],
+                    [("y", 4 * d0 + d1)],
+                    [("z", 8 * d0 + d1)],
+                ),
+            ]
+        )
+        self.assertIn(
+            "write strides not provably disjoint at loop var l0 (stride 4 below 8)",
+            k.error,
+        )
+
+    def test_padded_write_symbolic(self):
+        # a dynamic row of s columns padded to 32*ceil(s/32): identity legal,
+        # the dense view declined, no guard added
+        g, s = self._symbolic_graph()
+        stride = 32 * FloorDiv(s + 31, 32)
+        with V.set_graph_handler(g):
+            for read, legal in ((stride * d0 + d1, True), (s * d0 + d1, False)):
+                k = Kernel(
+                    [
+                        _node(
+                            "op0",
+                            [(d0, 64), (d1, s)],
+                            [],
+                            [("x", s * d0 + d1)],
+                            [("y", stride * d0 + d1)],
+                        ),
+                        _node(
+                            "op1",
+                            [(d0, 64), (d1, s)],
+                            [],
+                            [("y", read)],
+                            [("z", s * d0 + d1)],
+                        ),
+                    ]
+                )
+                self.assertEqual(k.error is None, legal, k.error)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_q4_column_cast_not_in_row_chunk_kernel(self):
         # col-amax partial over row chunks, its finalize, and the column cast:
@@ -2016,7 +2209,8 @@ class TestLoopIR(TestCase):
             "tree realization: no grid dimension [opaque=2]",
         ]
         illegal = [
-            "op1->op2 via buf3: write not dense at loop var l6 (stride 5216, expected 128) [opaque=1]",
+            "op1->op2 via buf3: write strides not provably disjoint at loop var l6 (stride 128 below 5216) [opaque=1]",
+            "op1 reads y between the write's strides (offset 1)",
             "op2 reads buf1 through a gathered index",
             "op0: non-divisible or unordered split of p1",
             "buf0's storage is written by op1 and scattered by op2",
