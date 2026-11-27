@@ -346,6 +346,31 @@ class MixOrderReductionTest(TestBase):
         else:
             self.assertEqual(act, ref, atol=0, rtol=0)
 
+    def test_num_store_counted_once(self):
+        """
+        The mix-order codegen enters the kernel context twice, so the row
+        stats fused away were subtracted from num_store twice (-1 for one
+        real store); inductor_meta feeds the launch heuristics.
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w, b):
+            return F.layer_norm(x, (768,), w, b, 1e-5)
+
+        x = torch.randn(8192, 768, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(768, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(768, device=GPU_TYPE, requires_grad=True)
+        dy = torch.randn_like(x)
+
+        def fwd_bwd():
+            f(x, w, b).backward(dy)
+
+        _, (_, bwd_code) = utils.run_and_get_code(torch.compile(fwd_bwd))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        bwd_kernel = bwd_code[bwd_code.index("'grid_type': 'MixOrderReductionGrid'") :]
+        self.assertIn("'num_store': 1,", bwd_kernel[: bwd_kernel.index("\n")])
+
     def test_avoid_non_coalesced_access(self):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
