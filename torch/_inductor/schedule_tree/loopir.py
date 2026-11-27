@@ -437,12 +437,29 @@ def ranges(prog: Program) -> dict[Value, Any]:
             return bound_sympy(a, syms)
         return a
 
+    # BoundVars' unbounded_vars: a value dominated by a load, a reduction, a
+    # mask or an ops.masked result is unknown and never evaluated; any other
+    # value is evaluated even when an input's range is unknown (an op over
+    # an unknown non-dominated input still has a range: minimum(x, 31) is
+    # [-oo, 31], as Inductor's table says)
+    dominated: OrderedSet[Value] = OrderedSet()
+
     def walk(stmts: list[Any]) -> None:
         for s in stmts:
             if isinstance(s, Masked):
                 walk(s.body)
-            elif isinstance(s, (Loop,)):
+                if s.result is not None:
+                    dominated.add(
+                        s.result
+                    )  # its users: masked_subblock's dominated nodes
+            elif isinstance(s, Loop):
+                dominated.update(s.iter_args)
+                dominated.update(s.results)
                 walk(s.body)
+            elif isinstance(s, (Load, Mask)):
+                dominated.add(s.out)
+            elif isinstance(s, (Splat, Fold, Reduce)):
+                dominated.update(values(s.out))
             elif isinstance(s, Op):
                 r = unknown
                 if s.name == "indirect_indexing":
@@ -452,20 +469,15 @@ def ranges(prog: Program) -> dict[Value, Any]:
                             syms[sym] = r
                 elif s.name == "where" and s.kwargs.get("full"):
                     r = arg(s.args[1])
-                elif any(isinstance(a, Value) and a not in out for a in s.args):
-                    # BoundVars' unbounded_vars: a node dominated by a load,
-                    # reduction or masked body is unknown, never evaluated
-                    r = unknown
+                elif any(isinstance(a, Value) and a in dominated for a in s.args):
+                    dominated.add(s.out)
                 elif s.name in ("index_expr", "value_expr"):
                     # BoundVars.get_index: the expression's bound, a constant's too
                     expr = bound_sympy(sympy.sympify(s.args[0]), syms)
                     r = getattr(vra, s.name)(expr, s.args[1])
-                elif s.name in (
-                    "index_expr",
-                    "value_expr",
-                    "constant",
-                    "to_dtype",
-                ) or hasattr(vra, s.name):
+                elif s.name in ("load_seed", "rand", "randn", "randint64"):
+                    r = unknown
+                elif hasattr(vra, s.name):
                     try:
                         args = [arg(a) for a in s.args]
                         kw = {

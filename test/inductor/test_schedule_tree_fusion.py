@@ -1883,6 +1883,20 @@ class TestLoopIR(TestCase):
         self.assertEqual(rs[c], ValueRanges(3, 3))
         self.assertEqual(rs[s], ValueRanges(3, 66))
         self.assertNotIn(ld, rs)
+        # BoundVars' dominance: minimum over a load is unknown (dominated),
+        # minimum over an unknown but non-dominated value still has a range
+        # (T5's relative-position bucket: minimum(bucket, 31) is [-oo, 31])
+        with V.set_graph_handler(_FakeGraph()):
+            m1, u, m2 = (prog.value() for _ in range(3))
+            prog.body += [
+                loopir.Op("minimum", (ld, 31), {}, m1),
+                loopir.Op("mystery", (s,), {}, u),  # no VRA handler: unknown
+                loopir.Op("minimum", (u, 31), {}, m2),
+            ]
+            rs = loopir.ranges(prog)
+        self.assertNotIn(m1, rs)
+        self.assertNotIn(u, rs)
+        self.assertEqual(rs[m2].upper, 31)
 
     def test_ranges_reads_symbol_ranges_at_call_time(self):
         # a symbolic Index length takes the shape env's range when ranges() is
