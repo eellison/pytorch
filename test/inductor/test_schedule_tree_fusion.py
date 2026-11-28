@@ -3440,7 +3440,7 @@ class TestLoopIR(TestCase):
         # an EMA across the sequential dim: loop state that is not a reduction
         # fold (no Fold, no identity), carried as an explicit iter arg
         g, seq, tile = (
-            loopir.Dim("a0", 64, "grid", blocked=False),
+            loopir.Dim("a0", 64, "grid"),  # no tensor axis: a scalar grid dim
             loopir.Dim("a1", 128, "seq", axis=0),
             loopir.Dim("a2", 256, "tile", axis=1),
         )

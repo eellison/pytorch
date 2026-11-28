@@ -17,8 +17,6 @@ import re
 import traceback
 from typing import Any, TYPE_CHECKING
 
-import sympy
-
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
@@ -45,6 +43,8 @@ from .triton_emit import Emitter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    import sympy
 
     from ..codegen.triton import TritonScheduling
 
@@ -174,7 +174,18 @@ def _shadow_tree_record(
     if ip.chunk is not None:
         realizer = "inductor-chunked"
     fingerprint: dict[str, Any] = {
-        "dims": [(d.name, str(d.extent), d.kind, d.axis, d.blocked) for d in real.dims],
+        # the fifth entry was Dim.blocked, which is `axis is not None` for a
+        # grid dim (a scalar grid dim has no tensor axis) and True otherwise
+        "dims": [
+            (
+                d.name,
+                str(d.extent),
+                d.kind,
+                d.axis,
+                d.axis is not None or d.kind != "grid",
+            )
+            for d in real.dims
+        ],
         "tails": sorted(real.tails.items()),
     }
     if ip is not None:
@@ -218,9 +229,8 @@ def _shadow_tree_record(
                 "name": d.name,
                 "extent": str(d.extent),
                 "kind": d.kind,
-                "blocked": d.blocked,
+                "blocked": d.axis is not None or d.kind != "grid",
                 "axis": d.axis,
-                "contiguous": d.contiguous,
             }
             for d in real.dims
         ],

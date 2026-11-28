@@ -837,14 +837,11 @@ def _realize_generalized_levels(
     tails: dict[str, bool] = {}
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
-        atoms = [a for a, (p, _, _) in slots.items() if p == prefix]
         dims[prefix] = Dim(
             prefix,
             numels[prefix],
             roles[prefix] if is_r else "grid",
-            blocked=not scalar,
             axis=tensor_dim,
-            contiguous=any(a in contiguous for a in atoms),
         )
         tails[prefix] = not _constant_mask(
             prefix,
