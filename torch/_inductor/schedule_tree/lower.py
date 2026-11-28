@@ -288,6 +288,15 @@ class _Recorder(DefaultHandler):
         args = tuple(self.canon(a) for a in args)
         if name in RANDOM_OPS:
             return self._rand(name, args, kwargs)
+        if name == "bucketize":
+            # ops.bucketize reads its boundaries (and sorter) whole: a pointer
+            # with no index. The params are declared here, in record order,
+            # so the kernel's arguments come in Inductor's order (its
+            # args.input at the op); the Emitter spells the op through
+            # TritonKernel.bucketize, which spells the same pointer
+            for whole in (args[1], args[5]):
+                if whole is not None:
+                    self.lw.param(whole[0], "in")
         return self.lw.op(self.region, name, args, kwargs)
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
@@ -467,14 +476,14 @@ class _Recorder(DefaultHandler):
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
-            return value
+            return self.cached(value)
         key = (name, index)
         if key in lw.recomputed:
             return lw.recomputed[key]
         producer, exprs, identity = lw.recompute_exprs(self.leaf, name, index)
         if identity:  # same coordinates on every write atom: the stored value itself
-            lw.recomputed[key] = value
-            return value
+            lw.recomputed[key] = self.cached(value)
+            return lw.recomputed[key]
         if producer.member.is_reduction:
             raise NotImplementedError(
                 f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
@@ -494,6 +503,14 @@ class _Recorder(DefaultHandler):
             )
         lw.recomputed[key] = value
         return value
+
+    def cached(self, value: Any) -> Any:
+        """A stored value served to a later ops.load from the store cache, as
+        CSEProxy's store_cache serves it: the same variable, but the reader's
+        body sees a load (BoundVars: unbounded, dominating what it feeds), so
+        the ops computed on it from here have no value range. The Op spells
+        nothing (the Emitter binds it to the stored value's variable)."""
+        return self.lw.op(self.region, "load_cached", (value,))
 
     def store(
         self,
@@ -1040,6 +1057,8 @@ class Lowering:
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
         """The op's result dtype by Inductor's propagation rules; the IR's
         own markers are not op arguments."""
+        if name == "load_cached":
+            return args[0].dtype
         rule = getattr(DtypePropagationOpsHandler(), name, None)
         if rule is None:
             return None

@@ -29,6 +29,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
+from ..dependencies import StarDep
 from ..loop_body import LoopBody, MemoryUsageType
 from ..virtualized import V
 
@@ -315,10 +316,29 @@ MULTI_OUTPUT_REDUCTIONS = (
 )
 
 
+# the index of a buffer read whole, without coordinates (ops.bucketize's
+# boundaries and sorter: the scheduler's StarDep reads): an opaque read that
+# no rule parses, places by or scores; a write of its storage in the kernel
+# declines through legality (no same-program proof for an opaque read)
+WHOLE = sympy.Symbol("whole_read")
+
+
 def _gathered(index: sympy.Expr) -> bool:
     return any(
         symbol_is_type(x, SymT.INDIRECT) for x in sympy.sympify(index).free_symbols
     )
+
+
+def _view_layouts(buf: Any) -> tuple[Any, Any] | None:
+    """((offset, size, stride) of the view, (size, stride) of the base) of a
+    buffer whose layout is a view of another (NonOwningLayout over a
+    ReinterpretView); None for anything else."""
+    view = getattr(getattr(buf, "layout", None), "view", None)
+    try:
+        vl, bl = view.get_layout(), view.data.get_layout()
+    except (AttributeError, NotImplementedError):
+        return None
+    return (vl.offset, list(vl.size), list(vl.stride)), (list(bl.size), list(bl.stride))
 
 
 class Member:
@@ -337,8 +357,23 @@ class Member:
         mutates: dict[str, str] | None = None,
         alias_of: dict[str, str] | None = None,
         store_modes: dict[str, Any] | None = None,
+        read_real: dict[str, str] | None = None,
+        read_alias: OrderedSet[str] | None = None,
+        alias_layout: dict[str, tuple[Any, list[Any], list[Any]]] | None = None,
+        base_layout: dict[str, tuple[list[Any], list[Any]]] | None = None,
     ) -> None:
         self.name = name
+        # read name -> the storage it stands for, where they differ: an
+        # earlier mutation's name of a mutated storage, or a view of a base
+        # buffer (`read_alias`: the names resolved through an alias; a read of
+        # a storage's old value through one has no same-index proof)
+        self.read_real: dict[str, str] = dict(read_real or {})
+        self.read_alias: OrderedSet[str] = OrderedSet(read_alias or ())
+        # alias (written or read) -> (offset, size, stride) of its view, and
+        # -> the base's (size, stride): two views of one base are disjoint by
+        # these (Kernel._verify_aliases)
+        self.alias_layout = dict(alias_layout or {})
+        self.base_layout = dict(base_layout or {})
         # written buffer -> the graph buffer whose storage it overwrites
         # (Inductor's mutation_real_name); its old value is read under the
         # real name, its new value under the written name
@@ -395,6 +430,18 @@ class Member:
 
     def _parse(self, buf: str, index: sympy.Expr, is_w: bool) -> Access:
         ts, c = terms(index, self.vars, self.ranges, self.cmp)
+        wide = [
+            t
+            for t in ts
+            if not self.cmp.leq(t.hi if t.hi is not None else self.ranges[t.var], t.lo)
+        ]
+        if any(
+            self.cmp.eq(a.stride, b.stride) for a, b in itertools.combinations(wide, 2)
+        ):
+            # two terms at one stride (an unfold's i + j: overlapping windows)
+            # are not digits of the buffer: no structure, emitted as written;
+            # legality refuses any in-kernel reader of such a write
+            return Access(buf, index, [], [], sympy.S.Zero, is_w, (), True)
         full = _full_terms(ts, c, self.ranges, self.cmp)
         places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
         return Access(
@@ -408,7 +455,9 @@ class Member:
         reads: list[Access] = []
         for buf, index in self._reads:
             acc = None
-            if _gathered(index):
+            if index is WHOLE:
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+            elif _gathered(index):
                 # a gather is opaque by construction: terms() would fold the
                 # data-dependent term into the constant and parse the rest
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True, True)
@@ -435,7 +484,8 @@ class Member:
             for entry in lst:
                 index = body.indexing_exprs[entry.index_name]
                 if mtype == MemoryUsageType.LOAD:
-                    reads.append((entry.buffer_name, index))
+                    if (entry.buffer_name, index) not in reads:
+                        reads.append((entry.buffer_name, index))
                 elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
                     writes.append((entry.buffer_name, index))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
@@ -450,6 +500,44 @@ class Member:
             for b in snode.get_outputs()
             if b.get_aliases()
         }
+        # a StarDep is the mutated storage's (it orders the write) or a read
+        # of the whole buffer; a WeakDep is an order between nodes (inside the
+        # kernel the mutation rule's, outside it the scheduler's)
+        mutated = OrderedSet(real.get(t, t) for t in mutates.values())
+        for d in snode.read_writes.reads:
+            if isinstance(d, StarDep) and real.get(d.name, d.name) not in mutated:
+                reads.append((d.name, WHOLE))
+        # every name a read stands for resolves to its storage: the base of
+        # a view (the graph's aliases, as the lowering's Param.storage), then
+        # the mutated storage's real name
+        name_to_buf = getattr(snode.scheduler, "name_to_buf", {})
+        alias_layout, base_layout = {}, {}
+        for b in snode.get_outputs():
+            if b.get_name() in alias_of:
+                layouts = _view_layouts(b.node)
+                if layouts is not None:
+                    alias_layout[b.get_name()], base_layout[b.get_name()] = layouts
+        read_real: dict[str, str] = {}
+        read_alias: OrderedSet[str] = OrderedSet()
+        for b, _ in reads:
+            n, seen = b, OrderedSet()
+            while n not in seen and n in name_to_buf:
+                seen.add(n)
+                try:
+                    aliases = list(name_to_buf[n].node.get_inputs_that_alias_output())
+                except NotImplementedError:
+                    aliases = []
+                if not aliases:
+                    break
+                if n == b:
+                    layouts = _view_layouts(name_to_buf[n].node)
+                    if layouts is not None:
+                        alias_layout[b], base_layout[b] = layouts
+                n = aliases[0]
+                read_alias.add(b)
+            n = real.get(n, n)
+            if n != b:
+                read_real[b] = n
         store_modes = {
             entry.buffer_name: entry.mode
             for mtype, lst in body.memory_usage.items()
@@ -468,15 +556,26 @@ class Member:
             mutates=mutates,
             alias_of=alias_of,
             store_modes=store_modes,
+            read_real=read_real,
+            read_alias=read_alias,
+            alias_layout=alias_layout,
+            base_layout=base_layout,
         )
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
         if snode.is_split_scan():
             m.bad = m.bad or "kernel type TritonSplitScanKernel"
-        for op in ("bucketize", "partial_accumulate"):
-            if body.has_op(op):
-                m.bad = m.bad or f"ops.{op}"
+        if body.has_op("partial_accumulate"):
+            m.bad = m.bad or "ops.partial_accumulate"
         return m
+
+    def storage(self, name: str) -> str:
+        """The storage a buffer name the member accesses stands for."""
+        return (
+            self.mutates.get(name)
+            or self.alias_of.get(name)
+            or self.read_real.get(name, name)
+        )
 
     @property
     def is_reduction(self) -> bool:
@@ -937,7 +1036,9 @@ def _after(members: list[Member]) -> dict[str, OrderedSet[str]]:
     for w in members:
         for real in w.mutates.values():
             out[w.name].update(
-                r.name for r in members if r is not w and real in r.read_bufs
+                r.name
+                for r in members
+                if r is not w and any(r.storage(b) == real for b in r.read_bufs)
             )
     return out
 
@@ -990,7 +1091,10 @@ class Kernel:
         linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
         # a storage overwritten in the kernel links its old-value readers to
         # the writer (the same-index rule needs their reads parsed)
-        linking |= OrderedSet(real for m in members for real in m.mutates.values())
+        mutated = OrderedSet(real for m in members for real in m.mutates.values())
+        linking |= OrderedSet(
+            b for m in members for b in m.read_bufs if m.storage(b) in mutated
+        )
         for m in members:
             m.link(linking)
         self.sizes = unify(members, self.cmp, self.split)
@@ -1032,6 +1136,9 @@ class Kernel:
         # same index, same size); filled by _verify
         self.mutation_edges: dict[tuple[str, str, str], Any] = {}
         self.scatter_proofs: dict[str, dict[str, Any]] = {}
+        # (alias, sibling alias) -> the base dim along which their views are
+        # disjoint (the cat dim); filled by _verify_aliases
+        self.alias_disjoint: dict[tuple[str, str], int] = {}
         # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
         self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
         for m in self.members:
@@ -1081,6 +1188,7 @@ class Kernel:
         self.read_maps = {}
         self.mutation_edges = {}
         self.scatter_proofs = {}
+        self.alias_disjoint = {}
         self.error = None
         if root is not None:
             self.root = root
@@ -1223,48 +1331,54 @@ class Kernel:
             for buf, mode in modes.items():
                 if mode not in (None, "atomic_add"):
                     return f"{w.name}: store mode {mode} of {buf}"
-                names = OrderedSet(
-                    [buf, w.mutates.get(buf, buf), w.alias_of.get(buf, buf)]
-                )
+                st = w.storage(buf)
                 for o in self.members:
-                    if names & o.read_bufs:
+                    if any(o.storage(b) == st for b in o.read_bufs):
                         return f"{o.name} reads {buf}, a scatter of {w.name}"
-                    if o is not w and (
-                        names & o.write_bufs or names & OrderedSet(o.mutates.values())
-                    ):
+                    if o is not w and any(o.storage(b) == st for b in o.write_bufs):
                         return f"{buf}'s storage is written by {o.name} and scattered by {w.name}"
                 self.scatter_proofs[buf] = {
                     "writer": w.name,
                     "mode": mode,
-                    "names": sorted(names),
+                    "names": sorted(OrderedSet([buf, st])),
+                    "storage": st,
                 }
         return None
 
     def _verify_aliases(self) -> str | None:
         """An alias (a view of a base buffer) is written under its own name
         with the base's strides and no offset, so nothing in the kernel can
-        relate it to the base or to another view of it: the base storage is
-        accessed under exactly one name. Inductor never fuses a reader or a
-        mutator of the base with the alias writer (the concat Nop node sits
-        between them); two sibling views fused horizontally are a counted
-        parity fallback until their layouts prove them disjoint."""
+        relate it to the base: no member reads, writes or mutates the base
+        under its own name (Inductor never fuses a reader or a mutator of the
+        base with the alias writer: the concat Nop node sits between them).
+        Another view of the base in the kernel (a sibling cat input written
+        or read: two names of one storage) is allowed when the layouts prove
+        the two views disjoint (`_disjoint_views`: distinct storages for every
+        rule of the kernel), else a decline."""
         for m in self.members:
             for buf, base in m.alias_of.items():
                 for o in self.members:
-                    others = [b for b in o.read_bufs | o.write_bufs if b == base]
-                    others += [v for v in o.mutates.values() if v == base]
-                    others += [
-                        b for b, v in o.alias_of.items() if v == base and b != buf
-                    ]
-                    if others:
-                        return f"{m.name}: {buf} and {o.name}'s {others[0]} share storage {base}"
+                    for b in o.read_bufs | o.write_bufs:
+                        if b == buf or o.storage(b) != base:
+                            continue
+                        d = (
+                            None
+                            if b == base
+                            else _disjoint_views(m, buf, o, b, self.cmp)
+                        )
+                        if d is None:
+                            return f"{m.name}: {buf} and {o.name}'s {b} share storage {base}"
+                        self.alias_disjoint[(buf, b)] = d
         return None
 
     def _verify_mutations(self, pos: dict[str, int]) -> str | None:
         """Inductor's rule for fusing the readers of a storage's old value with
         its writer (Scheduler.fusable_weak_dep): one writer, every read of the
-        old value at the writer's own index and size, at most one reading
-        member, and the reads placed before the write."""
+        old value at the writer's own index and size, and the reads placed
+        before the write. Several reading members are what Inductor admits
+        too: its "one reading node" is the fused node the readers already
+        form; each lane reads its own element before writing it, whoever
+        reads it."""
         from .legality import check_edge, identity_map
 
         writers: dict[str, Member] = {}
@@ -1273,19 +1387,29 @@ class Kernel:
                 if real in writers:
                     return f"{real} is overwritten by {writers[real].name} and {w.name}"
                 writers[real] = w
+                # the old value is read under the storage's own name or an
+                # earlier mutation's (read_real): one storage, one rule
                 readers = [
-                    r for r in self.members if r is not w and real in r.read_bufs
+                    (r, b)
+                    for r in self.members
+                    if r is not w
+                    for b in r.read_bufs
+                    if r.storage(b) == real
                 ]
                 if readers and buf in w.scatters:
                     # fusable_weak_dep's `not indirect` clause
-                    return f"{real} is overwritten through a gathered index: {readers[0].name} cannot read its old value in the kernel"
-                if len(readers) > 1:
-                    return f"two readers of the old value of {real}: {readers[0].name}, {readers[1].name}"
-                for r in readers:
+                    return f"{real} is overwritten through a gathered index: {readers[0][0].name} cannot read its old value in the kernel"
+                for r, read_buf in readers:
+                    if read_buf in r.read_alias:
+                        # the view's index carries no offset: no same-index
+                        # proof across the two layouts
+                        return f"{r.name} reads the old value of {real} through its view {read_buf}"
                     if pos[r.name] > pos[w.name]:
                         return f"{r.name} reads the old value of {real} after {w.name} overwrites it"
                     shared = OrderedSet(self.grid)
-                    err, maps = check_edge(r, w, buf, shared, self.cmp, read_buf=real)
+                    err, maps = check_edge(
+                        r, w, buf, shared, self.cmp, read_buf=read_buf
+                    )
                     if err:
                         return err
                     if not all(identity_map(rm) for rm in maps.values()):
@@ -1331,6 +1455,68 @@ class Kernel:
         return "\n".join(lines)
 
 
+def _view_box(
+    off: Any,
+    size: list[Any],
+    stride: list[Any],
+    base: tuple[list[Any], list[Any]],
+    cmp: Cmp,
+) -> dict[int, tuple[sympy.Expr, sympy.Expr]] | None:
+    """The index box a view occupies inside its base, per base dim with a
+    size above 1: [c, c + n). Proven from the layouts alone: the base's
+    strides form a mixed radix (each at least the span of the dims below:
+    an address decodes to one multi-index), the view has the base's strides,
+    and its offset decomposes over them, largest stride first, with every
+    digit's range inside the base's. None when any step is unproven."""
+    bsize, bstride = base
+    if len(size) != len(bsize):
+        return None
+    dims = [i for i in range(len(bsize)) if not cmp.eq(bsize[i], 1)]
+    if any(not cmp.eq(stride[i], bstride[i]) for i in dims):
+        return None
+    order = cmp.order([bstride[i] for i in dims])
+    if order is None:
+        return None
+    dims.sort(key=lambda i: order.index(bstride[i]))
+    below: sympy.Expr = sympy.S.One
+    for i in dims:
+        if not cmp.leq(below, bstride[i]):
+            return None
+        below = cmp.sv.simplify(bstride[i] * bsize[i])
+    rem, box = sympy.sympify(off), {}
+    for i in reversed(dims):
+        s = bstride[i]
+        q = cmp.sv.simplify(FloorDiv(rem, s))
+        r = cmp.sv.simplify(rem - s * q)
+        if not (cmp.leq(0, r) and cmp.lt(r, s)):
+            return None
+        if not (cmp.leq(0, q) and cmp.leq(q + size[i], bsize[i])):
+            return None
+        box[i] = (q, cmp.sv.simplify(q + size[i]))
+        rem = r
+    if not cmp.eq(rem, 0):
+        return None
+    return box
+
+
+def _disjoint_views(m: Member, a: str, o: Member, b: str, cmp: Cmp) -> int | None:
+    """The base dim along which alias a of m and alias b of o occupy disjoint
+    index ranges of their common base (cat's slices along the cat dim), or
+    None when the layouts do not prove it. Disjoint ranges along one dim of
+    an injective base layout are disjoint address sets."""
+    if a not in m.alias_layout or b not in o.alias_layout:
+        return None
+    box_a = _view_box(*m.alias_layout[a], m.base_layout[a], cmp)
+    box_b = _view_box(*o.alias_layout[b], o.base_layout[b], cmp)
+    if box_a is None or box_b is None or box_a.keys() != box_b.keys():
+        return None
+    for i, (lo_a, hi_a) in box_a.items():
+        lo_b, hi_b = box_b[i]
+        if cmp.leq(hi_a, lo_b) or cmp.leq(hi_b, lo_a):
+            return i
+    return None
+
+
 def contiguous_atom(m: Member, a: Access) -> str | None:
     """The atom of the stride-1 digit of an access, if any."""
     for t in a.terms:
@@ -1357,6 +1543,7 @@ def min_strides(members: list[Member]) -> dict[str, sympy.Expr]:
 
 
 __all__ = [
+    "WHOLE",
     "Access",
     "Cmp",
     "Kernel",

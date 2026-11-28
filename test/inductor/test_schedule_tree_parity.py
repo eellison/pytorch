@@ -71,7 +71,9 @@ def _eval_index(expr: str, temps: bool = False) -> str | None:
     vals = []
     for k, pt in enumerate(_SAMPLES):
         env = dict(pt, rindex=pt["r0_index"])
-        env.update({n: _KS[k] + 7 * i for i, n in enumerate(sorted(free))})
+        # by definition order (tmp99 before tmp100), as the SSA renaming: a
+        # renumbering across a digit boundary must not swap the opaque values
+        env.update({n: _KS[k] + 7 * i for i, n in enumerate(_sorted_names(free))})
         try:
             vals.append(int(eval(expr, {"__builtins__": {}}, env)))
         except Exception:
@@ -303,7 +305,9 @@ def _canon_assert(s: str) -> str:
     vals = []
     for k, pt in enumerate(_SAMPLES):
         env: dict[str, Any] = dict(pt, rindex=pt["r0_index"])
-        env.update({n: _KS[k] + 7 * i for i, n in enumerate(sorted(free))})
+        # by definition order (tmp99 before tmp100), as the SSA renaming: a
+        # renumbering across a digit boundary must not swap the opaque values
+        env.update({n: _KS[k] + 7 * i for i, n in enumerate(_sorted_names(free))})
         env.update({n: bool(k % 2) for n in masks})
         try:
             vals.append(int(bool(eval(py, {"__builtins__": {}}, env))))
@@ -1204,7 +1208,18 @@ class TestScheduleTreeParity(TestCase):
                 bitwise=True if name == "persistent" else (0,),
             )
 
-    @parametrize("name", ["pair", "sibling_pw", "dyn", "two_views"])
+    @parametrize(
+        "name",
+        [
+            "pair",
+            "sibling_pw",
+            "dyn",
+            "two_views",
+            "two_views_dyn",
+            "two_views_dim0",
+            "two_views_dim0_dyn",
+        ],
+    )
     def test_alias_cat(self, name):
         # cat inputs realized into the concatenated buffer (NonOwningLayout):
         # the kernel writes each through its own out_ptr with the base's
@@ -1228,20 +1243,110 @@ class TestScheduleTreeParity(TestCase):
         def two_views(a, b, b1):
             return torch.cat([F.max_pool2d(b, 3, 1, 1), F.avg_pool2d(b, 3, 1, 1)], 1)
 
-        if name == "dyn":  # cat needs both inputs' dim 0 dynamic
-            torch._dynamo.mark_dynamic(b, 0)
+        def two_views_dim0(a, b, b1):
+            # two reductions sharing a, realized into the cat along dim 0:
+            # the second view's offset is the (symbolic) batch
+            return torch.cat([a.sum((1, 2, 3)), (a * 2).sum((1, 2, 3))], 0)
+
+        if name in ("dyn", "two_views_dyn"):
+            torch._dynamo.mark_dynamic(b, 0)  # cat needs both inputs' dim 0 dynamic
         fns = {
             "pair": pair,
             "sibling_pw": sibling_pw,
             "dyn": pair,
+            # two views of one base in one kernel: allowed once the layouts
+            # prove them disjoint (symbolic batch; symbolic offset along the
+            # cat dim for dim0_dyn)
             "two_views": two_views,
+            "two_views_dyn": two_views,
+            "two_views_dim0": two_views_dim0,
+            "two_views_dim0_dyn": two_views_dim0,
         }
+        self._parity(fns[name], (a, b, b1), dynamic=name.endswith("dyn"))
+
+    @parametrize(
+        "name", ["plain", "plain_dyn", "sorter", "sorter_dyn", "red", "red_dyn"]
+    )
+    def test_bucketize(self, name):
+        # ops.bucketize reads its boundaries (and sorter) whole: the
+        # scheduler's StarDep, an opaque read with no index in the tree; the
+        # op itself goes through TritonKernel.bucketize (in_ptr, size args,
+        # the ONE_ELEMENT_PER_THREAD hint). red: the train shape, a bucketize
+        # feeding a gather under a reduction
+        v = torch.rand(3072, 1, device=GPU_TYPE, dtype=torch.float16)
+        seq = torch.linspace(-9, 9, 9999, device=GPU_TYPE, dtype=torch.float16)
+        table = torch.randn(10000, 512, device=GPU_TYPE, dtype=torch.float16)
+
+        def logit(p):
+            p = p.squeeze(-1).float()
+            p = torch.where(p > 0.999999, 0.9999989867210388, p)
+            p = torch.where(p < 1e-6, 9.999999974752427e-07, p)
+            return torch.log(p / (1 - p)).half()
+
+        def plain(v, seq, table):
+            return torch.bucketize(logit(v), seq)
+
+        def sorter(v, seq, table):
+            return torch.searchsorted(seq, logit(v), sorter=torch.argsort(seq))
+
+        def red(v, seq, table):
+            return (table[torch.bucketize(logit(v), seq)] * 2).sum(-1)
+
+        if name.endswith("dyn"):
+            torch._dynamo.mark_dynamic(seq, 0)
+        fns = {"plain": plain, "sorter": sorter, "red": red}
+        self._parity(
+            fns[name.split("_")[0]], (v, seq, table), dynamic=name.endswith("dyn")
+        )
+
+    @parametrize("name", ["simple", "chained"])
+    def test_mutation_after_reader(self, name):
+        # a mutator carries a WeakDep on every prior reader's output (an order
+        # between nodes, not a read): its kernel plans; chained: the storage
+        # was mutated before, the reader reads it under that mutation's name
+        # the mutated tensor is a clone (the fixture runs twice on one input)
+        def simple(x, y):
+            x = x.clone()
+            a = x + 1
+            x.copy_(y * 2)
+            return a, x
+
+        def chained(x, y):
+            x = x.clone()
+            x.add_(1)
+            a = x * 2
+            x.copy_(y)
+            return a, x
+
+        fns = {"simple": simple, "chained": chained}
         self._parity(
             fns[name],
-            (a, b, b1),
-            dynamic=name == "dyn",
-            expect_fallback="share storage" if name == "two_views" else None,
+            (torch.randn(4096, device=GPU_TYPE), torch.randn(4096, device=GPU_TYPE)),
         )
+
+    @parametrize("name", ["static", "dyn"])
+    def test_unfold_atomic(self, name):
+        # index_put(accumulate) at unfold(iota) indices: Inductor folds the
+        # index into the affine, non-injective x0 // 3 + x0 % 3 under
+        # tl.atomic_add; two terms at one stride make the write opaque (no
+        # digits), the member keeps its structure from its range
+        n, w = 1365, 3
+
+        def fn(a, c, base):
+            m = base.shape[0]
+            vals = (a[:, None] * c[None, :]).view(-1)
+            idx = torch.arange(m, device=a.device, dtype=torch.int32)
+            idx = idx.unfold(0, w, 1).clone().view(-1)
+            return torch.index_put(base, [idx], vals, accumulate=True)
+
+        args = (
+            torch.randn(n - w + 1, device=GPU_TYPE),
+            torch.randn(w, device=GPU_TYPE),
+            torch.zeros(n, device=GPU_TYPE),
+        )
+        if name == "dyn":
+            torch._dynamo.mark_dynamic(args[2], 0)
+        self._parity(fn, args, dynamic=name == "dyn")
 
     def test_masked_dense_broadcast_no_tail(self):
         # inception's cat kernel: under the cat-branch predicate a per-column

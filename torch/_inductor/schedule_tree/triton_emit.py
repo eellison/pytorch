@@ -157,6 +157,7 @@ _SPELLING_OPS = (
     "check_bounds",
     "indirect_indexing",
     "load_seed",
+    "bucketize",
 )
 
 
@@ -560,6 +561,14 @@ class Emitter:
                     k.rename_indexing(size)
             elif s.name == "load_seed":
                 k.args.seed_offset("load_seed_offset", s.kwargs["offset"])
+            elif s.name == "bucketize":
+                # TritonKernel.bucketize: index_to_str of the boundaries'
+                # size, storage numel and stride, then the sorter's stride
+                sizes = list(s.args[1][1:])
+                if s.args[5] is not None:
+                    sizes.append(s.args[5][1])
+                for e in sizes:
+                    k.rename_indexing(sympy.sympify(e))
         k.predicted = list(k.args.sizevars)
         k.root = k.tree_env = None
 
@@ -832,6 +841,11 @@ class Emitter:
         (barrier, load_seed, indirect_indexing, a reduction identity or
         ops.masked `where`, a tree-mask conjunction) are spelled here."""
         args = [self.arg(a) for a in s.args]
+        if s.name == "load_cached":
+            # CSEProxy.load's store_cache hit: the stored value's own variable
+            # (its bounds included), no text
+            self.val[s.out] = args[0]
+            return
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
             # lifted to a kernel argument; not counted in num_load

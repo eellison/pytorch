@@ -30,10 +30,10 @@ from ..dependencies import ReadWrites
 from ..tiling_utils import analyze_normalized, FusedNormalizedReadsWrites
 from ..utils import sympy_product, sympy_subs
 from ..virtualized import V
+from .structure import WHOLE
 
 
 if TYPE_CHECKING:
-    from .loopir import Dim
     from .structure import Kernel, Member
 
 
@@ -207,7 +207,7 @@ def normalized_read_writes(
                 return None
             subs[v] = e
         for a in m.accesses:
-            if a.buf not in (outputs if a.is_write else inputs):
+            if a.buf not in (outputs if a.is_write else inputs) or a.index is WHOLE:
                 continue
             index = a.index.replace(Identity, lambda x: x)
             expr = sv.simplify_with_ranges(sympy_subs(index, subs), ranges)

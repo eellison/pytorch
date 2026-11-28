@@ -21,7 +21,6 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config, ir, metrics
-from ..dependencies import MemoryDep
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
@@ -129,14 +128,14 @@ _UNSUPPORTED = re.compile(
 _ILLEGAL = re.compile(
     r"write index|nonlinear write|write does not depend|write depends on|write strides?"
     r"|write not dense|between the write's strides|writes .* \d+ times|a scatter of"
-    r"|has no indexed read"
+    r"|has no indexed read|an opaque write of|through its view"
     r"|through a gathered index|through an opaque index|reads .* nonlinearly"
     r"|non-static offset|negative offset|non-digit-aligned|not decomposable"
     r"|fits no write slot|reads .* past atom|another program's coordinate"
     r"|through a different digit|is not a write dim|non-separable|at another lane"
     r"|breakpoint propagation|non-divisible|conflicting sizes|two digits of"
     r"|does not reduce|grid-reduced by .* but not split|placed before its producer"
-    r"|finalized after the kernel|share storage|is overwritten|readers of the old value"
+    r"|finalized after the kernel|share storage|is overwritten"
     r"|reads the old value|storage is written by|written by .* and "
     r"|grid \(.*\) != group|illegal on Inductor's loop structure|var split does not cut"
     r"|tiling boundaries did not settle|lowering-split member is not a split partial"
@@ -344,18 +343,8 @@ def _ineligible(scheduler: Scheduler, node: BaseSchedulerNode) -> str | None:
             ):
                 view = getattr(layout, "view", None)
                 return f"{snode.get_name()}: aliasing output ({type(layout).__name__} of {type(view).__name__})"
-        real_name = scheduler.mutation_real_name
-        mutated = OrderedSet(
-            real_name.get(m, m) for b in snode.get_outputs() for m in b.get_mutations()
-        )
-        for d in snode.read_writes.reads:
-            # StarDep / WeakDep on the mutated storage only order the write
-            # (the dep may name an earlier mutation's buffer of that storage)
-            if (
-                not isinstance(d, MemoryDep)
-                and real_name.get(d.name, d.name) not in mutated
-            ):
-                return f"{snode.get_name()}: non-MemoryDep read"
+        # the reads with no index (WeakDep, StarDep) are the Member's:
+        # orders between nodes, the mutated storage, or a whole-buffer read
         body = snode._body
         exprs = list(body.var_ranges.values()) + list(body.indexing_exprs.values())
         if free_unbacked_symbols(exprs):

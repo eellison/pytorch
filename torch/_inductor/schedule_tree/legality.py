@@ -198,6 +198,9 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         return f"{p.name} writes {buf} {len(wdeps)} times", maps
     if wdeps[0].indirect:
         return f"{c.name} reads {buf}, a scatter of {p.name}", maps
+    if wdeps[0].opaque:
+        # no digits: a non-injective write (overlapping windows)
+        return f"{c.name} reads {buf}, an opaque write of {p.name}", maps
     if not rdeps:
         return f"{c.name} has no indexed read of {buf}", maps
     if any(rd.indirect for rd in rdeps):

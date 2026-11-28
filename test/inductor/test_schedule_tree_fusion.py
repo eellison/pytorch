@@ -22,6 +22,7 @@ from torch._inductor.schedule_tree.structure import (
     Kernel,
     Member,
     terms,
+    WHOLE,
 )
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
@@ -658,6 +659,66 @@ class TestScheduleTreeFusion(TestCase):
         out = torch.compile(f, fullgraph=True)(a, b, s, t)
         self._close(out, f(a, b, s, t), dict(rtol=1e-2, atol=1e-1))
         self.assertTrue(all(r.realizer == "inductor" for r in fusion.shadow_log))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "replace"})
+    def test_view_reader_of_scattered_base_declines(self):
+        # review probe A on a real graph: d reads the cat view buf0 (the row
+        # sum, realized into the cat buffer: a pointwise cat input would be
+        # folded into one buffer instead) under its own name while the
+        # index_put scatters into the cat base. Inductor never fuses the pair
+        # (fusable_weak_dep's TMP clause); the kernel is built by hand from
+        # the scheduler's nodes, so the decline comes from
+        # from_scheduler_node's storage resolution (the read name resolves to
+        # the base through the graph's aliases), not from a name
+        def f(x, idx, v):
+            s1 = x.sum(1)
+            c = torch.cat([s1, (x * 2).sum(1)])
+            d = s1.flip(0) + 1
+            c.index_put_([idx], v, accumulate=True)
+            return c, d
+
+        args = (
+            torch.randn(2048, 64, device=GPU_TYPE),
+            torch.randint(0, 4096, (64,), device=GPU_TYPE),
+            torch.randn(64, device=GPU_TYPE),
+        )
+        found = []
+        orig = fusion.plan_kernel
+
+        def by_op(scheduler, op):
+            return [
+                s
+                for n in scheduler.nodes
+                for s in n.get_nodes()
+                if any(op in str(o.target) for o in s.node.origins)
+            ]
+
+        def hook(scheduler, snodes, *a, **kw):
+            if not found:
+                (d,), (sc,) = by_op(scheduler, "rev"), by_op(scheduler, "index_put")
+                members = [
+                    Member.from_scheduler_node(d),
+                    Member.from_scheduler_node(sc),
+                ]
+                k = Kernel(members)
+                found.append((members, k.error))
+            return orig(scheduler, snodes, *a, **kw)
+
+        with unittest.mock.patch.object(fusion, "plan_kernel", hook):
+            out = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])
+        # against Inductor's own code, not eager: Inductor schedules d after
+        # the index_put_ (mark_buffer_mutated realizes the users of the cat
+        # base, not of the views realized into it), so d reads the scattered
+        # values; INDUCTOR_WEAKDEP_NOTE.md. Replace mode reproduces its order
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        (reader, scatter), err = found[0]
+        base = next(iter(scatter.mutates.values()))
+        view = next(iter(reader.read_alias))
+        self.assertEqual(reader.read_real[view], base)
+        self.assertIn(f"a scatter of {scatter.name}", err or "")
 
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
@@ -1977,7 +2038,14 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertIsNone(ok.error, ok.error)
             self.assertEqual(
                 ok.scatter_proofs,
-                {"out": {"writer": "op1", "mode": "atomic_add", "names": ["out", "z"]}},
+                {
+                    "out": {
+                        "writer": "op1",
+                        "mode": "atomic_add",
+                        "names": ["out", "z"],
+                        "storage": "z",
+                    }
+                },
             )
             self.assertEqual([m.name for m in ok.members], ["op0", "op1"])
             reader = Kernel(
@@ -2123,6 +2191,62 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ]
             )
             self.assertIn("share storage cat", sibling.error or "")
+            # two views of one base are allowed when their layouts prove them
+            # disjoint: the base's strides form a mixed radix, each view has
+            # them, its offset decomposes into digits inside the base, and
+            # some dim's ranges are disjoint (cat's slices along the cat dim)
+            base = ([8, 32, 14, 14], [6272, 196, 14, 1])
+
+            def view(name, buf, off, reads=None, stride=None, base_=base):
+                return Member(
+                    name,
+                    {d0: 8, d1: 3136},
+                    2,
+                    reads or [("x", 3136 * d0 + d1)],
+                    [(buf, 6272 * d0 + d1)],
+                    None,
+                    alias_of={buf: "cat"},
+                    alias_layout={buf: (off, [8, 16, 14, 14], stride or base[1])},
+                    base_layout={buf: base_},
+                )
+
+            disjoint = Kernel([view("op0", "buf0", 0), view("op1", "buf1", 3136)])
+            self.assertIsNone(disjoint.error, disjoint.error)
+            self.assertEqual(
+                disjoint.alias_disjoint, {("buf0", "buf1"): 1, ("buf1", "buf0"): 1}
+            )
+            for bad in (
+                [view("op0", "buf0", 0), view("op1", "buf1", 1960)],  # overlap
+                [view("op0", "buf0", 0), view("op1", "buf1", 0)],  # same view
+                [  # not the base's strides
+                    view("op0", "buf0", 0),
+                    view("op1", "buf1", 3136, stride=[6272, 14, 196, 1]),
+                ],
+                [  # a non-injective base proves nothing
+                    view("op0", "buf0", 0, base_=([8, 32, 14, 14], [6272, 196, 14, 2])),
+                    view(
+                        "op1", "buf1", 3136, base_=([8, 32, 14, 14], [6272, 196, 14, 2])
+                    ),
+                ],
+            ):
+                self.assertIn("share storage cat", Kernel(bad).error or "")
+            # a reader of a sibling view (resolved to the base) needs the same
+            # proof: disjoint plans, a read of the base's own name declines
+            reader = Member(
+                "op1",
+                {d0: 8, d1: 3136},
+                2,
+                [("buf1", 6272 * d0 + d1)],
+                [("z", 3136 * d0 + d1)],
+                None,
+                read_real={"buf1": "cat"},
+                read_alias=["buf1"],
+                alias_layout={"buf1": (3136, [8, 16, 14, 14], base[1])},
+                base_layout={"buf1": base},
+            )
+            ok2 = Kernel([view("op0", "buf0", 0), reader])
+            self.assertIsNone(ok2.error, ok2.error)
+            self.assertEqual(list(ok2.alias_disjoint), [("buf0", "buf1")])
             mutator = Kernel(
                 [
                     member(
@@ -2147,6 +2271,277 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIsNone(both.error, both.error)
             self.assertEqual(list(both.mutation_edges), [("op0", "op1", "rm")])
+
+    def test_non_injective_access_is_opaque(self):
+        # two terms at one stride (an unfold's i + j, overlapping windows) are
+        # not digits of the buffer: the access is opaque, the member keeps
+        # its structure from its ranges; no member may read such a write; a
+        # window read of an input shared by two members plans (opaque input);
+        # a size-1 term at the same stride is injective and stays a digit map
+        window = FloorDiv(d0, 3) + ModularIndexing(d0, 1, 3)
+        with V.set_graph_handler(_FakeGraph()):
+            m = _node(
+                "op1", [(d0, 4089)], [], [("w", FloorDiv(d0, 3))], [("y", window)]
+            )
+            self.assertIsNone(m.bad)
+            k = Kernel([m])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual([a.opaque for a in m.accesses if a.is_write], [True])
+            self.assertEqual(list(map(str, k.sizes.values())), ["4089"])
+            self.assertIn("opaque:op1.y", k.moves)
+            k = Kernel(
+                [
+                    _node(
+                        "op1",
+                        [(d0, 4089)],
+                        [],
+                        [("w", FloorDiv(d0, 3))],
+                        [("y", window)],
+                    ),
+                    _node("op2", [(d0, 1365)], [], [("y", d0)], [("z", d0)]),
+                ]
+            )
+            self.assertIn("reads y, an opaque write of op1", k.error or "")
+            k = Kernel(
+                [
+                    _node("op0", [(d0, 1365)], [], [("x", d0)], [("y", d0)]),
+                    _node("op1", [(d0, 4089)], [], [("y", window)], [("z", d0)]),
+                ]
+            )
+            self.assertIn("through an opaque index", k.error or "")
+            shared = Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, 1000), (d1, 25)],
+                        [],
+                        [("x", d0 + d1)],
+                        [("y", 25 * d0 + d1)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, 1000), (d1, 25)],
+                        [],
+                        [("x", d0 + d1)],
+                        [("z", 25 * d0 + d1)],
+                    ),
+                ]
+            )
+            self.assertIsNone(shared.error, shared.error)
+            m = _node(
+                "op0",
+                [(d0, 1363), (d1, 3)],
+                [],
+                [("x", 3 * d0 + d1)],
+                [("y", 3 * d0 + d1)],
+            )
+            self.assertEqual([a.opaque for a in m.accesses if a.is_write], [False])
+            m = _node(
+                "op0", [(d0, 1024), (d1, 1)], [], [("x", d0 + d1)], [("y", d0 + d1)]
+            )
+            self.assertEqual([a.opaque for a in m.accesses if a.is_write], [False])
+
+    def test_whole_read_is_opaque(self):
+        # a buffer read whole (ops.bucketize's boundaries: a StarDep) is an
+        # opaque read with no index: legal on an input, refused through the
+        # opaque-index clause when a member writes or mutates its storage,
+        # and a read of the storage for the scatter rule
+        def reader(name="op0"):
+            return Member(
+                name, {d0: 3072}, 1, [("v", d0), ("bounds", WHOLE)], [("o", d0)], None
+            )
+
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel([reader()])
+            self.assertIsNone(k.error, k.error)
+            acc = [a for a in k.members[0].accesses if a.buf == "bounds"]
+            self.assertEqual([(a.opaque, a.terms) for a in acc], [(True, [])])
+            self.assertIn("opaque:op0.bounds", k.moves)
+            k = Kernel(
+                [
+                    _node("opb", [(d0, 9999)], [], [("x", d0)], [("bounds", d0)]),
+                    reader(),
+                ]
+            )
+            self.assertIn("reads bounds through an opaque index", k.error or "")
+            k = Kernel(
+                [
+                    Member(
+                        "opb",
+                        {d0: 9999},
+                        1,
+                        [("x", d0)],
+                        [("b2", d0)],
+                        None,
+                        mutates={"b2": "bounds"},
+                    ),
+                    reader(),
+                ]
+            )
+            self.assertIsNotNone(k.error)
+            ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+            scatter = Member(
+                "sc",
+                {d0: 64},
+                1,
+                [("idx", d0)],
+                [("buf5", ind)],
+                None,
+                mutates={"buf5": "buf2"},
+                store_modes={"buf5": "atomic_add"},
+            )
+            whole_view = Member(
+                "op0",
+                {d0: 3072},
+                1,
+                [("v", d0), ("buf0", WHOLE)],
+                [("o", d0)],
+                None,
+                read_real={"buf0": "buf2"},
+                read_alias=["buf0"],
+            )
+            k = Kernel([whole_view, scatter])
+            self.assertIn("reads buf5, a scatter of sc", k.error or "")
+
+    def test_storage_resolution_is_total(self):
+        # every rule compares storages: a read through a view of a storage
+        # (read_real / read_alias) or under an earlier mutation's name is a
+        # read of that storage for the scatter rule and the mutation rule; an
+        # old-value reader through a view has no same-index proof and
+        # declines, one under a chained name is an ordinary mutation edge
+        ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+        with V.set_graph_handler(_FakeGraph()):
+            scatter = Member(
+                "sc",
+                {d0: 64},
+                1,
+                [("idx", d0)],
+                [("buf5", ind)],
+                None,
+                mutates={"buf5": "buf2"},
+                store_modes={"buf5": "atomic_add"},
+            )
+            view_reader = Member(
+                "d",
+                {d0: 2048},
+                1,
+                [("buf0", 2047 - d0)],
+                [("buf3", d0)],
+                None,
+                read_real={"buf0": "buf2"},
+                read_alias=["buf0"],
+            )
+            k = Kernel([view_reader, scatter])
+            self.assertIn("reads buf5, a scatter of sc", k.error or "")
+            k = Kernel(
+                [
+                    Member(
+                        "d",
+                        {d0: 2048},
+                        1,
+                        [("buf0", d0)],
+                        [("buf3", d0)],
+                        None,
+                        read_real={"buf0": "buf2"},
+                        read_alias=["buf0"],
+                    ),
+                    Member(
+                        "wm",
+                        {d0: 2048},
+                        1,
+                        [("buf3", d0)],
+                        [("buf5", d0)],
+                        None,
+                        mutates={"buf5": "buf2"},
+                    ),
+                ]
+            )
+            self.assertIn(
+                "reads the old value of buf2 through its view buf0", k.error or ""
+            )
+            k = Kernel(
+                [
+                    Member(
+                        "r",
+                        {d0: 1024},
+                        1,
+                        [("buf3", d0)],
+                        [("y", d0)],
+                        None,
+                        read_real={"buf3": "arg"},
+                    ),
+                    Member(
+                        "w",
+                        {d0: 1024},
+                        1,
+                        [("y", d0)],
+                        [("buf7", d0)],
+                        None,
+                        mutates={"buf7": "arg"},
+                        store_modes={"buf7": "atomic_add"},
+                    ),
+                ]
+            )
+            self.assertIn("reads buf7, a scatter of w", k.error or "")
+            r = Member(
+                "op0",
+                {d0: 64},
+                1,
+                [("buf5", d0), ("x", d0)],
+                [("buf0", d0)],
+                None,
+                read_real={"buf5": "rm"},
+            )
+            w = Member(
+                "op1",
+                {d0: 64},
+                1,
+                [("buf0", d0)],
+                [("buf1", d0)],
+                None,
+                mutates={"buf1": "rm"},
+            )
+            k = Kernel([r, w])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(list(k.mutation_edges), [("op0", "op1", "rm")])
+            r = Member(
+                "op0",
+                {d0: 64},
+                1,
+                [("buf5", d0 + 1), ("x", d0)],
+                [("buf0", d0)],
+                None,
+                read_real={"buf5": "rm"},
+            )
+            w = Member(
+                "op1",
+                {d0: 64},
+                1,
+                [("buf0", d0)],
+                [("buf1", d0)],
+                None,
+                mutates={"buf1": "rm"},
+            )
+            self.assertIsNotNone(Kernel([r, w]).error)
+
+    def test_several_old_value_readers(self):
+        # two readers of the old value, both at the writer's index: two
+        # mutation edges (Inductor's "one reading node" is the fused node the
+        # readers already form); one of them at another index declines
+        def member(name, reads, writes, mutates=None):
+            return Member(name, {d0: 64}, 1, reads, writes, None, mutates=mutates or {})
+
+        with V.set_graph_handler(_FakeGraph()):
+            r1 = member("op0", [("rm", d0), ("x", d0)], [("buf0", d0)])
+            r2 = member("op2", [("rm", d0), ("buf0", d0)], [("buf2", d0)])
+            w = member("op1", [("buf2", d0)], [("buf1", d0)], {"buf1": "rm"})
+            k = Kernel([r1, r2, w])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(
+                sorted(k.mutation_edges), [("op0", "op1", "rm"), ("op2", "op1", "rm")]
+            )
+            r2 = member("op2", [("rm", d0 + 1), ("buf0", d0)], [("buf2", d0)])
+            self.assertIsNotNone(Kernel([r1, r2, w]).error)
 
     def test_mutation_same_index_rule(self):
         # BN running stats: op0 reads the old running mean (rm) per channel and
@@ -2444,6 +2839,8 @@ class TestLoopIR(TestCase):
             "op0: non-divisible or unordered split of p1",
             "buf0's storage is written by op1 and scattered by op2",
             "op2: buf4 and op1's buf3 share storage buf2",
+            "op2 reads y, an opaque write of op1",
+            "d reads the old value of buf2 through its view buf0",
             "grid (128, 64) != group (8192, 1)",
             "schedule_tree: op2 reads buf1 without a proven edge",
         ]
