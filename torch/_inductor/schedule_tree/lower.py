@@ -44,6 +44,7 @@ from .loopir import (
     Index,
     index_derived,
     IR_KWARGS,
+    LastLane,
     Load,
     Loop,
     Mask,
@@ -58,6 +59,7 @@ from .loopir import (
     Scan,
     Sort,
     Splat,
+    Step,
     Store,
     Value,
 )
@@ -929,10 +931,21 @@ class _Recorder(DefaultHandler):
         if self.pred is not None:
             raise NotImplementedError(f"schedule_tree: ops.{name} under ops.masked")
         if any(d.kind == "seq" for d in reduced):
-            why = "per-step carry" if name == "scan" else "Inductor: persistent only"
-            raise NotImplementedError(
-                f"schedule_tree: ops.{name} across {reduced} ({why})"
-            )
+            if name != "scan":
+                raise NotImplementedError(
+                    f"schedule_tree: ops.{name} across {reduced} (Inductor: persistent only)"
+                )
+            if len(reduced) != 1:
+                # Inductor's 2-D reduction tiling flattens its trees into one
+                # scanned axis; no looped kernel of that shape to match yet
+                raise NotImplementedError(
+                    f"schedule_tree: ops.scan across {len(reduced)} loop dims {reduced}"
+                )
+            if not any(l.dim is reduced[0] for l in self.region.loops):
+                raise NotImplementedError(
+                    f"schedule_tree: ops.scan along {reduced[0]} outside its loop"
+                )
+            return reduced[0]
         if len(reduced) != 1:
             raise NotImplementedError(
                 f"schedule_tree: ops.{name} over {len(reduced)} tile dims {reduced}"
@@ -968,10 +981,94 @@ class _Recorder(DefaultHandler):
         def make() -> Any:
             outs = tuple(self.lw.prog.value() for _ in vals)
             stmt = Scan(rtype, _one(vals), axis, _one(outs))
-            return self.along(stmt, outs, dtypes)
+            partial = self.along(stmt, outs, dtypes)
+            if axis.kind != "seq":
+                return partial
+            return self.looped_scan(axis, rtype, outs, dtypes)
 
         out = self.cse(key, make)
         return out if isinstance(out, tuple) else (out,)
+
+    def looped_scan(
+        self, axis: Dim, rtype: str, partials: tuple[Value, ...], dtypes: Any
+    ) -> Any:
+        """TritonKernel.scan's running total across the loop over `axis`: a
+        carry per component (init nan / 0, not the identity), the block's
+        partial scan combined with it for the step's result and its last
+        lane for the next carry, both selected on Step (the first step takes
+        the partials as they are). The combine is the rtype's single op."""
+        from ..codegen.triton import upcast_compute_type
+
+        lw, prog = self.lw, self.lw.prog
+        if len(partials) != 1:
+            raise NotImplementedError("schedule_tree: looped scan of a tuple combine")
+        fn = ir.REDUCTION_COMBINE_FN[rtype]
+        ops_ = trace_combine(lambda a, b: tuple(fn(x, y) for x, y in zip(a, b)), 1)[1]
+        if len(ops_) != 1:
+            raise NotImplementedError(f"schedule_tree: looped scan combine {rtype}")
+        op = ops_[0][0]
+        lp = next(l for l in self.region.loops if l.dim is axis)
+        body = next(r for r in self.region.chain() if r.loop is lp)
+        acc_dtypes = tuple(upcast_compute_type(dt) for dt in dtypes)
+        idents = tuple(float("nan") if dt.is_floating_point else 0 for dt in acc_dtypes)
+        dims = [
+            d
+            for d in prog.dims
+            if d.axis is not None
+            and d is not axis
+            and (d.kind != "seq" or any(d is l.dim for l in body.loops))
+        ]
+        accs, finish = self.open_carry(lp, body, dims, idents, acc_dtypes, scan=True)
+        (partial,), (acc,) = partials, accs
+        dense = OrderedSet(d for d in prog.dims if d.axis is not None)
+        last = lw.define(
+            prog.value(), dense - OrderedSet([axis]), acc_dtypes[0], self.region
+        )
+        self.region.stmts.append(LastLane(partial, axis, last))
+        first = lw.define(prog.value(), OrderedSet(), torch.bool, self.region)
+        self.region.stmts.append(Step(axis, first))
+        acc_next = self._default(op, (acc, last), {})
+        full = self._default(op, (acc, partial), {})
+        result = self._default("where", (first, full, partial), {})
+        carry = self._default("where", (first, acc_next, last), {})
+        finish((carry,))
+        return result
+
+    def open_carry(
+        self,
+        lp: Loop,
+        body: Region,
+        dims: list[Dim],
+        idents: tuple[Any, ...],
+        dtypes: tuple[Any, ...],
+        scan: bool = False,
+    ) -> tuple[tuple[Value, ...], Any]:
+        """A carry slot of `lp` per component: the identity Splat over `dims`
+        ahead of the loop, the iter args typed in the body, the results typed
+        in the parent; returns the iter args and `finish(yields)`, which
+        extends the yields and types the results after the yields' span.
+        No region change: the caller records where it stands."""
+        prog = self.lw.prog
+        parent = body.parent
+        if parent is None:
+            raise AssertionError("a loop body has a parent region")
+        n = len(dtypes)
+        inits, accs, ress = (tuple(prog.value() for _ in range(n)) for _ in range(3))
+        parent.before(body, Splat(_one(idents), dims, _one(inits), scan=scan))
+        lp.iter_args.extend(accs)
+        lp.inits.extend(inits)
+        lp.results.extend(ress)
+        for init, acc, dt in zip(inits, accs, dtypes):
+            self.lw.define(init, OrderedSet(dims), dt, parent)
+            self.lw.define(acc, OrderedSet(dims), dt, body)
+
+        def finish(outs: tuple[Value, ...]) -> tuple[Value, ...]:
+            lp.yields.extend(outs)
+            for out, res, dt in zip(outs, ress, dtypes):
+                self.lw.define(res, self.lw.span_of(out), dt, parent)
+            return ress
+
+        return accs, finish
 
     def sort(self, dtypes: Any, vals: Any, stable: bool, descending: bool) -> Any:
         """ops.sort: (keys, indices) sorted along the reduce dim."""
@@ -1044,32 +1141,22 @@ class _Recorder(DefaultHandler):
         parent = body.parent
         if parent is None:
             raise AssertionError("a loop body has a parent region")
-        inits, accs, outs, ress = (
-            tuple(prog.value() for _ in range(n)) for _ in range(4)
-        )
+        accs, finish = self.open_carry(lp, body, dims, idents, accd)
+        outs = tuple(prog.value() for _ in range(n))
         reds = tuple(prog.value() for _ in out_dtypes)
-        parent.before(body, Splat(_one(idents), dims, _one(inits)))
         self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
-        lp.iter_args.extend(accs)
-        lp.inits.extend(inits)
-        lp.yields.extend(outs)
-        lp.results.extend(ress)
         span = self.lw.span
         vspan = self.lw.span_of(mask)
         for v in vals:
             vspan |= self.lw.span_of(v)
-        define = self.lw.define
-        for init, acc, out, res, dt in zip(inits, accs, outs, ress, accd):
-            carry, step = OrderedSet(dims), OrderedSet(dims) | vspan
-            define(init, carry, dt, parent)
-            define(acc, carry, dt, body)
-            define(out, step, dt, body)
-            define(res, step, dt, parent)
+        for out, dt in zip(outs, accd):
+            self.lw.define(out, OrderedSet(dims) | vspan, dt, body)
+        ress = finish(outs)
         self.region = parent
         if not carried:
             return ress
         for red, dt in zip(reds, out_dtypes):
-            define(red, span[ress[0]] - OrderedSet([lp.dim]), dt, parent)
+            self.lw.define(red, span[ress[0]] - OrderedSet([lp.dim]), dt, parent)
         parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
         return reds
 

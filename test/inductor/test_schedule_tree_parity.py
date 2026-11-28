@@ -2213,15 +2213,41 @@ class TestScheduleTreeParity(TestCase):
         self.assertIn("_triton_helper_fn_add0", src)
         self.assertNotIn("_triton_helper_fn_add1", src)
 
+    @parametrize(
+        "name", ["large", "int64_row", "cumprod", "bf16", "epilogue", "dyn", "with_sum"]
+    )
+    def test_scan_looped(self, name):
+        # Inductor's running-total carry across the reduction loop
+        # (TritonKernel.scan, non-persistent): the block's partial scan, its
+        # last lane, the carry's combine and the first-step select, with the
+        # carry init nan / 0; with_sum: a looped reduction's Fold carry and
+        # the scan's where-yield carry in one kernel
+        x = torch.randn(64, 8192, device=GPU_TYPE)
+        fns = {
+            "large": (lambda t: t.cumsum(-1), (x,), True),
+            "int64_row": (
+                lambda t: t.cumsum(0),
+                (torch.randint(0, 3, (2048,), device=GPU_TYPE, dtype=torch.int64),),
+                True,
+            ),
+            "cumprod": (
+                lambda t: t.cumprod(-1),
+                (torch.rand(64, 8192, device=GPU_TYPE) + 0.5,),
+                True,
+            ),
+            "bf16": (lambda t: t.cumsum(-1), (x.bfloat16(),), True),
+            "epilogue": (lambda t: t.cumsum(-1) - 1, (x,), True),
+            "dyn": (lambda t: t.cumsum(-1), (x,), True),
+            "with_sum": (lambda t: (t.cumsum(-1), t.sum(-1)), (x,), (0,)),
+        }
+        fn, args, bitwise = fns[name]
+        self._parity(
+            fn, args, dynamic=(1,) if name == "dyn" else False, bitwise=bitwise
+        )
+
     def test_scan_declines_by_name(self):
-        # a looped scan is Inductor's running-total carry (a per-step carry);
         # a split scan is another kernel type; a combine that is no table
         # rtype (cummax's ties-right argmax, logcumsumexp's helper) is named
-        self._parity(
-            lambda x: x.cumsum(-1),
-            (torch.randn(64, 8192, device=GPU_TYPE),),
-            expect_fallback="per-step carry",
-        )
         codes, _ = self._parity(
             lambda x: x.cumsum(-1),
             (torch.randn(4, 1 << 20, device=GPU_TYPE),),

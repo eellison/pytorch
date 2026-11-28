@@ -243,12 +243,15 @@ class Mask:
 class Splat:
     """A constant tile spanning `dims` (size 1 on the others); the dtype is the
     out's. `value` and `out` are tuples for a tuple accumulator (one per
-    component)."""
+    component). `scan`: a looped scan's carry init (nan for a floating
+    accumulator, else 0: not the combine's identity; the first step's select
+    discards it), spelled by TritonKernel.scan's own text."""
 
     value: Any
     dims: list[Dim]
     out: Any
     loc: int = -1  # record position (Program.tick); the first out's id by default
+    scan: bool = False
 
     def __post_init__(self) -> None:
         if self.loc < 0:
@@ -328,6 +331,43 @@ class Sort:
 
 
 @dataclasses.dataclass(eq=False)
+class LastLane:
+    """The lane of `value` at the last position of `axis` (the block's last
+    lane, RBLOCK - 1), the axis dropped: Reduce's typing without a combine
+    (a looped scan's running total is selected, not reduced: tl.reduce has
+    no non-commutative form). Sound under the loop model's rule 3: inside
+    its loop the only step with lanes past the extent is the last one, whose
+    carry no later step reads, so an `other`-padded last lane is never
+    consumed."""
+
+    value: Value
+    axis: Dim
+    out: Value
+    loc: int = -1  # record position (Program.tick); the out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = self.out.id
+
+
+@dataclasses.dataclass(eq=False)
+class Step:
+    """Mask's twin for the iteration: `dim`'s loop is past its first step
+    (`roffset > 0`), a scalar i1 defined inside the loop and used there
+    only. The looped scan selects its carry with it; welford's first-step
+    select (`roffset == 0`, spelled by the Emitter inside its fold) is the
+    same predicate negated, the sign this is not scan-only."""
+
+    dim: Dim
+    out: Value
+    loc: int = -1  # record position (Program.tick); the out's id by default
+
+    def __post_init__(self) -> None:
+        if self.loc < 0:
+            self.loc = self.out.id
+
+
+@dataclasses.dataclass(eq=False)
 class Loop:
     """loop dim iter(%arg = %init, ...) -> %result, ...: body ends with
     yield; results are defined after the loop. The counter ascends over the
@@ -339,7 +379,11 @@ class Loop:
     fields with their legality checks; nothing here anticipates them. The
     loop dim has a tail iff a `Mask` of it is in the body (the lowering
     writes one exactly when the realization says lanes past the extent
-    exist); then every yield spanning the dim is a masked fold (verify)."""
+    exist); then every yield spanning the dim is a masked fold (verify). A
+    carry that does not span the dim may be yielded unguarded (a looped
+    scan's where-pair): the tailed step is the last one, so the carry it
+    produces is never consumed; the reorder pass's rule (every carry a
+    commutative Fold, else order-fixed) keeps that true."""
 
     dim: Dim
     iter_args: list[Value] = dataclasses.field(default_factory=list)
@@ -560,7 +604,7 @@ def ranges(prog: Program) -> dict[Value, Any]:
                 walk(s.body)
             elif isinstance(s, (Load, Mask)):
                 dominated.add(s.out)
-            elif isinstance(s, (Splat, Fold, Reduce, Scan, Sort)):
+            elif isinstance(s, (Splat, Fold, Reduce, Scan, Sort, LastLane, Step)):
                 dominated.update(values(s.out))
             elif isinstance(s, Op):
                 r = unknown
@@ -605,7 +649,7 @@ def walk(stmts: list[Any]) -> Iterator[Any]:
 
 def defs(s: Any) -> tuple[Value, ...]:
     """The Values a statement defines (a Loop: its results)."""
-    if isinstance(s, (Op, Load, Mask)):
+    if isinstance(s, (Op, Load, Mask, LastLane, Step)):
         return (s.out,)
     if isinstance(s, (Splat, Reduce, Fold, Scan, Sort)):
         return values(s.out)
@@ -634,6 +678,8 @@ def reads(s: Any) -> tuple[Value, ...]:
         return tuple(flat([s.mask, s.value]))
     if isinstance(s, (Reduce, Scan, Sort)):
         return values(s.value)
+    if isinstance(s, LastLane):
+        return (s.value,)
     if isinstance(s, Fold):
         return values(s.acc) + values(s.value) + tuple(flat([s.mask]))
     if isinstance(s, Loop):
@@ -987,11 +1033,31 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 for o in outs:
                     if o.dims and s.axis not in o.dims:
                         problems.append(f"{what} {s.out}: result drops {s.axis}")
-                if s.axis.kind == "seq":
-                    problems.append(f"{what} {s.out}: along a loop dim {s.axis}")
+                # Mask's rule: along a loop dim only inside that dim's loop
+                # (the loop dim is the body's tile axis there)
+                if s.axis.kind == "seq" and not any(lp.dim is s.axis for lp in loops):
+                    problems.append(
+                        f"{what} {s.out}: loop dim {s.axis} outside its loop"
+                    )
                 n = RTYPES[s.rtype].arity if isinstance(s, Scan) else 2
                 if len(values(s.out)) != n or len(values(s.value)) != n:
                     problems.append(f"{what} {s.out}: arity {n}")
+            elif isinstance(s, LastLane):
+                check_use(s.value, f"last lane {s.out}")
+                if s.value.dims and s.axis not in s.value.dims:
+                    problems.append(f"last lane {s.out}: {s.axis} not in {s.value}")
+                want = tuple(d for d in s.value.dims if d is not s.axis)
+                if s.out.dims != want:
+                    problems.append(f"last lane {s.out}: dims {s.out.dims} != {want}")
+                if s.axis.kind == "seq" and not any(lp.dim is s.axis for lp in loops):
+                    problems.append(
+                        f"last lane {s.out}: loop dim {s.axis} outside its loop"
+                    )
+            elif isinstance(s, Step):
+                if s.dim.kind != "seq" or not any(lp.dim is s.dim for lp in loops):
+                    problems.append(f"step {s.out}: loop dim {s.dim} outside its loop")
+                if s.out.dtype not in (None, torch.bool) or s.out.dims:
+                    problems.append(f"step {s.out}: not a scalar i1")
             elif isinstance(s, Fold):
                 for v in values(s.acc) + values(s.value):
                     check_use(v, f"fold {s.rtype}")
@@ -1079,7 +1145,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}{sp}")
         elif isinstance(s, Store):
             m = "" if s.mask is None else f", mask={s.mask}"
-            lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")
+            mode = "" if s.mode is None else f", mode={s.mode}"
+            lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}{mode}")
         elif isinstance(s, Mask):
             lines.append(f"{pad}{s.out} = mask {s.dim}")
         elif isinstance(s, Splat):
@@ -1099,9 +1166,15 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             o, v = _outs(s.out), _outs(s.value)
             flags = f"stable={s.stable}, descending={s.descending}"
             lines.append(f"{pad}{o} = sort({v}, axis {s.axis}, {flags})")
+        elif isinstance(s, LastLane):
+            lines.append(f"{pad}{s.out} = last_lane({s.value}, axis {s.axis})")
+        elif isinstance(s, Step):
+            lines.append(f"{pad}{s.out} = step {s.dim}")
 
 
 __all__ = [
+    "LastLane",
+    "Step",
     "IR_KWARGS",
     "RANDOM_OPS",
     "RTYPES",

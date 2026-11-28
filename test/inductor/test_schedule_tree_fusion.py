@@ -3262,6 +3262,102 @@ class TestLoopIR(TestCase):
             any("a loop opens inside" in p for p in loopir.verify(prog, parity=True))
         )
 
+    def test_verify_looped_scan(self):
+        # a looped scan: a Loop carry (init nan, not the identity), the
+        # block's Scan along the loop dim, its LastLane, the Step predicate
+        # and the where-pair (result, yield); verify accepts it, and refuses
+        # a Step outside its loop, a LastLane keeping its axis, and a Scan
+        # along a loop dim outside that loop
+        x = loopir.Dim("x", 64, "grid", axis=0)
+        r = loopir.Dim("r0_", 8192, "seq", axis=1)
+        prog = loopir.Program("p", [x, r])
+        inp = loopir.Param("in", "in", torch.float32, [64, 8192], [8192, 1])
+        out = loopir.Param("out", "out", torch.float32, [64, 8192], [8192, 1])
+        i_x, i_r = sympy.Symbol("i_x"), sympy.Symbol("i_r0_")
+
+        def val(dims, dtype=torch.float32):
+            v = prog.value()
+            v.dims, v.dtype = dims, dtype
+            return v
+
+        init, acc, mask, ld, partial, last, first = (
+            val((x,)),
+            val((x,)),
+            val((r,), torch.bool),
+            val((x, r)),
+            val((x, r)),
+            val((x,)),
+            val((), torch.bool),
+        )
+        acc_next, full, result, carry, res = (
+            val((x,)),
+            val((x, r)),
+            val((x, r)),
+            val((x,)),
+            val((x,)),
+        )
+        lp = loopir.Loop(r, [acc], [init], [], [carry], [res])
+        lp.body = [
+            loopir.Mask(r, mask),
+            loopir.Load(inp, i_r + 8192 * i_x, mask, 0.0, ld, True),
+            loopir.Scan("sum", ld, r, partial),
+            loopir.LastLane(partial, r, last),
+            loopir.Step(r, first),
+            loopir.Op("add", (acc, last), {}, acc_next),
+            loopir.Op("add", (acc, partial), {}, full),
+            loopir.Op("where", (first, full, partial), {}, result),
+            loopir.Op("where", (first, acc_next, last), {}, carry),
+            loopir.Store(out, i_r + 8192 * i_x, result, mask),
+        ]
+        prog.body = [loopir.Splat(float("nan"), [x], init, scan=True), lp]
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertIn("step r0_", prog.text())
+        # Step hoisted out of the loop
+        step = lp.body.pop(4)
+        prog.body.insert(1, step)
+        self.assertTrue(any("outside its loop" in p for p in loopir.verify(prog)))
+        prog.body.pop(1)
+        lp.body.insert(4, step)
+        # LastLane keeping the axis
+        last.dims = (x, r)
+        self.assertTrue(
+            any("last lane" in p and "dims" in p for p in loopir.verify(prog))
+        )
+        last.dims = (x,)
+        # the Scan lifted ahead of the loop
+        scan = lp.body.pop(2)
+        prog.body.insert(1, scan)
+        self.assertTrue(
+            any(
+                "scan sum" in p and "outside its loop" in p for p in loopir.verify(prog)
+            )
+        )
+
+    def test_print_store_mode(self):
+        # the store-cache and scatter rules key on a Store's mode: the
+        # printer shows it (an index_put accumulate is `mode=atomic_add`)
+        ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
+        x = loopir.Dim("a0", 64, "grid", axis=0)
+        prog = loopir.Program("p", [x])
+        out = loopir.Param("out", "out", torch.float32, [1024], [1])
+        idx, v, m = (prog.value() for _ in range(3))
+        for t in (idx, v):
+            t.dims, t.dtype = (x,), torch.float32
+        m.dims, m.dtype = (x,), torch.bool
+        prog.indirect[ind] = idx
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            loopir.Op("indirect_indexing", (v,), {}, idx),
+            loopir.Mask(x, m),
+            loopir.Store(out, ind, v, m, "atomic_add"),
+            loopir.Store(out, sympy.Symbol("i_l0"), v, None, None),
+        ]
+        lines = prog.text().splitlines()
+        self.assertEqual(
+            lines[-2].strip(), f"store out[indirect0] = {v}, mask={m}, mode=atomic_add"
+        )
+        self.assertEqual(lines[-1].strip(), f"store out[i_l0] = {v}")
+
     def test_verify_scatter_storage_rules(self):
         # a scattered storage (gathered address or a store mode) is never
         # loaded and stored exactly once; the mode is None or atomic_add

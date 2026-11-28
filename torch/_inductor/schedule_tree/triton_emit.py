@@ -37,7 +37,13 @@ from ..codegen.simd import (
     DerivedIterationRangesRoot,
     IterationRangesRoot,
 )
-from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
+from ..codegen.triton import (
+    is_sympy_integer_like,
+    TritonKernel,
+    TritonOverrides,
+    TritonSymbols,
+    upcast_compute_type,
+)
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
 from ..utils import (
@@ -59,6 +65,7 @@ from .loopir import (
     gathered,
     Index,
     IR_KWARGS,
+    LastLane,
     Load,
     Loop,
     Mask,
@@ -68,10 +75,12 @@ from .loopir import (
     Param,
     Program,
     ranges,
+    reads,
     Reduce,
     Scan,
     Sort,
     Splat,
+    Step,
     Store,
     uses,
     Value,
@@ -374,6 +383,9 @@ class Emitter:
         self.acc_name: dict[Value, str] = {}
         self.nacc = 0
         self.inplace_folds: OrderedSet[Value] = OrderedSet()
+        self.inplace_yields: dict[Value, Value] = {}  # an Op yield -> its iter arg
+        self.reduction_carries: OrderedSet[Value] = OrderedSet()  # Fold yields' results
+        self.n_uses: Any = None
         self.entered: OrderedSet[Any] = (
             OrderedSet()
         )  # values broadcast on reduction entry
@@ -636,11 +648,14 @@ class Emitter:
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
         # accumulators are named in program order (`_acc{n}`): walk is
         # pre-order, a loop ahead of the loops nested in it
+        self.n_uses = n_uses
         for s in walk(stmts):
             if not isinstance(s, Loop):
                 continue
             folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
-            for i, (arg, init, y) in enumerate(zip(s.iter_args, s.inits, s.yields)):
+            ops = {o.out: (i, o) for i, o in enumerate(s.body) if isinstance(o, Op)}
+            slots = zip(s.iter_args, s.inits, s.yields, s.results)
+            for i, (arg, init, y, res) in enumerate(slots):
                 if s.dim.chunk is not None:
                     name = f"accum{i}"  # codegen_body's mix-order carries
                 else:
@@ -650,8 +665,22 @@ class Emitter:
                 if n_uses[init] == 1:
                     self.acc_name[init] = name
                 f = folds.get(y)
+                if f is not None:
+                    self.reduction_carries.add(res)
                 if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
                     self.inplace_folds.add(y)
+                elif y in ops and n_uses[y] == 1:
+                    # an Op yield rebinds the accumulator in place when no
+                    # later statement of the body reads the old value
+                    # (TritonKernel.scan's `acc = tl.where(...)`)
+                    i, _ = ops[y]
+                    later = [
+                        u
+                        for t in s.body[i + 1 :]
+                        for u in [t, *walk(getattr(t, "body", []))]
+                    ]
+                    if not any(arg in reads(u) for u in later):
+                        self.inplace_yields[y] = arg
 
     def chunk_posts(self) -> OrderedSet[Any]:
         """The statements codegen_body's mix-order branch writes after a
@@ -909,6 +938,10 @@ class Emitter:
             self.fold(env, k.compute, s)
         elif isinstance(s, (Scan, Sort)):
             self.along(s)
+        elif isinstance(s, LastLane):
+            self.last_lane(s)
+        elif isinstance(s, Step):
+            self.step(s)
         else:
             raise AssertionError(f"unknown statement {s!r}")
 
@@ -1008,6 +1041,16 @@ class Emitter:
             )
             return
         kwargs = {kk: self.arg(v) for kk, v in s.kwargs.items() if kk not in IR_KWARGS}
+        if s.out in self.inplace_yields:
+            # the accumulator's rebind, in place and in order (the ops
+            # handler's expression text under the accumulator's name)
+            acc = self.val[self.inplace_yields[s.out]]
+            expr = getattr(TritonOverrides, s.name)(*args, **kwargs)
+            self.k.compute.writeline(f"{acc} = {expr}")
+            self.val[s.out] = self.k.create_cse_var(
+                str(acc), ValueRanges.unknown(), acc.dtype, acc.shape
+            )
+            return
         self.val[s.out] = getattr(V.ops, s.name)(*args, **kwargs)
         v = self.val[s.out]
         r = self.rs.get(s.out)
@@ -1404,7 +1447,10 @@ class Emitter:
         outs = values(s.out)
         for out, val in zip(outs, values(s.value)):
             dt = out.dtype
-            expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
+            if s.scan:
+                expr = k.scan_acc_init_expr(dt)
+            else:
+                expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
             name = self.acc_name.get(out)
             if (
                 name is not None
@@ -1475,11 +1521,37 @@ class Emitter:
             def combine(a: Any, b: Any) -> Any:
                 return tuple(fn(x, y) for x, y in zip(a, b))
 
-            res = k.scan(dtypes, combine, vals)
+            # TritonKernel.scan's partial scan alone: the carry of a looped
+            # scan is the IR's (a Loop slot, LastLane, Step, two wheres)
+            dtypes = tuple(upcast_compute_type(dt) for dt in dtypes)
+            masks = k.scan_masks()
+            if k._load_mask:
+                raise AssertionError("ops.scan not supported inside ops.masked")
+            wide = [k.scan_broadcast(v, dt) for v, dt in zip(vals, dtypes)]
+            res = k.scan_partial(dtypes, combine, wide, masks)
         else:
             res = k.sort(dtypes, vals, s.stable, s.descending)
         for o, r in zip(values(s.out), res):
             self.val[o] = r
+
+    def last_lane(self, s: LastLane) -> None:
+        """TritonKernel.scan's select of the block's last lane; the base and
+        block names are the flattened ones in a parity kernel, the dim's own
+        otherwise (the rflat rule)."""
+        p = self.prefix[s.axis]
+        base, block = (
+            ("rbase", "RBLOCK") if self.rflat else (f"{p}base", f"{p.upper()}BLOCK")
+        )
+        self.val[s.out] = self.k.scan_last_lane(self.val[s.value], base, block)
+
+    def step(self, s: Step) -> None:
+        """The loop's iteration predicate, spelled inline where it is read
+        (`roffset > 0`, as TritonKernel.scan writes it): a variable named by
+        its text, no line."""
+        offset = "roffset" if self.rflat else f"{self.prefix[s.dim]}offset"
+        self.val[s.out] = self.k.create_cse_var(
+            f"{offset} > 0", ValueRanges.unknown(), torch.bool, ()
+        )
 
     def close_loop_cse(self, env: Env) -> None:
         """TritonKernel's loop close: cse.invalidate(outside_loop_vars) keeps
@@ -1541,15 +1613,18 @@ class Emitter:
         self.bind(env)
         for arg, r in zip(lp.iter_args, lp.results):
             v = self.val[arg]
-            if d not in r.dims:
-                # a per-step carry is final: TritonKernel names it after the
-                # loop (post_loop_combine's `result = acc`, in reduction
-                # order; a full-tile Reduce's lines would follow in loc order,
-                # but no kernel mixes the two under the scalar gate) and hints
-                # the autotuner; a full-tile carry feeds its Reduce by name
+            if d not in r.dims and self.n_uses[r] > 0:
+                # a per-step carry that is read after the loop: TritonKernel
+                # names it there (post_loop_combine's `result = acc`, in
+                # reduction order; a full-tile Reduce's lines would follow in
+                # loc order, but no kernel mixes the two under the scalar
+                # gate); a reduction's carry hints the autotuner (a looped
+                # scan's carry is read by nothing and hints nothing); a
+                # full-tile carry feeds its Reduce by name
                 out = k.cse.newvar(dtype=v.dtype, shape=v.shape)
                 env.combine.writeline(f"{out} = {v}")
-                k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
+                if r in self.reduction_carries:
+                    k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
                 v = out
             self.val[r] = v
 

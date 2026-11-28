@@ -6847,6 +6847,100 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         return self.helper_functions.add(helper.getvalue(), base_name=helper_name)
 
+    def scan_masks(self) -> list[str]:
+        """The range-tree masks a scan's results carry (every tree)."""
+        masks = OrderedSet(tree.mask_name() for tree in self.range_trees)
+        self.filter_masks(masks)
+        return sorted(masks)
+
+    def scan_broadcast(self, value: CSEVariable, dtype: torch.dtype) -> CSEVariable:
+        """A scan operand cast to its compute dtype and broadcast to the dense
+        tile (tl.associative_scan wants every operand at the full shape)."""
+        value_dtype = self.cse.generate(
+            self.compute,
+            f"{value}.to({triton_compute_type(dtype)})",
+            dtype=dtype,
+            shape=value.shape,
+        )
+        return self.cse.generate(
+            self.compute,
+            f"tl.broadcast_to({value_dtype}, {self.dense_size_str()})",
+            dtype=dtype,
+            shape=tuple(self.dense_size_list()),
+        )
+
+    def scan_acc_init_expr(self, dtype: torch.dtype) -> str:
+        """The text of a looped scan's carry init: a [.., 1] tile of nan (a
+        floating dtype) or 0, in the accumulator dtype; the first step's
+        select discards it."""
+        reduced_size = self.dense_size_list()
+        reduced_size[-1] = "1"
+        default = "float('nan')" if dtype.is_floating_point else "0"
+        return (
+            f"tl.full([{', '.join(reduced_size)}], {default}, {triton_acc_type(dtype)})"
+        )
+
+    def scan_acc_init(self, dtype: torch.dtype) -> CSEVariable:
+        """A looped scan's carry, written to the body ahead of the loop."""
+        reduced_size = self.dense_size_list()
+        reduced_size[-1] = "1"
+        accumulator = self.cse.newvar(dtype=dtype, shape=reduced_size)
+        self.body.writeline(f"{accumulator} = {self.scan_acc_init_expr(dtype)}")
+        return accumulator
+
+    def scan_partial(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Callable[
+            [tuple[CSEVariable, ...], tuple[CSEVariable, ...]], tuple[CSEVariable, ...]
+        ],
+        broadcasted_values: Sequence[CSEVariable],
+        masks: list[str],
+        helper: str | None = None,
+    ) -> tuple[CSEVariable, ...]:
+        """The inclusive scan of the dense tile along the reduction axis:
+        `tl.associative_scan` with the lifted combine, one line for every
+        operand (CSE'd as one), the results carrying `masks`."""
+        if helper is None:
+            helper = self._lift_helper(combine_fn, tuple(broadcasted_values), dtypes)
+        dim = self.triton_tensor_ndim() - self.num_reduction_dims
+
+        def csv(values):
+            return " ".join(f"{value}," for value in values)
+
+        line = f"tl.associative_scan(({csv(broadcasted_values)}), {dim}, {helper})"
+        n = len(broadcasted_values)
+        cache_keys = [f"{line}, {i}, {masks}" for i in range(n)]
+        if all(self.cse.contains(cache_key) for cache_key in cache_keys):
+            return tuple(self.cse.get(cache_key) for cache_key in cache_keys)
+        result_vars = [
+            self.cse.newvar(dtype=dtype, shape=value.shape)
+            for (dtype, value) in zip(dtypes, broadcasted_values)
+        ]
+        self.compute.writeline(f"{csv(result_vars)} = {line}")
+        for result_var, cache_key in zip(result_vars, cache_keys):
+            if masks:
+                result_var.mask_vars = masks  # type: ignore[attr-defined]
+            self.cse.put(cache_key, result_var)
+        return tuple(result_vars)
+
+    def scan_last_lane(
+        self, partial_scan_var: CSEVariable, base: str = "rbase", block: str = "RBLOCK"
+    ) -> CSEVariable:
+        """The last lane of a partial scan along the reduction axis, kept as
+        size 1 (tl.reduce has no non-commutative form, so the step's running
+        total is selected, not reduced)."""
+        shape = None
+        if partial_scan_var.shape is not None:
+            shape = list(partial_scan_var.shape)
+            shape[-1] = "1"
+        return self.cse.generate(
+            self.compute,
+            f"triton_helpers.select_one(({partial_scan_var}), {base} == ({block} - 1), dim=-1, keep_dims=True)",
+            dtype=upcast_compute_type(partial_scan_var.dtype),
+            shape=shape,
+        )
+
     def scan(
         self,
         dtypes: tuple[torch.dtype, ...],
@@ -6862,9 +6956,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             raise AssertionError("expected inside_reduction")
         if self.cooperative_reduction:
             raise AssertionError("TODO")
-        masks = OrderedSet(tree.mask_name() for tree in self.range_trees)
-        self.filter_masks(masks)
-        masks = sorted(masks)
+        masks = self.scan_masks()
         if self._load_mask:
             raise AssertionError("ops.scan not supported inside ops.masked")
 
@@ -6874,84 +6966,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         dtypes = tuple(upcast_compute_type(dtype) for dtype in dtypes)
         cse_compute = functools.partial(self.cse.generate, self.compute)
         combine_helper_fn = self._lift_helper(combine_fn, values, dtypes)
-        dim = self.triton_tensor_ndim() - self.num_reduction_dims
 
         for value, dtype in zip(values, dtypes):
-            value_dtype = self.cse.generate(
-                self.compute,
-                f"{value}.to({triton_compute_type(dtype)})",
-                dtype=dtype,
-                shape=value.shape,
-            )
-            value = self.cse.generate(
-                self.compute,
-                f"tl.broadcast_to({value_dtype}, {self.dense_size_str()})",
-                dtype=dtype,
-                shape=tuple(self.dense_size_list()),
-            )
-            broadcasted_values.append(value)
-
-            acc_type = triton_acc_type(dtype)
-
+            broadcasted_values.append(self.scan_broadcast(value, dtype))
             if not self.persistent_reduction:
-                reduced_size = self.dense_size_list()
-                reduced_size[-1] = "1"
-                accumulator = self.cse.newvar(dtype=dtype, shape=reduced_size)
-                reduced_size_str = f"[{', '.join(reduced_size)}]"
+                accumulators.append(self.scan_acc_init(dtype))
 
-                default = "float('nan')" if dtype.is_floating_point else "0"
-                self.body.writeline(
-                    f"{accumulator} = tl.full({reduced_size_str}, {default}, {acc_type})"
-                )
-
-                accumulators.append(accumulator)
-
-        def csv(values):
-            return " ".join(f"{value}," for value in values)
-
-        def cse_multiple(line, values, masks, dtypes):
-            n = len(values)
-            cache_keys = [f"{line}, {i}, {masks}" for i in range(n)]
-            if all(self.cse.contains(cache_key) for cache_key in cache_keys):
-                return [self.cse.get(cache_key) for cache_key in cache_keys]
-            result_vars = [
-                self.cse.newvar(dtype=dtype, shape=value.shape)
-                for (dtype, value) in zip(dtypes, values)
-            ]
-            self.compute.writeline(
-                f"{csv(result_vars)} = {line}",
-            )
-            for result_var, cache_key in zip(result_vars, cache_keys):
-                if masks:
-                    result_var.mask_vars = masks  # type: ignore[attr-defined]
-                self.cse.put(cache_key, result_var)
-            return tuple(result_vars)
-
-        partial_scan_vars = cse_multiple(
-            f"tl.associative_scan(({csv(broadcasted_values)}), {dim}, {combine_helper_fn})",
-            broadcasted_values,
-            masks,
-            dtypes,
+        partial_scan_vars = self.scan_partial(
+            dtypes, combine_fn, broadcasted_values, masks, combine_helper_fn
         )
 
         if not self.persistent_reduction:
-            # tl.reduce doesn't work for non-commutative operators, so instead
-            # of repeating the scan op as a reduction, we use sum to select the
-            # last scan value
-            def _partial_scan_shape(var):
-                if var.shape is None:
-                    return None
-                else:
-                    shape = list(var.shape)
-                    shape[-1] = "1"
-                    return shape
-
             partial_reduce_vars = [
-                cse_compute(
-                    f"triton_helpers.select_one(({partial_scan_var}), rbase == (RBLOCK - 1), dim=-1, keep_dims=True)",
-                    dtype=upcast_compute_type(partial_scan_var.dtype),
-                    shape=_partial_scan_shape(partial_scan_var),
-                )
+                self.scan_last_lane(partial_scan_var)
                 for partial_scan_var in partial_scan_vars
             ]
             accs_next = combine_fn(tuple(accumulators), tuple(partial_reduce_vars))
