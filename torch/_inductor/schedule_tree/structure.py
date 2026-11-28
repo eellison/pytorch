@@ -566,7 +566,7 @@ def _chains(m: Member) -> dict[str, list[Digit]]:
 
 
 def default_align(
-    members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp
+    members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp, seeds: bool = True
 ) -> list[str]:
     """unify's post-pass: co-iterate by Inductor's grouping (REALIZER_SHAPES.md).
     Inductor's node schedule co-iterates nodes of one numel with no access
@@ -596,7 +596,11 @@ def default_align(
     pieces match by flat place and size. Only the candidate is ever split;
     a reference digit spanning several candidate digits is no match.
     Legality proves every in-kernel read on the real indices after.
-    Returns ((member, arm) pairs, the wanted split): the arm is "" or " (r)"."""
+    Returns ((member, arm) pairs, the wanted split): the arm is "" or " (r)".
+    A component is renamed through its anchor's chain only: a member of it
+    whose own candidate atoms the anchor does not hold keeps them, and is
+    its own anchor on the caller's next pass (the fixed point); with
+    `seeds=False` the third arm is off (later passes)."""
     aligned: list[tuple[str, str]] = []
     wanted: dict[tuple[str, int], int] = {}
     if len(members) < 2 or any(m.bad for m in members):
@@ -685,6 +689,8 @@ def default_align(
             rename, arm = {}, " (r)"
             ok = match(chains["iter"], mixed, rename)
         if not ok:
+            if not seeds:
+                continue
             # the third arm: a split seed, applied by the caller's refinement
             for role in ("iter", "reduce"):
                 if chains[role] and seed(anchor, chains[role], ref_chains[role]):
@@ -1002,6 +1008,14 @@ class Kernel:
             else:
                 self.moves.append(f"split:{n}.{v}")
         aligned, self.wanted_split = default_align(members, self.sizes, self.cmp)
+        # to a fixed point: a member another anchor's component carried is
+        # renamed where that chain names its atoms only (PADDED_WRITE_DIGITS.md,
+        # pyhpc's where_77); each pass retires a candidate atom, so it ends
+        while aligned and not self.wanted_split:
+            more, _ = default_align(members, self.sizes, self.cmp, seeds=False)
+            if not more:
+                break
+            aligned += more
         self.moves += [f"size_default:{n}{arm}" for n, arm in aligned]
         self.moves += [
             f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque
