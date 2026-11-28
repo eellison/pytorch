@@ -272,6 +272,86 @@ class IterationRanges:
         return prefix_to_symt[self.prefix]
 
 
+def vars_and_sizes(
+    entries: list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]],
+    numel: sympy.Expr,
+    mint: Callable[[sympy.Expr, sympy.Expr], sympy.Symbol],
+) -> tuple[list[sympy.Symbol], list[sympy.Expr]]:
+    """The vars of one range tree used by an index with the gaps filled in,
+    outermost first, and their sizes. `entries` are the tree's entries the
+    index reads as (symbol, divisor, length); `mint(divisor, length)` names
+    the entry for an unused range (IterationRangesRoot.lookup, or a key on
+    the schedule tree's side, where a member's slots are not entries yet)."""
+    sizevars = V.graph.sizevars
+
+    def get_sort_key(
+        x: tuple[sympy.Symbol, sympy.Expr, sympy.Expr],
+    ) -> tuple[int, bool]:
+        """
+        Gets the key for sorting nodes. When two nodes have the
+        same divisor, the node with length as 1 should be handled
+        first so the current divisor is not changed after multiplied
+        node.length. Returns `not length_is_one_hint` for ascending
+        sort.
+        """
+        divisor_hint = sizevars.optimization_hint(x[1])
+        length_is_one_hint = sizevars.optimization_hint(x[2]) == 1
+        return (divisor_hint, not length_is_one_hint)
+
+    divisor = sympy.S.One
+    index_vars: list[sympy.Symbol] = []
+    sizes: list[sympy.Expr] = []
+
+    def add(symbol: sympy.Symbol, length: sympy.Expr) -> None:
+        nonlocal divisor
+        index_vars.append(symbol)
+        sizes.append(length)
+        divisor = divisor * length
+
+    for symbol, entry_divisor, length in sorted(entries, key=get_sort_key):
+        if not sizevars.statically_known_equals(entry_divisor, divisor):
+            # fill in unused index var
+            gap = FloorDiv(entry_divisor, divisor)
+            add(mint(divisor, gap), gap)
+            divisor = entry_divisor
+        add(symbol, length)
+    if not sizevars.statically_known_equals(numel, divisor):
+        # fill in unused index var
+        gap = FloorDiv(numel, divisor)
+        add(mint(divisor, gap), gap)
+
+    return [*reversed(index_vars)], [*reversed(sizes)]
+
+
+def combine_contiguous_dims(
+    index: sympy.Expr,
+    entries: list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]],
+    numel: sympy.Expr,
+    mint: Callable[[sympy.Expr, sympy.Expr], sympy.Symbol],
+) -> sympy.Expr:
+    """Merge the contiguous entries of one range tree that `index` reads
+    (SIMDKernel._combine_contiguous_dims); arguments as `vars_and_sizes`.
+    The schedule tree predicts TritonKernel's printed address with the same
+    call, so a change here moves both."""
+    if isinstance(index, (sympy.Integer, sympy.Symbol)):
+        return index
+    index_vars, sizes = vars_and_sizes(entries, numel, mint)
+    if len(sizes) <= 1:
+        return index
+    new_sizes, reindex, _prune = V.graph.sizevars._simplify_loops(
+        index_vars, sizes, index_prevent_reordering([index], index_vars, sizes)
+    )
+    if new_sizes == sizes:
+        return index
+    divisor = sympy.S.One
+    new_index_vars: list[sympy.Symbol] = []
+    for length in reversed(new_sizes):
+        new_index_vars.append(mint(divisor, length))
+        divisor = divisor * length
+    new_index_vars.reverse()
+    return sympy_subs(index, dict(zip(index_vars, reindex(new_index_vars))))
+
+
 class IterationRangesRoot(IterationRanges):
     """
     Root of a iteration range tree that represents a single
@@ -411,47 +491,23 @@ class IterationRangesRoot(IterationRanges):
     def construct(self, lengths: list[sympy.Expr]) -> list[sympy.Symbol]:
         return [e.symbol() for e in self.construct_entries(lengths)]
 
+    def entries_in(
+        self, index: sympy.Expr
+    ) -> list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]]:
+        """(symbol, divisor, length) of this tree's entries used in index"""
+        nodes = [V.kernel.range_tree_nodes.get(s) for s in index.free_symbols]
+        return [
+            (n.symbol(), n.divisor, n.length) for n in nodes if n and n.root is self
+        ]
+
+    def mint(self, divisor: sympy.Expr, length: sympy.Expr) -> sympy.Symbol:
+        return self.lookup(divisor, length).symbol()
+
     def vars_and_sizes(
         self, index: sympy.Expr
     ) -> tuple[list[sympy.Symbol], list[sympy.Expr]]:
         """Figure out vars from this tree used in index"""
-
-        def get_sort_key(x: IterationRangesEntry) -> tuple[int, bool]:
-            """
-            Gets the key for sorting nodes. When two nodes have the
-            same divisor, the node with length as 1 should be handled
-            first so the current divisor is not changed after multiplied
-            node.length. Returns `not length_is_one_hint` for ascending
-            sort.
-            """
-            divisor_hint = V.graph.sizevars.optimization_hint(x.divisor)
-            length_is_one_hint = V.graph.sizevars.optimization_hint(x.length) == 1
-            return (divisor_hint, not length_is_one_hint)
-
-        nodes = [V.kernel.range_tree_nodes.get(s) for s in index.free_symbols]
-        nodes = [n for n in nodes if n and n.root is self]
-        nodes.sort(key=lambda x: get_sort_key(x))
-        divisor = sympy.S.One
-        index_vars = []
-        sizes = []
-
-        def add(node):
-            nonlocal divisor
-            index_vars.append(node.symbol())
-            sizes.append(node.length)
-            divisor = divisor * node.length
-
-        for node in nodes:
-            if not V.graph.sizevars.statically_known_equals(node.divisor, divisor):
-                # fill in unused index var
-                add(self.lookup(divisor, FloorDiv(node.divisor, divisor)))
-                divisor = node.divisor
-            add(node)
-        if not V.graph.sizevars.statically_known_equals(self.numel, divisor):
-            # fill in unused index var
-            add(self.lookup(divisor, FloorDiv(self.numel, divisor)))
-
-        return [*reversed(index_vars)], [*reversed(sizes)]
+        return vars_and_sizes(self.entries_in(index), self.numel, self.mint)
 
 
 class IterationRangesEntry(IterationRanges):
@@ -862,19 +918,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """
         More aggressive simplification to merge contiguous dims
         """
-        if isinstance(index, (sympy.Integer, sympy.Symbol)):
-            return index
-        index_vars, sizes = tree.vars_and_sizes(index)
-        if len(sizes) <= 1:
-            return index
-        new_sizes, reindex, _prune = V.graph.sizevars._simplify_loops(
-            index_vars, sizes, index_prevent_reordering([index], index_vars, sizes)
+        return combine_contiguous_dims(
+            index, tree.entries_in(index), tree.numel, tree.mint
         )
-        if new_sizes == sizes:
-            return index
-        new_index_vars = tree.construct(new_sizes)
-        new_index = sympy_subs(index, dict(zip(index_vars, reindex(new_index_vars))))
-        return new_index
 
     def disable_reduction(self) -> contextlib.AbstractContextManager[None]:
         should_flush = self.range_trees[-1].is_loop or self.cooperative_reduction

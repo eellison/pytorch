@@ -17,6 +17,7 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 from typing import Any, TYPE_CHECKING
 
@@ -260,7 +261,7 @@ class _Recorder(DefaultHandler):
         counts and everything downstream follow. A member's slots are not
         entries of the kernel until spelled, so the names are keys here, not
         program symbols."""
-        from ..codegen.common import index_prevent_reordering
+        from ..codegen.simd import combine_contiguous_dims
 
         sv, prog = V.graph.sizevars, self.lw.prog
         slots = {ix.sym: ix for ix in prog.indices}
@@ -274,51 +275,14 @@ class _Recorder(DefaultHandler):
                 f"k_{dim.name}_{divisor}_{length}", integer=True, nonnegative=True
             )
 
-        for d in prog.dims:  # SIMDKernel._combine_contiguous_dims per tree
-            if isinstance(printed, (sympy.Integer, sympy.Symbol)):
-                break
-            nodes = [
-                slots[x]
+        for d in prog.dims:
+            entries = [
+                (x, slots[x].divisor, slots[x].length)
                 for x in printed.free_symbols
                 if x in slots and slots[x].dim is d
             ]
-            nodes.sort(
-                key=lambda ix: (
-                    sv.optimization_hint(ix.divisor),
-                    sv.optimization_hint(ix.length) != 1,
-                )
-            )
-            index_vars: list[sympy.Symbol] = []
-            sizes: list[sympy.Expr] = []
-            divisor = sympy.S.One
-            for ix in nodes:
-                if not sv.statically_known_equals(ix.divisor, divisor):
-                    index_vars.append(name(d, divisor, FloorDiv(ix.divisor, divisor)))
-                    sizes.append(FloorDiv(ix.divisor, divisor))
-                    divisor = ix.divisor
-                index_vars.append(ix.sym)
-                sizes.append(ix.length)
-                divisor = divisor * ix.length
-            if not sv.statically_known_equals(d.extent, divisor):
-                index_vars.append(name(d, divisor, FloorDiv(d.extent, divisor)))
-                sizes.append(FloorDiv(d.extent, divisor))
-            index_vars, sizes = index_vars[::-1], sizes[::-1]
-            if len(sizes) <= 1:
-                continue
-            new_sizes, reindex, _ = sv._simplify_loops(
-                index_vars,
-                sizes,
-                index_prevent_reordering([printed], index_vars, sizes),
-            )
-            if new_sizes == sizes:
-                continue
-            new_vars: list[sympy.Symbol] = []
-            divisor = sympy.S.One
-            for size in reversed(new_sizes):
-                new_vars.append(name(d, divisor, size))
-                divisor = divisor * size
-            printed = sympy_subs(
-                printed, dict(zip(index_vars, reindex(new_vars[::-1])))
+            printed = combine_contiguous_dims(
+                printed, entries, d.extent, functools.partial(name, d)
             )
         names = {
             x: name(slots[x].dim, slots[x].divisor, slots[x].length)
