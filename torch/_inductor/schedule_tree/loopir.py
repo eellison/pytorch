@@ -20,7 +20,10 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
+
+from ..utils import sympy_subs
 
 
 if TYPE_CHECKING:
@@ -135,6 +138,15 @@ class Load:  # masked-off lanes do not access memory and read `other`
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
     loc: int = -1  # record position (Program.tick); the first out's id by default
+    # the same address in the recording member's own slots (Inductor's
+    # range-tree entries for that node, member-only Index slots when the
+    # program's do not coincide): the text TritonKernel.load prints and keys
+    # its CSE and eviction policy on. Two members spell one address two ways
+    # (`x1` for a split var, `x2 // 2048` for a flat one) and Inductor keeps
+    # both loads, so the spelling is part of a Load's identity. None: the
+    # same as `index`. A pass that rewrites `index` drops it (verify checks
+    # the two denote one element)
+    spelled: sympy.Expr | None = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:
@@ -153,6 +165,7 @@ class Store:
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
     loc: int = -1  # record position (Program.tick), set by the lowering
+    spelled: sympy.Expr | None = None  # as Load.spelled: the member's own address
 
 
 @dataclasses.dataclass(eq=False)
@@ -713,6 +726,34 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     f"{where}: {v} made in segment {k} is used in segment {segs[sid]}"
                 )
 
+    def same_element(s: Load | Store) -> bool:
+        """`spelled` and `index`, each expanded through its slots into the
+        dims' flat symbols, address one element: provably under the dims'
+        extents, else at sample points (size hints for symbolic extents)."""
+        from ..sizevars import SizeVarAllocator
+        from ..virtualized import V
+
+        if s.spelled is None:
+            return True
+        # verify also runs on programs kept past their graph (tests, the census)
+        sv = getattr(V.graph, "sizevars", None) or SizeVarAllocator()
+        flat = {
+            d: sympy.Symbol(f"d_{d.name}", integer=True, nonnegative=True)
+            for d in prog.dims
+        }
+        slots = {
+            ix.sym: ModularIndexing(flat[ix.dim], ix.divisor, ix.length)
+            for ix in prog.indices
+        }
+        diff = sympy.expand(sympy_subs(s.index, slots) - sympy_subs(s.spelled, slots))
+        extents = {flat[d]: d.extent for d in prog.dims}
+        if sv.simplify_with_ranges(diff, extents) == 0:
+            return True
+        hints = {f: max(sv.optimization_hint(e), 1) for f, e in extents.items()}
+        points = [{f: (k * 7919 + 13) % h for f, h in hints.items()} for k in range(8)]
+        free = {x: 5 for x in diff.free_symbols if x not in flat.values()}
+        return all(sympy.sympify(diff.xreplace({**pt, **free})) == 0 for pt in points)
+
     def same_read(b: Barrier, ld: Load) -> bool:
         return (
             b.buf is ld.buf
@@ -839,6 +880,10 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                             )
                 crossing.add(s.out)  # issued outside a loop it survives the loop
                 load_of.setdefault(s.out, s)
+                if not same_element(s):
+                    problems.append(
+                        f"load {s.out}: spelled {s.spelled} is not its address {s.index}"
+                    )
                 for m in lanes(s.mask, pred_stack[-1]):
                     check_use(m, f"load {s.buf}")
                     if m.dtype not in (None, torch.bool):
@@ -869,6 +914,10 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         f"store {s.buf.name}: {st} stored again after a scatter"
                     )
                 stored.setdefault(st, (s.buf.name, s.index, scattered))
+                if not same_element(s):
+                    problems.append(
+                        f"store {s.buf.name}: spelled {s.spelled} is not its address {s.index}"
+                    )
                 for open_loop in stored_in:
                     open_loop.add(st)
                 if not loops:
@@ -960,8 +1009,12 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
 
 
 def default_other(dtype: Any) -> Any:
-    """The `other` a load spells with no ops.masked value: TritonKernel.load's."""
-    return 0.0 if dtype is not None and dtype.is_floating_point else 0
+    """The `other` a load spells with no ops.masked value: TritonKernel.load's
+    `other=0.0` whatever the dtype (an int or bool load reads 0.0 too),
+    `other=0` for a float8_e4m3fn input stored as uint8 (CUDA before sm89)."""
+    from ..codegen.triton_utils import use_uint8_triton_storage_for_cuda_float8_e4m3fn
+
+    return 0 if use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype) else 0.0
 
 
 def _outs(x: Any) -> str:
@@ -992,7 +1045,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             lines.append(f"{pad}{s.out} = {s.name}({', '.join(args)})")
         elif isinstance(s, Load):
             m = "" if s.mask is None else f", mask={s.mask}, other={s.other}"
-            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}")
+            sp = "" if s.spelled is None else f" spelled {s.spelled}"
+            lines.append(f"{pad}{s.out} = load {s.buf}[{s.index}]{m}{sp}")
         elif isinstance(s, Store):
             m = "" if s.mask is None else f", mask={s.mask}"
             lines.append(f"{pad}store {s.buf}[{s.index}] = {s.value}{m}")

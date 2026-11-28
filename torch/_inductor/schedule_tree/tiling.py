@@ -24,13 +24,17 @@ from typing import Any, TYPE_CHECKING
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Identity
 
 from ..dependencies import ReadWrites
-from ..tiling_utils import analyze_normalized, FusedNormalizedReadsWrites
-from ..utils import sympy_product, sympy_subs
+from ..tiling_utils import (
+    analyze_normalized,
+    FusedNormalizedReadsWrites,
+    merge_normalized_accesses,
+    node_access_exprs,
+    simplify_normalized_accesses,
+)
+from ..utils import sympy_product
 from ..virtualized import V
-from .structure import WHOLE
 
 
 if TYPE_CHECKING:
@@ -206,14 +210,16 @@ def normalized_read_writes(
             if e is None:
                 return None
             subs[v] = e
-        for a in m.accesses:
-            if a.buf not in (outputs if a.is_write else inputs) or a.index is WHOLE:
-                continue
-            index = a.index.replace(Identity, lambda x: x)
-            expr = sv.simplify_with_ranges(sympy_subs(index, subs), ranges)
-            (writes if a.is_write else reads)[expr].add(a.buf)
+        if m.body is None:
+            return None
+        # extract_normalized_read_writes's own per-node block, with the
+        # structure's var mapping in place of apply_var_mapping's
+        own_reads, own_writes = node_access_exprs(m.body, inputs, outputs)
+        merge_normalized_accesses(own_reads, subs, reads)
+        merge_normalized_accesses(own_writes, subs, writes)
+    reads, writes = simplify_normalized_accesses(reads, writes, ranges)
     return FusedNormalizedReadsWrites(
-        OrderedSet(pw_vars), OrderedSet(red_vars), dict(reads), dict(writes), ranges
+        OrderedSet(pw_vars), OrderedSet(red_vars), reads, writes, ranges
     )
 
 

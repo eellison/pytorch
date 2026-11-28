@@ -32,7 +32,11 @@ from torch.utils._triton import get_triton_version
 
 from .. import config, ir
 from ..codegen.common import CSEVariable, DeferredLine
-from ..codegen.simd import constant_repr, IterationRangesRoot
+from ..codegen.simd import (
+    constant_repr,
+    DerivedIterationRangesRoot,
+    IterationRangesRoot,
+)
 from ..codegen.triton import is_sympy_integer_like, TritonKernel, TritonSymbols
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
@@ -245,6 +249,20 @@ class Adapter(TritonKernel):
             )
         return trees
 
+    def _supports_load_index_basis_reuse(self) -> bool:
+        """TritonKernel's rule minus its own-class check: a reduction kernel's
+        flat load of a buffer already loaded through a complete split basis
+        in the live CSE scope is spelled on that basis (#188180); the Emitter
+        clears the bases where TritonKernel invalidates, at a loop close."""
+        return (
+            self.features.is_reduction()
+            and not self.cooperative_reduction
+            and not any(
+                isinstance(tree, DerivedIterationRangesRoot)
+                for tree in self.range_trees
+            )
+        )
+
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
         """TritonKernel's section for a load or a bounds check: after the mask
         or index value it depends on (compute), else with the loads. Hoisting
@@ -330,7 +348,10 @@ class Emitter:
         # may exceed Triton's tensor numel, so the tree's kernels omit it
         self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
-        self.entry: dict[Index, Any] = {}
+        self.entry: dict[Index, Any] = {}  # program slot -> range-tree entry
+        self.spelled_entries: OrderedSet[Any] = (
+            OrderedSet()
+        )  # entries some statement spells
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -352,15 +373,30 @@ class Emitter:
         return f"{self.prefix[d].upper()}BLOCK"
 
     def define_entry(self, ix: Index) -> None:
-        """Entries are defined up front, not at first use as in Inductor, so
-        SIMDKernel.codegen_indexing's host-side precompute of symbolic
-        products (ps0 = 384*s0) is applied here."""
+        """Define a program slot's entry up front, in the slots' order
+        (Inductor's numbering, which is also its first-use order in nearly
+        every kernel: the TTIR cross-check reads instruction order), with
+        SIMDKernel.codegen_indexing's host-side precompute of a symbolic
+        product (ps0 = 384*s0). Only a slot some statement spells: the dry
+        pass (`name_sizes`) saw which, so an entry nothing uses is never
+        written and its product never becomes a kernel argument; entries the
+        spelling creates (combine_contiguous_dims) are written at first use."""
         e = self.entry[ix]
+        if e not in self.spelled_entries:
+            return
         sv = V.graph.sizevars
         reps = {ps: sv.lookup_precomputed_size(ps) for ps in e.precomputed_args()}
         if reps:
             e.expr = sympy_subs(e.expr, reps)
         e.codegen()
+
+    def address(self, s: Load | Store) -> sympy.Expr:
+        """The address TritonKernel spells: in the recording member's own
+        coordinates when the statement carries them (`spelled`), else the
+        program's indices."""
+        if s.spelled is not None:
+            return s.spelled.xreplace(self.sub)
+        return s.index.xreplace(self.sub)
 
     def source(self) -> str:
         k, p = self.k, self.p
@@ -540,7 +576,7 @@ class Emitter:
         k.root = k.tree_env = scratch
         for s in sorted(self.spelling(self.p.body), key=lambda s: s.loc):
             if isinstance(s, (Load, Store)):
-                index = s.index.xreplace(self.sub)
+                index = self.address(s)
                 if isinstance(s, Store) and s.buf.role == "workspace":
                     index = index + self.workspace[s.buf][2]
                 k.rename_indexing(k.prepare_indexing(index))
@@ -570,6 +606,7 @@ class Emitter:
                 for e in sizes:
                     k.rename_indexing(sympy.sympify(e))
         k.predicted = list(k.args.sizevars)
+        self.spelled_entries = scratch.emitted
         k.root = k.tree_env = None
 
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
@@ -731,18 +768,20 @@ class Emitter:
         (by identity), and the kernel's prologue, must be empty. A non-empty
         one is text already lost, an error."""
         k = self.k
-        own = {
-            id(b)
-            for b in (
-                env.header,
-                env.loads,
-                env.compute,
-                env.stores,
-                env.combine,
-                env.post,
-                env.code,
-            )
-        }
+        own = OrderedSet(
+            [
+                id(b)
+                for b in (
+                    env.header,
+                    env.loads,
+                    env.compute,
+                    env.stores,
+                    env.combine,
+                    env.post,
+                    env.code,
+                )
+            ]
+        )
         unbound = [(f.name, getattr(k.env, f.name)) for f in dataclasses.fields(k.env)]
         unbound.append(("prologue", k.prologue))
         for name, buf in unbound:
@@ -942,7 +981,7 @@ class Emitter:
         counts = k._load_counts
         counts[name] += 1
         dtype = V.graph.get_dtype(name)
-        index = s.index.xreplace(self.sub)
+        index = self.address(s)
         mask = None if s.mask is None else self.val[s.mask]
         saved = k.active
         # as TritonKernel: outside nodes see only the grid trees; loads of the
@@ -956,6 +995,7 @@ class Emitter:
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
+        index = k._reuse_load_index_basis(name, index)
         gathered = any(x in self.p.indirect for x in s.index.free_symbols)
         scalar = is_sympy_integer_like(index)
         unspec = should_unwrap_unspec_arg(name)
@@ -1012,7 +1052,7 @@ class Emitter:
                 expected = counts[name]
 
                 def decide_later() -> str:
-                    if counts[name] > expected and rindex:
+                    if counts[name] > expected and (rindex or gathered):
                         return "evict_last"
                     return "evict_first"
 
@@ -1042,7 +1082,15 @@ class Emitter:
             counts[name] -= 1
             if not gathered:
                 k.num_load -= 1
-        v.mask_vars = indexing.mask_vars
+        # TritonKernel names a range-tree mask by its string; the program's
+        # bound mask var (the override) would ride along as an object and
+        # meet its own name again through a gathered index (`xmask & xmask`)
+        v.mask_vars = OrderedSet()
+        for m in indexing.mask_vars:
+            if k.tree_env is not None and k.tree_env.is_tree_mask(m):
+                v.mask_vars.update(str(m).split(" & "))
+            else:
+                v.mask_vars.add(m)
         if scalar and not unspec:
             line = f"tl.broadcast_to({v}, {indexing.expand_str})"
             v = k.cse.generate(code, line, dtype=dtype, shape=indexing.expand_shape)
@@ -1098,7 +1146,7 @@ class Emitter:
                 if self.prefix[d] in saved and (d.axis is None or d in spans)
             )
         try:
-            index = s.index.xreplace(self.sub)
+            index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
             # the lowering masks every dim the value spans; a value spanning a
             # masked dim its mask does not cover would store garbage lanes
@@ -1329,6 +1377,7 @@ class Emitter:
             for key in [key for key, v in d.items() if v in self.scalar_loads]:
                 del d[key]
             e = e.parent
+        self.k.cse._load_index_states.clear()  # TritonCSE.invalidate's half
 
     def loop(self, env: Env, lp: Loop) -> None:
         """The loop body is built in a child env and spliced after the parent

@@ -30,6 +30,7 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 
 if TYPE_CHECKING:
+    from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import (
         BaseSchedulerNode,
         FusedSchedulerNode,
@@ -544,6 +545,59 @@ def apply_var_mapping(
     }
 
 
+def node_access_exprs(
+    body: "LoopBody", inputs: OrderedSet[str], outputs: OrderedSet[str]
+) -> tuple[dict[sympy.Expr, OrderedSet[str]], dict[sympy.Expr, OrderedSet[str]]]:
+    """A node body's read and write expressions per buffer, keyed by the raw
+    body expression (the normalization's unit of deduplication)."""
+    # TODO - will the names for all the inputs/outputs accurately
+    # reflect mutation, or do I need to remap with mutation_real_name
+    n_reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
+    n_writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
+    for inp in inputs:
+        for expr in body.get_all_read_expr(inp):
+            n_reads[expr].add(inp)
+    for out in outputs:
+        for expr in body.get_all_write_expr(out):
+            n_writes[expr].add(out)
+    return n_reads, n_writes
+
+
+def merge_normalized_accesses(
+    own: dict[sympy.Expr, OrderedSet[str]],
+    var_map: dict[sympy.Symbol, sympy.Expr],
+    fused: dict[sympy.Expr, OrderedSet[str]],
+) -> None:
+    """Map one node's accesses into the normalized vars and merge them into
+    the fused table. Two body expressions of one node that map alike keep
+    the later one's buffers (a dict comprehension); across nodes the buffer
+    sets union. The schedule tree's tiling mirrors this block exactly: what
+    is scored is a heuristic input."""
+
+    # We create Identity sympy.Functions to prevent expansion to int64,
+    # unwrap for tiling analysis.
+    def remove_identity(expr: sympy.Expr) -> sympy.Expr:
+        return expr.replace(Identity, lambda x: x)
+
+    mapped = {sympy_subs(remove_identity(e), var_map): v for e, v in own.items()}
+    for expr, buf_names in mapped.items():
+        fused[expr] |= buf_names
+
+
+def simplify_normalized_accesses(
+    reads: dict[sympy.Expr, OrderedSet[str]],
+    writes: dict[sympy.Expr, OrderedSet[str]],
+    ranges: dict[sympy.Symbol, sympy.Expr],
+) -> tuple[dict[sympy.Expr, OrderedSet[str]], dict[sympy.Expr, OrderedSet[str]]]:
+    """The fused tables with their keys simplified under the normalized
+    ranges; keys that simplify alike keep the later one's buffers."""
+    simplify = V.graph.sizevars.simplify_with_ranges
+    return (
+        {simplify(r, ranges): v for r, v in reads.items()},
+        {simplify(w, ranges): v for w, v in writes.items()},
+    )
+
+
 def extract_normalized_read_writes(
     node: Union["_FusedNodeView", "FusedSchedulerNode", "SchedulerNode"],
 ) -> FusedNormalizedReadsWrites | None:
@@ -580,20 +634,7 @@ def extract_normalized_read_writes(
             continue
 
         body = n._body
-
-        n_reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-        n_writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-
-        # TODO - will the names for all the inputs/outputs accurately
-        # reflect mutation, or do I need to remap with mutation_real_name
-        for inp in inputs:
-            for expr in body.get_all_read_expr(inp):
-                n_reads[expr].add(inp)
-
-        for out in outputs:
-            for expr in body.get_all_write_expr(out):
-                n_writes[expr].add(out)
-
+        n_reads, n_writes = node_access_exprs(body, inputs, outputs)
         if not n_reads and not n_writes:
             continue
 
@@ -631,32 +672,10 @@ def extract_normalized_read_writes(
             new_ranges,
             return_getters_groups,
         )
+        merge_normalized_accesses(n_reads, var_map, reads)
+        merge_normalized_accesses(n_writes, var_map, writes)
 
-        # We create Identity sympy.Functions to prevent expansion to int64,
-        # unwrap for tiling analysis.
-        def remove_identity(expr: sympy.Expr) -> sympy.Expr:
-            return expr.replace(Identity, lambda x: x)
-
-        n_reads_new = {
-            sympy_subs(remove_identity(read), var_map): v for read, v in n_reads.items()
-        }
-        n_writes_new = {
-            sympy_subs(remove_identity(write), var_map): v
-            for write, v in n_writes.items()
-        }
-
-        for expr, buf_names in n_reads_new.items():
-            reads[expr] |= buf_names
-
-        for expr, buf_names in n_writes_new.items():
-            writes[expr] |= buf_names
-
-    reads = {
-        V.graph.sizevars.simplify_with_ranges(r, ranges): v for r, v in reads.items()
-    }
-    writes = {
-        V.graph.sizevars.simplify_with_ranges(w, ranges): v for w, v in writes.items()
-    }
+    reads, writes = simplify_normalized_accesses(reads, writes, ranges)
 
     fused_out = FusedNormalizedReadsWrites(
         norm_pw_vars,  # type: ignore[arg-type]

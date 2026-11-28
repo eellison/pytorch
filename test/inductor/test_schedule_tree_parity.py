@@ -14,6 +14,8 @@ import unittest
 import unittest.mock
 from typing import Any
 
+import sympy
+
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
@@ -27,11 +29,11 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
+from torch.utils._ordered_set import OrderedSet
 
 
 # ---------------------------------------------------------------- canonical form
 
-_EVICTION = re.compile(r", eviction_policy='evict_\w+'")
 _REDUCE_OP = re.compile(
     r"^((?:tl|triton_helpers)\.(?:sum|max|min|max2|min2|prod|any|xor_sum|welford\w*))\("
 )
@@ -99,15 +101,14 @@ _OPS = re.compile(
 )
 
 
-def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
-    """(decorator + signature + raw op counts, body lines, grid-mask wheres
-    dropped, duplicate loads merged) with kernel names, hashes, index
-    entries, SSA names, broadcast aliases and reduce-resize spellings
-    normalized. The decorator/meta and the signature stay verbatim; the
-    counts of loads, stores, atomics and reductions in the raw text are part
-    of the head, so no canonicalization can merge two of them away, except
-    the counted merge of a second load of one address (the head's load
-    counts are reduced by it so the rule, not the head, reports it)."""
+def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
+    """(decorator + signature + raw op counts, body lines, dead grid-mask
+    wheres dropped, duplicate reductions merged, textual duplicate loads,
+    repeated asserts) with kernel names, hashes, index entries, SSA names,
+    broadcast aliases and reduce-resize spellings normalized. The
+    decorator/meta and the signature stay verbatim; the counts of loads,
+    stores, atomics and reductions in the raw text are part of the head, so
+    no canonicalization can merge two of them away."""
     start = src.find("@triton_heuristics")
     jit = src.find("@triton.jit", start)
     head = src[start:jit]
@@ -135,13 +136,14 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         m.group(1) for l in lines if (m := re.match(r"^\s*(\w+) = ", l))
     )
     carried = {n for n, c in assigned.items() if c > 1}
-    dup_loads: dict[
-        str, tuple[str, int]
-    ] = {}  # load rhs sans eviction -> (name, indent)
-    merged_loads = 0
-    # loads spelled identically twice (Inductor's CSE never writes these; a
-    # tree pair whose two spellings of one address collapse under the atoms
-    # does): counted apart, adjusted alike, judged against the other side
+    # names read by some later line: a `tl.where` on the grid masks whose
+    # result nothing reads is dead text (Inductor's pre-mask of a persistent
+    # welford value); a live one is a real select and stays visible
+    used = collections.Counter(
+        n for l in lines for n in re.findall(r"\b\w+\b", l.split(" = ", 1)[-1])
+    )
+    # loads spelled identically twice: Inductor's CSE never writes these, so
+    # a side with one the other lacks is semantic
     text_dup_loads = 0
     merged_reductions: collections.Counter[str] = collections.Counter()
     # a loop-invariant assert Inductor writes once per segment (its CSE is
@@ -158,8 +160,6 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         # not in a sibling loop body
         for rhs in [k for k, (_, d) in defs.items() if d > indent]:
             del defs[rhs]
-        for rhs in [k for k, (_, d) in dup_loads.items() if d > indent]:
-            del dup_loads[rhs]
         m = _ENTRY.match(s)
         if m and _eval_index(_subst(m.group("rhs"), entries)) is not None:
             entries[m.group("name")] = "(" + _subst(m.group("rhs"), entries) + ")"
@@ -181,14 +181,14 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         if mc:  # scalar constants are inlined, so an extra one shifts no names
             alias[mc.group(1)] = mc.group(2)
             continue
-        # lanes outside the grid masks are never stored nor reduced over, so a
-        # where on them alone is a no-op; dropping it is the counted rule
-        # grid_mask_where when only one side has it
+        # a where on the grid masks alone whose result is never read is dead
+        # text; dropping it is the counted rule grid_mask_where when Inductor
+        # alone has it (TritonKernel.reduction masks a persistent welford
+        # value before its fallback masks it again); a live one stays
         mw = re.match(
             r"^(\w+) = tl\.where\(((?:[xyz]mask(?: & )?)+), (\w+), [^,]+\)$", s
         )
-        if mw:
-            alias[mw.group(1)] = mw.group(3)
+        if mw and not used[mw.group(1)]:
             grid_wheres += 1
             continue
         md = re.match(r"^(\w+) = (.+)$", s)
@@ -219,37 +219,14 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
                 dup_asserts += 1
                 continue
             seen_asserts.add(s)
-        # the same address loaded again with only the eviction policy changed
-        # (Inductor spells one address two ways across members and does not
-        # CSE them): the counted rule merged_duplicate_load when only one side
-        # has the second load. Conditions (PARITY.md, named rules): same
-        # pointer, address, mask and other (the key); the pointer is a plain
-        # input never stored in the kernel; the surviving load's line, with
-        # its eviction policy, still has to match the other side's first load
-        ml = re.match(r"^(\w+) = (tl\.load\((in_ptr\d+) \+ .+)$", s)
-        if ml and ml.group(1) not in carried and ml.group(3) not in stored_ptrs:
-            key = _EVICTION.sub("", ml.group(2))
-            if key in dup_loads and dup_loads[key][1] <= indent:
-                alias[ml.group(1)] = dup_loads[key][0]
-                merged_loads += 1
-                continue
-            dup_loads[key] = (ml.group(1), indent)
-        # conjunction temporaries are spelled inline and sorted, as Inductor's
+        # conjunction temporaries are spelled inline, as Inductor's
         mb = re.match(r"^(\w+) = (\w+(?: & \w+)+)$", s)
         if mb:
-            alias[mb.group(1)] = " & ".join(_sorted_names(mb.group(2).split(" & ")))
+            alias[mb.group(1)] = mb.group(2)
             continue
-        s = re.sub(
-            r"(tl\.(?:load|store|where)\(.*?, |tl\.where\()([\w ]*&[\w &]*)(,|\))",
-            lambda mm: mm.group(1)
-            + " & ".join(_sorted_names(mm.group(2).split(" & ")))
-            + mm.group(3),
-            s,
-        )
         s = re.sub(r"tl\.where\(((?:[xyz]mask & )+)", "tl.where(", s)
         s = re.sub(r"(tl\.where\([\w &]*?) & [xyz]mask(?=[, &])", r"\1", s)
         s = re.sub(r"tl\.full\(\[(?:1, )*1\], ([^,]+), tl\.\w+\)", r"\1", s)
-        s = re.sub(r"(?<![\w.])0\.0(?![\w.])", "0", s)
         out.append((len(l) - len(l.lstrip())) // 4 * "    " + s)
     names: dict[str, str] = {}
 
@@ -257,17 +234,18 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
         return names.setdefault(m.group(0), f"v{len(names)}")
 
     out = [_SSA.sub(ren, l) for l in out]
-    # the merged loads leave the head's load counts: the rule accounts for them
-    sig = re.sub(
-        r"\('tl\.load', (\d+)\)",
-        lambda m: f"('tl.load', {int(m.group(1)) - merged_loads})",
-        sig,
-    )
-    head = re.sub(
-        r"'num_load': (\d+)",
-        lambda m: f"'num_load': {int(m.group(1)) - merged_loads}",
-        head,
-    )
+    # `&` chains sorted by the renamed (text-order) names: Inductor numbers a
+    # hoisted load at encounter, the tree where it writes it, so the raw
+    # numbers would order one conjunction two ways; `&` on i1 commutes and
+    # the operand sets still have to agree
+    out = [
+        re.sub(
+            r"\b\w+(?: & \w+)+\b",
+            lambda m: " & ".join(_sorted_names(m.group(0).split(" & "))),
+            l,
+        )
+        for l in out
+    ]
     for op_name, n in merged_reductions.items():
         sig = re.sub(
             rf"\('{re.escape(op_name)}', (\d+)\)",
@@ -277,15 +255,7 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int]:
     # num_reduction counts ops.reduction calls on both sides (a cache hit
     # is still a call), so it is not touched: only the raw op count was
     n_red = sum(merged_reductions.values())
-    return (
-        head + sig,
-        out,
-        grid_wheres,
-        merged_loads,
-        n_red,
-        text_dup_loads,
-        dup_asserts,
-    )
+    return head + sig, out, grid_wheres, n_red, text_dup_loads, dup_asserts
 
 
 def _canon_assert(s: str) -> str:
@@ -377,41 +347,28 @@ def _hunks(a: list[str], b: list[str]) -> list[tuple[list[str], list[str]]]:
     return out
 
 
-def _fewer_loads(head: str, n: int) -> str:
-    if not n:
-        return head
-    head = re.sub(
-        r"\('tl\.load', (\d+)\)", lambda m: f"('tl.load', {int(m.group(1)) - n})", head
-    )
-    return re.sub(
-        r"'num_load': (\d+)", lambda m: f"'num_load': {int(m.group(1)) - n}", head
-    )
-
-
 def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     """{'head': bool (decorator, signature and raw op counts identical),
     'rules': Counter (canonicalizations applied to one side only),
     'semantic': [(minus, plus), ...]}. There are no rewrite rules: any
     remaining hunk is semantic."""
-    h0, b0, w0, d0, r0, t0, a0 = canonicalize_kernel(inductor_src)
-    h1, b1, w1, d1, r1, t1, a1 = canonicalize_kernel(tree_src)
+    h0, b0, w0, r0, t0, a0 = canonicalize_kernel(inductor_src)
+    h1, b1, w1, r1, t1, a1 = canonicalize_kernel(tree_src)
     rules: collections.Counter[str] = collections.Counter()
-    if w0 != w1:
-        rules["grid_mask_where"] = abs(w0 - w1)
+    semantic = list(_hunks(b0, b1))
+    # Inductor's own dead text is the rule; dead text on the tree side is
+    # the tree emitting dead code
+    if w0 > w1:
+        rules["grid_mask_where"] = w0 - w1
+    elif w1 > w0:
+        semantic.append(([], [f"dead grid-mask where x{w1 - w0}"]))
     if a0 != a1:
         rules["merged_loop_invariant_assert"] = abs(a0 - a1)
-    if d0 != d1:
-        rules["merged_duplicate_load"] = abs(d0 - d1)
     if r0 != r1:
         rules["merged_duplicate_reduction"] = abs(r0 - r1)
-    semantic = list(_hunks(b0, b1))
     # a load spelled identically twice on one side is a second load the other
-    # side does not have, unless the other side has the pair in two spellings
-    # (the named rule's case: the same address, one more load); only then do
-    # the load counts adjust for it, alike on both sides
-    if d0 + t0 == d1 + t1:
-        h0, h1 = _fewer_loads(h0, t0), _fewer_loads(h1, t1)
-    elif t0 != t1:
+    # side does not have
+    if t0 != t1:
         semantic.append(
             ([f"duplicate load text x{t0}"], [f"duplicate load text x{t1}"])
         )
@@ -465,6 +422,53 @@ def _symbolic_radix(name="red"):
 
 def ln(x, w, b):
     return torch.nn.functional.layer_norm(x, (x.shape[-1],), w, b)
+
+
+def _logit_chain(t):
+    t = torch.sigmoid(t + 0.5).clamp(1e-4, 0.9999)
+    t = torch.where(t < 1e-6, 1e-6, torch.where(t > 0.999999, 0.999999, t))
+    return torch.log(t / (1 - t))
+
+
+def two_spellings(u, v, w):
+    a = _logit_chain(u[:, None]) - _logit_chain(u[None, :])  # realized: 2 users
+    g = ((v[:, None] * v[None, :]) > 0).float().view(-1) != 0
+    s = (w[:, None] - w[None, :]).clamp(-8.1, 8.1).sigmoid().view(-1)
+    p = (v[:, None] + v[None, :]).view(-1)
+    out = (s - torch.sigmoid(a.view(-1))) * torch.where(g, 2.0, 3.0)
+    return out * p + torch.sigmoid(a).view(-1)
+
+
+def basis_reuse(x, b):
+    # Inductor's #188180: the persistent reduction splits the pointwise
+    # domain (1024, 96) for the bias read; the flat epilogue's load of x is
+    # rewritten onto that split basis and CSEs with the body's load
+    h = x + b
+    m = h.mean(-1, keepdim=True)
+    return (x - m).reshape(-1, 128) * 2
+
+
+def tiling_overwrite(a, s, b, t):
+    # kernel_91 of an ads full graph (INTERNAL_TEXT_PARITY item 2): two
+    # looped reductions over one r=128, one over (16, 4096) reading s through
+    # `x0 // 128`, one over (16, 32, 128) reading t through its own var. The
+    # two raw reads normalize to one bucket whose buffer set Inductor's dict
+    # overwrite keeps from the later member only; on the full graph scoring
+    # both flipped the tiling to y/x (the wrapper's launch with it). The
+    # overwrite itself is pinned by test_normalized_bucket_overwrite
+    c = 0.0078125
+    s4 = s.float()[:, :, :, None].expand(16, 128, 32, 128).reshape(16, 128, 4096)
+    r1 = ((a + s4 * c) * b.float()).sum(1)
+    r2 = (b.view(16, 128, 32, 128).float() * t[:, :, :, None]).sum(1)
+    return r1, r2
+
+
+def dead_entry(a, w):
+    # a dim no index names (the repeat): its entry is never written, so its
+    # symbolic product never becomes a precomputed size of the graph
+    sm = torch.softmax(w.float(), -1)
+    v = (a.view(-1, 2, 256) * sm.unsqueeze(-1).half()).sum(1)
+    return v.repeat(23, 1, 1)
 
 
 def t5_softmax_bwd(scores, bias_qkh, mx, s, gp):
@@ -610,6 +614,40 @@ def _fixtures():
             lambda x: torch.var_mean(x, -1),
             (r(1000, 512, device=d),),
         ),
+        # the internal census's 280x256 fp16 var_mean (MRS): the same dead
+        # where ahead of Inductor's welford fallback
+        "welford_persistent_f16": (
+            lambda x: torch.var_mean(x.float(), -1, correction=0),
+            (r(280, 256, device=d, dtype=torch.float16),),
+        ),
+        # INTERNAL_TEXT_PARITY item 1: a realized (2048, 2048) node fused
+        # with a flat consumer that reads broadcast views; the flat member
+        # spells its loads `x2 // 2048` / `x2 % 2048` where the split one
+        # spells `x1` / `x0`, and Inductor keeps both loads of in_ptr1 with
+        # their own eviction policies (Load.spelled)
+        "two_spellings": (
+            two_spellings,
+            tuple(r(2048, device=d) for _ in range(3)),
+        ),
+        "tiling_overwrite": (
+            tiling_overwrite,
+            (
+                r(16, 128, 4096, device=d),
+                r(16, 128, 32, device=d, dtype=torch.bfloat16),
+                r(16, 128, 4096, device=d, dtype=torch.bfloat16),
+                r(16, 128, 32, device=d),
+            ),
+        ),
+        # item 4: gathered loads under a cat predicate downstream of a
+        # tree-masked load (`tmp12 & xmask`, not `& xmask & xmask`)
+        "cat_index": (
+            lambda a, b, idx: torch.cat([a, b], -1)[idx],
+            (
+                r(1000, 128, device=d, dtype=torch.float16),
+                r(1000, 128, device=d, dtype=torch.float16),
+                torch.randint(0, 1000, (900,), device=d),
+            ),
+        ),
         "argmax_looped": (lambda y: y.argmax(-1), (r(1000, 5408, device=d),)),
         "argmax_persistent": (lambda y: y.argmax(-1), (r(1000, 512, device=d),)),
         "argmin_persistent_half": (
@@ -684,8 +722,10 @@ class TestParityClassifier(TestCase):
         self.assertTrue(r["semantic"])
 
     def test_duplicate_load_two_spellings_vs_one(self):
-        # Inductor spells one address two ways (the named rule's case); the
-        # tree's atoms spell the pair the same: the same two loads, the rule
+        # Inductor spells one address two ways and keeps both loads; a side
+        # spelling the pair identically has a load Inductor's CSE would have
+        # dropped: semantic (the former rule merged_duplicate_load is gone,
+        # the tree spells each load as its member does)
         two_ways = _kernel(
             "tmp0 = tl.load(in_ptr0 + (2*xindex), xmask)",
             "tmp1 = tl.load(in_ptr0 + (xindex + xindex), xmask)",
@@ -699,9 +739,48 @@ class TestParityClassifier(TestCase):
             "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
         )
         r = classify(two_ways, same)
-        self.assertEqual(dict(r["rules"]), {"merged_duplicate_load": 1})
-        self.assertFalse(r["semantic"], r["semantic"])
-        self.assertTrue(r["head"])
+        self.assertEqual(dict(r["rules"]), {})
+        self.assertTrue(r["semantic"], r["semantic"])
+        self.assertFalse(classify(two_ways, two_ways)["semantic"])
+
+    def test_conjunction_order_follows_text_order(self):
+        # Inductor numbers a hoisted load at encounter (tmp11 written ahead
+        # of the loop), the tree where it is written (tmp9): the same
+        # conjunction sorts two ways by raw number, one way by text order
+        a = _kernel(
+            "tmp11 = tl.load(in_ptr1 + (xindex), xmask)",
+            "tmp9 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp10 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp12 = tmp9 & tmp10",
+            "tmp13 = tmp12 & tmp11",
+            "tl.store(out_ptr0 + (xindex), tmp13, xmask)",
+        )
+        b = _kernel(
+            "tmp9 = tl.load(in_ptr1 + (xindex), xmask)",
+            "tmp10 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp11 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp12 = tmp10 & tmp11",
+            "tmp13 = tmp12 & tmp9",
+            "tl.store(out_ptr0 + (xindex), tmp13, xmask)",
+        )
+        c = _kernel(
+            "tmp9 = tl.load(in_ptr1 + (xindex), xmask)",
+            "tmp10 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp11 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp12 = tmp10 & tmp11",
+            "tmp13 = tmp12 & tmp10",
+            "tl.store(out_ptr0 + (xindex), tmp13, xmask)",
+        )
+        self.assertFalse(classify(a, b)["semantic"], classify(a, b)["semantic"])
+        self.assertTrue(classify(a, c)["semantic"])
+
+    def test_other_zero_spelling_visible(self):
+        # TritonKernel.load spells other=0.0 for every dtype; `other=0` is
+        # a different line, not a normalized one
+        a = _kernel("tmp0 = tl.load(in_ptr0 + (xindex), xmask, other=0.0)", _STORE)
+        b = _kernel("tmp0 = tl.load(in_ptr0 + (xindex), xmask, other=0)", _STORE)
+        self.assertTrue(classify(a, b)["semantic"])
+        self.assertFalse(classify(a, a)["semantic"])
 
     def test_repeated_assert_is_a_counted_rule_missing_assert_is_not(self):
         twice = _kernel(
@@ -747,20 +826,83 @@ class TestParityClassifier(TestCase):
         self.assertEqual(dict(r["rules"]), {})
         self.assertTrue(r["semantic"], r["semantic"])
 
-    def test_grid_mask_where_is_a_counted_rule(self):
-        a = _kernel(
+    def test_grid_mask_where_counts_inductor_dead_text_only(self):
+        # Inductor's dead `tl.where` on the grid masks (nothing reads tmp1)
+        # is the rule; a live one is a select the other side lacks; a dead
+        # one on the tree side is the tree emitting dead code
+        dead = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tl.where(xmask, tmp0, 0)",
+            "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        live = _kernel(
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
             "tmp1 = tl.where(xmask, tmp0, 0)",
             "tl.store(out_ptr0 + (xindex), tmp1, xmask)",
         )
-        b = _kernel(
+        none = _kernel(
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
             "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
         )
-        r = classify(a, b)
+        r = classify(dead, none)
         self.assertEqual(dict(r["rules"]), {"grid_mask_where": 1})
         self.assertFalse(r["semantic"])
-        self.assertEqual(dict(classify(a, a)["rules"]), {})
+        self.assertEqual(dict(classify(dead, dead)["rules"]), {})
+        r = classify(live, none)
+        self.assertEqual(dict(r["rules"]), {})
+        self.assertTrue(r["semantic"])
+        r = classify(none, dead)
+        self.assertEqual(dict(r["rules"]), {})
+        self.assertTrue(r["semantic"])
+
+    def test_default_other_is_inductors(self):
+        # TritonKernel.load: `other=0.0` for every dtype, `other=0` only for a
+        # float8_e4m3fn input stored as uint8 (CUDA before sm89), which this
+        # GPU never takes: the rule is pinned through the helper's answer
+        from torch._inductor.codegen import triton_utils
+
+        for dt in (torch.float32, torch.int64, torch.bool, torch.float16):
+            self.assertEqual(loopir.default_other(dt), 0.0)
+        self.assertIsInstance(loopir.default_other(torch.int64), float)
+        with unittest.mock.patch.object(
+            triton_utils,
+            "use_uint8_triton_storage_for_cuda_float8_e4m3fn",
+            lambda dt, *a, **k: dt == torch.float8_e4m3fn,
+        ):
+            self.assertEqual(loopir.default_other(torch.float8_e4m3fn), 0)
+            self.assertIsInstance(loopir.default_other(torch.float8_e4m3fn), int)
+            self.assertEqual(loopir.default_other(torch.int64), 0.0)
+
+    def test_normalized_bucket_overwrite(self):
+        # Inductor's normalization (tiling_utils) keys a node's reads by the
+        # mapped expression and simplifies the keys last, so two reads that
+        # map differently but simplify alike keep the later one's buffers;
+        # the tree scores through the same helpers, so the quirk is pinned
+        # here on both sides at once (fixing it is one change in the helper)
+        from torch._inductor import tiling_utils
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch._inductor.virtualized import V
+        from torch.utils._sympy.functions import FloorDiv
+
+        n0, n1 = sympy.symbols("n0 n1", integer=True, nonnegative=True)
+        p = sympy.Symbol("p", integer=True, nonnegative=True)
+        a = collections.defaultdict(OrderedSet)
+        a[n0].add("buf_a")
+        b = collections.defaultdict(OrderedSet)
+        b[FloorDiv(p, 2048)].add("buf_b")
+        reads: dict = collections.defaultdict(OrderedSet)
+        tiling_utils.merge_normalized_accesses(a, {}, reads)
+        tiling_utils.merge_normalized_accesses(b, {p: 2048 * n0 + n1}, reads)
+        self.assertEqual(len(reads), 2)
+
+        class G:
+            sizevars = SizeVarAllocator()
+
+        with V.set_graph_handler(G()):
+            out, _ = tiling_utils.simplify_normalized_accesses(
+                reads, {}, {n0: 2048, n1: 2048}
+            )
+        self.assertEqual({str(k): sorted(v) for k, v in out.items()}, {"n0": ["buf_b"]})
 
     def test_reorder_is_semantic(self):
         a = _kernel(
@@ -940,8 +1082,51 @@ class TestScheduleTreeParity(TestCase):
         fn, args = _fixtures()[name]
         # Inductor's welford fallback masks the first sum's value twice and
         # never reads the first copy: a dead grid-mask where
-        allowed = ("grid_mask_where",) if name == "welford_persistent" else ()
+        welford = ("welford_persistent", "welford_persistent_f16")
+        allowed = ("grid_mask_where",) if name in welford else ()
         self._parity(fn, args, allowed)
+
+    def test_basis_reuse_merges_the_flat_spelling(self):
+        # two Loads of x in the IR (the body's split spelling, the epilogue's
+        # flat one), one tl.load in the text: Inductor's split-basis reuse
+        # (#188180) applied by the Emitter, with Inductor's load count
+        args = (
+            torch.randn(1024, 96, 128, device=GPU_TYPE),
+            torch.randn(96, 128, device=GPU_TYPE),
+        )
+        _, codes = self._parity(basis_reuse, args)
+        prog = self._programs[0]
+        loads = [s for s in loopir.walk(prog.body) if isinstance(s, loopir.Load)]
+        pair = [s for s in loads if sum(t.buf is s.buf for t in loads) == 2]
+        self.assertEqual(len(pair), 2)
+        self.assertNotEqual(pair[0].spelled, pair[1].spelled)
+        self.assertEqual(len(re.findall(r"tl\.load\(", codes[0])), len(loads) - 1)
+
+    def test_dead_entry_is_not_written(self):
+        a = torch.randn(280, 512, device=GPU_TYPE, dtype=torch.float16)
+        w = torch.randn(280, 2, device=GPU_TYPE, dtype=torch.float16)
+        torch._dynamo.mark_dynamic(w, 0)  # `dynamic` marks the first input
+        _, codes = self._parity(dead_entry, (a, w), dynamic=True)
+        self.assertNotIn("ps0", codes[0])
+
+    def test_verify_catches_a_wrong_spelling(self):
+        # the negative control of verify's spelled rule: a Load whose member
+        # spelling names another element than its address is reported
+        self._parity(
+            two_spellings, tuple(torch.randn(2048, device=GPU_TYPE) for _ in range(3))
+        )
+        prog = self._programs[0]
+        ld = next(
+            s
+            for s in loopir.walk(prog.body)
+            if isinstance(s, loopir.Load) and s.spelled is not None
+        )
+        self.assertEqual(loopir.verify(prog, parity=True), [])
+        good = ld.spelled
+        ld.spelled = good + 1
+        self.assertTrue(any("spelled" in p for p in loopir.verify(prog, parity=True)))
+        ld.spelled = good
+        self.assertEqual(loopir.verify(prog, parity=True), [])
 
     @inductor_config.patch({"triton.scalar_accumulators": False})
     def test_online_softmax_looped(self):
@@ -1180,9 +1365,9 @@ class TestScheduleTreeParity(TestCase):
         # GPT2/Deberta's embedding kernel: dropout(wte[ids] + wpe[pos]) saved
         # for backward, then layer_norm. Persistent: Inductor spells the wpe
         # address two ways (a split range var, an inline modulus) and loads
-        # it twice; the tree loads once (merged_duplicate_load). Looped: the
-        # dropout output is stored in the first loop and read back in the
-        # second with Inductor's barrier.
+        # it twice, each with its own policy; so does the tree (Load.spelled).
+        # Looped: the dropout output is stored in the first loop and read
+        # back in the second with Inductor's barrier.
         H = 768 if name == "persistent" else 1536
         wte, wpe = (
             torch.randn(1000, H, device=GPU_TYPE),
@@ -1204,7 +1389,6 @@ class TestScheduleTreeParity(TestCase):
             self._parity(
                 fn,
                 (ids, pos, wte, wpe, w, b),
-                allowed=("merged_duplicate_load",),
                 bitwise=True if name == "persistent" else (0,),
             )
 

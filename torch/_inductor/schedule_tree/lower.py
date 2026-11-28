@@ -17,6 +17,7 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -74,6 +75,12 @@ class Leaf:
     partial_over: Index | None = (
         None  # the member's grid-reduced level: it writes a partial per program
     )
+    # the body runs on one placeholder symbol per var; `subs` is each one's
+    # value in the program's indices (exprs()), `spell` its value in the
+    # member's own coordinates (Inductor's range-tree entries, Load.spelled)
+    syms: list[sympy.Symbol] = dataclasses.field(default_factory=list)
+    subs: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(default_factory=dict)
+    spell: dict[sympy.Symbol, sympy.Expr] | None = None  # None: no Inductor spelling
 
     @property
     def name(self) -> str:
@@ -201,18 +208,18 @@ class _Recorder(DefaultHandler):
         lw.prog.indirect[sym] = out
         return sym
 
-    def canon(self, expr: Any) -> Any:
-        """An index with its indirect symbols canonicalized: every symbol
-        bound to one indirect_indexing value spells as the first symbol bound
-        to it, so a second member gathering through the same index records
-        the same address and the gather and everything after it CSE, as
-        Inductor's do through its store cache (else the welford behind an
-        embedding is lowered twice and num_reduction over-counts). Two
-        members' spellings of one address (`x1 // 16` for a flat var, `x5`
-        for a split one) are not unified: Inductor keeps both loads and the
-        eviction policy of the first says so (TrOCR #006)."""
+    def canon(self, expr: Any, spell: bool = False) -> Any:
+        """A body index in the program's indices (with `spell`, in the
+        member's own coordinates: Load.spelled), its indirect symbols
+        canonicalized: every symbol bound to one indirect_indexing value
+        spells as the first symbol bound to it, so a second member gathering
+        through the same index records the same address and the gather and
+        everything after it CSE, as Inductor's do through its store cache
+        (else the welford behind an embedding is lowered twice and
+        num_reduction over-counts)."""
         if not isinstance(expr, sympy.Expr):
             return expr
+        expr = sympy_subs(expr, (self.leaf.spell or {}) if spell else self.leaf.subs)
         ind = self.lw.prog.indirect
         subs = {}
         for sym in expr.free_symbols:
@@ -222,6 +229,21 @@ class _Recorder(DefaultHandler):
                 if first is not sym:
                     subs[sym] = first
         return expr.xreplace(subs) if subs else expr
+
+    def spelled(self, expr: sympy.Expr) -> sympy.Expr | None:
+        """The address as the member spells it: its body index over Inductor's
+        range-tree entries for this member's vars, unsimplified, which is
+        what TritonKernel.load reads its eviction policy off (`original_index`:
+        `ModularIndexing(x1 + 512*y0, 512, 8)` is not coalesced in y though
+        it prints as `y0 % 8`) and prints through prepare_indexing (its CSE
+        key). Two members spell one address two ways (`x1` for a split var,
+        `x2 // 2048` for a flat one) and Inductor keeps both loads, the
+        policy of each its own. None under a recompute (the body runs on
+        another member's coordinates: no Inductor spelling)."""
+        if self.recomputing or self.leaf.spell is None:
+            return None
+        spelled = self.canon(expr, spell=True)
+        return None if spelled == self.canon(expr) else spelled
 
     def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
         """Where a memory op on `expr` is issued: the outermost region that
@@ -404,7 +426,12 @@ class _Recorder(DefaultHandler):
         return self.lw.op(self.region, "where", (pred, result, other), {"full": True})
 
     def load(self, name: str, index: sympy.Expr) -> Any:
+        """ops.load: a Load of an input (one per member spelling of an
+        address, cached per region chain), a read of a value stored earlier
+        in this region chain, a read-back of a buffer a sibling region
+        stored, or a recompute of a pointwise producer at other coordinates."""
         lw = self.lw
+        spelled = self.spelled(index)
         index = self.canon(index)
         defined = lw.defs.get(name)
         reload = False
@@ -446,9 +473,11 @@ class _Recorder(DefaultHandler):
             def make() -> Any:
                 if reload:
                     self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
-                lw.note_syms(index)
+                lw.note_syms(index, spelled)
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                ld = Load(
+                    buf, index, mask, other, out, self.in_reduction, spelled=spelled
+                )
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
@@ -456,8 +485,9 @@ class _Recorder(DefaultHandler):
 
             # keyed on the spelled `other` (TritonKernel's text CSE: a where-path
             # body's default-other load hits an earlier direct-path load of the
-            # same address only when the two spell the same)
-            key = ("load", buf, index, mask, type(other).__name__, other)
+            # same address only when the two spell the same) and on the
+            # member's spelling of the address (two spellings are two loads)
+            key = ("load", buf, index, mask, type(other).__name__, other, spelled)
             if index.is_number:
                 # a scalar load is kept per segment, as an op: TritonKernel
                 # keeps its broadcast across a loop close (outside_loop_vars),
@@ -520,6 +550,7 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
+        spelled = self.spelled(index)
         index = self.canon(index)
         if self.recomputing:
             self.lw.recompute_value = value
@@ -545,10 +576,10 @@ class _Recorder(DefaultHandler):
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.length, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, name, ws, rtype, dtype)
-            buf, index = ws, index + numel * hi.sym
+            buf, index, spelled = ws, index + numel * hi.sym, None
         else:
             buf = lw.param(name, "out")
-        lw.note_syms(index)
+        lw.note_syms(index, spelled)
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
@@ -562,6 +593,7 @@ class _Recorder(DefaultHandler):
             reduction,
             self.in_reduction,
             loc=lw.prog.tick(),
+            spelled=spelled,
         )
         self.region.stmts.append(st)
 
@@ -1124,6 +1156,55 @@ class Lowering:
                     x for x in e.free_symbols if not symbol_is_type(x, SymT.INDIRECT)
                 )
 
+    def entry(self, dim: Dim, divisor: sympy.Expr, length: sympy.Expr) -> sympy.Symbol:
+        """The program's slot `(dim // divisor) % length` (IterationRangesRoot
+        .lookup shares entries the same way), a member-only slot when no
+        program index is that one."""
+        sv = V.graph.sizevars
+        for ix in self.prog.indices:
+            if (
+                ix.dim is dim
+                and sv.statically_known_equals(ix.divisor, divisor)
+                and sv.statically_known_equals(ix.length, length)
+            ):
+                return ix.sym
+        n = sum(1 for ix in self.prog.indices if ix.name.startswith("e"))
+        ix = Index(f"e{n}", dim, divisor, length)
+        self.prog.indices.append(ix)
+        return ix.sym
+
+    def spellings(self, leaf: Leaf) -> dict[sympy.Symbol, sympy.Expr] | None:
+        """Each var's value in the member's own coordinates: Inductor's
+        split_and_set_ranges gives a var one entry per tree it spans (a var
+        spanning two trees is `size2 * outer + inner`), each entry at the
+        place of the var's innermost slot in that tree with the var's length
+        (IterationRangesRoot.construct_entries); the var's slots are that
+        entry's digits. None when some var's slots are not one contiguous
+        digit chain per tree (a tree-realized layout: no entry names it)."""
+        sv = V.graph.sizevars
+        out: dict[sympy.Symbol, sympy.Expr] = {}
+        for sym, (_, rng, ixs) in zip(leaf.syms, leaf.vars):
+            runs: list[list[Index]] = []  # per tree, the var's slots outer..inner
+            for ix in ixs:
+                if runs and runs[-1][-1].dim is ix.dim:
+                    runs[-1].append(ix)
+                else:
+                    runs.append([ix])
+            expr, stride = sympy.S.Zero, sympy.S.One
+            for run in reversed(runs):
+                for outer, inner in itertools.pairwise(run):
+                    if not sv.statically_known_equals(
+                        outer.divisor, inner.divisor * inner.length
+                    ):
+                        return None
+                length = sympy.Mul(*[ix.length for ix in run])
+                if len(runs) == 1 and sv.statically_known_equals(length, rng):
+                    length = rng
+                e = self.entry(run[0].dim, run[-1].divisor, length)
+                expr, stride = expr + e * stride, stride * length
+            out[sym] = expr  # a var of range 1 has no slot: 0
+        return out
+
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
             partial = m.grid_reduced[0] if m.grid_reduced else None
@@ -1131,9 +1212,14 @@ class Lowering:
                 (v, m.ranges[v], [self.real.indices[a] for a in m.atoms_of(v)])
                 for v in m.vars
             ]
-            self.leaves[m.name] = Leaf(
-                m, vars_, self.real.indices[partial] if partial else None
-            )
+            leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
+            leaf.syms = [
+                sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
+                for i in range(len(m.vars))
+            ]
+            leaf.subs = dict(zip(leaf.syms, leaf.exprs()))
+            leaf.spell = self.spellings(leaf)
+            self.leaves[m.name] = leaf
         return self.leaves[m.name]
 
     def run(self) -> Program:
@@ -1189,10 +1275,9 @@ class Lowering:
                     inner[-1].bounds.append(bound)
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
-        exprs = leaf.exprs()
         n = leaf.member.n_iter
         with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
-            leaf.member.body(exprs[:n], exprs[n:])
+            leaf.member.body(leaf.syms[:n], leaf.syms[n:])
 
     def recompute_exprs(
         self, consumer: Leaf, buf: str, index: sympy.Expr
