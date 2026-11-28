@@ -24,7 +24,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from .. import ir
@@ -254,7 +254,13 @@ class _Recorder(DefaultHandler):
         ancestor of the current one, the loop body the statement precedes."""
         region = self.region
         if self.pred is None:
-            while region.parent is not None and region.loop.dim not in span:
+            # a chunked grid loop hoists nothing: codegen_body's mix-order
+            # branch issues every load inside the step loop
+            while (
+                region.parent is not None
+                and region.loop.dim not in span
+                and region.loop.dim.chunk is None
+            ):
                 region = region.parent
         chain = self.region.chain()
         for sym in expr.free_symbols:
@@ -577,13 +583,20 @@ class _Recorder(DefaultHandler):
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.length, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, name, ws, rtype, dtype)
-            buf, index, spelled = ws, index + numel * hi.sym, None
+            part = hi.sym
+            if hi.dim.chunk is not None:
+                # the chunk slot of a chunked grid dim: the program's index
+                part = FloorDiv(lw.real.indices[hi.dim.name].sym, hi.dim.chunk)
+            buf, index, spelled = ws, index + numel * part, None
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index, spelled)
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
+        if hi is not None and hi.dim.chunk is not None:
+            # stored after the chunk loop: the chunk slot has no tail there
+            dims.discard(hi.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
         st = Store(
             buf,
@@ -605,8 +618,11 @@ class _Recorder(DefaultHandler):
         # one reduction per (source dtype, type, value, reduced dims), as
         # TritonKernel's reduction_cache across nodes (the output dtype is not
         # part of its key: torch.max's values and indices nodes share one);
-        # counted per call, as CSEProxy.reduction counts num_reduction
-        self.lw.prog.n_reductions += 1
+        # counted per call, as CSEProxy.reduction counts num_reduction; a
+        # grid-reduced member's reduction is a partial accumulate there
+        # (the planner's converted node), not a reduction
+        if self.leaf.partial_over is None:
+            self.lw.prog.n_reductions += 1
         key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
         # a result carried across a loop is defined after it: the member
@@ -657,7 +673,12 @@ class _Recorder(DefaultHandler):
             or (rtype == "online_softmax_reduce" and len(vals) == 1)
         )
         prog.scalar_eligible |= bool(eligible)
-        per_step = eligible and self.lw.real.inductor.scalar_accumulators
+        # a chunked grid loop always carries per step (the planner's
+        # accum += tl.sum(v, 0)); a seq loop under use_scalar_accumulators
+        per_step = eligible and (
+            self.lw.real.inductor.scalar_accumulators
+            or any(lp.dim.chunk is not None for lp in seq)
+        )
         if per_step and arg:
             raise NotImplementedError("schedule_tree: per-step carry of an argreduce")
         # a level is a list of dims (a whole-tile Reduce over them) or a Loop
@@ -720,6 +741,11 @@ class _Recorder(DefaultHandler):
                 mine = OrderedSet(
                     ix.dim for _, _, slots in self.leaf.vars for ix in slots
                 )
+                if any(d.chunk is not None for d in level):
+                    # the chunk of a chunked grid loop: only its own lanes
+                    # take the identity (lanes of the other dims are never
+                    # stored); the planner's tl.where(xmask, v, identity)
+                    mine = OrderedSet(level)
                 mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
                 if mask is None and any(d.kind == "seq" for d in level):
                     # TritonKernel spells a scalar `1.0` lane weight into
@@ -1000,7 +1026,14 @@ class Lowering:
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
-        self.prog = Program(name, real.dims, indices=list(real.indices.values()))
+        # a chunked grid dim's chunk and within-chunk slots are the program's
+        # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
+        indices = [
+            ix
+            for ix in real.indices.values()
+            if ix.dim.chunk is None or ix.length == ix.dim.extent
+        ]
+        self.prog = Program(name, real.dims, indices=indices)
 
     def define(
         self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
@@ -1215,10 +1248,16 @@ class Lowering:
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
             partial = m.grid_reduced[0] if m.grid_reduced else None
-            vars_ = [
-                (v, m.ranges[v], [self.real.indices[a] for a in m.atoms_of(v)])
-                for v in m.vars
-            ]
+            vars_ = []
+            for v in m.vars:
+                ixs = [self.real.indices[a] for a in m.atoms_of(v)]
+                # the slots of a chunked grid dim spell the node var as the
+                # dim's one entry (x0 = xindex)
+                if len(ixs) > 1 and all(
+                    ix.dim is ixs[0].dim and ix.dim.chunk is not None for ix in ixs
+                ):
+                    ixs = [self.real.indices[ixs[0].dim.name]]
+                vars_.append((v, m.ranges[v], ixs))
             leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
             leaf.syms = [
                 sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
@@ -1234,7 +1273,7 @@ class Lowering:
             self.bound(self.leaf(m))
         root = Region(self.prog.body, None, None)
         for d in self.prog.dims:
-            if d.kind != "seq":
+            if not d.looped:
                 self.define_mask(d, root)
         self._walk(self.kernel.root, root, False)
         for d in self.prog.dims:
@@ -1248,14 +1287,12 @@ class Lowering:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim = self.real.indices[ch.atom].dim
-                if (
-                    dim.kind == "seq"
-                    and region.loop is not None
-                    and region.loop.dim is dim
-                ):
+                if dim.looped and region.loop is not None and region.loop.dim is dim:
                     # another slot of the loop already open: no new loop
                     self._walk(ch.children, region, True)
-                elif dim.kind == "seq":
+                elif dim.looped:
+                    # a seq dim, or the within-chunk slot of a chunked grid
+                    # dim (the loop over the program's chunk)
                     lp = Loop(dim, loc=self.prog.tick())
                     region.stmts.append(lp)
                     body = Region(lp.body, region, lp)

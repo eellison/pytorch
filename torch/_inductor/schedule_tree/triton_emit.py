@@ -64,7 +64,6 @@ from .loopir import (
     materialized,
     Op,
     Param,
-    Partial,
     Program,
     ranges,
     Reduce,
@@ -184,9 +183,7 @@ class Adapter(TritonKernel):
         # realization's (Inductor's own, or its rules per loop path)
         self.prefixes = {d: d.name for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        self.loop_prefixes = OrderedSet(
-            self.prefixes[d] for d in prog.dims if d.kind == "seq"
-        )
+        self.loop_prefixes = OrderedSet(self.prefixes[d] for d in prog.dims if d.looped)
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         if config.triton.enable_pdl:
             # TritonKernel writes the PDL wait and launch into buffers the
@@ -199,6 +196,10 @@ class Adapter(TritonKernel):
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
+        if real.inductor.chunk is not None:
+            # the chunked grid dim's rows per program: TritonKernel's
+            # RSPLIT_SIZE spellings (header, signature, inductor_meta, grid)
+            self.rsplit_size = real.inductor.chunk
         # size arguments are named in record order (Emitter.name_sizes): the
         # record key of the statement being emitted, and where each size
         # argument was first spelled, the self-check of that prediction
@@ -343,6 +344,10 @@ class Emitter:
         self.prefix = self.k.prefixes
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d.kind != "grid"]
+        # the chunked grid dim, if any (Inductor's mix-order kernel): its
+        # loop, carries and partial stores take codegen_body's spellings
+        self.chunked = next((d for d in prog.dims if d.chunk is not None), None)
+        self.posts: OrderedSet[int] = OrderedSet()  # ids of chunk_posts()
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
         # part of its kernels; nothing here reads it, and the tree's tiles
         # may exceed Triton's tensor numel, so the tree's kernels omit it
@@ -417,6 +422,7 @@ class Emitter:
             for prm in sorted(p.params, key=lambda q: q.role != "in"):
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
+            self.posts = self.chunk_posts()
             # Inductor's value ranges, replayed over the IR once, here, under
             # the kernel's guards (TritonKernel.__init__ has picked the index
             # dtype, as before BoundVars in Inductor): what CSEProxy's
@@ -428,7 +434,7 @@ class Emitter:
             k.root = k.tree_env = root
             self.prologue(root)
             for ix in p.indices:
-                if ix.dim.kind != "seq":
+                if not ix.dim.looped:
                     self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
@@ -471,7 +477,7 @@ class Emitter:
                 k.iteration_ranges_codegen_header(tree, env.header)
         if not self.rflat:
             return
-        if k.loop_prefixes:
+        if any(d.kind == "seq" for d in self.p.dims):
             bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
             rbase = k.index_to_str(k._flatten_reduction_indices(bases))
             env.header.splice(f"rbase = {rbase}")
@@ -578,6 +584,8 @@ class Emitter:
             if isinstance(s, (Load, Store)):
                 index = self.address(s)
                 if isinstance(s, Store) and s.buf.role == "workspace":
+                    if self.chunked is not None:
+                        continue  # spelled by program id and count (store)
                     index = index + self.workspace[s.buf][2]
                 k.rename_indexing(k.prepare_indexing(index))
             elif s.name in ("index_expr", "value_expr"):
@@ -616,15 +624,41 @@ class Emitter:
             if not isinstance(s, Loop):
                 continue
             folds = {o: f for f in s.body if isinstance(f, Fold) for o in values(f.out)}
-            for arg, init, y in zip(s.iter_args, s.inits, s.yields):
-                name = f"_acc{self.nacc}"
-                self.nacc += 1
+            for i, (arg, init, y) in enumerate(zip(s.iter_args, s.inits, s.yields)):
+                if s.dim.chunk is not None:
+                    name = f"accum{i}"  # codegen_body's mix-order carries
+                else:
+                    name = f"_acc{self.nacc}"
+                    self.nacc += 1
                 self.acc_name[arg] = name
                 if n_uses[init] == 1:
                     self.acc_name[init] = name
                 f = folds.get(y)
                 if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
                     self.inplace_folds.add(y)
+
+    def chunk_posts(self) -> OrderedSet[int]:
+        """The statements codegen_body's mix-order branch writes after a
+        step's stores: a chunked grid loop's per-step chunk reduce, the
+        identity guard feeding it and the fold into the carry."""
+        from .loopir import defs
+
+        out: OrderedSet[int] = OrderedSet()
+        for lp in walk(self.p.body):
+            if not isinstance(lp, Loop) or lp.dim.chunk is None:
+                continue
+            by_out = {o: s for s in lp.body for o in defs(s)}
+            carried = OrderedSet(lp.iter_args)
+            for s in lp.body:
+                if isinstance(s, Reduce) and any(d is lp.dim for d in s.axes):
+                    out.add(id(s))
+                    for v in values(s.value):
+                        guard = by_out.get(v)
+                        if isinstance(guard, Op) and guard.name == "where":
+                            out.add(id(guard))
+                elif isinstance(s, Fold) and any(a in carried for a in values(s.acc)):
+                    out.add(id(s))
+        return out
 
     def call_kernel(self, name: str) -> None:
         self.k.call_kernel(name, deallocate_ws=False)
@@ -636,53 +670,41 @@ class Emitter:
         partials in the wrapper (as the mix-order path does)."""
         wrapper = V.graph.wrapper_code
         sv = wrapper.codegen_python_sizevar
-        # same-shaped partials sit back to back in one pooled workspace:
-        # reduce them with a single launch
-        groups: list[list[Partial]] = []
+        # one reduce per partial, spelled as the mix-order planner spells it
+        # (a pooled `.view(n, S, R).op(dim=1)` is a different ATen reduce
+        # configuration and need not be bitwise equal)
         for buf, part in self.p.partials.items():
             if buf in V.graph.removed_buffers:
                 continue
-            g = groups[-1] if groups else None
-            if g is not None:
-                prev = g[-1]
-                _, outer0, off0 = self.workspace[prev.ws]
-                _, outer1, off1 = self.workspace[part.ws]
-                same = (
-                    outer0 == outer1
-                    and off1 == off0 + sympy.Mul(*prev.ws.shape)
-                    and (prev.ws.shape, prev.rtype) == (part.ws.shape, part.rtype)
-                )
-                if same:
-                    g.append(part)
-                    continue
-            groups.append([part])
-        for gi, g in enumerate(groups):
-            first = g[0]
-            _, outer, off = self.workspace[first.ws]
-            parts, numel = (sv(x) for x in first.ws.shape)
-            op = FINALIZE_OPS[first.rtype]
-            end = sv(off + len(g) * sympy.Mul(*first.ws.shape))
-            if len(g) == 1:
-                results = [f"{outer}[{off}:{end}].view({parts}, {numel}).{op}(dim=0)"]
+            _, outer, off = self.workspace[part.ws]
+            size = sympy.Mul(*part.ws.shape)
+            parts, numel = (sv(x) for x in part.ws.shape)
+            op = FINALIZE_OPS[part.rtype]
+            nth = V.graph.sizevars.simplify(off / size)
+            if nth.is_Integer:
+                lo = f"{nth} * ({parts}) * ({numel})"
+                hi = f"({nth} + 1) * ({parts}) * ({numel})"
             else:
-                red = f"{outer}_{op}{gi}"
-                wrapper.writeline(
-                    f"{red} = {outer}[{off}:{end}].view({len(g)}, {parts}, {numel}).{op}(dim=1)"
+                lo, hi = sv(off), sv(off + size)
+            reduced = f"{outer}[{lo} : {hi}].view({parts}, {numel}).{op}(dim=0)"
+            buffer = V.graph.get_buffer(part.buf)
+            shape = [sv(s) for s in buffer.get_layout().size]
+            reduced += f".view([{', '.join(shape)}])"
+            spec = buffer.get_output_spec()
+            if isinstance(spec, ir.NonOwningLayout):
+                # a view into another buffer's storage (a cat destination):
+                # write through it; copy_ converts from the workspace dtype
+                wrapper.codegen_allocation(buffer)
+                wrapper.writeline(f"{part.buf}.copy_({reduced})")
+                continue
+            if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
+                raise NotImplementedError(
+                    f"schedule_tree: partial output spec {type(spec).__name__}"
                 )
-                results = [f"{red}[{i}]" for i in range(len(g))]
-            for part, reduced in zip(g, results):
-                buffer = V.graph.get_buffer(part.buf)
-                shape = [sv(s) for s in buffer.get_layout().size]
-                reduced += f".view([{', '.join(shape)}])"
-                if part.dtype != part.ws.dtype:
-                    reduced += f".to({part.dtype})"
-                spec = buffer.get_output_spec()
-                if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
-                    raise NotImplementedError(
-                        f"schedule_tree: partial output spec {type(spec).__name__}"
-                    )
-                wrapper.writeline(f"{part.buf} = {reduced}")
-                wrapper.allocated.add(part.buf)
+            if part.dtype != part.ws.dtype:
+                reduced += f".to({part.dtype})"
+            wrapper.writeline(f"{part.buf} = {reduced}")
+            wrapper.allocated.add(part.buf)
 
     # ---------------------------------------------------------------- dims / masks
 
@@ -731,7 +753,7 @@ class Emitter:
         """TritonKernel's layout per body: index entries and masks, then loads,
         compute, stores, post; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
-        looped = any(d.kind == "seq" for d in self.p.dims)
+        looped = any(d.looped for d in self.p.dims)
         ordered = env.parent is None and looped  # until the first loop
         nxt: Loop | None = None  # the next loop of this region, if any
         for i, s in enumerate(stmts):
@@ -819,6 +841,15 @@ class Emitter:
 
     def _emit(self, env: Env, s: Any) -> None:
         k = self.k
+        if id(s) in self.posts and k.compute is not env.post:
+            # after the step's stores (codegen_body's accumulate block)
+            saved = k.compute
+            k.compute = env.post
+            try:
+                self._emit(env, s)
+            finally:
+                k.compute = saved
+            return
         if isinstance(s, Op):
             self.op(s)
         elif isinstance(s, Load):
@@ -1156,6 +1187,23 @@ class Emitter:
                         raise NotImplementedError(
                             f"schedule_tree: unmasked store spans {d}"
                         )
+            if s.buf.role == "workspace" and self.chunked is not None:
+                # codegen_body's mix-order partial store: the program's
+                # slice of the pooled workspace, by program id and count
+                ptr, _, off = self.workspace[s.buf]
+                parts, numel = s.buf.shape
+                nth = V.graph.sizevars.simplify(off / (parts * numel))
+                if not nth.is_Integer:
+                    raise NotImplementedError(
+                        f"schedule_tree: partial {s.buf.name} not at a slice boundary"
+                    )
+                (rd,) = [d for d in self.p.dims if d is not self.chunked]
+                rt, rp = self.tree_of[rd], self.prefix[rd]
+                code.writeline(
+                    f"tl.store({ptr} + (tl.program_id(0) + {nth} * tl.num_programs(0))"
+                    f" * {rp}numel + {rt.name}, {v}, {rt.mask_name()})"
+                )
+                return
             if s.buf.role == "workspace":
                 ptr, _, off = self.workspace[s.buf]
                 index = index + off
@@ -1234,15 +1282,26 @@ class Emitter:
         reduction is computed and returned in float32 (the store converts).
         A whole-tile reduce casts to the result dtype inline and is when an
         argreduce's two-pass helper pays off."""
-        from ..codegen.triton import ARG_REDUCTION_TYPES
+        from ..codegen.triton import ARG_REDUCTION_TYPES, get_triton_reduction_function
 
         k = self.k
         whole = not self.collapses(env, s)
         code = k.compute if whole else env.combine
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
+        outs = values(s.out)
+        if self.chunked is not None and any(d is self.chunked for d in s.axes):
+            # the per-step chunk of a chunked grid loop, as codegen_body
+            # spells it: the plain reduce along the chunk axis, unbroadcast
+            # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts)
+            (v,), (out,), axis = vals, outs, self.chunked.axis
+            fn = get_triton_reduction_function(s.rtype)
+            shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
+            res = k.cse.generate(code, f"{fn}({v}, {axis})", dtype=v.dtype, shape=shape)
+            self.val[out] = res
+            self.entered.add(res)
+            return
         if whole:
             vals = [self.entering(code, v) for v in vals]
-        outs = values(s.out)
         out_dtypes = [
             torch.float32 if o.dtype in (torch.float16, torch.bfloat16) else o.dtype
             for o in outs
@@ -1299,6 +1358,15 @@ class Emitter:
             dt = out.dtype
             expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
             name = self.acc_name.get(out)
+            if (
+                name is not None
+                and self.chunked is not None
+                and self.chunked.axis == 0
+                and len(shape) == 2
+                and shape[0] == "1"
+            ):
+                # codegen_body's mix-order carry init
+                expr = f"tl.full([{shape[1]}], {constant_repr(val)}, {triton_type(dt)})[None, :]"
             if name is None:
                 self.val[out] = k.cse.generate(code, expr, dtype=dt, shape=tuple(shape))
             else:
@@ -1392,6 +1460,9 @@ class Emitter:
                 inits.writeline(f"{name} = {v}")
                 v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
             self.val[arg] = v
+        if d.chunk is not None:
+            self.chunk_loop(env, lp, inits)
+            return
         child = Env(env, lp)
         k.active.add(p)
         self.bind(child)
@@ -1429,6 +1500,38 @@ class Emitter:
                 k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
                 v = out
             self.val[r] = v
+
+    def chunk_loop(self, env: Env, lp: Loop, inits: IndentedBuffer) -> None:
+        """The loop over the program's chunk of a chunked grid dim, as
+        codegen_body's mix-order branch spells it: the dim's tail mask, its
+        entry and `xindex += XBLOCK` open each step; the carries are final
+        after the loop (no post-loop combine, no scalar-accumulator hint)."""
+        d = lp.dim
+        p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
+        child = Env(env, lp)
+        self.bind(child)
+        if self.real.tails[d.name]:
+            child.header.writeline(f"{tree.mask_name()} = {tree.name} < {p}numel")
+        for ix in self.p.indices:
+            if ix.dim is d:
+                self.define_entry(ix)
+        child.header.writeline(f"{tree.name} += {block}")
+        self.region(child, lp.body)
+        self.close_loop_cse(env)
+        for arg, y in zip(lp.iter_args, lp.yields):
+            if str(self.val[y]) != str(self.val[arg]):
+                child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
+        self.flush(env)
+        env.code.splice(inits)
+        env.code.writeline(f"split_size = min(RSPLIT_SIZE, {p}numel - {p}offset)")
+        env.code.writeline(
+            f"for _ in tl.range(0, split_size, {block}, num_stages=NUM_STAGES):"
+        )
+        with env.code.indent():
+            env.code.splice(child.code)
+        self.bind(env)
+        for arg, r in zip(lp.iter_args, lp.results):
+            self.val[r] = self.val[arg]
 
 
 __all__ = ["Adapter", "Emitter"]

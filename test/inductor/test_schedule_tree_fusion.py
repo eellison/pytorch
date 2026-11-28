@@ -116,6 +116,36 @@ def blockwise_weight_quant(w):
     return q.view(h // 128, wd // 128, 128, 128).permute(0, 2, 1, 3).reshape(h, wd), s
 
 
+def layer_norm_fwd_bwd(rows, cols, dtype, dynamic=False):
+    """LayerNorm forward + backward: the backward is Inductor's mix-order
+    kernel (two row sums + dx with the dw / db column sums)."""
+    x = torch.randn(rows, cols, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+    w = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    b = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    dy = torch.randn_like(x)
+    if dynamic:
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(dy, 0)
+
+    def fwd_bwd():
+        x.grad = w.grad = b.grad = None
+        F.layer_norm(x.float(), (cols,), w, b, 1e-5).to(x.dtype).backward(dy)
+        return x.grad, w.grad, b.grad
+
+    return fwd_bwd
+
+
+def mix_order_kernel(codes):
+    """The source of the kernel launched on MixOrderReductionGrid, if any."""
+    for code in codes:
+        i = code.find("'grid_type': 'MixOrderReductionGrid'")
+        if i < 0:
+            continue
+        start = code.rfind("@triton_heuristics", 0, i)
+        return code[start : code.find("''', device_str", start)]
+    return None
+
+
 def stacked_rmsnorm_bwd(x, r, w1, w2, g1, g2):
     """Two chained rms norms (h1 = norm(x) * w1, y = h1 + r, h2 = norm(y) * w2)
     and their backward for upstream grads g2 (of h2) and g1 (of h1): the
@@ -322,10 +352,69 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(rec.realizer, "inductor-generalized")
         self.assertIsNone(rec.placement_mismatch)
         self.assertEqual(rec.fingerprint["min_blocks"], {"R0_BLOCK": 16})
-        # both dw finalizes (absorbed from the lowering's split) in one launch
-        self.assertEqual(codes[0].count(".sum(dim=1)"), 1)
-        self.assertEqual(codes[0].count(".sum(dim=0)"), 0)
+        # both dw finalizes (absorbed from the lowering's split), one reduce
+        # each as the mix-order planner spells them (bitwise the same op)
+        self.assertEqual(codes[0].count(".sum(dim=1)"), 0)
+        self.assertEqual(codes[0].count(".view(512, 96).sum(dim=0)"), 2)
         self._close(out, ref, dict(rtol=2e-2, atol=2e-2))
+
+    @parametrize(
+        "rows, cols, dtype, dynamic",
+        [
+            (8192, 768, torch.float32, False),
+            (8191, 768, torch.float32, False),  # ragged: xmask in the loop
+            (8192, 768, torch.float32, True),  # xnumel symbolic
+            (4096, 4096, torch.bfloat16, False),  # Albert's shape: R0_BLOCK 4096
+        ],
+    )
+    def test_mix_order_chunked_grid(self, rows, cols, dtype, dynamic):
+        # Inductor's mix-order kernel (FusedMixOrderReductions) from the
+        # tree: the split move (rows -> chunk x row, the column sums
+        # grid-reduced) under the chunked-grid realization reproduces the
+        # planner's kernel text, inductor_meta and wrapper finalize
+        import os
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_schedule_tree_parity import canonicalize_wrapper, classify
+
+        torch.manual_seed(0)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            fn = layer_norm_fwd_bwd(rows, cols, dtype, dynamic)
+            ref, codes0 = run_and_get_code(torch.compile(fn))
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        fn = layer_norm_fwd_bwd(rows, cols, dtype, dynamic)
+        out, codes1 = run_and_get_code(torch.compile(fn))
+        k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
+        self.assertIsNotNone(k0)
+        self.assertIsNotNone(k1)
+        res = classify(k0, k1)
+        self.assertTrue(res["head"], res["semantic"])
+        self.assertEqual(dict(res["rules"]), {})
+        self.assertEqual(res["semantic"], [])
+        self.assertIn("'num_store': 1,", k1)
+        rec = next(r for r in fusion.shadow_log if r.realizer == "inductor-chunked")
+        self.assertEqual(sum(m.startswith("split:") for m in rec.moves), 1)
+        self.assertEqual(sum(m.startswith("grid_reduce:") for m in rec.moves), 2)
+        self.assertEqual(loopir.verify(rec.program, parity=True), [])
+        # the wrapper: one workspace, the call, one reduce per partial, as
+        # the planner spells them (workspace numbering aside)
+        lines = [
+            [
+                re.sub(r"workspace_\d+", "W", l)
+                for l in canonicalize_wrapper(c)
+                if "workspace" in l
+            ]
+            for codes in (codes0, codes1)
+            for c in codes
+            if "MixOrderReductionGrid" in c
+        ]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], lines[1])
+        self.assertEqual(sum(".sum(dim=0)" in l for l in lines[1]), 2)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
     def test_q1_mxfp4_pack(self):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)

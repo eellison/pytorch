@@ -41,9 +41,19 @@ class Dim:
         default_factory=list
     )  # extra predicates
     contiguous: bool = False  # stride-1 dim of some access (coalescing hint)
+    # a chunked grid dim: each program owns `chunk` consecutive coordinates
+    # and a Loop over the dim iterates them (Inductor's RSPLIT_SIZE x tree)
+    chunk: sympy.Expr | None = None
 
     def __post_init__(self) -> None:
         self.extent = sympy.sympify(self.extent)
+        if self.chunk is not None:
+            self.chunk = sympy.sympify(self.chunk)
+
+    @property
+    def looped(self) -> bool:
+        """Iterated by a Loop: a seq dim, or a chunked grid dim."""
+        return self.kind == "seq" or self.chunk is not None
 
     def __repr__(self) -> str:
         return f"{self.name}[{self.extent}]"
@@ -315,8 +325,10 @@ class Sort:
 class Loop:
     """loop dim iter(%arg = %init, ...) -> %result, ...: body ends with
     yield; results are defined after the loop. The counter ascends over the
-    dim's whole extent (scf.for over a blocked dim: the one departure from
-    scf.for, which is what lets Value.dims type the carries). A sub-range
+    dim's whole extent, or over the program's chunk of a chunked grid dim
+    (scf.for over a blocked dim: the one departure from scf.for, which is
+    what lets Value.dims type the carries; the sub-range is the dim's, so
+    no bounds land on the Loop). A sub-range
     (peeling) and a visiting order (reversal) are passes that add their
     fields with their legality checks; nothing here anticipates them. The
     loop dim has a tail iff a `Mask` of it is in the body (the lowering
@@ -844,7 +856,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         )
             elif isinstance(s, Mask):
                 crossing.add(s.out)
-                if s.dim.kind == "seq" and not any(lp.dim is s.dim for lp in loops):
+                if s.dim.looped and not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
                 st = s.buf.storage or s.buf.name
@@ -975,6 +987,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 n = len(s.iter_args)
                 if not (len(s.inits) == len(s.yields) == len(s.results) == n):
                     problems.append(f"loop {s.dim}: carry arity mismatch")
+                if not s.dim.looped:
+                    problems.append(f"loop {s.dim}: not a seq or chunked grid dim")
                 for i, init in zip(s.iter_args, s.inits):
                     check_use(init, f"loop {s.dim} init")
                     if i.dims and init.dims and i.dims != init.dims:

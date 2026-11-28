@@ -164,6 +164,8 @@ def _shadow_tree_record(
     real = plan.real
     ip = real.inductor
     realizer = "inductor-generalized" if ip.generalized else "inductor"
+    if ip.chunk is not None:
+        realizer = "inductor-chunked"
     fingerprint: dict[str, Any] = {
         "dims": [(d.name, str(d.extent), d.kind, d.axis, d.blocked) for d in real.dims],
         "tails": sorted(real.tails.items()),
