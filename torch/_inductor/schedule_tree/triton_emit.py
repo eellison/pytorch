@@ -1269,14 +1269,6 @@ class Emitter:
         try:
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
-            # the lowering masks every dim the value spans; a value spanning a
-            # masked dim its mask does not cover would store garbage lanes
-            if mask is None:
-                for d in spans - OrderedSet(self.p.index_dims(s.index)):
-                    if self.real.tails[d.name] or d.bounds:
-                        raise NotImplementedError(
-                            f"schedule_tree: unmasked store spans {d}"
-                        )
             if s.buf.role == "workspace" and self.chunked is not None:
                 # codegen_body's mix-order partial store: the program's
                 # slice of the pooled workspace, by program id and count

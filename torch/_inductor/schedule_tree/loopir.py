@@ -36,9 +36,6 @@ class Dim:
     extent: sympy.Expr
     kind: str  # 'grid' | 'seq' | 'tile'
     axis: int | None = None  # tensor axis; None: a scalar grid dim
-    bounds: list[sympy.Expr] = dataclasses.field(
-        default_factory=list
-    )  # extra predicates
     # a chunked grid dim: each program owns `chunk` consecutive coordinates
     # and a Loop over the dim iterates them (Inductor's RSPLIT_SIZE x tree)
     chunk: sympy.Expr | None = None
@@ -540,9 +537,6 @@ class Program:
         if any(repr(i) != f"{i.name}={i.dim.name}" for i in self.indices):
             lines.append(f"  indices {self.indices}")
         lines += [f"  {p.describe()}" for p in self.params]
-        for d in self.dims:
-            for b in d.bounds:
-                lines.append(f"  bound {d}: {b}")
         _print(self.body, lines, 1, loc)
         return "\n".join(lines)
 

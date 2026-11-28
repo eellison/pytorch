@@ -729,6 +729,14 @@ class _Recorder(DefaultHandler):
             # stored after the chunk loop: the chunk slot has no tail there
             dims.discard(hi.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
+        if mask is None:
+            # a value spanning a predicated dim its mask does not cover would
+            # store garbage lanes (the Emitter trusted this of the IR before)
+            for d in lw.span_of(value) - OrderedSet(self.index_dims(index)):
+                if lw.real.tails[d.name] or lw.bounds.get(d):
+                    raise NotImplementedError(
+                        f"schedule_tree: unmasked store spans {d}"
+                    )
         st = Store(
             buf,
             index,
@@ -1232,6 +1240,9 @@ class Lowering:
         self.dim_mask: dict[
             Dim, Any
         ] = {}  # per dim: its tail/bounds predicate, or None
+        # per dim, the member vars whose range its slots overrun (`bound`):
+        # lowered into the dim's mask by define_mask, nothing after reads them
+        self.bounds: dict[Dim, list[sympy.Expr]] = {}
         # loads and reductions: (region, key) -> Value, visible from the region
         # and the regions nested in it (a load issued outside a loop stays
         # valid after it, Inductor's outside_loop_vars)
@@ -1361,7 +1372,7 @@ class Lowering:
             self.span[m] = OrderedSet([d])
             m.dims, m.dtype = (d,), torch.bool
             self.region_of[m] = region
-        for b in d.bounds:
+        for b in self.bounds.get(d, []):
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
             if b.rhs.is_number:
                 rhs = self.op(region, "constant", (int(b.rhs), torch.int32))
@@ -1529,7 +1540,7 @@ class Lowering:
                 self.define_mask(d, root)
         self._walk(self.kernel.root, root, False)
         for d in self.prog.dims:
-            self.note_syms(d.extent, *d.bounds)
+            self.note_syms(d.extent)
         index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
         for s in sorted(self.syms - index_syms, key=str):
             self.prog.params.append(Param(str(s), "size", sym=s))
@@ -1567,8 +1578,8 @@ class Lowering:
                     raise NotImplementedError(
                         f"{leaf.name}: bound {bound} on a grid-only var"
                     )
-                if bound not in inner[-1].bounds:
-                    inner[-1].bounds.append(bound)
+                if bound not in self.bounds.setdefault(inner[-1], []):
+                    self.bounds[inner[-1]].append(bound)
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
         n = leaf.member.n_iter
