@@ -549,10 +549,20 @@ class Emitter:
         elif prm.role in ("out", "inout"):  # codespell:ignore inout
             self.ptr[prm] = k.args.output(prm.name)
         elif prm.role == "workspace":
-            # same-dtype workspaces share one allocation, at element offsets
-            self.workspace[prm] = k.args.workspace(
-                sympy.Mul(*prm.shape), False, dtype=prm.dtype
-            )
+            # same-dtype workspaces share one allocation, at element offsets;
+            # one KernelArgs.workspace call for all of them (each call names a
+            # new workspace_N, and the planner's wrapper numbers them once)
+            if prm not in self.workspace:
+                same = [
+                    q
+                    for q in self.p.params
+                    if q.role == "workspace" and q.dtype == prm.dtype
+                ]
+                total = sympy.Add(*[sympy.Mul(*q.shape) for q in same])
+                ptr, outer, off = k.args.workspace(total, False, dtype=prm.dtype)
+                for q in same:
+                    self.workspace[q] = (ptr, outer, off)
+                    off = off + sympy.Mul(*q.shape)
         elif prm.role == "size":
             pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
@@ -641,23 +651,34 @@ class Emitter:
         """The statements codegen_body's mix-order branch writes after a
         step's stores: a chunked grid loop's per-step chunk reduce, the
         identity guard feeding it and the fold into the carry."""
-        from .loopir import defs
+        from .loopir import defs, reads
 
         out: OrderedSet[int] = OrderedSet()
         for lp in walk(self.p.body):
             if not isinstance(lp, Loop) or lp.dim.chunk is None:
                 continue
             by_out = {o: s for s in lp.body for o in defs(s)}
+            users: dict[Any, list[Any]] = {}
+            for s in walk(lp.body):
+                for v in reads(s):
+                    users.setdefault(v, []).append(s)
             carried = OrderedSet(lp.iter_args)
+            guards = []
             for s in lp.body:
                 if isinstance(s, Reduce) and any(d is lp.dim for d in s.axes):
                     out.add(id(s))
-                    for v in values(s.value):
-                        guard = by_out.get(v)
-                        if isinstance(guard, Op) and guard.name == "where":
-                            out.add(id(guard))
+                    guards += [by_out.get(v) for v in values(s.value)]
                 elif isinstance(s, Fold) and any(a in carried for a in values(s.acc)):
                     out.add(id(s))
+            # the identity guard goes with its chunk reduce unless a row
+            # reduce shares it (one CSE'd where feeding both)
+            for g in guards:
+                if (
+                    isinstance(g, Op)
+                    and g.name == "where"
+                    and all(id(u) in out for u in users.get(g.out, []))
+                ):
+                    out.add(id(g))
         return out
 
     def call_kernel(self, name: str) -> None:
@@ -1149,6 +1170,9 @@ class Emitter:
             )
 
     def store(self, code: IndentedBuffer, s: Store) -> None:
+        """TritonKernel.store / store_reduction for a Store statement: the
+        active trees per Inductor's rules, a workspace store by element
+        offset (by program id and count in a chunked-grid kernel)."""
         k, v = self.k, self.val[s.value]
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.

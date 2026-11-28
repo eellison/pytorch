@@ -264,6 +264,7 @@ def realize_inductor(
     snodes: list[Any],
     backend: TritonScheduling,
     inductor_only: bool = True,
+    chunked_only: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -272,14 +273,14 @@ def realize_inductor(
     be Inductor's) an Inductor-shaped kernel Inductor itself emits otherwise
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
-    res, why = _realize_inductor_shaped(kernel, snodes, backend)
+    res, why = _realize_inductor_shaped(kernel, snodes, backend, chunked_only)
     if res is None and not inductor_only and inductor_shape(kernel) is not None:
-        return _realize_generalized(kernel, snodes)
+        return _realize_generalized(kernel, snodes, chunked_only)
     return res, why
 
 
 def _realize_inductor_shaped(
-    kernel: Kernel, snodes: list[Any], backend: TritonScheduling
+    kernel: Kernel, snodes: list[Any], backend: TritonScheduling, chunked_only: bool
 ) -> tuple[Realization | Split | None, str]:
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
@@ -287,7 +288,7 @@ def _realize_inductor_shaped(
     sv = V.graph.sizevars
     shape = inductor_shape(kernel)
     if shape is None:
-        return _realize_generalized(kernel, snodes)
+        return _realize_generalized(kernel, snodes, chunked_only)
     grid, red = shape
     numel = sympy_product(kernel.sizes[a] for a in grid)
     rnumel = sympy_product(kernel.sizes[a] for a in red)
@@ -644,13 +645,20 @@ def _realize_chunked(
 
 
 def _realize_generalized(
-    kernel: Kernel, snodes: list[Any]
+    kernel: Kernel, snodes: list[Any], chunked_only: bool = False
 ) -> tuple[Realization | Split | None, str]:
+    """The chunked-grid plan when the tree has that shape, else Inductor's
+    rules per level; `chunked_only` (the planner's pair, stage 1) declines
+    rather than falling through."""
     shape = _chunked_shape(kernel)
     if shape is not None:
-        chunked, _ = _realize_chunked(kernel, snodes, *shape)
+        chunked, why = _realize_chunked(kernel, snodes, *shape)
         if chunked is not None:
             return chunked, ""
+        if chunked_only:
+            return None, why
+    elif chunked_only:
+        return None, "chunked grid: not the mix-order shape"
     return _realize_generalized_levels(kernel, snodes)
 
 

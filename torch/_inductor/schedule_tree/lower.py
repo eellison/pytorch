@@ -1026,6 +1026,7 @@ class Lowering:
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
+        self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
         indices = [
@@ -1250,13 +1251,9 @@ class Lowering:
             partial = m.grid_reduced[0] if m.grid_reduced else None
             vars_ = []
             for v in m.vars:
-                ixs = [self.real.indices[a] for a in m.atoms_of(v)]
-                # the slots of a chunked grid dim spell the node var as the
-                # dim's one entry (x0 = xindex)
-                if len(ixs) > 1 and all(
-                    ix.dim is ixs[0].dim and ix.dim.chunk is not None for ix in ixs
-                ):
-                    ixs = [self.real.indices[ixs[0].dim.name]]
+                ixs = self.chunked_slots(
+                    [self.real.indices[a] for a in m.atoms_of(v)], m.ranges[v]
+                )
                 vars_.append((v, m.ranges[v], ixs))
             leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
             leaf.syms = [
@@ -1267,6 +1264,45 @@ class Lowering:
             leaf.spell = self.spellings(leaf)
             self.leaves[m.name] = leaf
         return self.leaves[m.name]
+
+    def chunked_slots(self, ixs: list[Index], rng: sympy.Expr) -> list[Index]:
+        """Consecutive slots (outer to inner) of one chunked grid dim collapse
+        to one slot of the dim: the chunk and within-chunk slots are the
+        program's and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not
+        index arithmetic; the dim's whole entry (x0 = xindex) when they
+        cover it, a div / mod of it otherwise."""
+        sv = V.graph.sizevars
+        out: list[Index] = []
+        i = 0
+        while i < len(ixs):
+            ix = ixs[i]
+            if ix.dim.chunk is None:
+                out.append(ix)
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(ixs) and ixs[j + 1].dim is ix.dim:
+                j += 1
+            group = ixs[i : j + 1]
+            divisor = group[-1].divisor
+            length = sv.simplify(sympy.Mul(*[g.length for g in group]))
+            d = ix.dim
+            # the var spans the dim (a ragged chunk count is a ceil, so the
+            # slot lengths may exceed the extent): the dim's own entry
+            if sv.statically_known_equals(divisor, 1) and sv.statically_known_equals(
+                rng, d.extent
+            ):
+                out.append(self.real.indices[d.name])
+            else:
+                key = (d.name, divisor, length)
+                slot = self.merged.get(key)
+                if slot is None:
+                    slot = Index(f"{d.name}_{len(self.merged)}", d, divisor, length)
+                    self.merged[key] = slot
+                    self.prog.indices.append(slot)
+                out.append(slot)
+            i = j + 1
+        return out
 
     def run(self) -> Program:
         for m in self.kernel.members:
