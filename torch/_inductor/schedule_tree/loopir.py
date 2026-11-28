@@ -35,7 +35,6 @@ class Dim:
     name: str
     extent: sympy.Expr
     kind: str  # 'grid' | 'seq' | 'tile'
-    axis: int | None = None  # tensor axis; None: a scalar grid dim
     # a chunked grid dim: each program owns `chunk` consecutive coordinates
     # and a Loop over the dim iterates them (Inductor's RSPLIT_SIZE x tree)
     chunk: sympy.Expr | None = None

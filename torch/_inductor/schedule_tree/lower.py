@@ -64,6 +64,7 @@ from .loopir import (
     Store,
     Value,
 )
+from .realization import tensor_axes
 from .structure import (
     Kernel,
     Leaf as TreeLeaf,
@@ -944,7 +945,7 @@ class _Recorder(DefaultHandler):
         carry every range-tree mask), typed by the op's dtypes."""
         prog = self.lw.prog
         self.region.stmts.append(stmt)
-        dense = OrderedSet(d for d in prog.dims if d.axis is not None)
+        dense = OrderedSet(d for d in prog.dims if d in self.lw.vector)
         for o, dt in zip(outs, dtypes):
             self.lw.define(o, dense, dt, self.region)
         return _one(outs)
@@ -1000,13 +1001,13 @@ class _Recorder(DefaultHandler):
         dims = [
             d
             for d in prog.dims
-            if d.axis is not None
+            if d in lw.vector
             and d is not axis
             and (d.kind != "seq" or any(d is l.dim for l in body.loops))
         ]
         accs, finish = self.open_carry(lp, body, dims, idents, acc_dtypes, scan=True)
         (partial,), (acc,) = partials, accs
-        dense = OrderedSet(d for d in prog.dims if d.axis is not None)
+        dense = OrderedSet(d for d in prog.dims if d in lw.vector)
         last = lw.define(
             prog.value(), dense - OrderedSet([axis]), acc_dtypes[0], self.region
         )
@@ -1116,7 +1117,7 @@ class _Recorder(DefaultHandler):
         dims = [
             d
             for d in prog.dims
-            if d.axis is not None
+            if d in self.lw.vector
             and not any(d is x for x in done)
             and (d.kind != "seq" or any(d is l.dim for l in inside))
         ]
@@ -1231,6 +1232,11 @@ class Lowering:
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
+        # the dims that are tensor axes (not a scalar grid dim): what a
+        # Value's `dims` may name
+        self.vector = OrderedSet(
+            d for d in real.dims if tensor_axes(real)[d.name] is not None
+        )
         self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
@@ -1257,7 +1263,7 @@ class Lowering:
     def ordered(self, span: OrderedSet[Dim]) -> tuple[Dim, ...]:
         """A span as a Value's dims: the tile axes it varies along, in program
         dim order; a per-program scalar dim (no axis) is implicit."""
-        return tuple(d for d in self.prog.dims if d in span and d.axis is not None)
+        return tuple(d for d in self.prog.dims if d in span and d in self.vector)
 
     @staticmethod
     def segment(region: Region, before: Region | None = None) -> int:

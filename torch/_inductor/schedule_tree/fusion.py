@@ -38,6 +38,7 @@ from .realization import (
     Realization,
     realize_inductor,
     split_chunk,
+    tensor_axes,
 )
 from .structure import contiguous_atom, Kernel, Member, splittable
 from .triton_emit import Emitter
@@ -174,16 +175,18 @@ def _shadow_tree_record(
     realizer = "inductor-generalized" if ip.generalized else "inductor"
     if ip.chunk is not None:
         realizer = "inductor-chunked"
+    # Triton's tensor axis per dim is the Emitter's layout (tensor_axes); the
+    # fifth entry was Dim.blocked, which is `axis is not None` for a grid dim
+    # (a scalar grid dim has no tensor axis) and True otherwise
+    axes = tensor_axes(real)
     fingerprint: dict[str, Any] = {
-        # the fifth entry was Dim.blocked, which is `axis is not None` for a
-        # grid dim (a scalar grid dim has no tensor axis) and True otherwise
         "dims": [
             (
                 d.name,
                 str(d.extent),
                 d.kind,
-                d.axis,
-                d.axis is not None or d.kind != "grid",
+                axes[d.name],
+                axes[d.name] is not None or d.kind != "grid",
             )
             for d in real.dims
         ],
@@ -230,8 +233,8 @@ def _shadow_tree_record(
                 "name": d.name,
                 "extent": str(d.extent),
                 "kind": d.kind,
-                "blocked": d.axis is not None or d.kind != "grid",
-                "axis": d.axis,
+                "blocked": axes[d.name] is not None or d.kind != "grid",
+                "axis": axes[d.name],
             }
             for d in real.dims
         ],

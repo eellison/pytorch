@@ -401,7 +401,7 @@ def _realize_inductor_shaped(
         if is_r and not red:
             continue
         kind = "grid" if not is_r else "tile" if persistent else "seq"
-        dims[prefix] = Dim(prefix, numels[prefix], kind, axis=tensor_dim)
+        dims[prefix] = Dim(prefix, numels[prefix], kind)
         tails[prefix] = not _constant_mask(
             prefix,
             numels[prefix],
@@ -441,6 +441,17 @@ def _realize_inductor_shaped(
 
 
 # ------------------------------------------- Inductor's rules on tree shapes
+
+
+def tensor_axes(real: Realization) -> dict[str, int | None]:
+    """Triton's tensor axis per dim name (None: a scalar grid dim), a function
+    of the names: `_layout` (range_tree_layout per prefix) under the plan's
+    scalar-grid idiom. The Emitter and the lowering's typing read this; the
+    IR's Dim does not carry it."""
+    plan = real.inductor
+    numels = {d.name: d.extent for d in real.dims}
+    no_x_dim = plan.generalized and plan.no_x_dim
+    return {p: t for p, t, _ in _layout(numels, no_x_dim)}
 
 
 def _layout(
@@ -547,8 +558,8 @@ def _realize_chunked(
     TritonKernel.apply_feature_required_overrides(features, kwargs)
     kwargs = V.choices.triton_kernel_kwargs(TritonKernel, features, [tiling], kwargs)
     optimize_mask = kwargs.get("optimize_mask", True)
-    x = Dim("x", numel, "grid", axis=0, chunk=int(chunk))
-    r = Dim("r0_", rnumel, "tile", axis=1)
+    x = Dim("x", numel, "grid", chunk=int(chunk))
+    r = Dim("r0_", rnumel, "tile")
     tails = {
         "x": not _constant_mask("x", numel, False, 0, False, True, optimize_mask, None),
         "r0_": not _constant_mask(
@@ -764,12 +775,7 @@ def _realize_generalized_levels(
     tails: dict[str, bool] = {}
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
-        dims[prefix] = Dim(
-            prefix,
-            numels[prefix],
-            roles[prefix] if is_r else "grid",
-            axis=tensor_dim,
-        )
+        dims[prefix] = Dim(prefix, numels[prefix], roles[prefix] if is_r else "grid")
         tails[prefix] = not _constant_mask(
             prefix,
             numels[prefix],

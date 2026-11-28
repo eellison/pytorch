@@ -87,6 +87,7 @@ from .loopir import (
     values,
     walk,
 )
+from .realization import tensor_axes
 from .structure import FINALIZE_OPS
 
 
@@ -193,6 +194,9 @@ class Adapter(TritonKernel):
         # dims are named by Inductor's prefixes; numels and kwargs are the
         # realization's (Inductor's own, or its rules per loop path)
         self.prefixes = {d: d.name for d in prog.dims}
+        # Triton's tensor axis per dim (None: a scalar grid dim), from the
+        # dim names and the plan: the IR does not carry it
+        self.axis = {d: tensor_axes(real)[d.name] for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
         self.loop_prefixes = OrderedSet(self.prefixes[d] for d in prog.dims if d.looped)
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
@@ -254,7 +258,7 @@ class Adapter(TritonKernel):
                     self,
                     pid_cache or {},
                     is_loop=d.kind == "seq",
-                    tensor_dim=d.axis,
+                    tensor_dim=self.axis[d],
                     grid_dim=grid_dim,
                     has_zdim="z" in numels,
                 )
@@ -516,7 +520,7 @@ class Emitter:
             if tree.is_reduction and k.persistent_reduction:
                 val = k._get_persistent_reduction_block(tree.numel)
                 code.writeline(f"{block}: tl.constexpr = {val}")
-            elif d.kind == "grid" and d.axis is None:
+            elif d.kind == "grid" and k.axis[d] is None:
                 code.writeline(f"{block}: tl.constexpr = 1")
 
     def assemble(self, body: IndentedBuffer) -> str:
@@ -768,8 +772,8 @@ class Emitter:
     def tile_shape(self, dims: list[Dim]) -> tuple[str, ...]:
         shape = ["1"] * self.k.triton_tensor_ndim()
         for d in dims:
-            if d.axis is not None:
-                shape[d.axis] = self.block_name(d)
+            if self.k.axis[d] is not None:
+                shape[self.k.axis[d]] = self.block_name(d)
         return tuple(shape)
 
     def mask(self, env: Env, s: Mask) -> None:
@@ -1247,7 +1251,9 @@ class Emitter:
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
         spans = OrderedSet(
-            d for d in self.p.dims if d.axis is not None and str(v.shape[d.axis]) != "1"
+            d
+            for d in self.p.dims
+            if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
         )
         saved = k.active
         if k.parity:
@@ -1268,7 +1274,7 @@ class Emitter:
             k.active = OrderedSet(
                 self.prefix[d]
                 for d in self.p.dims
-                if self.prefix[d] in saved and (d.axis is None or d in spans)
+                if self.prefix[d] in saved and (k.axis[d] is None or d in spans)
             )
         try:
             index = self.address(s)
@@ -1379,7 +1385,7 @@ class Emitter:
             # the per-step chunk of a chunked grid loop, as codegen_body
             # spells it: the plain reduce along the chunk axis, unbroadcast
             # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts)
-            (v,), (out,), axis = vals, outs, self.chunked.axis
+            (v,), (out,), axis = vals, outs, self.k.axis[self.chunked]
             fn = get_triton_reduction_function(s.rtype)
             shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
             res = k.cse.generate(code, f"{fn}({v}, {axis})", dtype=v.dtype, shape=shape)
@@ -1399,7 +1405,7 @@ class Emitter:
             v, i = vals
             expr = f"tl.broadcast_to({i}, {v}.shape)"
             vals[1] = k.cse.generate(code, expr, dtype=i.dtype, shape=v.shape)
-        dims = sorted(s.axes, key=lambda d: -d.axis)
+        dims = sorted(s.axes, key=lambda d: -k.axis[d])
         for d in dims:
             last = d is dims[-1]
             # TritonKernel's final_reduction casts the result inline
@@ -1407,7 +1413,7 @@ class Emitter:
             out = None
             src_dtype = vals[0].dtype
             shape = tuple(
-                "1" if i == d.axis else x for i, x in enumerate(vals[0].shape)
+                "1" if i == k.axis[d] else x for i, x in enumerate(vals[0].shape)
             )
             if arg and last:
                 out = tuple(k.cse.newvar(dtype=dt, shape=shape) for dt in out_dtypes)
@@ -1428,7 +1434,7 @@ class Emitter:
                 )
                 vals, out = [acc], (k.cse.newvar(dtype=torch.bool, shape=shape),)
             res = k.reduce_tile(
-                code, s.rtype, src_dtype, tuple(vals), dtype, d.axis, out, whole
+                code, s.rtype, src_dtype, tuple(vals), dtype, k.axis[d], out, whole
             )
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):
@@ -1451,7 +1457,7 @@ class Emitter:
             if (
                 name is not None
                 and self.chunked is not None
-                and self.chunked.axis == 0
+                and self.k.axis[self.chunked] == 0
                 and len(shape) == 2
                 and shape[0] == "1"
             ):
