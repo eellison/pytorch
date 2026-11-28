@@ -306,16 +306,6 @@ def splittable(rtype: str | None) -> bool:
     return rtype in FINALIZE_OPS and RTYPES[rtype].commutative
 
 
-# the tree's own realizer keeps these tile-reduced (see realize())
-MULTI_OUTPUT_REDUCTIONS = (
-    "online_softmax_reduce",
-    "welford_reduce",
-    "welford_combine",
-    "argmax_with_value",
-    "argmin_with_value",
-)
-
-
 # the index of a buffer read whole, without coordinates (ops.bucketize's
 # boundaries and sorter: the scheduler's StarDep reads): an opaque read that
 # no rule parses, places by or scores; a write of its storage in the kernel
@@ -1441,13 +1431,6 @@ class Kernel:
         for t in self.root:
             walk(t, [])
         return out
-
-    def inner_atoms(self) -> list[str]:
-        seen: dict[str, None] = {}
-        for _, path in self.paths():
-            for a in path:
-                seen.setdefault(a, None)
-        return list(seen)
 
     def _verify(self) -> str | None:
         from .legality import check_edge, identity_map

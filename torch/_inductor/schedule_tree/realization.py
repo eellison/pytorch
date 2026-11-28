@@ -1,26 +1,19 @@
-"""Realization of a schedule tree: dims, index slots per atom, launch configs.
+"""Realization of a schedule tree: dims, index slots per atom, tails, blocks.
 
-Two realizers. A kernel Inductor could have produced (one grid level, at
-most one reduction level, every member at the root or under the whole
-reduction path) takes Inductor's own realization: its node schedule, its
-tiling (select_tiling), its range trees as dims, its persistent/looped and
-mask decisions, so the lowering reproduces Inductor's kernel. Atoms map
-into those dims as index slots (x0 = xindex % 128, x1 = xindex // 128);
-a tiling boundary inside an atom is a refine request on that atom.
-
-Everything else goes through the tree's own realizer: a pure function of
-the tree, recomputed whenever the tree changes and frozen only at codegen.
-Enumerates, per grid atom, scalar (one index per program) or blocked (a
-tensor axis of XBLOCK indices), and per inner atom tile or seq, under the
-constraints: tiles need a static extent; one program's tiles fit a register
-budget; a reduction over a seq atom carries an accumulator over the
-parallel atoms nested inside it, so those are tiles; multi-output reductions
-(online softmax) only reduce tiles; the stride-1 atom of a large access must
-not be a scalar grid atom (coalescing); at least `min_programs` programs.
-Ranks by a small cost: HBM passes over inputs (a buffer read under different
-seq loops is re-read), then tiles that are too small, then tiles on
-contiguous dims, then fewer loops, then smaller tiles. Derives a short list
-of launch configs for autotuning.
+Three realizers, tried in this order by `realize_inductor`. A kernel Inductor could
+have produced (one grid level, at most one reduction level, every member at
+the root or under the whole reduction path) takes Inductor's own
+realization: its node schedule, its tiling (`select_tiling`), its range
+trees as dims, its persistent / looped and mask decisions, so the lowering
+reproduces Inductor's kernel (`_realize_inductor_shaped`). The mix-order
+shape (a reduction grid-reduced across programs with its pointwise rows in
+a chunked grid loop) takes the planner's chunked-grid plan
+(`_realize_chunked`). Everything else is realized by Inductor's rules per
+loop path (`_realize_generalized_levels`): tile or seq per level, the grid
+tiling from the paths' accesses, Inductor's thresholds for persistence and
+blocks. Atoms map into dims as index slots (x0 = xindex % 128,
+x1 = xindex // 128, `_slots`); a tiling boundary inside an atom is a split
+seed the planner refines the atom with.
 """
 
 from __future__ import annotations
