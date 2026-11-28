@@ -682,7 +682,14 @@ class _Recorder(DefaultHandler):
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.length, numel])
+            # one slice per program: the chunk count of a chunked dim (the
+            # planner's ceil(rows / RSPLIT_SIZE)), else the grid level's size
+            parts = hi.length
+            if hi.dim.chunk is not None:
+                parts = V.graph.sizevars.simplify(
+                    (hi.dim.extent + hi.dim.chunk - 1) // hi.dim.chunk
+                )
+            ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
             part = hi.sym
@@ -1457,6 +1464,22 @@ class Lowering:
             self.leaves[m.name] = leaf
         return self.leaves[m.name]
 
+    def name_like_inductor(self) -> None:
+        """Order the program's indices as Inductor names its entries (the
+        Emitter looks them up in this order): per node in schedule order,
+        per range tree (x, then the reduce trees), the node's vars inner
+        first (`construct_entries` walks reversed lengths), so a chunked
+        kernel's raw text has Inductor's `x2 = xindex % 14, x3 = ...`."""
+        order: list[Index] = []
+        for m in self.kernel.members:
+            leaf = self.leaves[m.name]
+            for d in self.prog.dims:
+                for _, _, ixs in reversed(leaf.vars):
+                    for ix in reversed(ixs):
+                        if ix.dim is d and ix not in order:
+                            order.append(ix)
+        self.prog.indices = order + [ix for ix in self.prog.indices if ix not in order]
+
     def chunked_slots(self, ixs: list[Index], rng: sympy.Expr) -> list[Index]:
         """Consecutive slots (outer to inner) of one chunked grid dim collapse
         to one slot of the dim: the chunk and within-chunk slots are the
@@ -1472,8 +1495,18 @@ class Lowering:
                 out.append(ix)
                 i += 1
                 continue
+            # consecutive slots merge only along the dim's divisor chain
+            # (outer.divisor == inner.divisor * inner.length): a permuted or
+            # transposed pair keeps its two entries, as Inductor's node keeps
+            # its two vars
             j = i
-            while j + 1 < len(ixs) and ixs[j + 1].dim is ix.dim:
+            while (
+                j + 1 < len(ixs)
+                and ixs[j + 1].dim is ix.dim
+                and sv.statically_known_equals(
+                    ixs[j].divisor, ixs[j + 1].divisor * ixs[j + 1].length
+                )
+            ):
                 j += 1
             group = ixs[i : j + 1]
             divisor = group[-1].divisor
@@ -1499,6 +1532,8 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
+        if any(d.chunk is not None for d in self.prog.dims):
+            self.name_like_inductor()
         root = Region(self.prog.body, None, None)
         for d in self.prog.dims:
             if not d.looped:

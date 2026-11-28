@@ -516,6 +516,9 @@ class Member:
 
     @staticmethod
     def from_scheduler_node(snode: Any) -> Member:
+        """A Member from a SchedulerNode's LoopBody: its vars, reads and
+        writes by index, reduction type, mutations, aliases and store modes;
+        `bad` names what the tree has no spelling for."""
         body: LoopBody = snode._body
         # the body loads a mutated storage under the name it had when the
         # IR was built; the scheduler renames the dep to the mutating buffer
@@ -1133,6 +1136,7 @@ class Kernel:
         split: dict[tuple[str, int], int] | None = None,
         grid_reduced: dict[str, sympy.Symbol] | None = None,
         refined: OrderedSet[tuple[str, int]] | None = None,
+        chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -1143,7 +1147,15 @@ class Kernel:
         across programs: the member writes one partial per program and the
         level is finalized after the kernel (`finalize`, per atom; only the
         wrapper finalize exists today). An atom is a grid atom iff every
-        member is parallel along it or grid-reduces it."""
+        member is parallel along it or grid-reduces it. `chunked` is the
+        kernel-level fact of CHUNKED_ROWS.md: ({column member: its reduce
+        vars}, chunk): the rows (the atoms of those vars, in flat order)
+        are partitioned across programs in chunks of `chunk` consecutive
+        flat rows and the column members' partials are finalized after the
+        kernel; the row atoms stay real atoms (and Loops), a column member
+        keeps them in `reduced` and lists them in `grid_reduced`, and they
+        are not grid atoms. Every member is parallel along all of them or
+        grid-reduces all of them, and holds them in flat order."""
         self.cmp = Cmp()
         self.error: str | None = None
         self.split = dict(split or {})
@@ -1188,6 +1200,9 @@ class Kernel:
         ]
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
+        # (row atoms in flat order, chunk) and the input it was keyed by
+        self.chunked: tuple[list[str], int] | None = None
+        self.chunked_vars = chunked
         levels: dict[str, str] = {}  # member name -> grid-reduced atom
         for name_, v in (grid_reduced or {}).items():
             m = next(x for x in members if x.name == name_)
@@ -1236,11 +1251,107 @@ class Kernel:
                         f"{atom} is grid-reduced by {name_} but not split by {m.name}"
                     )
                     return
+        rows: list[str] = []
+        if chunked is not None:
+            col_vars, chunk = chunked
+            for name_, vs in col_vars.items():
+                m = self.by_name[name_]
+                atoms = [a for v in vs if v in m.var_digits for a in m.atoms_of(v)]
+                if not atoms or any(a not in m.reduced for a in atoms):
+                    self.error = f"chunked rows: {name_} does not reduce {atoms}"
+                    return
+                if rows and atoms != rows:
+                    self.error = f"chunked rows differ: {rows} vs {atoms} ({name_})"
+                    return
+                rows = atoms
+            for m in self.members:
+                held = [
+                    a
+                    for v in m.vars
+                    if v in m.var_digits
+                    for a in m.atoms_of(v)
+                    if a in rows
+                ]
+                if m.name in col_vars:
+                    if held != rows:
+                        self.error = (
+                            f"chunked rows out of flat order in {m.name}: {held}"
+                        )
+                        return
+                    m.grid_reduced = list(rows)
+                    continue
+                if any(a not in m.parallel for a in rows):
+                    self.error = (
+                        f"{m.name} is not parallel along the chunked rows {rows}"
+                    )
+                    return
+                if held != [a for a in rows if a in held]:
+                    self.error = f"chunked rows out of flat order in {m.name}: {held}"
+                    return
+            self.chunked = (rows, chunk)
+            self.finalize["chunk"] = "wrapper"
+            for name_ in col_vars:
+                self.moves.append(f"chunk:{name_}.{{{', '.join(rows)}}}")
         common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
         for m in self.members[1:]:
             common &= OrderedSet(m.parallel + m.grid_reduced)
         first = self.members[0]
-        self.replan([a for a in first.parallel + first.grid_reduced if a in common])
+        self.replan(
+            [
+                a
+                for a in first.parallel + first.grid_reduced
+                if a in common and a not in rows
+            ]
+        )
+        if self.chunked is not None:
+            # the natural placement only groups the members; the chunked
+            # placement is verified (sibling nests over the rows would be
+            # declined by the row-loop rule)
+            self.replan(self.grid, self._chunked_root())
+
+    def _chunked_root(self) -> list[Any]:
+        """The chunked kernel's placement (CHUNKED_ROWS.md): one nest over the
+        row atoms in flat order, the natural placement's leaf groups as
+        sibling sub-nests under it (their own atoms, the rows removed), the
+        column members last, under the last sub-nest of their own atoms
+        (the planner's node schedule: node1's side ahead of the partials)."""
+        rows = list(self.chunked_atoms())
+        cols = [m for m in self.members if m.grid_reduced]
+        groups: list[tuple[list[str], list[Member]]] = []
+
+        def collect(t: Any, path: list[str]) -> None:
+            own = [
+                c.member
+                for c in t.children
+                if isinstance(c, Leaf) and c.member not in cols
+            ]
+            if own:
+                groups.append(([a for a in path if a not in rows], own))
+            for c in t.children:
+                if isinstance(c, Loop):
+                    collect(c, path + [c.atom])
+
+        for t in self.root:
+            if isinstance(t, Loop):
+                collect(t, [t.atom])
+            elif t.member not in cols:
+                groups.append(([], [t.member]))
+        col_path = [a for a in cols[0].loop_atoms if a not in rows] if cols else []
+        if not groups or groups[-1][0] != col_path:
+            groups.append((col_path, []))
+        groups[-1][1].extend(cols)
+        outer = Loop(rows[0])
+        tail = outer
+        for a in rows[1:]:
+            tail.children.append(Loop(a))
+            tail = tail.children[-1]
+        for path, group in groups:
+            node = tail
+            for a in path:
+                node.children.append(Loop(a))
+                node = node.children[-1]
+            node.children += [Leaf(m) for m in group]
+        return [outer]
 
     def replan(self, grid: list[str], root: list[Any] | None = None) -> None:
         """Place every member under `grid` (or take the placement `root`) and
@@ -1311,6 +1422,12 @@ class Kernel:
         tail.append(Leaf(c))
         return None
 
+    def chunked_atoms(self) -> OrderedSet[str]:
+        """The row atoms of a chunked kernel: in grid's role for legality
+        (one program owns one flat row, so same row coordinates mean the
+        same program), while staying Loops in the tree."""
+        return OrderedSet(self.chunked[0]) if self.chunked else OrderedSet()
+
     def paths(self) -> list[tuple[Member, list[str]]]:
         out: list[tuple[Member, list[str]]] = []
 
@@ -1348,6 +1465,16 @@ class Kernel:
 
         for t in self.root:
             walk(t, [])
+        rows = list(self.chunked_atoms())
+        if rows:
+            # one program owns one flat row: every member sits under the
+            # same row Loops, or a sibling would run another program's rows
+            heads = [path[m.name][: len(rows)] for m in self.members]
+            if [x.atom for x in heads[0]] != rows or any(
+                any(x is not y for x, y in zip(h, heads[0])) or len(h) != len(rows)
+                for h in heads
+            ):
+                return f"not every member is under the chunked row loops {rows}"
         by = self.by_name
         for c in self.members:
             for pn, buf in self.producers(c).items():
@@ -1362,7 +1489,9 @@ class Kernel:
                     if x is not y:
                         break
                     common.append(x.atom)
-                shared = OrderedSet(self.grid) | OrderedSet(common)
+                shared = (
+                    OrderedSet(self.grid) | self.chunked_atoms() | OrderedSet(common)
+                )
                 err, maps = check_edge(c, by[pn], buf, shared, self.cmp)
                 if err:
                     return err
@@ -1470,7 +1599,7 @@ class Kernel:
                         return f"{r.name} reads the old value of {real} through its view {read_buf}"
                     if pos[r.name] > pos[w.name]:
                         return f"{r.name} reads the old value of {real} after {w.name} overwrites it"
-                    shared = OrderedSet(self.grid)
+                    shared = OrderedSet(self.grid) | self.chunked_atoms()
                     err, maps = check_edge(
                         r, w, buf, shared, self.cmp, read_buf=read_buf
                     )
@@ -1486,6 +1615,8 @@ class Kernel:
         node var is a product of loop vars); with a realization, each loop
         var is marked tile or seq as realized."""
         head = f"loop vars {dict(sorted(self.sizes.items()))} grid {self.grid}"
+        if self.chunked:
+            head += f" chunk {{{', '.join(self.chunked[0])}}} x {self.chunked[1]}"
         if self.finalize:
             head += f" finalize {self.finalize}"
         lines = [head]

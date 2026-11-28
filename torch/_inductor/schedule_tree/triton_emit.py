@@ -363,6 +363,7 @@ class Emitter:
         # loop, carries and partial stores take codegen_body's spellings
         self.chunked = next((d for d in prog.dims if d.chunk is not None), None)
         self.posts: OrderedSet[Any] = OrderedSet()  # statements of chunk_posts()
+        self.step_tail: tuple[Env, str] | None = None  # chunk step's increment
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
         # part of its kernels; nothing here reads it, and the tree's tiles
         # may exceed Triton's tensor numel, so the tree's kernels omit it
@@ -845,6 +846,9 @@ class Emitter:
         IndentedBuffer of the kernel's Env that is not one of this env's own
         (by identity), and the kernel's prologue, must be empty. A non-empty
         one is text already lost, an error."""
+        if self.step_tail is not None and self.step_tail[0] is env:
+            env.header.writeline(self.step_tail[1])
+            self.step_tail = None
         k = self.k
         own = OrderedSet(
             [
@@ -1623,18 +1627,19 @@ class Emitter:
     def chunk_loop(self, env: Env, lp: Loop, inits: IndentedBuffer) -> None:
         """The loop over the program's chunk of a chunked grid dim, as
         codegen_body's mix-order branch spells it: the dim's tail mask, its
-        entry and `xindex += XBLOCK` open each step; the carries are final
-        after the loop (no post-loop combine, no scalar-accumulator hint)."""
+        entries (at first use) and `xindex += XBLOCK` open each step; the
+        carries are final after the loop (no post-loop combine, no
+        scalar-accumulator hint)."""
         d = lp.dim
         p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
         child = Env(env, lp)
         self.bind(child)
         if self.real.tails[d.name]:
             child.header.writeline(f"{tree.mask_name()} = {tree.name} < {p}numel")
-        for ix in self.p.indices:
-            if ix.dim is d:
-                self.define_entry(ix)
-        child.header.writeline(f"{tree.name} += {block}")
+        # the dim's entries are written at first use by codegen_indexing
+        # (emit_entry), as Inductor's chunk loop writes them; the increment
+        # closes the step's header when it is first flushed
+        self.step_tail = (child, f"{tree.name} += {block}")
         self.region(child, lp.body)
         # codegen_body's mix-order branch never invalidates the CSE at the
         # chunk loop's close (triton.py 7093-7183), unlike the reduction

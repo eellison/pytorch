@@ -469,90 +469,58 @@ def _layout(
     ]
 
 
-def _chunked_shape(kernel: Kernel) -> tuple[str, str, str, list[Member]] | None:
-    """Inductor's mix-order shape: the grid is one atom `c` finalized in the
-    wrapper, its split sibling `w` (the rows within a chunk) is the outer
-    level of the one loop path [w, k]; the grid-reduced members (column
-    sums) reduce w and are parallel along k, the other reductions (row
-    stats) reduce k and are parallel along c and w, pointwise members along
-    all three. Returns (c, w, k, column members)."""
-    if len(kernel.grid) != 1 or len(kernel.split) != 1:
+def _chunked_shape(
+    kernel: Kernel,
+) -> tuple[list[str], str, list[Member]] | None:
+    """Inductor's mix-order shape on a chunked kernel (CHUNKED_ROWS.md): the
+    rows R are the chunked atoms, one other atom k; the column members
+    (grid_reduced == R) reduce exactly R and are parallel along k, the
+    other reductions (row stats) reduce exactly k and are parallel along R,
+    pointwise members along R + k; every member sits under all of R and k;
+    no grid atom. Returns (R, k, column members)."""
+    if kernel.chunked is None or kernel.grid:
         return None
-    c = kernel.grid[0]
-    if kernel.finalize.get(c) != "wrapper":
+    rows, _ = kernel.chunked
+    others = [a for a in kernel.sizes if a not in rows]
+    if len(others) != 1:
         return None
-    ((name, pos),) = kernel.split
-    m = kernel.by_name[name]
-    atoms = m.atoms_of(m.vars[pos])
-    if len(atoms) != 2 or atoms[0] != c:
-        return None
-    w = atoms[1]
-    # every member sits under both levels; the nests' order and their
-    # number do not matter (the realization re-places them in one body)
+    k = others[0]
     paths = kernel.paths()
-    if not paths or any(len(p) != 2 or w not in p for _, p in paths):
-        return None
-    k = next(a for a in paths[0][1] if a != w)
-    if any(OrderedSet(p) != OrderedSet([w, k]) for _, p in paths):
+    if not paths or any(OrderedSet(p) != OrderedSet([*rows, k]) for _, p in paths):
         return None
     cols = []
     for m in kernel.members:
         par, red = OrderedSet(m.parallel), OrderedSet(m.reduced)
         if m.grid_reduced:
-            if (
-                m.grid_reduced != [c]
-                or red != OrderedSet([w])
-                or par != OrderedSet([k])
-            ):
+            if red != OrderedSet(rows) or par != OrderedSet([k]):
                 return None
             cols.append(m)
         elif m.is_reduction:
-            if red != OrderedSet([k]) or par != OrderedSet([c, w]):
+            if red != OrderedSet([k]) or par != OrderedSet(rows):
                 return None
-        elif par != OrderedSet([c, w, k]):
+        elif par != OrderedSet([*rows, k]):
             return None
-    return (c, w, k, cols) if cols else None
+    return (list(rows), k, cols) if cols else None
 
 
 def _realize_chunked(
-    kernel: Kernel, snodes: list[Any], c: str, w: str, k: str, cols: list[Member]
+    kernel: Kernel, snodes: list[Any], rows: list[str], k: str, cols: list[Member]
 ) -> tuple[Realization | None, str]:
     """The planner's mix-order kernel (simd.py _codegen_mix_order_reduction):
-    one persistent kernel on (x = rows, r0_ = columns) whose programs own
-    RSPLIT_SIZE rows each and loop them in XBLOCK steps (the chunked grid
-    dim); the column sums carry per step and are finalized in the wrapper.
-    Gates are MixOrderReduction.can_fuse's, restated on the tree."""
+    one persistent kernel on (x = flat rows, r0_ = columns) whose programs
+    own RSPLIT_SIZE consecutive flat rows and loop them in XBLOCK steps (the
+    chunked grid dim; every row atom a div / mod slot of it, as Inductor's
+    _split_iteration_ranges spells the node's row dims); the column sums
+    carry per step and are finalized in the wrapper. The gates here are the
+    spelling's own (sum / prod partials, an fp32 workspace, no strict
+    reduction); the planner's size and contiguity gates are the policy's
+    (fusion._chunk_candidate; the stage-1 hook's planner)."""
     from ..codegen.triton import TritonKernel
 
     sv = V.graph.sizevars
     sizes = kernel.sizes
-    chunk, ncol = sizes[w], sizes[k]
-    if not chunk.is_Integer:
-        return None, "chunked grid: symbolic chunk"
-    # the rows: the split node var's range (a ragged split's chunk count is
-    # a ceil, so not sizes[c] * chunk)
-    ((name, pos),) = kernel.split
-    m0 = kernel.by_name[name]
-    nrow = sv.simplify(m0.ranges[m0.vars[pos]])
-    if config.triton.use_tensor_descriptor:
-        return None, "chunked grid: device TMA spelling"
-    if not config.triton.mix_order_reduction_non_strict_mode:
-        # the planner's size gate on hints: the realization adds no guards
-        # (the fusion policy guards them as MixOrderReduction.can_fuse does)
-        if _hint(nrow * ncol) < 5 * 2**20 or _hint(nrow) < 4096:
-            return None, "chunked grid: below the mix-order size gate"
-    if not sv.statically_known_leq(ncol, 1024 * 16):
-        return None, "chunked grid: more than 16K columns"
-    rows = [m for m in kernel.members if m.is_reduction and m not in cols]
-    for m in rows:
-        # MixOrderReduction.is_contiguous_node: every load of a row member
-        # is stride 1 or broadcast along its reduction
-        for acc in m.accesses:
-            if acc.is_write:
-                continue
-            touches = any(t.var in m.reduce_vars for t in acc.terms)
-            if touches and contiguous_atom(m, acc) != k:
-                return None, f"chunked grid: {m.name} reads {acc.buf} non-contiguously"
+    chunk, ncol = sympy.Integer(kernel.chunked[1]), sizes[k]  # type: ignore[index]
+    nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
     for m in cols:
         if m.rtype not in ("sum", "prod"):
             return None, f"chunked grid: column reduction {m.rtype}"
@@ -566,38 +534,6 @@ def _realize_chunked(
         m.snode is not None and m.snode.has_strict_reduction() for m in kernel.members
     ):
         return None, "chunked grid: strict reduction"
-    # the planner's node schedule: one loop over the rows of the chunk, the
-    # tree's nests (a consumer of a row stat sits in a later nest) as
-    # sibling column tiles under it, node1's side ahead of the column
-    # partials, which go last; legality is re-verified on the placement
-    natural = kernel.root
-    groups: list[list[Member]] = []
-
-    def collect(t: Any) -> None:
-        own = [c.member for c in t.children if isinstance(c, Leaf)]
-        if own:
-            groups.append(own)
-        for c in t.children:
-            if isinstance(c, Loop):
-                collect(c)
-
-    for nest in natural:
-        if isinstance(nest, Loop):
-            collect(nest)
-    outer = Loop(w)
-    for group in groups:
-        inner = Loop(k)
-        inner.children = [Leaf(m) for m in group if m not in cols]
-        if inner.children:
-            outer.children.append(inner)
-    if not outer.children:
-        outer.children.append(Loop(k))
-    outer.children[-1].children += [Leaf(m) for m in cols]
-    kernel.replan(kernel.grid, [outer])
-    if kernel.error:
-        why = kernel.error
-        kernel.replan(kernel.grid, natural)
-        return None, f"chunked grid: illegal under one row loop: {why}"
     numel, rnumel = nrow, ncol
     nodes = [m.snode for m in kernel.members]
     features = SIMDKernelFeatures(nodes, numel, rnumel)
@@ -629,15 +565,14 @@ def _realize_chunked(
     # the planner's chunk count, spelled its way in the wrapper
     # (`math.floor(15/16 + (1/16)*s0)`, not `(s0 + 15) // 16`)
     parts = sv.simplify((numel + chunk - 1) // chunk)
-    indices = {
-        # the node vars' one entry (x0 = xindex, named first as Inductor
-        # names it): the chunk and within-chunk slots are the program's and
-        # the loop's, not index arithmetic
-        x.name: Index(x.name, x),
-        c: Index(c, x, chunk, parts),
-        w: Index(w, x, 1, chunk),
-        k: Index(k, r, 1, rnumel),
-    }
+    # the dim's own entry first (a var spanning the rows is `x0 = xindex`);
+    # one div / mod slot per row atom, outer to inner in flat order
+    indices = {x.name: Index(x.name, x)}
+    divisor = sympy.S.One
+    for a in reversed(rows):
+        indices[a] = Index(a, x, divisor, sizes[a])
+        divisor = sv.simplify(divisor * sizes[a])
+    indices[k] = Index(k, r, 1, rnumel)
     plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
     real = Realization([x, r], indices, _hint(parts), tails, plan)
     real.index_dtype = features.select_index_dtype()
@@ -647,18 +582,17 @@ def _realize_chunked(
 def _realize_generalized(
     kernel: Kernel, snodes: list[Any], chunked_only: bool = False
 ) -> tuple[Realization | Split | None, str]:
-    """The chunked-grid plan when the tree has that shape, else Inductor's
-    rules per level; `chunked_only` (the planner's pair, stage 1) declines
-    rather than falling through."""
-    shape = _chunked_shape(kernel)
-    if shape is not None:
-        chunked, why = _realize_chunked(kernel, snodes, *shape)
-        if chunked is not None:
-            return chunked, ""
-        if chunked_only:
-            return None, why
-    elif chunked_only:
-        return None, "chunked grid: not the mix-order shape"
+    """A chunked kernel (CHUNKED_ROWS.md) takes the chunked-grid plan or
+    declines, never the per-level rules (which would read its grid-reduced
+    rows as grid levels); any other tree shape takes Inductor's rules per
+    level. `chunked_only` (the planner's pair, stage 1) requires the fact."""
+    if kernel.chunked is not None:
+        shape = _chunked_shape(kernel)
+        if shape is None:
+            return None, "chunked rows: not the mix-order shape"
+        return _realize_chunked(kernel, snodes, *shape)
+    if chunked_only:
+        return None, "chunked grid: not a chunked kernel"
     return _realize_generalized_levels(kernel, snodes)
 
 

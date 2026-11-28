@@ -17,6 +17,8 @@ import re
 import traceback
 from typing import Any, TYPE_CHECKING
 
+import sympy
+
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
@@ -37,14 +39,12 @@ from .realization import (
     realize_inductor,
     split_chunk,
 )
-from .structure import Kernel, Member, splittable
+from .structure import contiguous_atom, Kernel, Member, splittable
 from .triton_emit import Emitter
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import sympy
 
     from ..codegen.triton import TritonScheduling
 
@@ -129,7 +129,7 @@ _UNSUPPORTED = re.compile(
     r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms|PDL"
     r"|\d+ loop nests on distinct atoms|programs after the split move"
     r"|sibling tile levels under a blocked grid|reduce tiling .* cuts inside a level"
-    r"|^mix-order: "
+    r"|^mix-order: |chunked rows|chunked grid"
 )
 _ILLEGAL = re.compile(
     r"write index|nonlinear write|write does not depend|write depends on|write strides?"
@@ -311,10 +311,6 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
         snode.unmet_dependencies,
     )
     snode.cancel_reduction_split()
-    # the unsplit body is the lowering's (its row dims apart, e.g. (batch,
-    # seq)); the scheduler merged the split partial's loops after fusion,
-    # so merge these the same way (one reduce var over the rows)
-    snode.merge_loops()
 
     def restore() -> None:
         snode._body, snode._sizes, snode.group = saved[:3]
@@ -443,6 +439,7 @@ def plan_kernel(
     inductor_only: bool = False,
     refined: OrderedSet[tuple[str, int]] | None = None,
     chunked_only: bool = False,
+    chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -459,7 +456,7 @@ def plan_kernel(
             return None, f"{m.name}: {m.bad}"
     split = dict(split or {})
     refined = OrderedSet(refined or ())
-    kernel = Kernel(members, split, grid_reduced, refined)
+    kernel = Kernel(members, split, grid_reduced, refined, chunked)
     # the size default's third arm: a candidate digit split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -467,7 +464,7 @@ def plan_kernel(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(members, split, grid_reduced, refined)
+        kernel = Kernel(members, split, grid_reduced, refined, chunked)
     n_opaque = sum(a.opaque for m in members for a in m.accesses)
     n_gathers = sum(a.indirect for m in members for a in m.accesses)
     n_rng = sum(1 for m in members if m.body is not None and m.body.has_op("load_seed"))
@@ -493,7 +490,7 @@ def plan_kernel(
                         real = res
                         break
                     split.update(res)
-                    kernel = Kernel(members, split, grid_reduced, refined)
+                    kernel = Kernel(members, split, grid_reduced, refined, chunked)
                     if kernel.error:
                         return None, _why(
                             kernel.error, n_opaque, n_gathers, n_rng, n_alias
@@ -615,6 +612,82 @@ def _split_candidates(
     return out
 
 
+def _chunk_candidate(
+    members: list[Member], min_programs: int = 1
+) -> tuple[dict[str, list[sympy.Symbol]], int] | None:
+    """The chunked-rows fact (CHUNKED_ROWS.md) when the members are
+    Inductor's mix-order shape: reductions over one atom k that are parallel
+    along the rest (the row stats) next to sum / prod reductions over all
+    of the rest that are parallel along k (the column sums), pointwise
+    members along everything. The chunk is Inductor's rsplit rule on the
+    flat rows (fewer if that would not give min_programs programs)."""
+    sv = V.graph.sizevars
+    reds = [m for m in members if m.is_reduction]
+    for k in OrderedSet(a for m in reds for a in m.reduced):
+        rows_m = [m for m in reds if OrderedSet(m.reduced) == OrderedSet([k])]
+        cols = [
+            m
+            for m in reds
+            if m not in rows_m and OrderedSet(m.parallel) == OrderedSet([k])
+        ]
+        if not rows_m or not cols:
+            continue
+        rows = OrderedSet(cols[0].reduced)
+        if any(OrderedSet(c.reduced) != rows for c in cols):
+            continue
+        if any(not splittable(c.rtype) or c.snode is None for c in cols):
+            continue
+        if any(OrderedSet(m.parallel) != rows for m in rows_m):
+            continue
+        if any(
+            OrderedSet(m.loop_atoms) != rows | OrderedSet([k])
+            for m in members
+            if not m.is_reduction
+        ):
+            continue
+        if _mix_order_declined(rows_m, cols, k):
+            continue
+        nrow = sv.optimization_hint(
+            sympy.Mul(*[c.ranges[v] for c in cols[:1] for v in c.reduce_vars])
+        )
+        chunk = split_chunk(nrow, cols[0].snode.get_device())
+        while chunk > 16 and nrow < min_programs * chunk:
+            chunk //= 2
+        if nrow < 2 * chunk:
+            return None
+        return ({c.name: list(c.reduce_vars) for c in cols}, chunk)
+    return None
+
+
+def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> bool:
+    """MixOrderReduction.can_fuse's size and contiguity gates and the TMA
+    spelling, on the tree's members (the realizer keeps only the spelling's
+    structural gates). On hints: the policy adds no guards, as the planner
+    adds none."""
+    sv = V.graph.sizevars
+    if config.triton.use_tensor_descriptor:
+        return True
+    nrow = sv.optimization_hint(
+        sympy.Mul(*[cols[0].ranges[v] for v in cols[0].reduce_vars])
+    )
+    ncol = sympy.Mul(*[rows_m[0].ranges[v] for v in rows_m[0].reduce_vars])
+    if not config.triton.mix_order_reduction_non_strict_mode and (
+        nrow * sv.optimization_hint(ncol) < 5 * 2**20 or nrow < 4096
+    ):
+        return True
+    if not sv.statically_known_leq(ncol, 1024 * 16):
+        return True
+    # is_contiguous_node: every read of a row member along its reduction is
+    # contiguous along it
+    for m in rows_m:
+        for acc in m.accesses:
+            if acc.is_write or not any(t.var in m.reduce_vars for t in acc.terms):
+                continue
+            if contiguous_atom(m, acc) != k:
+                return True
+    return False
+
+
 def _plan_with_split(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -634,6 +707,19 @@ def _plan_with_split(
         return plan, why
     short = plan
     members = [Member.from_scheduler_node(s) for s in snodes]
+    Kernel(members)  # unify, so atoms are comparable across members
+    chunked = _chunk_candidate(members, min_programs)
+    if chunked is not None:
+        cand, why2 = plan_kernel(
+            scheduler,
+            snodes,
+            min_programs=min_programs,
+            renames=renames,
+            chunked=chunked,
+        )
+        if cand is not None and cand.real.programs >= min_programs:
+            return cand, why2
+        why += f"; chunked {chunked[1]}: {why2 or f'{cand.real.programs} programs'}"
     for split, levels in _split_candidates(members, min_programs):
         cand, why2 = plan_or_decline(
             scheduler, snodes, split, levels, min_programs, renames
@@ -812,6 +898,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.plan.renames,
         codegen=True,
         refined=node.plan.kernel.refined,
+        chunked=node.plan.kernel.chunked_vars,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -894,12 +981,15 @@ def codegen_mix_order_via_tree(
     node1: BaseSchedulerNode,
     node2_reductions: list[SchedulerNode],
     split_size: int,
+    node2_epilogue: list[SchedulerNode] = (),  # type: ignore[assignment]
 ) -> bool:
     """Stage 1 of MIX_ORDER.md: the planner decided (FusedMixOrderReductions
     and its split size), the tree emits the kernel when its chunked-grid
     plan takes the pair (node2's lowering-split partials cancelled back to
     the unsplit reductions, their finalizes absorbed); otherwise the nodes
-    are restored and the planner emits, under a named fallback record."""
+    are restored and the planner emits, under a named fallback record.
+    node2's epilogue (pointwise consumers of the column sums) is the
+    planner's own kernel after the tree's, recorded by name."""
     scheduler = node1.scheduler
     snodes: list[BaseSchedulerNode] = list(node1.get_nodes()) + list(node2_reductions)
     names = [s.get_name() for s in snodes]
@@ -918,6 +1008,8 @@ def codegen_mix_order_via_tree(
         )
     ):
         return decline("split-size autotune stays with the planner")
+    if config.triton.use_tensor_descriptor:
+        return decline("the device TMA spelling stays with the planner")
     for node in [node1, *node2_reductions]:
         why = _ineligible(scheduler, node)
         if why is not None:
@@ -944,19 +1036,16 @@ def codegen_mix_order_via_tree(
         restores.append(_cancel_split(s))
     members = [Member.from_scheduler_node(s) for s in snodes]
     cols = [m for m in members if m.snode in node2_reductions]
-    if any(len(m.reduce_vars) != 1 for m in cols):
-        restore()
-        return decline("a column reduction with several reduce vars")
-    split = {(cols[0].name, cols[0].vars.index(cols[0].reduce_vars[0])): split_size}
-    grid_reduced = {m.name: m.reduce_vars[0] for m in cols}
+    # the chunked-rows fact (CHUNKED_ROWS.md): the column members' reduce
+    # vars are the rows, chunked by the planner's split size
+    chunked = ({m.name: list(m.reduce_vars) for m in cols}, split_size)
     plan, why = plan_kernel(
         scheduler,
         snodes,
-        split,
-        grid_reduced,
         renames=renames,
         codegen=True,
         chunked_only=True,
+        chunked=chunked,
     )
     if plan is None:
         restore()
@@ -969,6 +1058,13 @@ def codegen_mix_order_via_tree(
     # the caller frees after node2's epilogue, as the planner does: the fused
     # node's last uses include the epilogue's reads of the column sums
     _emit(snodes, plan, backend, free=False)
+    if node2_epilogue:
+        epi = [n.get_name() for e in node2_epilogue for n in e.get_nodes()]
+        shadow_log.append(
+            ShadowRecord(
+                epi, "fallback", "mix-order: node2's epilogue, the planner's kernel"
+            )
+        )
     return True
 
 
@@ -976,6 +1072,8 @@ def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
     """The plan's grid levels as plan_kernel takes them: member -> the var
     whose outermost atom is grid-reduced."""
     out = {}
+    if plan.kernel.chunked is not None:
+        return out  # the chunked-rows fact carries its own members
     for m in plan.kernel.members:
         for atom in m.grid_reduced:
             for v in m.reduce_vars + m.iter_vars:
