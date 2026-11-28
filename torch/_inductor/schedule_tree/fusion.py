@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import re
+import traceback
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -110,7 +112,9 @@ class ShadowRecord:
 # spelling in the tree yet (ops, reduction types, carries, store modes, node
 # kinds, realizations); `illegal`: a proof the tree could not make (read
 # maps, write density, unification, placement, mutation / alias / scatter
-# rules, Inductor's loop structure).
+# rules, Inductor's loop structure); `internal`: a Python error in planning,
+# lowering or emission (a bug: counted by `plan_or_decline`, never silent;
+# the suites fail on one and the clean census gate requires none).
 _UNSUPPORTED = re.compile(
     r"planner-owned|template epilogue|combo / foreach|^node type |not a triton gpu node"
     r"|not a ComputedBuffer|non-MemoryDep read|unbacked symbols|aliasing output \("
@@ -145,6 +149,8 @@ _ILLEGAL = re.compile(
 
 
 def decline_kind(why: str) -> str:
+    if why.startswith("internal error"):
+        return "internal"
     if _ILLEGAL.search(why):
         return "illegal"
     if _UNSUPPORTED.search(why):
@@ -520,6 +526,28 @@ def plan_kernel(
     return plan, ""
 
 
+def plan_or_decline(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], *args: Any, **kwargs: Any
+) -> tuple[Plan | None, str]:
+    """plan_kernel for a caller that has a fallback (Inductor's own codegen
+    in replace mode, an unfused pair in the post-pass): a Python error in
+    planning, lowering or emission becomes a named decline of kind
+    `internal`, with the innermost tree frame in the text, and a warning
+    with the traceback. `_codegen_fused` has no fallback and calls
+    plan_kernel itself, keeping the real traceback."""
+    try:
+        return plan_kernel(scheduler, snodes, *args, **kwargs)
+    except Exception as e:
+        names = [s.get_name() for s in snodes]
+        log.warning("schedule_tree: internal error planning %s", names, exc_info=True)
+        site = ""
+        for frame in reversed(traceback.extract_tb(e.__traceback__)):
+            if "schedule_tree" in frame.filename:
+                site = f" @ {os.path.basename(frame.filename)}:{frame.lineno}"
+                break
+        return None, f"internal error: {type(e).__name__}: {e}{site}"
+
+
 def _programs_alone(
     scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, int]
 ) -> int:
@@ -527,7 +555,7 @@ def _programs_alone(
         if isinstance(node, ScheduleTreeFusedNode):
             cache[id(node)] = node.plan.real.programs
         else:
-            plan, _ = plan_kernel(scheduler, _members(node))
+            plan, _ = plan_or_decline(scheduler, _members(node))
             cache[id(node)] = plan.real.programs if plan else 1 << 30
     return cache[id(node)]
 
@@ -588,7 +616,7 @@ def _plan_with_split(
     enough programs is taken. `min_programs` is the post-pass's one policy
     input, not a realizer's: a kernel short of it after the split move is
     the post-pass's decline."""
-    plan, why = plan_kernel(
+    plan, why = plan_or_decline(
         scheduler, snodes, min_programs=min_programs, renames=renames
     )
     if plan is not None and plan.real.programs >= min_programs:
@@ -596,7 +624,7 @@ def _plan_with_split(
     short = plan
     members = [Member.from_scheduler_node(s) for s in snodes]
     for split, levels in _split_candidates(members, min_programs):
-        cand, why2 = plan_kernel(
+        cand, why2 = plan_or_decline(
             scheduler, snodes, split, levels, min_programs, renames
         )
         if cand is not None and cand.real.programs >= min_programs:
@@ -798,7 +826,7 @@ def codegen_node_via_tree(
     why = _ineligible(scheduler, node)
     plan = None
     if why is None:
-        plan, why = plan_kernel(scheduler, snodes, codegen=True, inductor_only=True)
+        plan, why = plan_or_decline(scheduler, snodes, codegen=True, inductor_only=True)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False

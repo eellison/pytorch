@@ -187,6 +187,15 @@ class TestScheduleTreeFusion(TestCase):
         ctx = inductor_config.patch({"triton.schedule_tree_fusion": True})
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
+        self._shadow_start = len(fusion.shadow_log)
+
+    def tearDown(self):
+        # a bug counted as a decline is still a failing test
+        internal = [
+            r for r in fusion.shadow_log[self._shadow_start :] if r.kind == "internal"
+        ]
+        self.assertFalse(internal, [(r.nodes, r.why) for r in internal])
+        super().tearDown()
 
     def _check(self, fn, args, n_tree, n_total, tol=None, dynamic_dim0=False, ref=None):
         """Compile with the flag on; expect n_tree schedule-tree kernels among
@@ -808,6 +817,50 @@ class TestScheduleTreeFusion(TestCase):
         view = next(iter(reader.read_alias))
         self.assertEqual(reader.read_real[view], base)
         self.assertIn(f"a scatter of {scatter.name}", err or "")
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_sibling_loops_predicated_load(self):
+        # two pointwise members with no common atom land in two sibling
+        # sequential loops (the generalized realization); the cat's
+        # predicated load inside the first used to ask for the second loop's
+        # mask (need_dense counted every seq dim of the program as an active
+        # tree) and the lowering crashed with a KeyError on that dim
+        def f(x, idx, v):
+            c = torch.cat([x * 2, x * 3])
+            d = (x * 2).flip(0) + 1
+            c.index_put_([idx], v, accumulate=True)
+            return c, d
+
+        args = (
+            torch.randn(2048, device=GPU_TYPE),
+            torch.randint(0, 4096, (64,), device=GPU_TYPE),
+            torch.randn(64, device=GPU_TYPE),
+        )
+        # the post-pass plans the pair (the planning crashed) and then its
+        # min_programs policy rejects the one-program kernel, so the
+        # observable is the plan itself: a realization with two seq dims
+        plans = []
+        orig = fusion.plan_kernel
+
+        def hook(scheduler, snodes, *a, **kw):
+            plan, why = orig(scheduler, snodes, *a, **kw)
+            if plan is not None:
+                kinds = [d.kind for d in plan.real.dims]
+                plans.append(([s.get_name() for s in snodes], kinds))
+                if kinds.count("seq") >= 2:
+                    # the mask it chose is in scope (the thing the fix is about)
+                    self.assertEqual(loopir.verify(plan.emitter.p, parity=True), [])
+            return plan, why
+
+        # eager is the reference: a pointwise cat is one buffer, no view of
+        # it is read after the mutation
+        ref = f(*[a.clone() for a in args])
+        torch._dynamo.reset()
+        with unittest.mock.patch.object(fusion, "plan_kernel", hook):
+            out = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])
+        self._close(out, ref, dict(rtol=1e-5, atol=1e-5))
+        two_loops = [p for p in plans if len(p[0]) >= 2 and p[1].count("seq") >= 2]
+        self.assertTrue(two_loops, plans)
 
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
@@ -3059,6 +3112,10 @@ class TestLoopIR(TestCase):
         ]
         for why in unsupported:
             self.assertEqual(fusion.decline_kind(why), "unsupported", why)
+        self.assertEqual(
+            fusion.decline_kind("internal error: KeyError: r1_[2048] @ lower.py:357"),
+            "internal",
+        )
         for why in illegal:
             self.assertEqual(fusion.decline_kind(why), "illegal", why)
         self.assertEqual(fusion.decline_kind("something new"), "unclassified")

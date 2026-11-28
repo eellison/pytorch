@@ -566,8 +566,16 @@ class _Recorder(DefaultHandler):
                 # on their masks), unless the address and the predicate are
                 # reduction-invariant, which sees the gathered values' dims as
                 # Inductor's block shapes do. The broadcast that goes with it
-                # is the Emitter's (TritonKernel.indexing's) spelling, not data
-                active = active_dims(lw.prog, self.in_reduction)
+                # is the Emitter's (TritonKernel.indexing's) spelling, not data.
+                # The trees in scope here are the grid / tile dims and the seq
+                # dims of the enclosing loops: a sibling loop nest's dim is no
+                # tree of this region, and its mask is not defined here
+                open_loops = OrderedSet(l.dim for l in self.region.loops)
+                active = [
+                    d
+                    for d in active_dims(lw.prog, self.in_reduction)
+                    if d.kind != "seq" or d in open_loops
+                ]
                 direct = lw.prog.index_dims(index, indirect=False)
                 if any(d not in direct for d in active) and not self.invariant(dims):
                     dims = active

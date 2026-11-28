@@ -1106,6 +1106,10 @@ class TestScheduleTreeParity(TestCase):
                 self.assertEqual(x.float(), y.float(), rtol=1e-3, atol=1e-2)
         for prog in self._programs:
             self.assertEqual(loopir.verify(prog, parity=True), [])
+        # a bug is never an acceptable fallback, whatever the fixture expects
+        self.assertFalse(
+            [s for s in shadow if fusion.decline_kind(s[2]) == "internal"], shadow
+        )
         if expect_fallback:
             self.assertTrue(
                 all(s[0] == "fallback" and expect_fallback in s[2] for s in shadow),
