@@ -147,8 +147,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
     text_dup_loads = 0
     merged_reductions: collections.Counter[str] = collections.Counter()
     # a loop-invariant assert Inductor writes once per segment (its CSE is
-    # invalidated at each loop close) and the tree once: the counted rule
-    # merged_loop_invariant_assert
+    # invalidated at each loop close); the tree's loop close keeps Inductor's
+    # outside_loop_vars and drops the rest (LOOP_CLOSE_CSE.md), so a count
+    # that differs is semantic
     seen_asserts: set[str] = set()
     dup_asserts = 0
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
@@ -363,7 +364,9 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
     elif w1 > w0:
         semantic.append(([], [f"dead grid-mask where x{w1 - w0}"]))
     if a0 != a1:
-        rules["merged_loop_invariant_assert"] = abs(a0 - a1)
+        semantic.append(
+            ([f"loop-invariant assert x{a0}"], [f"loop-invariant assert x{a1}"])
+        )
     if r0 != r1:
         rules["merged_duplicate_reduction"] = abs(r0 - r1)
     # a load spelled identically twice on one side is a second load the other
@@ -840,7 +843,7 @@ class TestParityClassifier(TestCase):
         self.assertTrue(classify(a, b)["semantic"])
         self.assertFalse(classify(a, a)["semantic"])
 
-    def test_repeated_assert_is_a_counted_rule_missing_assert_is_not(self):
+    def test_repeated_assert_is_semantic_missing_assert_too(self):
         twice = _kernel(
             'tl.device_assert(xindex < 100, "index out of bounds: xindex < 100")',
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
@@ -856,9 +859,11 @@ class TestParityClassifier(TestCase):
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
             "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
         )
+        # a repeated assert on one side is semantic since LOOP_CLOSE_CSE.md (it
+        # was the counted rule merged_loop_invariant_assert)
         r = classify(twice, once)
-        self.assertEqual(dict(r["rules"]), {"merged_loop_invariant_assert": 1})
-        self.assertFalse(r["semantic"], r["semantic"])
+        self.assertEqual(dict(r["rules"]), {})
+        self.assertTrue(r["semantic"], r["semantic"])
         self.assertTrue(classify(once, never)["semantic"])
         self.assertTrue(classify(twice, never)["semantic"])
 
@@ -1935,6 +1940,22 @@ class TestScheduleTreeParity(TestCase):
 
         self._parity(fn, (a, b, c, i0, i1))
 
+    def test_outside_store_value_kept_across_loop_close(self):
+        # LOOP_CLOSE_CSE.md's keep direction: `m * c` is a store's value
+        # outside the reduction (TritonKernel.store's outside_loop_vars), so
+        # Inductor keeps its CSE entry across the second loop and the last
+        # node's `m * c + v` hits it; the lowering re-records the mul per
+        # segment and the Emitter's text CSE must hit too (one mul line)
+        def fn(x, c):
+            m = x.mean(-1, keepdim=True)
+            y1 = m * c
+            v = ((x - m) ** 2).mean(-1, keepdim=True)
+            return y1, m * c + v
+
+        x = torch.randn(512, 2048, device=GPU_TYPE)
+        c = torch.randn(512, 1, device=GPU_TYPE)
+        self._parity(fn, (x, c))
+
     def test_gather_bounds_check_hoisted(self):
         # Blenderbot's position embedding under a symbolic row count: the row
         # index is a plain index_expr, so IndexPropagation leaves
@@ -1952,9 +1973,7 @@ class TestScheduleTreeParity(TestCase):
             pos = pos_table[torch.arange(128, device=tok.device)]
             return F.layer_norm((tok + pos).float(), (2560,), w.float(), b.float())
 
-        self._parity(
-            fn, (tok, pos_table, w, b), allowed=("merged_loop_invariant_assert",)
-        )
+        self._parity(fn, (tok, pos_table, w, b))
 
         def checks(stmts):
             return [
@@ -1996,9 +2015,7 @@ class TestScheduleTreeParity(TestCase):
             pos = wpe[torch.arange(128, device=ids.device)]
             return F.layer_norm((wte[ids] + pos).float(), (2560,), w, b)
 
-        _, codes = self._parity(
-            fn, (ids, wte, wpe, w, b), allowed=("merged_loop_invariant_assert",)
-        )
+        _, codes = self._parity(fn, (ids, wte, wpe, w, b))
         self._two_sizes(codes)
 
     def test_size_args_hoisted_load_after_loop_load(self):

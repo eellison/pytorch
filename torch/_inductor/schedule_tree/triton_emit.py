@@ -338,7 +338,11 @@ class Emitter:
         self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
     ) -> None:
         self.p = prog
-        self.scalar_loads: OrderedSet[Any] = OrderedSet()  # close_loop_cse
+        # TritonKernel's outside_loop_vars: the CSE entries a loop close keeps
+        # (every load's final var, a store's value outside the reduction, a
+        # reduction's results); close_loop_cse drops every other entry
+        self.outside: OrderedSet[Any] = OrderedSet()
+        self.load_of_var: dict[Any, Load] = {}  # a load line's var -> its first Load
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -1048,6 +1052,7 @@ class Emitter:
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
+        recorded_index = index
         index = k._reuse_load_index_basis(name, index)
         is_gathered = gathered(s.index, self.p)
         scalar = is_sympy_integer_like(index)
@@ -1128,13 +1133,27 @@ class Emitter:
         k._handle_pdl_before_access(code, name)
         v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
         k._handle_pdl_after_load(code, v)
-        if scalar:
-            self.scalar_loads.add(v)
         if v.use_count > 1:
             # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
             counts[name] -= 1
             if not is_gathered:
                 k.num_load -= 1
+            first = self.load_of_var.get(v)
+            if (
+                k.parity
+                and first is not None
+                and first.line_key != s.line_key
+                and index is recorded_index
+            ):
+                # the lowering kept these two Loads apart (its record-time key
+                # predicted two lines) and the text merged them: the
+                # prediction was wrong (a split-basis rewrite of the address
+                # is the one legitimate merge, LOAD_KEY / basis_reuse)
+                raise NotImplementedError(
+                    f"schedule_tree: load key: {s.buf.name}[{s.index}] text-hit"
+                    f" {first.buf.name}[{first.index}] (keys {s.line_key!r} vs {first.line_key!r})"
+                )
+        self.load_of_var.setdefault(v, s)
         # TritonKernel names a range-tree mask by its string; the program's
         # bound mask var (the override) would ride along as an object and
         # meet its own name again through a gathered index (`xmask & xmask`)
@@ -1156,6 +1175,7 @@ class Emitter:
                 shape = k._broadcast_shape_with_masks(v.shape, indexing.mask_vars)
                 v = k.cse.generate(code, line, dtype=dtype, shape=shape)
         self.val[s.out] = v
+        self.outside.add(v)  # TritonKernel.load's result_var (5425-5426)
 
     def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
         """TritonKernel.indexing's masks for a load under a predicate against
@@ -1175,6 +1195,8 @@ class Emitter:
         active trees per Inductor's rules, a workspace store by element
         offset (by program id and count in a chunked-grid kernel)."""
         k, v = self.k, self.val[s.value]
+        if k.tree_env is not None and k.tree_env.loop is None:
+            self.outside.add(v)  # TritonKernel.store's outside value (5528-5529)
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
         spans = OrderedSet(
@@ -1372,6 +1394,7 @@ class Emitter:
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):
             self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
+            self.outside.add(self.val[o])  # TritonKernel.reduction's results (6504)
             # a reduce result is never re-broadcast (a per-step chunk enters
             # its Fold as is, TritonKernel folds the chunk unbroadcast)
             self.entered.add(self.val[o])
@@ -1459,15 +1482,19 @@ class Emitter:
             self.val[o] = r
 
     def close_loop_cse(self, env: Env) -> None:
-        """TritonKernel keeps a scalar load's broadcast across a loop close
-        (outside_loop_vars), not the load line: a later segment's load of it
-        is a fresh tl.load. The lowering records that load (a scalar load is
-        cached per segment); here its text leaves every enclosing scope's
-        CSE so the Emitter spells it again rather than hitting the first."""
+        """TritonKernel's loop close: cse.invalidate(outside_loop_vars) keeps
+        the entries whose variable is a load's result, a store's value outside
+        the reduction or a reduction's result, and drops every other one (a
+        constant, a hoisted check_bounds assert, an outside member's op), so
+        a later segment spells them again. The lowering already records such
+        statements again per segment; here their text leaves every enclosing
+        scope's CSE so the Emitter spells them again rather than hitting the
+        first. A scalar load's raw tl.load var is not its final var and goes;
+        its broadcast stays, inert (its key names the dropped var)."""
         e: Env | None = env
         while e is not None:
             d = e.scope.new_items if isinstance(e.scope, ScopedDict) else e.scope
-            for key in [key for key, v in d.items() if v in self.scalar_loads]:
+            for key in [key for key, v in d.items() if v not in self.outside]:
                 del d[key]
             e = e.parent
         self.k.cse._load_index_states.clear()  # TritonCSE.invalidate's half
@@ -1542,7 +1569,9 @@ class Emitter:
                 self.define_entry(ix)
         child.header.writeline(f"{tree.name} += {block}")
         self.region(child, lp.body)
-        self.close_loop_cse(env)
+        # codegen_body's mix-order branch never invalidates the CSE at the
+        # chunk loop's close (triton.py 7093-7183), unlike the reduction
+        # branch; nothing is recorded ahead of this loop, so nothing to keep
         for arg, y in zip(lp.iter_args, lp.yields):
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")

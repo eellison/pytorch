@@ -589,7 +589,14 @@ class _Recorder(DefaultHandler):
                 lw.note_syms(index, spelled)
                 out = lw.prog.value()
                 ld = Load(
-                    buf, index, mask, other, out, self.in_reduction, spelled=spelled
+                    buf,
+                    index,
+                    mask,
+                    other,
+                    out,
+                    self.in_reduction,
+                    spelled=spelled,
+                    line_key=line,
                 )
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
