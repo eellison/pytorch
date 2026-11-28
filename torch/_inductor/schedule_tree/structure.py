@@ -1207,15 +1207,20 @@ class Kernel:
 
     def _verify_scatters(self) -> str | None:
         """What replaces the dense-write rule for a scatter (a write through a
-        gathered address), recorded as `scatter_proofs[buf]`: no member reads
-        the storage under any of its names (Inductor: a synchronizing store
-        mode never satisfies a read, and fusable_weak_dep's `not indirect`
-        clause), exactly one writer of the storage, and a store mode Inductor
-        spells (None or atomic_add). Every lane of the member's domain runs
-        once by construction (its node vars are products of loop vars), the
-        device assert is Inductor's text, and the dense mask is verify()'s."""
+        gathered address) or a store with a mode (an atomic add at any
+        address), recorded as `scatter_proofs[buf]`: no member reads the
+        storage under any of its names (Inductor: a synchronizing store mode
+        never satisfies a read, and fusable_weak_dep's `not indirect` clause;
+        the lowering has no stored value to hand a reader, the memory holds
+        the sum), exactly one writer of the storage, and a store mode
+        Inductor spells (None or atomic_add). Every lane of the member's
+        domain runs once by construction (its node vars are products of loop
+        vars), the device assert is Inductor's text, and the dense mask is
+        verify()'s."""
         for w in self.members:
-            for buf, mode in w.scatters.items():
+            modes = {b: m for b, m in w.store_modes.items() if m is not None}
+            modes.update(w.scatters)
+            for buf, mode in modes.items():
                 if mode not in (None, "atomic_add"):
                     return f"{w.name}: store mode {mode} of {buf}"
                 names = OrderedSet(

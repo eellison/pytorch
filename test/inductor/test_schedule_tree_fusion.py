@@ -2040,6 +2040,40 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIn("store mode atomic_max", mode.error or "")
 
+    def test_atomic_affine_store_is_never_read_in_kernel(self):
+        # an atomic add at an injective affine address is a scatter for the
+        # reader rule: a consumer of the buffer in the same kernel declines
+        # (Inductor's mode_requires_synchronization; the lowering's store
+        # cache holds the added value, not the sum); alone next to a sibling
+        # it plans
+        def atomic(name, reads, writes):
+            return Member(
+                name,
+                {d0: 1024},
+                1,
+                reads,
+                writes,
+                None,
+                store_modes={writes[0][0]: "atomic_add"},
+            )
+
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(
+                [
+                    atomic("op0", [("x", d0)], [("y", d0)]),
+                    _node("op1", [(d0, 1024)], [], [("y", d0)], [("z", d0)]),
+                ]
+            )
+            self.assertIn("reads y, a scatter of op0", k.error or "")
+            k = Kernel(
+                [
+                    atomic("op0", [("x", d0)], [("y", d0)]),
+                    _node("op1", [(d0, 1024)], [], [("x", d0)], [("z", d0)]),
+                ]
+            )
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(k.scatter_proofs["y"]["mode"], "atomic_add")
+
     def test_alias_one_name_per_storage(self):
         # a cat input written through a view (alias_of): legal alone and next
         # to ordinary members; a reader of the base, a mutator of the base and
@@ -2603,6 +2637,23 @@ class TestLoopIR(TestCase):
         self.assertTrue(
             any("mode atomic_max" in p for p in loopir.verify(prog, parity=True))
         )
+        # an atomic add at an affine address, read back at that address behind
+        # a fence: the memory holds the sum, so the read is a Load (the
+        # lowering never serves it from its store cache) and verify flags it;
+        # the same program with a plain store is the legal fenced read-back
+        i = sympy.Symbol("i_l0")
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            loopir.Store(out, i, v, None, "atomic_add"),
+            loopir.Barrier(out, i, None),
+            loopir.Load(out, i, None, 0.0, g, False),
+        ]
+        self.assertTrue(
+            any("read after" in p for p in loopir.verify(prog, parity=True)),
+            loopir.verify(prog, parity=True),
+        )
+        prog.body[1].mode = None
+        self.assertEqual(loopir.verify(prog, parity=True), [])
 
     def test_index_repr(self):
         d = loopir.Dim("a0", 64, "seq", axis=0)

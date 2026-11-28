@@ -508,9 +508,12 @@ class _Recorder(DefaultHandler):
             self.lw.recompute_value = value
             return
         lw = self.lw
-        lw.defs[name] = (value, index, self.region)
         if mode not in (None, "atomic_add"):
             raise NotImplementedError(f"schedule_tree: store mode {mode}")
+        if mode != "atomic_add":
+            # CSEProxy.store: an atomic add never seeds the store cache (the
+            # memory holds the sum, not the value); a later load is a Load
+            lw.defs[name] = (value, index, self.region)
         if (hi := self.leaf.partial_over) is not None:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
             numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
