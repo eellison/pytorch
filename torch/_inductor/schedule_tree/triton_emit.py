@@ -52,9 +52,11 @@ from ..utils import (
 )
 from ..virtualized import V
 from .loopir import (
+    active_dims,
     Barrier,
     Dim,
     Fold,
+    gathered,
     Index,
     IR_KWARGS,
     Load,
@@ -347,7 +349,7 @@ class Emitter:
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
         # loop, carries and partial stores take codegen_body's spellings
         self.chunked = next((d for d in prog.dims if d.chunk is not None), None)
-        self.posts: OrderedSet[int] = OrderedSet()  # ids of chunk_posts()
+        self.posts: OrderedSet[Any] = OrderedSet()  # statements of chunk_posts()
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
         # part of its kernels; nothing here reads it, and the tree's tiles
         # may exceed Triton's tensor numel, so the tree's kernels omit it
@@ -647,7 +649,7 @@ class Emitter:
                 if f is not None and arg in values(f.acc) and n_uses[arg] == 1:
                     self.inplace_folds.add(y)
 
-    def chunk_posts(self) -> OrderedSet[int]:
+    def chunk_posts(self) -> OrderedSet[Any]:
         """The statements codegen_body's mix-order branch writes after a
         step's stores: a chunked grid loop's per-step chunk reduce, the
         identity guard feeding it and the fold into the carry."""
@@ -666,19 +668,19 @@ class Emitter:
             guards = []
             for s in lp.body:
                 if isinstance(s, Reduce) and any(d is lp.dim for d in s.axes):
-                    out.add(id(s))
+                    out.add(s)
                     guards += [by_out.get(v) for v in values(s.value)]
                 elif isinstance(s, Fold) and any(a in carried for a in values(s.acc)):
-                    out.add(id(s))
+                    out.add(s)
             # the identity guard goes with its chunk reduce unless a row
             # reduce shares it (one CSE'd where feeding both)
             for g in guards:
                 if (
                     isinstance(g, Op)
                     and g.name == "where"
-                    and all(id(u) in out for u in users.get(g.out, []))
+                    and all(u in out for u in users.get(g.out, []))
                 ):
-                    out.add(id(g))
+                    out.add(g)
         return out
 
     def call_kernel(self, name: str) -> None:
@@ -848,8 +850,7 @@ class Emitter:
         k = self.k
         pure = mask is None or env.is_tree_mask(self.val[mask])
         pure = pure and k._load_mask is None
-        gathered = any(x in self.p.indirect for x in index.free_symbols)
-        return k.loads if pure and not gathered else k.compute
+        return k.loads if pure and not gathered(index, self.p) else k.compute
 
     def _stmt(self, env: Env, s: Any) -> None:
         k = self.k
@@ -862,7 +863,7 @@ class Emitter:
 
     def _emit(self, env: Env, s: Any) -> None:
         k = self.k
-        if id(s) in self.posts and k.compute is not env.post:
+        if s in self.posts and k.compute is not env.post:
             # after the step's stores (codegen_body's accumulate block)
             saved = k.compute
             k.compute = env.post
@@ -1027,8 +1028,7 @@ class Emitter:
         ptr = self.ptr.get(s.buf) or k.args.input(name)
         # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
         # before counting it
-        gathered = any(x in self.p.indirect for x in s.index.free_symbols)
-        if not gathered:
+        if not gathered(s.index, self.p):
             k.num_load += 1
         counts = k._load_counts
         counts[name] += 1
@@ -1038,8 +1038,9 @@ class Emitter:
         saved = k.active
         # as TritonKernel: outside nodes see only the grid trees; loads of the
         # reduction (hoisted ones included) see every tree
-        kinds = ("grid",) if not s.in_reduction else ("grid", "seq", "tile")
-        k.active = OrderedSet(self.prefix[d] for d in self.p.dims if d.kind in kinds)
+        k.active = OrderedSet(
+            self.prefix[d] for d in active_dims(self.p, s.in_reduction)
+        )
         try:
             self._load(code, s, ptr, name, dtype, index, mask, counts)
         finally:
@@ -1048,7 +1049,7 @@ class Emitter:
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
         index = k._reuse_load_index_basis(name, index)
-        gathered = any(x in self.p.indirect for x in s.index.free_symbols)
+        is_gathered = gathered(s.index, self.p)
         scalar = is_sympy_integer_like(index)
         unspec = should_unwrap_unspec_arg(name)
         pred = k._load_mask
@@ -1104,7 +1105,7 @@ class Emitter:
                 expected = counts[name]
 
                 def decide_later() -> str:
-                    if counts[name] > expected and (rindex or gathered):
+                    if counts[name] > expected and (rindex or is_gathered):
                         return "evict_last"
                     return "evict_first"
 
@@ -1132,7 +1133,7 @@ class Emitter:
         if v.use_count > 1:
             # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
             counts[name] -= 1
-            if not gathered:
+            if not is_gathered:
                 k.num_load -= 1
         # TritonKernel names a range-tree mask by its string; the program's
         # bound mask var (the override) would ride along as an object and

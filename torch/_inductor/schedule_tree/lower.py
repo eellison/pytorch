@@ -35,10 +35,12 @@ from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
     _acc_upcast,
+    active_dims,
     Barrier,
     default_other,
     Dim,
     Fold,
+    gathered,
     Index,
     index_derived,
     IR_KWARGS,
@@ -324,14 +326,13 @@ class _Recorder(DefaultHandler):
         printed = printed.xreplace(names) if names else printed
         # TritonKernel.load's policy off the raw address: is_broadcasted over the
         # active trees, get_strides_of_load's unit stride in some tree
-        active = [d for d in prog.dims if in_reduction or d.kind == "grid"]
+        active = active_dims(prog, in_reduction)
         covered = dict.fromkeys(active, sympy.S.One)
         for x in addr.free_symbols:
             ix = slots.get(x)
             if ix is not None and ix.dim in covered:
                 covered[ix.dim] = covered[ix.dim] * ix.length
-        gathered = any(symbol_is_type(x, SymT.INDIRECT) for x in addr.free_symbols)
-        broadcast = not gathered and any(
+        broadcast = not gathered(addr, prog) and any(
             not sv.statically_known_equals(covered[d], d.extent) for d in active
         )
         flat = {
@@ -566,9 +567,7 @@ class _Recorder(DefaultHandler):
                 # reduction-invariant, which sees the gathered values' dims as
                 # Inductor's block shapes do. The broadcast that goes with it
                 # is the Emitter's (TritonKernel.indexing's) spelling, not data
-                active = [
-                    d for d in lw.prog.dims if self.in_reduction or d.kind == "grid"
-                ]
+                active = active_dims(lw.prog, self.in_reduction)
                 direct = lw.prog.index_dims(index, indirect=False)
                 if any(d not in direct for d in active) and not self.invariant(dims):
                     dims = active
@@ -697,7 +696,7 @@ class _Recorder(DefaultHandler):
             )
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [hi.length, numel])
             lw.prog.params.append(ws)
-            lw.prog.partials[out] = Partial(out, name, ws, rtype, dtype)
+            lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
             part = hi.sym
             if hi.dim.chunk is not None:
                 # the chunk slot of a chunked grid dim: the program's index

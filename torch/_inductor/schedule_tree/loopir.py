@@ -422,7 +422,6 @@ RTYPES: dict[str, RType] = {
 @dataclasses.dataclass(eq=False)
 class Partial:  # split reduction: `ws` holds one slice per program along the split grid dim
     buf: str  # the buffer the finalize writes
-    src: str  # the member's own output buffer (== buf unless renamed)
     ws: Param  # workspace param, shape [parts, numel]
     rtype: str
     dtype: torch.dtype
@@ -636,6 +635,17 @@ def reads(s: Any) -> tuple[Value, ...]:
     if isinstance(s, Masked):
         return (s.pred,)
     return ()
+
+
+def active_dims(prog: Program, all_trees: bool) -> list[Dim]:
+    """TritonKernel's active range trees for a statement: every tree inside
+    the reduction, the grid trees for an outside node (disable_reduction)."""
+    return [d for d in prog.dims if all_trees or d.kind == "grid"]
+
+
+def gathered(expr: Any, prog: Program) -> bool:
+    """The address reads a data-dependent (indirect) symbol."""
+    return any(x in prog.indirect for x in expr.free_symbols)
 
 
 def index_derived(prog: Program) -> OrderedSet[Value]:
@@ -1103,6 +1113,8 @@ __all__ = [
     "Program",
     "RType",
     "Reduce",
+    "active_dims",
+    "gathered",
     "Scan",
     "Sort",
     "Splat",
