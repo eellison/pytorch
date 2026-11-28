@@ -245,6 +245,113 @@ class _Recorder(DefaultHandler):
         spelled = self.canon(expr, spell=True)
         return None if spelled == self.canon(expr) else spelled
 
+    def line_key(self, addr: sympy.Expr, in_reduction: bool) -> tuple[Any, str]:
+        """TritonKernel.load's line, as far as record time knows it: the address
+        as prepare_indexing prints it (simplified under the entries' ranges,
+        the contiguous entries of a tree combined: `simplify_indexing`) over
+        canonical entry names, and its eviction clause's class (`last`: a
+        broadcast or uncoalesced address; `later`: the loaded-again decision
+        inside a reduction; empty: none). Two loads with one line are one
+        load (Inductor's text CSE), one value: its reduction cache, its
+        counts and everything downstream follow. A member's slots are not
+        entries of the kernel until spelled, so the names are keys here, not
+        program symbols."""
+        from ..codegen.common import index_prevent_reordering
+
+        sv, prog = V.graph.sizevars, self.lw.prog
+        slots = {ix.sym: ix for ix in prog.indices}
+        ranges = {ix.sym: ix.length for ix in prog.indices}
+        printed = addr
+        if addr.free_symbols & OrderedSet(ranges):
+            printed = sv.simplify_with_ranges(addr, ranges)
+
+        def name(dim: Dim, divisor: Any, length: Any) -> sympy.Symbol:
+            return sympy.Symbol(
+                f"k_{dim.name}_{divisor}_{length}", integer=True, nonnegative=True
+            )
+
+        for d in prog.dims:  # SIMDKernel._combine_contiguous_dims per tree
+            if isinstance(printed, (sympy.Integer, sympy.Symbol)):
+                break
+            nodes = [
+                slots[x]
+                for x in printed.free_symbols
+                if x in slots and slots[x].dim is d
+            ]
+            nodes.sort(
+                key=lambda ix: (
+                    sv.optimization_hint(ix.divisor),
+                    sv.optimization_hint(ix.length) != 1,
+                )
+            )
+            index_vars: list[sympy.Symbol] = []
+            sizes: list[sympy.Expr] = []
+            divisor = sympy.S.One
+            for ix in nodes:
+                if not sv.statically_known_equals(ix.divisor, divisor):
+                    index_vars.append(name(d, divisor, FloorDiv(ix.divisor, divisor)))
+                    sizes.append(FloorDiv(ix.divisor, divisor))
+                    divisor = ix.divisor
+                index_vars.append(ix.sym)
+                sizes.append(ix.length)
+                divisor = divisor * ix.length
+            if not sv.statically_known_equals(d.extent, divisor):
+                index_vars.append(name(d, divisor, FloorDiv(d.extent, divisor)))
+                sizes.append(FloorDiv(d.extent, divisor))
+            index_vars, sizes = index_vars[::-1], sizes[::-1]
+            if len(sizes) <= 1:
+                continue
+            new_sizes, reindex, _ = sv._simplify_loops(
+                index_vars,
+                sizes,
+                index_prevent_reordering([printed], index_vars, sizes),
+            )
+            if new_sizes == sizes:
+                continue
+            new_vars: list[sympy.Symbol] = []
+            divisor = sympy.S.One
+            for size in reversed(new_sizes):
+                new_vars.append(name(d, divisor, size))
+                divisor = divisor * size
+            printed = sympy_subs(
+                printed, dict(zip(index_vars, reindex(new_vars[::-1])))
+            )
+        names = {
+            x: name(slots[x].dim, slots[x].divisor, slots[x].length)
+            for x in printed.free_symbols
+            if x in slots
+        }
+        printed = printed.xreplace(names) if names else printed
+        # TritonKernel.load's policy off the raw address: is_broadcasted over the
+        # active trees, get_strides_of_load's unit stride in some tree
+        active = [d for d in prog.dims if in_reduction or d.kind == "grid"]
+        covered = dict.fromkeys(active, sympy.S.One)
+        for x in addr.free_symbols:
+            ix = slots.get(x)
+            if ix is not None and ix.dim in covered:
+                covered[ix.dim] = covered[ix.dim] * ix.length
+        gathered = any(symbol_is_type(x, SymT.INDIRECT) for x in addr.free_symbols)
+        broadcast = not gathered and any(
+            not sv.statically_known_equals(covered[d], d.extent) for d in active
+        )
+        flat = {
+            d: sympy.Symbol(f"d_{d.name}", integer=True, nonnegative=True)
+            for d in prog.dims
+        }
+        tile = {
+            ix.sym: ModularIndexing(flat[ix.dim], ix.divisor, ix.length)
+            for ix in prog.indices
+        }
+        in_tile = sympy_subs(addr, tile)
+        coalesced = any(
+            sympy_subs(in_tile, {f: 1}) - sympy_subs(in_tile, {f: 0}) == 1
+            for f in flat.values()
+        )
+        policy = (
+            "last" if broadcast or not coalesced else "later" if in_reduction else ""
+        )
+        return printed, policy
+
     def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
         """Where a memory op on `expr` is issued: the outermost region that
         binds the dims it spans (TritonKernel lifts loop-invariant loads out
@@ -490,11 +597,19 @@ class _Recorder(DefaultHandler):
                 self.place(region, ld)
                 return lw.define(out, span, buf.dtype, region)
 
-            # keyed on the spelled `other` (TritonKernel's text CSE: a where-path
-            # body's default-other load hits an earlier direct-path load of the
-            # same address only when the two spell the same) and on the
-            # member's spelling of the address (two spellings are two loads)
-            key = ("load", buf, index, mask, type(other).__name__, other, spelled)
+            # keyed on TritonKernel's load line: the spelled `other` (a
+            # where-path body's default-other load hits an earlier direct-path
+            # load of the same address only when the two spell the same), the
+            # address as the member prints it and the eviction clause's class
+            # (`line_key`): two spellings of one address are two loads (`x1`
+            # vs `x2 // 2048`), a split and a flat spelling that print alike
+            # are one, a per-row load hoisted out of the loop (`evict_last`)
+            # and the epilogue's reload outside the reduction (no clause) are
+            # two, as Inductor's text CSE has them
+            line = self.line_key(
+                index if spelled is None else spelled, self.in_reduction
+            )
+            key = ("load", buf, index, mask, type(other).__name__, other, line)
             if index.is_number:
                 # a scalar load is kept per segment, as an op: TritonKernel
                 # keeps its broadcast across a loop close (outside_loop_vars),

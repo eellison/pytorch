@@ -463,6 +463,45 @@ def tiling_overwrite(a, s, b, t):
     return r1, r2
 
 
+def bn_bwd_epilogue(x, mean, invstd, w, b, g):
+    # densenet's BatchNorm backward: per-channel loads hoisted ahead of the
+    # reduction loop (evict_last: broadcast over r); the epilogue outside the
+    # reduction reads invstd at x0 again, a line with no eviction policy, so
+    # Inductor loads it again rather than reusing the hoisted value
+    xm = x - mean[:, None]
+    y = torch.relu(xm * invstd[:, None] * w[:, None] + b[:, None])
+    gy = torch.where(y <= 0, 0.0, g * 0.0625)
+    s1 = (gy * xm).sum(1)
+    s2 = gy.sum(1)
+    c = 0.00048828125
+    out4 = (gy - xm * (s1 * c * invstd * invstd)[:, None] - (s2 * c)[:, None]) * (
+        invstd * w
+    )[:, None]
+    return s2, s1 * invstd, out4
+
+
+def two_var_mean_views(x, w, b):
+    # convnextv2's layer norms: two var_mean members over one buffer, one
+    # iterating the (128, 1296) split, one the flat 165888; their loads print
+    # alike (combine_contiguous_dims), so Inductor has one load, one value
+    # and a reduction-cache hit: num_reduction 4, not 6
+    a = x.view(128, 1296, 160)
+    f = x.view(-1, 160)
+    m1, v1 = torch.var_mean(a, -1, correction=0, keepdim=True)
+    m2, v2 = torch.var_mean(f, -1, correction=0, keepdim=True)
+    return (a - m1) * torch.rsqrt(v1 + 1e-6) * w + b, (f - m2) * torch.rsqrt(v2 + 1e-6)
+
+
+def gated_basis(x):
+    # #188180's gated activation: the body splits the rows (1024, 96) for the
+    # mean; the flat epilogue reads the sliced half as (98304, 128), i.e.
+    # through `24576*(x3 // 96) + ((r + 128*x3) % 12288)`, a flat var
+    # Inductor rewrites onto the body's split basis so the two loads are one
+    a, b = x[:, :12288], x[:, 12288:]
+    m = a.reshape(1024, 96, 128).mean(-1)
+    return a.reshape(-1, 128) * torch.sigmoid(b.reshape(-1, 128)) - m.reshape(-1, 1)
+
+
 def dead_entry(a, w):
     # a dim no index names (the repeat): its entry is never written, so its
     # symbolic product never becomes a precomputed size of the graph
@@ -628,6 +667,25 @@ def _fixtures():
         "two_spellings": (
             two_spellings,
             tuple(r(2048, device=d) for _ in range(3)),
+        ),
+        "bn_bwd_epilogue": (
+            bn_bwd_epilogue,
+            (
+                r(184, 2048, device=d),
+                r(184, device=d),
+                torch.rand(184, device=d) + 0.5,
+                r(184, device=d),
+                r(184, device=d),
+                r(184, 2048, device=d),
+            ),
+        ),
+        "two_var_mean_views": (
+            two_var_mean_views,
+            (
+                r(165888, 160, device=d, dtype=torch.float16),
+                r(160, device=d),
+                r(160, device=d),
+            ),
         ),
         "tiling_overwrite": (
             tiling_overwrite,
@@ -1087,20 +1145,31 @@ class TestScheduleTreeParity(TestCase):
         self._parity(fn, args, allowed)
 
     def test_basis_reuse_merges_the_flat_spelling(self):
-        # two Loads of x in the IR (the body's split spelling, the epilogue's
-        # flat one), one tl.load in the text: Inductor's split-basis reuse
-        # (#188180) applied by the Emitter, with Inductor's load count
-        args = (
-            torch.randn(1024, 96, 128, device=GPU_TYPE),
-            torch.randn(96, 128, device=GPU_TYPE),
-        )
-        _, codes = self._parity(basis_reuse, args)
+        # the IR keeps the body's split load and the epilogue's flat one (two
+        # spellings that print apart); the Emitter applies Inductor's
+        # split-basis reuse (#188180) and the text has one tl.load of them,
+        # with Inductor's count. Negative control: without the reuse the tree
+        # spells the flat load too
+        args = (torch.randn(1024, 24576, device=GPU_TYPE),)
+        _, codes = self._parity(gated_basis, args)
         prog = self._programs[0]
         loads = [s for s in loopir.walk(prog.body) if isinstance(s, loopir.Load)]
-        pair = [s for s in loads if sum(t.buf is s.buf for t in loads) == 2]
-        self.assertEqual(len(pair), 2)
-        self.assertNotEqual(pair[0].spelled, pair[1].spelled)
-        self.assertEqual(len(re.findall(r"tl\.load\(", codes[0])), len(loads) - 1)
+        self.assertEqual(len(loads), 3)  # a split, a flat, b flat
+        self.assertEqual(len({str(s.spelled) for s in loads}), 3)
+        self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes[0])), 2)
+        # the same graph and config as the run above: the FX graph cache
+        # would hand back its code
+        caches = inductor_config.patch({"force_disable_caches": True})
+        with (
+            caches,
+            unittest.mock.patch.object(
+                triton_emit.Adapter,
+                "_supports_load_index_basis_reuse",
+                lambda self: False,
+            ),
+        ):
+            _, _, codes1, _ = self._run(gated_basis, args, True)
+        self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes1[0])), 3)
 
     def test_dead_entry_is_not_written(self):
         a = torch.randn(280, 512, device=GPU_TYPE, dtype=torch.float16)
