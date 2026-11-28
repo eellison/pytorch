@@ -1508,6 +1508,34 @@ class TestScheduleTreeParity(TestCase):
             (torch.randn(4096, device=GPU_TYPE), torch.randn(4096, device=GPU_TYPE)),
         )
 
+    def test_copy_through_view_then_read(self):
+        # a copy_ through an as_strided view of a buffer made in the graph,
+        # fused with a later reader of that buffer under its old name: the
+        # scheduler renames the read to the mutating buffer (the new value),
+        # which the kernel serves from its store cache
+        def fn(a, b, c):
+            t = a + 1
+            t.as_strided(t.shape, t.stride()).copy_(c * 2)
+            return b * c + t * 1.0
+
+        args = tuple(torch.randn(4096, device=GPU_TYPE) for _ in range(3))
+        self._parity(fn, args)
+
+    def test_read_after_fallback_mutation(self):
+        # a boolean-mask index_put_ takes Inductor's fallback (its output is a
+        # MutationOutput with no layout); the reader after it reads the
+        # storage under that name (the scheduler's rename) and its Param is
+        # described by the storage's real buffer
+        def fn(x, m, v):
+            t = x + 1
+            t.index_put_((m,), v)
+            return t * 2
+
+        x = torch.randn(4096, device=GPU_TYPE)
+        m = torch.rand(4096, device=GPU_TYPE) > 0.5
+        v = torch.randn(int(m.sum()), device=GPU_TYPE)
+        self._parity(fn, (x, m, v))
+
     @parametrize("name", ["static", "dyn"])
     def test_unfold_atomic(self, name):
         # index_put(accumulate) at unfold(iota) indices: Inductor folds the

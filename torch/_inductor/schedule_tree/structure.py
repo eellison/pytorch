@@ -374,6 +374,9 @@ class Member:
         # these (Kernel._verify_aliases)
         self.alias_layout = dict(alias_layout or {})
         self.base_layout = dict(base_layout or {})
+        # body load name -> the name the read stands for (the scheduler's
+        # mutation_renames of this node): the lowering maps ops.load through it
+        self.renamed_reads: dict[str, str] = {}
         # written buffer -> the graph buffer whose storage it overwrites
         # (Inductor's mutation_real_name); its old value is read under the
         # real name, its new value under the written name
@@ -479,13 +482,19 @@ class Member:
     @staticmethod
     def from_scheduler_node(snode: Any) -> Member:
         body: LoopBody = snode._body
+        # the body loads a mutated storage under the name it had when the
+        # IR was built; the scheduler renames the dep to the mutating buffer
+        # the node comes after (SchedulerNode.mutation_renames), i.e. the
+        # read is of the new value: the writer's output, under its name
+        renames = dict(snode.mutation_renames)
         reads, writes = [], []
         for mtype, lst in body.memory_usage.items():
             for entry in lst:
                 index = body.indexing_exprs[entry.index_name]
                 if mtype == MemoryUsageType.LOAD:
-                    if (entry.buffer_name, index) not in reads:
-                        reads.append((entry.buffer_name, index))
+                    name = renames.get(entry.buffer_name, entry.buffer_name)
+                    if (name, index) not in reads:
+                        reads.append((name, index))
                 elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
                     writes.append((entry.buffer_name, index))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
@@ -561,6 +570,7 @@ class Member:
             alias_layout=alias_layout,
             base_layout=base_layout,
         )
+        m.renamed_reads = renames
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
         if snode.is_split_scan():
@@ -790,7 +800,22 @@ def default_align(
         if not ok:
             if not seeds:
                 continue
-            # the third arm: a split seed, applied by the caller's refinement
+            # the third arm: a split seed, applied by the caller's refinement.
+            # A pointwise anchor whose iter chain spans numel * rnumel is
+            # seeded against `iter ++ reduce` (the reduce digits innermost),
+            # not against the iter chain of a reference whose total it does
+            # not share (a dropout mask over a softmax row x its 8 columns
+            # splits 68248 at 8, not at 8531)
+            total = sympy.Mul(*[q for _, q, _, _, _ in chains["iter"]])
+            ref_total = sympy.Mul(*[q for _, q, _, _, _ in ref_chains["iter"]])
+            if (
+                not chains["reduce"]
+                and ref_chains["reduce"]
+                and not cmp.eq(total, ref_total)
+                and cmp.eq(total, ref_total * rnumel)
+            ):
+                seed(anchor, chains["iter"], mixed)
+                continue
             for role in ("iter", "reduce"):
                 if chains[role] and seed(anchor, chains[role], ref_chains[role]):
                     break
@@ -1034,11 +1059,16 @@ def _after(members: list[Member]) -> dict[str, OrderedSet[str]]:
     accesses)."""
     out: dict[str, OrderedSet[str]] = {m.name: OrderedSet() for m in members}
     for w in members:
-        for real in w.mutates.values():
+        for buf, real in w.mutates.items():
+            # a read of the writer's own output name is the new value (a
+            # producer edge), every other name of the storage the old one:
+            # rests on one writer per storage in a kernel (_verify_mutations
+            # declines two), so no name of the storage is newer than buf
             out[w.name].update(
                 r.name
                 for r in members
-                if r is not w and any(r.storage(b) == real for b in r.read_bufs)
+                if r is not w
+                and any(b != buf and r.storage(b) == real for b in r.read_bufs)
             )
     return out
 
@@ -1388,13 +1418,15 @@ class Kernel:
                     return f"{real} is overwritten by {writers[real].name} and {w.name}"
                 writers[real] = w
                 # the old value is read under the storage's own name or an
-                # earlier mutation's (read_real): one storage, one rule
+                # earlier mutation's (read_real): one storage, one rule; the
+                # writer's own output name is the new value (a producer edge),
+                # and with one writer per storage no other name is newer
                 readers = [
                     (r, b)
                     for r in self.members
                     if r is not w
                     for b in r.read_bufs
-                    if r.storage(b) == real
+                    if b != buf and r.storage(b) == real
                 ]
                 if readers and buf in w.scatters:
                     # fusable_weak_dep's `not indirect` clause

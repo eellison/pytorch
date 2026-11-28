@@ -2543,6 +2543,130 @@ split node var op1.d1 -> (l1[469], l0[64])
             r2 = member("op2", [("rm", d0 + 1), ("buf0", d0)], [("buf2", d0)])
             self.assertIsNotNone(Kernel([r1, r2, w]).error)
 
+    def test_renamed_read_is_the_new_value(self):
+        # a body load of a mutated storage under the name the scheduler
+        # renames to the mutating buffer (SchedulerNode.mutation_renames) is a
+        # read of the writer's output: a producer edge, the natural placement
+        # orders writer before reader; the same read without the rename is an
+        # old-value read, placed before the writer; two writers of one
+        # storage still decline, whichever name a reader uses (the writer's
+        # own-name exception rests on one writer per storage)
+        def writer():
+            return Member(
+                "op1",
+                {d0: 64},
+                1,
+                [("x", d0)],
+                [("buf1", d0)],
+                None,
+                mutates={"buf1": "buf0"},
+            )
+
+        with V.set_graph_handler(_FakeGraph()):
+            reader = Member(
+                "op2",
+                {d0: 64},
+                1,
+                [("buf1", d0), ("y", d0)],
+                [("buf2", d0)],
+                None,
+                read_real={"buf1": "buf0"},
+            )
+            reader.renamed_reads = {"buf0": "buf1"}
+            k = Kernel([reader, writer()])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual([m.name for m in k.members], ["op1", "op2"])
+            self.assertEqual(list(k.read_maps), [("op2", "buf1")])
+            self.assertEqual(k.mutation_edges, {})
+            old = Member(
+                "op2", {d0: 64}, 1, [("buf0", d0), ("y", d0)], [("buf2", d0)], None
+            )
+            k = Kernel([writer(), old])
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual([m.name for m in k.members], ["op2", "op1"])
+            self.assertEqual(list(k.mutation_edges), [("op2", "op1", "buf0")])
+            w2 = Member(
+                "op3",
+                {d0: 64},
+                1,
+                [("buf2", d0)],
+                [("buf3", d0)],
+                None,
+                mutates={"buf3": "buf0"},
+            )
+            r3 = Member(
+                "op4",
+                {d0: 64},
+                1,
+                [("buf3", d0)],
+                [("buf4", d0)],
+                None,
+                read_real={"buf3": "buf0"},
+            )
+            k = Kernel([writer(), reader, w2, r3])
+            # declines before the two-writer rule is reached: r3's read of
+            # buf3 is an old-value read against op1 (buf3 is not op1's name)
+            # that the placement puts after op1; either rule pins the exception
+            self.assertTrue(
+                k.error
+                and (
+                    "overwritten by op1 and op3" in k.error
+                    or "reads the old value of buf0 after op1" in k.error
+                ),
+                k.error,
+            )
+
+    def test_size_default_seeds_the_chain_of_the_anchors_total(self):
+        # REALIZER_SHAPES.md arm 3, the dropout mask over a softmax row: the
+        # mask's flat 68248 (unlinked: its span does not divide the padded
+        # stride 68256) has the total numel * rnumel, so the seed comes from
+        # `iter ++ reduce` (split at 8, reduce innermost), not from the
+        # reference's iter chain (8531); re-unified, the mask joins the
+        # reference's loops
+        def members():
+            return [
+                _node(
+                    "op0",
+                    [(d0, 92), (d1, 8531)],
+                    [(d2, 8)],
+                    [("arg0", 68248 * d0 + d1 + 8531 * d2)],
+                    [("buf0", 8544 * d0 + d1)],
+                    "sum",
+                ),
+                _node(
+                    "op3", [(d0, 92), (d1, 68248)], [], [], [("buf3", 68256 * d0 + d1)]
+                ),
+                _node(
+                    "op4",
+                    [(d0, 92), (d1, 8531), (d2, 8)],
+                    [],
+                    [("buf3", 68256 * d0 + 8 * d1 + d2), ("buf0", 8544 * d0 + d1)],
+                    [("buf4", 68248 * d0 + 8 * d1 + d2)],
+                ),
+            ]
+
+        with V.set_graph_handler(_FakeGraph()):
+            k = Kernel(members())
+            self.assertEqual(k.wanted_split, {("op3", 1): 8}, k.show())
+            k = Kernel(members(), k.wanted_split, None, OrderedSet(k.wanted_split))
+            self.assertIsNone(k.error, k.error)
+            # op4 (pointwise, total numel * rnumel, unlinked here) takes arm 2
+            # once op3's pieces are in place
+            self.assertEqual(
+                sorted(m for m in k.moves if m.startswith("size_default")),
+                [
+                    "size_default:op3 (r)",
+                    "size_default:op3 (split 68248=8531x8)",
+                    "size_default:op4 (r)",
+                ],
+            )
+            self.assertEqual(k.by_name["op3"].parallel, k.by_name["op4"].parallel)
+            op0 = k.by_name["op0"]
+            self.assertEqual(
+                OrderedSet(k.by_name["op3"].parallel),
+                OrderedSet(op0.parallel + op0.reduced),
+            )
+
     def test_mutation_same_index_rule(self):
         # BN running stats: op0 reads the old running mean (rm) per channel and
         # writes the blend to buf0; op1 copies buf0 into rm's storage (buf1

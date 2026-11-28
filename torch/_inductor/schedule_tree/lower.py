@@ -432,6 +432,7 @@ class _Recorder(DefaultHandler):
         stored, or a recompute of a pointwise producer at other coordinates."""
         lw = self.lw
         spelled = self.spelled(index)
+        name = self.leaf.member.renamed_reads.get(name, name)
         index = self.canon(index)
         defined = lw.defs.get(name)
         reload = False
@@ -1135,12 +1136,18 @@ class Lowering:
                 aliases = list(buf.get_inputs_that_alias_output())
             except NotImplementedError:
                 aliases = []
+            # a read renamed to a fallback mutator's output (a MutationOutput,
+            # NoneLayout) is described by the storage it stands for; the
+            # pointer is the real storage's either way (KernelArgs.input)
+            desc = buf
+            if not isinstance(buf.layout, ir.Layout):
+                desc = V.graph.get_buffer(real.get(name, name))
             p = Param(
                 name,
                 role,
-                V.graph.get_dtype(name),
-                list(buf.get_size()),
-                list(buf.get_stride()),
+                desc.get_dtype(),
+                list(desc.get_size()),
+                list(desc.get_stride()),
                 storage=aliases[0] if aliases else real.get(name, name),
             )
             self.params[name] = p
