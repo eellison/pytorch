@@ -124,6 +124,7 @@ _UNSUPPORTED = re.compile(
     r"|reads reduction .* at other coordinates|recompute of .* produced no value"
     r"|masked body result is not its load|not Inductor-shaped|no feasible realization"
     r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
+    r"|ambiguous alias of "
     r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
     r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms|PDL"
     r"|\d+ loop nests on distinct atoms|programs after the split move"

@@ -10,7 +10,7 @@ import sympy
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
-from torch._inductor.schedule_tree import fusion, loopir
+from torch._inductor.schedule_tree import fusion, loopir, structure
 from torch._inductor.schedule_tree.legality import (
     check_edge,
     identity_map,
@@ -2545,6 +2545,44 @@ split node var op1.d1 -> (l1[469], l0[64])
             k = Kernel([whole_view, scatter])
             self.assertIn("reads buf5, a scatter of sc", k.error or "")
 
+    def test_storage_of_one_definition(self):
+        # one resolver behind Member.storage (read_real) and Param.storage:
+        # the alias chain to its base, then the mutated storage's real name;
+        # a cycle ends; a buffer aliasing several inputs ends the chain and
+        # from_scheduler_node declines a member reading through it
+        class _Buf:
+            def __init__(self, *aliases):
+                self.node, self._aliases = self, list(aliases)
+
+            def get_inputs_that_alias_output(self):
+                return self._aliases
+
+        buf = _Buf
+
+        class _Sched:
+            name_to_buf = {
+                "base": buf(),
+                "view": buf("base"),
+                "view2": buf("view"),
+                "cyc_a": buf("cyc_b"),
+                "cyc_b": buf("cyc_a"),
+                "two": buf("base", "other"),
+                "through_two": buf("two"),
+            }
+            mutation_real_name = {"base": "base_real"}
+
+        s = _Sched()
+        self.assertEqual(structure.alias_chain("base", s), [])
+        self.assertEqual(structure.alias_chain("view2", s), ["view", "base"])
+        self.assertEqual(structure.alias_chain("arg0_1", s), [])
+        self.assertEqual(structure.storage_of("arg0_1", s), "arg0_1")
+        self.assertEqual(structure.storage_of("view", s), "base_real")
+        self.assertEqual(structure.storage_of("view2", s), "base_real")
+        self.assertEqual(structure.alias_chain("cyc_a", s), ["cyc_b"])
+        self.assertEqual(structure.storage_of("through_two", s), "two")
+        self.assertEqual(structure.storage_of("two", s), "two")
+        self.assertEqual(structure.storage_of("view", None), "view")
+
     def test_storage_resolution_is_total(self):
         # every rule compares storages: a read through a view of a storage
         # (read_real / read_alias) or under an earlier mutation's name is a
@@ -3097,6 +3135,7 @@ class TestLoopIR(TestCase):
             "schedule_tree: store mode atomic_max",
             "inductor realization: not Inductor-shaped: op1 loops over ['l2'], neither grid nor the reduce path",
             "tree realization: no grid dimension [opaque=2]",
+            "op4: ambiguous alias of buf7",
         ]
         illegal = [
             "op1->op2 via buf3: write strides not provably disjoint at loop var l6 (stride 128 below 5216) [opaque=1]",

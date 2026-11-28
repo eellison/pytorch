@@ -64,7 +64,14 @@ from .loopir import (
     Store,
     Value,
 )
-from .structure import Kernel, Leaf as TreeLeaf, Loop as TreeLoop, Member, splittable
+from .structure import (
+    Kernel,
+    Leaf as TreeLeaf,
+    Loop as TreeLoop,
+    Member,
+    splittable,
+    storage_of,
+)
 
 
 if TYPE_CHECKING:
@@ -1355,12 +1362,6 @@ class Lowering:
                 if V.graph.scheduler
                 else {}
             )
-            # the storage a name stands for: a mutation's real name, or the
-            # base buffer an alias (NonOwningLayout) is a view of
-            try:
-                aliases = list(buf.get_inputs_that_alias_output())
-            except NotImplementedError:
-                aliases = []
             # a read renamed to a fallback mutator's output (a MutationOutput,
             # NoneLayout) is described by the storage it stands for; the
             # pointer is the real storage's either way (KernelArgs.input)
@@ -1373,7 +1374,7 @@ class Lowering:
                 desc.get_dtype(),
                 list(desc.get_size()),
                 list(desc.get_stride()),
-                storage=aliases[0] if aliases else real.get(name, name),
+                storage=storage_of(name, V.graph.scheduler),
             )
             self.params[name] = p
             self.prog.params.append(p)

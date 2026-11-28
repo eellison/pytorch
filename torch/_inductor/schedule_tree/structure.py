@@ -341,6 +341,41 @@ def _view_layouts(buf: Any) -> tuple[Any, Any] | None:
     return (vl.offset, list(vl.size), list(vl.stride)), (list(bl.size), list(bl.stride))
 
 
+def _aliases_of(buf: Any) -> list[str]:
+    try:
+        return list(buf.get_inputs_that_alias_output())
+    except NotImplementedError:
+        return []
+
+
+def alias_chain(name: str, scheduler: Any) -> list[str]:
+    """The names after `name` following the one input each buffer aliases,
+    through the scheduler's buffers; empty for a non-alias. Stops at a cycle
+    and at a buffer aliasing several inputs (SetSourceTensorKernel, a
+    FallbackKernel with several aliased args): the storage keys on that
+    buffer and `from_scheduler_node` declines a member reading through it."""
+    name_to_buf = getattr(scheduler, "name_to_buf", {})
+    chain: list[str] = []
+    seen = OrderedSet([name])
+    while name in name_to_buf:
+        aliases = _aliases_of(name_to_buf[name].node)
+        if len(aliases) != 1 or aliases[0] in seen:
+            break
+        name = aliases[0]
+        seen.add(name)
+        chain.append(name)
+    return chain
+
+
+def storage_of(name: str, scheduler: Any) -> str:
+    """The storage a buffer name stands for: the base of its alias chain, then
+    the mutated storage's real name. The one definition behind
+    `Member.storage` (`read_real`) and the lowering's `Param.storage`."""
+    real = getattr(scheduler, "mutation_real_name", {})
+    base = (alias_chain(name, scheduler) or [name])[-1]
+    return real.get(base, base)
+
+
 class Member:
     """One scheduler node as the structure layer sees it."""
 
@@ -516,9 +551,9 @@ class Member:
         for d in snode.read_writes.reads:
             if isinstance(d, StarDep) and real.get(d.name, d.name) not in mutated:
                 reads.append((d.name, WHOLE))
-        # every name a read stands for resolves to its storage: the base of
-        # a view (the graph's aliases, as the lowering's Param.storage), then
-        # the mutated storage's real name
+        # every name a read stands for resolves to its storage (`storage_of`,
+        # the lowering's Param.storage); a read through a view keeps the
+        # view's layouts for the alias rules
         name_to_buf = getattr(snode.scheduler, "name_to_buf", {})
         alias_layout, base_layout = {}, {}
         for b in snode.get_outputs():
@@ -528,23 +563,18 @@ class Member:
                     alias_layout[b.get_name()], base_layout[b.get_name()] = layouts
         read_real: dict[str, str] = {}
         read_alias: OrderedSet[str] = OrderedSet()
+        ambiguous: str | None = None
         for b, _ in reads:
-            n, seen = b, OrderedSet()
-            while n not in seen and n in name_to_buf:
-                seen.add(n)
-                try:
-                    aliases = list(name_to_buf[n].node.get_inputs_that_alias_output())
-                except NotImplementedError:
-                    aliases = []
-                if not aliases:
-                    break
-                if n == b:
-                    layouts = _view_layouts(name_to_buf[n].node)
-                    if layouts is not None:
-                        alias_layout[b], base_layout[b] = layouts
-                n = aliases[0]
+            chain = alias_chain(b, snode.scheduler)
+            if chain:
                 read_alias.add(b)
-            n = real.get(n, n)
+                layouts = _view_layouts(name_to_buf[b].node)
+                if layouts is not None:
+                    alias_layout[b], base_layout[b] = layouts
+            last = (chain or [b])[-1]
+            if last in name_to_buf and len(_aliases_of(name_to_buf[last].node)) > 1:
+                ambiguous = ambiguous or last
+            n = storage_of(b, snode.scheduler)
             if n != b:
                 read_real[b] = n
         store_modes = {
@@ -571,6 +601,8 @@ class Member:
             base_layout=base_layout,
         )
         m.renamed_reads = renames
+        if ambiguous is not None:
+            m.bad = m.bad or f"ambiguous alias of {ambiguous}"
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
             m.bad = m.bad or f"reduction type {rtype}"
         if snode.is_split_scan():
