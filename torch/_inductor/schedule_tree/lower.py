@@ -102,12 +102,8 @@ class Leaf:
 
     @property
     def reduced(self) -> list[Dim]:
-        out: list[Dim] = []
-        for _, _, ixs in self.vars[self.member.n_iter :]:
-            for ix in ixs:
-                if not any(ix.dim is d for d in out):
-                    out.append(ix.dim)
-        return out
+        slots = [ix for _, _, ixs in self.vars[self.member.n_iter :] for ix in ixs]
+        return list(OrderedSet(ix.dim for ix in slots))  # Dim is eq=False: by identity
 
     def exprs(self) -> list[sympy.Expr]:
         out = []
@@ -1336,17 +1332,13 @@ class Lowering:
             region.before(before, stmt)
         if key is not None:
             self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
-        self.region_of[out] = region
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:
             if isinstance(a, sympy.Expr):
                 span |= OrderedSet(self.prog.index_dims(a))
             else:
                 span |= self.span_of(a)
-        self.span[out] = span
-        out.dims = tuple(d for d in self.prog.dims if d in span)
-        out.dtype = self.op_dtype(name, args, kwargs or {})
-        return out
+        return self.define(out, span, self.op_dtype(name, args, kwargs or {}), region)
 
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
         """The op's result dtype by Inductor's propagation rules; the IR's
@@ -1367,11 +1359,8 @@ class Lowering:
         exist) and-ed with its bounds (vars whose range the dims overrun)."""
         m = None
         if self.real.tails[d.name]:
-            m = self.prog.value()
+            m = self.define(self.prog.value(), OrderedSet([d]), torch.bool, region)
             region.stmts.append(Mask(d, m))
-            self.span[m] = OrderedSet([d])
-            m.dims, m.dtype = (d,), torch.bool
-            self.region_of[m] = region
         for b in self.bounds.get(d, []):
             lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
             if b.rhs.is_number:
