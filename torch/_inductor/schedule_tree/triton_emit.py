@@ -54,7 +54,6 @@ from ..utils import (
     Placeholder,
     prefix_is_reduction,
     ScopedDict,
-    sympy_subs,
     triton_type,
 )
 from ..virtualized import V
@@ -180,7 +179,7 @@ class Adapter(TritonKernel):
     Program; its range trees are the Program's dims, and its prologue, body
     and assembly are the Emitter's."""
 
-    def __init__(self, prog: Program, nodes: list[Any], real: Realization) -> None:
+    def __init__(self, prog: Program, real: Realization) -> None:
         self.prog = prog
         self.real = real
         # Inductor-shaped: Inductor's text (its section order, flattened
@@ -393,7 +392,7 @@ class Emitter:
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
-        self.k = Adapter(prog, nodes, real)
+        self.k = Adapter(prog, real)
         self.prefix = self.k.prefixes
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in self.k.grid_dims]
@@ -435,15 +434,10 @@ class Emitter:
     def define_entry(self, ix: Index) -> None:
         """Define a slot's entry ahead of the body, in the dry pass's order
         (Inductor's finalize_indexing: every index expression in record order,
-        symbols name-sorted), with SIMDKernel.codegen_indexing's host-side
-        precompute of a symbolic product (ps0 = 384*s0); an entry the dry
-        pass never reached is never written."""
-        e = self.entry[ix]
-        sv = V.graph.sizevars
-        reps = {ps: sv.lookup_precomputed_size(ps) for ps in e.precomputed_args()}
-        if reps:
-            e.expr = sympy_subs(e.expr, reps)
-        e.codegen()
+        symbols name-sorted). The dry pass's SIMDKernel.codegen_indexing already
+        replaced a host-side precomputed size (ps0 = 384*s0) on the entry; an
+        entry the dry pass never reached is never written."""
+        self.entry[ix].codegen()
 
     def address(self, s: Load | Store) -> sympy.Expr:
         """The address TritonKernel spells: in the recording member's own
@@ -1118,7 +1112,7 @@ class Emitter:
         evict_last for broadcast or uncoalesced loads, else evict_first unless
         the buffer is loaded again later in the kernel."""
         k, name = self.k, s.buf.name
-        ptr = self.ptr.get(s.buf) or k.args.input(name)
+        ptr = self.ptr[s.buf]
         # CSEProxy.load counts a fresh load, but hands a gather to indirect_load
         # before counting it
         if not gathered(s.index, self.p):
@@ -1336,7 +1330,7 @@ class Emitter:
                 ptr, _, off = self.workspace[s.buf]
                 index = index + off
             else:
-                ptr = self.ptr.get(s.buf) or k.args.output(s.buf.name)
+                ptr = self.ptr[s.buf]
                 k.num_store += 1
                 k.store_buffer_names.add(s.buf.name)
             indexing = k.indexing(

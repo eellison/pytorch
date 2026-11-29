@@ -722,11 +722,9 @@ def index_derived(prog: Program) -> OrderedSet[Value]:
         if not isinstance(s, Op):
             continue
         vals = [a for a in s.args if isinstance(a, Value)]
-        syms = OrderedSet(
-            x for a in s.args if isinstance(a, sympy.Expr) for x in a.free_symbols
-        )
-        gathered = any(x in prog.indirect for x in syms)
-        if (s.name in ("index_expr", "value_expr", "constant") and not gathered) or (
+        exprs = [a for a in s.args if isinstance(a, sympy.Expr)]
+        is_gathered = any(gathered(a, prog) for a in exprs)
+        if (s.name in ("index_expr", "value_expr", "constant") and not is_gathered) or (
             bool(vals)
             and all(v in out for v in vals)
             and s.name != "load_seed"
@@ -769,7 +767,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     problems: list[str] = []
     looped, grid, is_seq = prog.loop_dims(), prog.grid_dims, prog.is_seq
     defined: OrderedSet[Value] = OrderedSet()
-    load_of: dict[Value, Load] = {}  # load value -> its statement
     readbacks: list[Load] = []  # loads of a storage the program stored, so far
     scoped: dict[Value, Value] = {}  # value made in a Masked body -> its pred
     # storage -> (buffer stored to it, its index, scattered), first store in
@@ -785,6 +782,9 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
     made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
     crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
+    load_of: dict[
+        Value, Load
+    ] = {}  # load value -> its statement (may sit outside its Masked)
 
     segs: dict[int, int] = {}  # id(stmts) -> segment being walked
 
@@ -976,10 +976,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         problems.append(f"load {s.buf}: mask {m} is {m.dtype}")
             elif isinstance(s, Store):
                 st = s.buf.storage or s.buf.name
-                gathered = any(
-                    symbol_is_type(x, SymT.INDIRECT) for x in s.index.free_symbols
-                )
-                scattered = gathered or s.mode is not None
+                scattered = gathered(s.index, prog) or s.mode is not None
                 if s.mode not in (None, "atomic_add"):
                     problems.append(f"store {s.buf.name}: mode {s.mode}")
                 for sym in s.index.free_symbols:

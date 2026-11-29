@@ -240,7 +240,7 @@ class _Recorder(DefaultHandler):
                     subs[sym] = first
         return expr.xreplace(subs) if subs else expr
 
-    def spelled(self, expr: sympy.Expr) -> sympy.Expr | None:
+    def spelled(self, expr: sympy.Expr) -> tuple[sympy.Expr | None, sympy.Expr]:
         """The address as the member spells it: its body index over Inductor's
         range-tree entries for this member's vars, unsimplified, which is
         what TritonKernel.load reads its eviction policy off (`original_index`:
@@ -249,11 +249,13 @@ class _Recorder(DefaultHandler):
         key). Two members spell one address two ways (`x1` for a split var,
         `x2 // 2048` for a flat one) and Inductor keeps both loads, the
         policy of each its own. None under a recompute (the body runs on
-        another member's coordinates: no Inductor spelling)."""
+        another member's coordinates: no Inductor spelling). Returned with
+        the canonical address, which every caller needs too."""
+        canon = self.canon(expr)
         if self.recomputing or self.leaf.spell is None:
-            return None
+            return None, canon
         spelled = self.canon(expr, spell=True)
-        return None if spelled == self.canon(expr) else spelled
+        return (None if spelled == canon else spelled), canon
 
     def line_key(self, addr: sympy.Expr, in_reduction: bool) -> tuple[Any, str]:
         """TritonKernel.load's line, as far as record time knows it: the address
@@ -516,9 +518,8 @@ class _Recorder(DefaultHandler):
         in this region chain, a read-back of a buffer a sibling region
         stored, or a recompute of a pointwise producer at other coordinates."""
         lw = self.lw
-        spelled = self.spelled(index)
+        spelled, index = self.spelled(index)
         name = self.leaf.member.renamed_reads.get(name, name)
-        index = self.canon(index)
         defined = lw.defs.get(name)
         reload = False
         if defined is not None and defined[2] not in self.region.chain():
@@ -657,8 +658,7 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
-        spelled = self.spelled(index)
-        index = self.canon(index)
+        spelled, index = self.spelled(index)
         if self.recomputing:
             self.lw.recompute_value = value
             return
@@ -1219,6 +1219,9 @@ class Lowering:
         # per dim, the member vars whose range its slots overrun (`bound`):
         # lowered into the dim's mask by define_mask, nothing after reads them
         self.bounds: dict[Dim, list[sympy.Expr]] = {}
+        # a load's value -> its statement: the masked direct-path check reads it
+        # (the Load may sit outside the Masked body: hoisted, or a CSE hit)
+        self.load_stmt: dict[Any, Load] = {}
         # loads and reductions: (region, key) -> Value, visible from the region
         # and the regions nested in it (a load issued outside a loop stays
         # valid after it, Inductor's outside_loop_vars)
@@ -1228,7 +1231,6 @@ class Lowering:
         # the loops nested in it only (Inductor invalidates every other CSE
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
-        self.load_stmt: dict[Any, Load] = {}  # load value -> its statement
         # the dims that are tensor axes (not a scalar grid dim): what a
         # Value's `dims` may name
         self.vector = OrderedSet(
