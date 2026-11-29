@@ -83,6 +83,9 @@ class InductorPlan:
     # the chunked-grid plan (Inductor's mix-order kernel): rows per program
     # of the chunked x dim (RSPLIT_SIZE); None otherwise
     chunk: int | None = None
+    # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
+    # kwargs are in kernel_kwargs and the Adapter keeps the unit r tree
+    combo: bool = False
 
 
 @dataclasses.dataclass
@@ -228,15 +231,21 @@ def _constant_mask(
     persistent: bool,
     optimize_mask: bool,
     strict_rblock: int | None,
+    combo: bool = False,
 ) -> bool:
     """TritonKernel._has_constant_mask for a kernel without a fixed config,
-    cooperative reduction or native matmul."""
+    cooperative reduction or native matmul; `combo`: a ComboKernel sub-kernel
+    skips the numel == 1 shortcut (is_combo_kernel)."""
     from ..codegen.triton import constant_mask, TritonKernel
 
     sv = V.graph.sizevars
     if not optimize_mask:
         return False
-    if sv.statically_known_equals(numel, 1) and not (is_reduction and persistent):
+    if (
+        not combo
+        and sv.statically_known_equals(numel, 1)
+        and not (is_reduction and persistent)
+    ):
         return True
     if is_reduction and persistent:
         if strict_rblock is not None:
@@ -258,6 +267,7 @@ def realize_inductor(
     backend: TritonScheduling,
     inductor_only: bool = True,
     chunked_only: bool = False,
+    combo_mask: bool | None = None,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -266,15 +276,23 @@ def realize_inductor(
     be Inductor's) an Inductor-shaped kernel Inductor itself emits otherwise
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
-    res, why = _realize_inductor_shaped(kernel, snodes, backend, chunked_only)
+    res, why = _realize_inductor_shaped(
+        kernel, snodes, backend, chunked_only, combo_mask
+    )
     if res is None and not inductor_only and inductor_shape(kernel) is not None:
         return _realize_generalized(kernel, snodes, chunked_only)
     return res, why
 
 
 def _realize_inductor_shaped(
-    kernel: Kernel, snodes: list[Any], backend: TritonScheduling, chunked_only: bool
+    kernel: Kernel,
+    snodes: list[Any],
+    backend: TritonScheduling,
+    chunked_only: bool,
+    combo_mask: bool | None = None,
 ) -> tuple[Realization | Split | None, str]:
+    """`combo_mask`: a ComboKernel sub-kernel, with the optimize_mask Inductor
+    gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise."""
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
@@ -330,6 +348,12 @@ def _realize_inductor_shaped(
     kernel_type = backend.kernel_type
     kernel_type.apply_feature_required_overrides(features, kwargs)
     kwargs = V.choices.triton_kernel_kwargs(kernel_type, features, [tiling], kwargs)
+    if combo_mask is not None:
+        kwargs.update(
+            pid_cache={"tl.program_id(0)": "pid_offset"},
+            optimize_mask=combo_mask,
+            is_combo_kernel=True,
+        )
     if not issubclass(kernel_type, TritonKernel):
         return None, f"kernel type {kernel_type.__name__}"
     if kwargs.get("fixed_config"):
@@ -411,6 +435,7 @@ def _realize_inductor_shaped(
             persistent,
             kwargs.get("optimize_mask", True),
             strict_rblock,
+            combo_mask is not None,
         )
     # Inductor's entry order: per range tree, innermost slot first
     indices: dict[str, Index] = {}
@@ -434,6 +459,7 @@ def _realize_inductor_shaped(
         strict_rblock=strict_rblock,
         cooperative=bool(cooperative),
         scalar_accumulators=scalar,
+        combo=combo_mask is not None,
     )
     real = Realization(list(dims.values()), indices, programs, tails, plan)
     real.index_dtype = features.select_index_dtype()

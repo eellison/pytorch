@@ -32,6 +32,7 @@ from ..scheduler import (
 )
 from ..utils import Placeholder
 from ..virtualized import V
+from .loopir import verify_combo
 from .lower import lower
 from .realization import (
     inductor_shape_reason,
@@ -41,7 +42,7 @@ from .realization import (
     tensor_axes,
 )
 from .structure import contiguous_atom, Kernel, Member, splittable
-from .triton_emit import Emitter
+from .triton_emit import Emitter, TreeComboKernel
 
 
 if TYPE_CHECKING:
@@ -443,6 +444,7 @@ def plan_kernel(
     refined: OrderedSet[tuple[str, int]] | None = None,
     chunked_only: bool = False,
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
+    combo: ComboSeam | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -451,7 +453,9 @@ def plan_kernel(
     `inductor_only` (an Inductor-grouped node in replace mode) declines the
     generalized branch, so the node goes to Inductor's codegen; `chunked_only`
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
-    declines; `min_programs` is the post-pass's policy, recorded on the Plan."""
+    declines; `min_programs` is the post-pass's policy, recorded on the Plan;
+    `combo` (a ComboKernel sub-kernel, stage 1) realizes with Inductor's
+    combo kwargs and emits the body alone onto the combo's shared args."""
     backend = _triton_backend(scheduler, snodes[0])
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
@@ -487,7 +491,12 @@ def plan_kernel(
             if backend is not None:
                 for _ in range(4):
                     res, why = realize_inductor(
-                        kernel, snodes, backend, inductor_only, chunked_only
+                        kernel,
+                        snodes,
+                        backend,
+                        inductor_only,
+                        chunked_only,
+                        None if combo is None else combo.optimize_mask,
                     )
                     if not isinstance(res, dict):
                         real = res
@@ -528,7 +537,13 @@ def plan_kernel(
                     backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
-            src = emitter.source()
+            if combo is None:
+                src = emitter.source()
+            else:
+                # the shared argument namespace and entry / CSE counters,
+                # installed between the Adapter's construction and emission
+                combo.kernel.create_sub_kernel(emitter.k)
+                src = emitter.source(body_only=True)
     except NotImplementedError as e:
         return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias, n_scatter)
     finally:
@@ -1083,6 +1098,94 @@ def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
                 if atom in m.atoms_of(v):
                     out[m.name] = v
     return out
+
+
+@dataclasses.dataclass
+class ComboSeam:
+    """What a combo sub-kernel's plan needs from its ComboKernel: the kernel
+    whose shared KernelArgs and counters the Adapter joins, and the
+    optimize_mask Inductor gives every sub-kernel (`not mixed_sizes`)."""
+
+    kernel: TreeComboKernel
+    optimize_mask: bool
+
+
+def combo_via_tree(
+    backend: Any,
+    fusion_pns: list[BaseSchedulerNode],
+    node_schedule_map: dict[Any, Any],
+    enable_autotune: bool,
+    mixed_sizes: bool,
+    per_subkernel_blocks: bool,
+    only_gen_src_code: bool,
+) -> TreeComboKernel | None:
+    """Stage 1 of COMBO_KERNELS.md, at SIMDScheduling._build_combo_kernel:
+    Inductor's ComboKernel keeps the partition, dispatch, heuristics, meta
+    and launch; the tree plans each sub-kernel as a program on the combo's
+    shared args and the assembler takes the bodies. All or nothing per
+    ComboKernel: any decline returns None under one fallback record and
+    Inductor builds its own."""
+    if config.triton.schedule_tree_mode == "additive":
+        return None
+    scheduler = fusion_pns[0].scheduler
+    removed = getattr(scheduler, "removed_ops", ())
+    names = [n.get_name() for pn in fusion_pns for n in pn.get_nodes()]
+    count = metrics.generated_kernel_count
+
+    def decline(why: str) -> None:
+        # the ComboKernel below counted itself; Inductor's will count again
+        metrics.generated_kernel_count = count
+        shadow_log.append(ShadowRecord(names, "fallback", f"combo: {why}"))
+        return None
+
+    if config.triton.use_tensor_descriptor:
+        return decline("the device TMA spelling stays with the planner")
+    if per_subkernel_blocks:
+        return decline(
+            "per-subkernel blocks change the body (pid_cache, XBLOCK_k, noinline)"
+        )
+    kernel = TreeComboKernel(
+        triton_kernel_cls=backend.kernel_type,
+        enable_autotune=enable_autotune,
+        mixed_sizes=mixed_sizes,
+        per_subkernel_blocks=per_subkernel_blocks,
+    )
+    seam = ComboSeam(kernel, not mixed_sizes)
+    plans: list[tuple[list[BaseSchedulerNode], Plan]] = []
+    for pn in fusion_pns:
+        snodes = [s for s in pn.get_nodes() if s.get_name() not in removed]
+        if not snodes:
+            continue
+        why = _ineligible(scheduler, pn)
+        if why is None:
+            plan, why = plan_or_decline(
+                scheduler, snodes, codegen=True, inductor_only=True, combo=seam
+            )
+        else:
+            plan = None
+        if plan is None:
+            return decline(f"{pn.get_name()}: {why or 'no plan'}")
+        plans.append((snodes, plan))
+    progs = [plan.emitter.p for _, plan in plans if plan.emitter is not None]
+    problems = verify_combo(progs)
+    if problems:
+        return decline(problems[0])
+    for snodes, plan in plans:
+        emitter = plan.emitter
+        if emitter is None:
+            raise AssertionError("schedule_tree: plan was not emitted")
+        if not only_gen_src_code:
+            with V.set_kernel_handler(emitter.k):
+                for snode in snodes:
+                    snode.mark_run()
+        V.graph.removed_buffers |= emitter.k.removed_buffers
+        V.graph.inplaced_to_remove |= emitter.k.inplaced_to_remove
+    record = _shadow_tree_record(
+        [s for ss, _ in plans for s in ss], plans[0][1], "", "tree"
+    )
+    kernel.record = record
+    shadow_log.append(record)
+    return kernel
 
 
 __all__ = [

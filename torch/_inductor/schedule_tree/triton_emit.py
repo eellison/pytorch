@@ -44,6 +44,7 @@ from ..codegen.triton import (
     TritonSymbols,
     upcast_compute_type,
 )
+from ..codegen.triton_combo_kernel import ComboKernel, SubKernelCode
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
 from ..utils import (
@@ -219,6 +220,13 @@ class Adapter(TritonKernel):
         # record key of the statement being emitted, and where each size
         # argument was first spelled, the self-check of that prediction
         self.stmt_key: int | None = None
+        self.tree_body: IndentedBuffer | None = None  # a combo sub-kernel's body
+        # a combo sub-kernel's op trace names a buffer by the argument its
+        # line spelled; the Emitter declares every param up front, so
+        # KernelArgs.input would hand back the out_ptr of a storage the kernel
+        # also writes where Inductor's load, recorded before the store, got
+        # an in_ptr
+        self.trace_ptr: dict[str, str] = {}
         self.spelled: dict[Any, tuple[int, int]] = {}
         self.spell_n = 0
         self.predicted: list[Any] = []
@@ -260,6 +268,26 @@ class Adapter(TritonKernel):
                     is_loop=d.kind == "seq",
                     tensor_dim=self.axis[d],
                     grid_dim=grid_dim,
+                    has_zdim="z" in numels,
+                )
+            )
+        if self.real.inductor.combo and not any(
+            prefix_is_reduction(self.prefixes[d]) for d in self.prog.dims
+        ):
+            # a combo sub-kernel keeps Inductor's unit r tree: ComboKernel
+            # writes `r0_numel = 1` from it (codegen_static_numels_sub_kernel
+            # has no inside_reduction guard); no program dim spans it
+            trees.append(
+                IterationRangesRoot(
+                    "r0_index",
+                    sympy.S.One,
+                    "r0_",
+                    len(trees),
+                    self,
+                    pid_cache or {},
+                    is_loop=False,
+                    tensor_dim=None,
+                    grid_dim=None,
                     has_zdim="z" in numels,
                 )
             )
@@ -337,8 +365,13 @@ class Adapter(TritonKernel):
     def active_range_trees(self):
         return [t for t in self.range_trees if t.prefix in self.active]
 
+    def _trace_kernel_arg(self, name, *, store):
+        return self.trace_ptr.get(name) or super()._trace_kernel_arg(name, store=store)
+
     def _has_constant_mask(self, tree):
-        return not self.tails[tree.prefix]
+        # a combo sub-kernel's unit r tree is no program dim: masked (as
+        # TritonKernel answers for it under is_combo_kernel), never asked
+        return not self.tails.get(tree.prefix, True)
 
 
 class Emitter:
@@ -426,7 +459,10 @@ class Emitter:
             return s.spelled.xreplace(self.sub)
         return s.index.xreplace(self.sub)
 
-    def source(self) -> str:
+    def source(self, body_only: bool = False) -> str:
+        """The kernel's text; `body_only`: a combo sub-kernel, whose root
+        buffer the ComboKernel assembler takes (TreeComboKernel), the
+        decorator, signature, static numels and blocks being its own."""
         k, p = self.k, self.p
         with k:
             if self.inplace:
@@ -482,6 +518,9 @@ class Emitter:
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             k.active = OrderedSet(self.prefix.values())
+            if body_only:
+                k.tree_body = root.code
+                return root.code.getvalue()
             return self.assemble(root.code)
 
     def prologue(self, env: Env) -> None:
@@ -1227,6 +1266,8 @@ class Emitter:
                 v = k.cse.generate(code, line, dtype=dtype, shape=shape)
         self.val[s.out] = v
         self.outside.add(v)  # TritonKernel.load's result_var (5425-5426)
+        k.trace_ptr[name] = ptr
+        k.record_op_trace("load", (name, index), {}, v)  # as CSEProxy.load
 
     def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
         """TritonKernel.indexing's masks for a load under a predicate against
@@ -1311,7 +1352,11 @@ class Emitter:
                 mask_constant_index=s.mode == "atomic_add",
             )
             index_str = indexing.index_str
-            if is_sympy_integer_like(index) and v.shape is not None:
+            if is_sympy_integer_like(index) and k.is_combo_kernel:
+                # TritonKernel.store in a combo kernel: the pointer takes the
+                # dense tile shape, whatever the value's
+                index_str += f".broadcast_to({k.dense_size_str()})"
+            elif is_sympy_integer_like(index) and v.shape is not None:
                 # as TritonKernel.store: a constant pointer takes the value's shape
                 if not all(str(x) == "1" for x in v.shape):
                     index_str += f".broadcast_to({', '.join(map(str, v.shape))})"
@@ -1330,6 +1375,10 @@ class Emitter:
                     code.writeline(DeferredLine(s.buf.name, "tl.debug_barrier()"))
                 k._handle_pdl_before_access(code, s.buf.name, consider_reads=True)
                 code.writeline(DeferredLine(s.buf.name, line))
+                # a combo sub-kernel's op trace (CSEProxy.store records it on
+                # Inductor's path; the shared-body decision compares it)
+                k.trace_ptr[s.buf.name] = ptr
+                k.record_op_trace("store", (s.buf.name, index, v, s.mode), {})
         finally:
             k.active = saved
 
@@ -1666,4 +1715,33 @@ class Emitter:
             self.val[r] = self.val[arg]
 
 
-__all__ = ["Adapter", "Emitter"]
+class TreeComboKernel(ComboKernel):
+    """Inductor's ComboKernel over the tree's Adapters: partition, dispatch,
+    heuristics, meta, static numels, block baking, the shared-body form and
+    the launch are its own code; each sub-kernel's body is the Emitter's
+    root buffer (`Adapter.tree_body`, `Emitter.source(body_only=True)`).
+    `call_kernel` names the shadow record the hook appended."""
+
+    record: Any = None
+
+    def _codegen_sub_kernel_bodies(self) -> list[SubKernelCode]:
+        out: list[SubKernelCode] = []
+        for num, sub_kernel in enumerate(self.sub_kernels):
+            setup = IndentedBuffer()
+            sub_setup = self.codegen_static_numels_sub_kernel(setup, sub_kernel, num)
+            body = sub_kernel.tree_body
+            sub_kernel._filter_pdl(body)
+            uniquify = (
+                [] if self.per_subkernel_blocks else sub_setup.uniquify_block_sizes
+            )
+            body = self.uniquify_block_sizes(body, num, uniquify)
+            out.append(SubKernelCode(setup, body, sub_setup.lhs_names))
+        return out
+
+    def call_kernel(self, name: str) -> None:
+        if self.record is not None:
+            self.record.kernel_name = name
+        super().call_kernel(name)
+
+
+__all__ = ["Adapter", "Emitter", "TreeComboKernel"]

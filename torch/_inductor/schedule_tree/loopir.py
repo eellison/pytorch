@@ -1095,6 +1095,31 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     return problems
 
 
+def verify_combo(progs: list[Program]) -> list[str]:
+    """The cross-program rules of a combo kernel (sub-kernels dispatched by
+    program id, no order among them): no storage written by two programs,
+    none written by one and read by another. Each program verifies on its
+    own; the hook declines the same two cases before emission."""
+    problems: list[str] = []
+    writers: dict[str, str] = {}
+    readers: dict[str, OrderedSet[str]] = {}
+    for prog in progs:
+        for prm in prog.params:
+            if prm.role in ("out", "inout"):  # codespell:ignore inout
+                if prm.name in writers and writers[prm.name] != prog.name:
+                    problems.append(
+                        f"{prm.name}: written by {writers[prm.name]} and {prog.name}"
+                    )
+                writers.setdefault(prm.name, prog.name)
+            if prm.role in ("in", "inout"):  # codespell:ignore inout
+                readers.setdefault(prm.name, OrderedSet()).add(prog.name)
+    for name, writer in writers.items():
+        for reader in readers.get(name, ()):
+            if reader != writer:
+                problems.append(f"{name}: written by {writer}, read by {reader}")
+    return problems
+
+
 def default_other(dtype: Any) -> Any:
     """The `other` a load spells with no ops.masked value: TritonKernel.load's
     `other=0.0` whatever the dtype (an int or bool load reads 0.0 too),
@@ -1164,6 +1189,7 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
 
 
 __all__ = [
+    "verify_combo",
     "LastLane",
     "Step",
     "IR_KWARGS",
