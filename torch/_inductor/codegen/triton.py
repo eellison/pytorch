@@ -3520,6 +3520,27 @@ def scalar_accumulators(
     return full_size_outputs <= 1
 
 
+def update_constant_dtype(
+    constant: Any, src_dtype: torch.dtype, dst_dtype: torch.dtype
+) -> Any:
+    "update reduction constant mask value to match dst_dtype"
+
+    # int is the only mask which may not fit within lower bitwidth,
+    # because float uses inf/-inf
+    if src_dtype.is_floating_point or src_dtype == torch.bool:
+        return constant
+
+    if src_dtype == dst_dtype or constant == 0:
+        return constant
+
+    if constant == torch.iinfo(src_dtype).max:
+        return torch.iinfo(dst_dtype).max
+    elif constant == torch.iinfo(src_dtype).min:
+        return torch.iinfo(dst_dtype).min
+    else:
+        return constant
+
+
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     """A class to represent a triton kernel and helpers to generate
     triton kernel programmatically
@@ -6084,24 +6105,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if self.persistent_reduction:
             default = ir.Reduction.default_value(reduction_type, src_dtype)
-
-            def update_constant_dtype(constant, src_dtype, dst_dtype):
-                "update reduction constant mask value to match dst_dtype"
-
-                # int is the only mask which may not fit within lower bitwidth,
-                # because float uses inf/-inf
-                if src_dtype.is_floating_point or src_dtype == torch.bool:
-                    return constant
-
-                if src_dtype == dst_dtype or constant == 0:
-                    return constant
-
-                if constant == torch.iinfo(src_dtype).max:
-                    return torch.iinfo(dst_dtype).max
-                elif constant == torch.iinfo(src_dtype).min:
-                    return torch.iinfo(dst_dtype).min
-                else:
-                    return constant
 
             def _mask_value(value, default) -> CSEVariable:
                 default = update_constant_dtype(default, src_dtype, value.dtype)

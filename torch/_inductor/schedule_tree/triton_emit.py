@@ -19,6 +19,7 @@ takes the schedule_tree decorator.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from typing import Any, TYPE_CHECKING
 
@@ -43,6 +44,7 @@ from ..codegen.triton import (
     TritonOverrides,
     TritonSymbols,
     upcast_compute_type,
+    update_constant_dtype,
 )
 from ..codegen.triton_combo_kernel import ComboKernel, SubKernelCode
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
@@ -92,21 +94,9 @@ from .structure import FINALIZE_OPS
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     from .realization import Realization
-
-
-def _identity_for(constant: Any, src_dtype: torch.dtype, dtype: torch.dtype) -> Any:
-    """TritonKernel.reduction's update_constant_dtype: an integer identity at
-    the source dtype's limit moves to the value dtype's limit."""
-    if src_dtype.is_floating_point or src_dtype == torch.bool:
-        return constant
-    if src_dtype == dtype or constant == 0:
-        return constant
-    if constant == torch.iinfo(src_dtype).max:
-        return torch.iinfo(dtype).max
-    if constant == torch.iinfo(src_dtype).min:
-        return torch.iinfo(dtype).min
-    return constant
 
 
 @dataclasses.dataclass(eq=False)
@@ -136,11 +126,21 @@ class Env:
         if self.scope is None:
             self.scope = {} if self.parent is None else ScopedDict(self.parent.scope)
 
+    def buffers(self) -> tuple[IndentedBuffer, ...]:
+        """The env's own sections, the ones the Emitter splices."""
+        sections = (self.header, self.loads, self.compute, self.stores)
+        return (*sections, self.combine, self.post, self.code)
+
+    def chain(self) -> Iterator[Env]:
+        """This env and its ancestors, innermost first."""
+        e: Env | None = self
+        while e is not None:
+            yield e
+            e = e.parent
+
     def mask_names(self) -> OrderedSet[str]:
         """The range-tree masks bound in this env and its ancestors."""
-        out = self.parent.mask_names() if self.parent else OrderedSet()
-        out |= OrderedSet(str(m) for m in self.masks.values())
-        return out
+        return OrderedSet(str(m) for e in self.chain() for m in e.masks.values())
 
     def is_tree_mask(self, v: Any) -> bool:
         """A bound mask or a conjunction of bound masks (TritonKernel's own
@@ -886,20 +886,7 @@ class Emitter:
             env.header.writeline(self.step_tail[1])
             self.step_tail = None
         k = self.k
-        own = OrderedSet(
-            [
-                id(b)
-                for b in (
-                    env.header,
-                    env.loads,
-                    env.compute,
-                    env.stores,
-                    env.combine,
-                    env.post,
-                    env.code,
-                )
-            ]
-        )
+        own = OrderedSet(id(b) for b in env.buffers())
         unbound = [(f.name, getattr(k.env, f.name)) for f in dataclasses.fields(k.env)]
         unbound.append(("prologue", k.prologue))
         for name, buf in unbound:
@@ -1057,7 +1044,7 @@ class Emitter:
                 # value's shape and dtype as the lowering typed it
                 dtype, shape = s.out.dtype, self.tile_shape(list(s.out.dims))
                 v = constant_repr(v)
-            c = _identity_for(args[2], s.kwargs["identity_dtype"], dtype)
+            c = update_constant_dtype(args[2], s.kwargs["identity_dtype"], dtype)
             self.val[s.out] = self.k.cse.generate(
                 self.k.compute,
                 f"tl.where({args[0]}, {v}, {constant_repr(c)})",
@@ -1106,6 +1093,16 @@ class Emitter:
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
 
+    @contextlib.contextmanager
+    def active(self, prefixes: Iterable[str]) -> Iterator[None]:
+        """TritonKernel's active range trees for one statement."""
+        k = self.k
+        saved, k.active = k.active, OrderedSet(prefixes)
+        try:
+            yield
+        finally:
+            k.active = saved
+
     def load(self, code: IndentedBuffer, s: Load) -> None:
         """TritonKernel.load minus its mask inference: the program's mask is the
         operand, `other` is the program's. Eviction policy follows TritonKernel:
@@ -1122,16 +1119,10 @@ class Emitter:
         dtype = V.graph.get_dtype(name)
         index = self.address(s)
         mask = None if s.mask is None else self.val[s.mask]
-        saved = k.active
         # as TritonKernel: outside nodes see only the grid trees; loads of the
         # reduction (hoisted ones included) see every tree
-        k.active = OrderedSet(
-            self.prefix[d] for d in active_dims(self.p, s.in_reduction)
-        )
-        try:
+        with self.active(self.prefix[d] for d in active_dims(self.p, s.in_reduction)):
             self._load(code, s, ptr, name, dtype, index, mask, counts)
-        finally:
-            k.active = saved
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
@@ -1295,18 +1286,18 @@ class Emitter:
             # address that does not span them all is broadcast, dense_indexing),
             # a store outside it and a reduction's own store the grid trees
             grid_only = s.reduction or not s.in_reduction
-            k.active = OrderedSet(
+            prefixes = [
                 self.prefix[d]
                 for d in self.p.dims
                 if (d in k.grid_dims or not grid_only) and self.prefix[d] in saved
-            )
+            ]
         else:
-            k.active = OrderedSet(
+            prefixes = [
                 self.prefix[d]
                 for d in self.p.dims
                 if self.prefix[d] in saved and (k.axis[d] is None or d in spans)
-            )
-        try:
+            ]
+        with self.active(prefixes):
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
             if s.buf.role == "workspace" and self.chunked is not None:
@@ -1368,8 +1359,6 @@ class Emitter:
                 # Inductor's path; the shared-body decision compares it)
                 k.trace_ptr[s.buf.name] = ptr
                 k.record_op_trace("store", (s.buf.name, index, v, s.mode), {})
-        finally:
-            k.active = saved
 
     def entering(self, code: IndentedBuffer, v: Any, shape: Any = None) -> Any:
         """A value entering a reduction is broadcast once to the dense tile (a
@@ -1399,12 +1388,7 @@ class Emitter:
         """A Reduce over a loop dim placed after that loop collapses its
         results; one inside the loop (a per-step chunk) or over tile dims
         reduces a whole tile."""
-        inside: list[Dim] = []
-        e: Env | None = env
-        while e is not None:
-            if e.loop is not None:
-                inside.append(e.loop.dim)
-            e = e.parent
+        inside = [e.loop.dim for e in env.chain() if e.loop is not None]
         return any(self.p.is_seq(d) and d not in inside for d in s.axes)
 
     def reduce(self, env: Env, s: Reduce) -> None:
