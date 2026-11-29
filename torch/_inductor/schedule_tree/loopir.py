@@ -20,7 +20,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from ..utils import sympy_subs
@@ -47,11 +47,14 @@ class Dim:
 
 @dataclasses.dataclass(eq=False)
 class GridDim:
-    """One launch axis of `Program.grid` (the axis is the position): a program
-    owns one coordinate of `dim`, or `chunk` consecutive ones a Loop walks."""
+    """One launch axis of `Program.grid` (the axis is the list position): the
+    program `pid` along it owns the contiguous run `[pid*chunk, (pid+1)*chunk)`
+    of `dim` (chunk None: the coordinate `pid`), `ceil(extent / chunk)`
+    programs; a Loop over `dim` walks the run, the ragged last run is the dim's
+    Mask in that Loop and the slot `i_dim // chunk` is exact (no divisibility)."""
 
     dim: Dim
-    chunk: int | None = None
+    chunk: int | sympy.Expr | None = None
 
     def __repr__(self) -> str:
         return f"{self.dim}" if self.chunk is None else f"{self.dim} chunk {self.chunk}"
@@ -509,14 +512,17 @@ class Program:
     def grid_dims(self) -> list[Dim]:
         return [g.dim for g in self.grid]
 
-    def chunk_of(self, d: Dim) -> int | None:
+    def chunk_of(self, d: Dim) -> int | sympy.Expr | None:
         return next((g.chunk for g in self.grid if g.dim is d), None)
 
     def loop_dims(self) -> OrderedSet[Dim]:
         return OrderedSet(st.dim for st in walk(self.body) if isinstance(st, Loop))
 
-    def is_seq(self, d: Dim) -> bool:
-        return d in self.loop_dims() and d not in self.grid_dims
+    def is_seq(self, d: Dim, looped: OrderedSet[Dim] | None = None) -> bool:
+        """Looped and not grid; `looped` from a caller that holds the set
+        (verify's memo, the lowering's realizer-given set before the body)."""
+        looped = self.loop_dims() if looped is None else looped
+        return d in looped and d not in self.grid_dims
 
     def kind(self, d: Dim) -> str:
         if d in self.grid_dims:
@@ -748,6 +754,17 @@ def uses(stmts: list[Any]) -> Counter[Value]:
     return Counter(v for s in walk(stmts) for v in reads(s))
 
 
+def tailed_dims(prog: Program) -> OrderedSet[Dim]:
+    """The dims with a Mask statement: lanes past the extent exist."""
+    return OrderedSet(m.dim for m in walk(prog.body) if isinstance(m, Mask))
+
+
+def has_workspace_store(prog: Program) -> bool:
+    return any(
+        isinstance(s, Store) and s.buf.role == "workspace" for s in walk(prog.body)
+    )
+
+
 def verify(prog: Program, parity: bool = False) -> list[str]:
     """The IR's rules as checks; returns the violations (empty when sound).
     Every use after its def along the region chain; Loop arities and carry
@@ -765,7 +782,12 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     and a where-path body's loads keep the default; no Loop inside, none
     ahead of a loop."""
     problems: list[str] = []
-    looped, grid, is_seq = prog.loop_dims(), prog.grid_dims, prog.is_seq
+    looped, grid = prog.loop_dims(), prog.grid_dims
+    tailed, has_ws = tailed_dims(prog), has_workspace_store(prog)
+
+    def is_seq(d: Dim) -> bool:
+        return prog.is_seq(d, looped)
+
     defined: OrderedSet[Value] = OrderedSet()
     readbacks: list[Load] = []  # loads of a storage the program stored, so far
     scoped: dict[Value, Value] = {}  # value made in a Masked body -> its pred
@@ -1003,6 +1025,27 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     )
                 for open_loop in stored_in:
                     open_loop.add(st)
+                if s.mask is None and pred_stack[-1] is None:
+                    # across a dim the program masks, a store needs the mask
+                    # (a chunked grid dim outside its loop: no tail, the slot)
+                    syms = s.index.free_symbols
+                    over = OrderedSet(s.value.dims)
+                    over.update(ix.dim for ix in prog.indices if ix.sym in syms)
+                    for d in (d for d in over if d in tailed):
+                        if prog.chunk_of(d) is None or any(lp.dim is d for lp in loops):
+                            problems.append(
+                                f"store {s.buf.name}: unmasked across tailed {d}"
+                            )
+                if s.buf.role == "workspace":
+                    # each program writes its own slice: the chunk slot
+                    for g in (g for g in prog.grid if g.chunk is not None):
+                        whole = [ix for ix in prog.indices if ix.dim is g.dim]
+                        whole = [ix.sym for ix in whole if ix.length == g.dim.extent]
+                        slots = [FloorDiv(w, g.chunk) for w in whole]
+                        if whole and not any(s.index.has(x) for x in slots):
+                            problems.append(
+                                f"store {s.buf.name}: no chunk slot {whole[0]} // {g.chunk}"
+                            )
                 if not loops:
                     crossing.add(s.value)  # TritonKernel.store's outside_loop_vars
                 check_use(s.value, f"store {s.buf}")
@@ -1020,11 +1063,16 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 if rt is not None and len(values(s.out)) != rt.arity:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
                 for d in (d for d in s.axes if d in grid):
-                    # a program's partial over the chunk its GridDim gives it
+                    # a program's partial over the chunk its GridDim gives it,
+                    # on its way to a Partial (the proxy: some workspace store)
                     if prog.chunk_of(d) is None:
                         problems.append(f"{s.rtype} {s.out}: grid dim {d} has no chunk")
                     if any(d in o.dims for o in values(s.out)):
                         problems.append(f"{s.rtype} {s.out}: result spans grid dim {d}")
+                    if not prog.partials or not has_ws:
+                        problems.append(
+                            f"{s.rtype} {s.out}: over grid dim {d} with no Partial"
+                        )
                 if s.rtype == "any" and s.out.dtype not in (None, torch.bool):
                     problems.append(f"any {s.out}: dtype {s.out.dtype}")
                 # a reduction's result outlives every later loop
@@ -1086,6 +1134,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     problems.append(f"loop {s.dim}: carry arity mismatch")
                 if s.dim in grid and prog.chunk_of(s.dim) is None:
                     problems.append(f"loop {s.dim}: a grid dim with no chunk")
+                if any(lp.dim is s.dim for lp in loops):
+                    problems.append(f"loop {s.dim}: nested in a loop over {s.dim}")
                 for i, init in zip(s.iter_args, s.inits):
                     check_use(init, f"loop {s.dim} init")
                     if i.dims and init.dims and i.dims != init.dims:

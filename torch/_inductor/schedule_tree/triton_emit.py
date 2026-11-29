@@ -195,8 +195,6 @@ class Adapter(TritonKernel):
         # dim names and the plan: the IR does not carry it
         self.axis = {d: tensor_axes(real)[d.name] for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        self.grid_dims, self.looped = prog.grid_dims, prog.loop_dims()
-        self.loop_prefixes = OrderedSet(self.prefixes[d] for d in self.looped)
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         if config.triton.enable_pdl:
             # TritonKernel writes the PDL wait and launch into buffers the
@@ -209,10 +207,11 @@ class Adapter(TritonKernel):
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
-        if real.inductor.chunk is not None:
+        chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
+        if chunk is not None:
             # the chunked grid dim's rows per program: TritonKernel's
             # RSPLIT_SIZE spellings (header, signature, inductor_meta, grid)
-            self.rsplit_size = real.inductor.chunk
+            self.rsplit_size = int(chunk)
         # size arguments are named in record order (Emitter.name_sizes): the
         # record key of the statement being emitted, and where each size
         # argument was first spelled, the self-check of that prediction
@@ -254,7 +253,8 @@ class Adapter(TritonKernel):
         trees = []
         for i, d in enumerate(self.prog.dims):
             prefix = self.prefixes[d]
-            grid_dim = self.grid_dims.index(d) if d in self.grid_dims else None
+            grid = self.prog.grid_dims
+            grid_dim = grid.index(d) if d in grid else None
             trees.append(
                 IterationRangesRoot(
                     f"{prefix}index",
@@ -304,6 +304,12 @@ class Adapter(TritonKernel):
                 for tree in self.range_trees
             )
         )
+
+    @property
+    def loop_prefixes(self) -> OrderedSet[str]:
+        """Not cached: a LoopIR pass may run between construction and emission
+        (the range trees' is_loop is the one thing fixed at construction)."""
+        return OrderedSet(self.prefixes[d] for d in self.prog.loop_dims())
 
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
         """TritonKernel's section for a load or a bounds check: after the mask
@@ -403,7 +409,7 @@ class Emitter:
         self.k = Adapter(prog, real)
         self.prefix = self.k.prefixes
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
-        self.inner = [d for d in prog.dims if d not in self.k.grid_dims]
+        self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
         # loop, carries and partial stores take codegen_body's spellings
         self.chunked = next((g.dim for g in prog.grid if g.chunk is not None), None)
@@ -488,8 +494,9 @@ class Emitter:
             root = Env(None)
             k.root = k.tree_env = root
             self.prologue(root)
+            looped = p.loop_dims()
             for ix in self.order:
-                if ix.dim not in k.looped:
+                if ix.dim not in looped:
                     self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
@@ -798,7 +805,7 @@ class Emitter:
         """TritonKernel's layout per body: index entries and masks, then loads,
         compute, stores, post; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
-        looped = bool(self.k.looped)
+        looped = bool(self.p.loop_dims())
         ordered = env.parent is None and looped  # until the first loop
         nxt: Loop | None = None  # the next loop of this region, if any
         for i, s in enumerate(stmts):
@@ -1241,7 +1248,7 @@ class Emitter:
             prefixes = [
                 self.prefix[d]
                 for d in self.p.dims
-                if (d in k.grid_dims or not grid_only) and self.prefix[d] in saved
+                if (d in self.p.grid_dims or not grid_only) and self.prefix[d] in saved
             ]
         else:
             prefixes = [
@@ -1262,11 +1269,23 @@ class Emitter:
                     raise NotImplementedError(
                         f"schedule_tree: partial {s.buf.name} not at a slice boundary"
                     )
-                (rd,) = [d for d in self.p.dims if d is not self.chunked]
-                rt, rp = self.tree_of[rd], self.prefix[rd]
+                # the program id by the chunked dim's launch axis; the slice
+                # in row-major over the inner dims (numel is their product)
+                axis = self.p.grid_dims.index(self.chunked)
+                pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
+                inner = [d for d in self.p.dims if d is not self.chunked]
+                strides = [
+                    [f"{self.prefix[e]}numel" for e in inner[i + 1 :]]
+                    for i in range(len(inner))
+                ]
+                off = " + ".join(
+                    " * ".join([self.tree_of[d].name] + st)
+                    for d, st in zip(inner, strides)
+                )
+                mask = " & ".join(self.tree_of[d].mask_name() for d in inner)
+                numel_s = " * ".join(f"{self.prefix[d]}numel" for d in inner)
                 code.writeline(
-                    f"tl.store({ptr} + (tl.program_id(0) + {nth} * tl.num_programs(0))"
-                    f" * {rp}numel + {rt.name}, {v}, {rt.mask_name()})"
+                    f"tl.store({ptr} + ({pid}) * {numel_s} + {off}, {v}, {mask})"
                 )
                 return
             if s.buf.role == "workspace":

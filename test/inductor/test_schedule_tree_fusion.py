@@ -3959,12 +3959,57 @@ class TestLoopIR(TestCase):
         prog.grid = [loopir.GridDim(x, 16)]
         self.assertEqual([prog.kind(x), prog.chunk_of(x)], ["grid", 16])
         self.assertEqual(prog.loop_dims(), OrderedSet([x]))
+        ws = loopir.Param("buf0_partial", "workspace", torch.float32, [4, 8])
+        prog.partials["buf0"] = loopir.Partial("buf0", ws, "sum", torch.float32)
+        prog.body.append(loopir.Store(ws, sympy.Integer(0), red, None))
         problems = loopir.verify(prog, parity=True)
         self.assertFalse(any("grid dim" in p for p in problems), problems)
         red.dims = (x, r)
         self.assertIn(
             "sum %2: result spans grid dim x[64]", loopir.verify(prog, parity=True)
         )
+
+    def test_verify_loop_store_and_slot_rules(self):
+        # Dim 5: no Loop over d inside a Loop over d; an unmasked Store across
+        # a dim the program masks; a workspace store carries the chunk slot;
+        # a Reduce over a chunked grid dim reaches a Partial
+        x, r = loopir.Dim("x", 64), loopir.Dim("r0_", 8)
+        ix, ir = loopir.Index("x", x), loopir.Index("r0_", r)
+        grid = [loopir.GridDim(x, 16)]
+        prog = loopir.Program("p", [x, r], indices=[ix, ir], grid=grid)
+        outer = loopir.Loop(x)
+        outer.body.append(loopir.Loop(x))
+        prog.body = [outer]
+        self.assertIn("loop x[64]: nested in a loop over x[64]", loopir.verify(prog))
+        m, v = prog.value(), prog.value()
+        m.dtype, m.dims = torch.bool, (r,)
+        v.dtype, v.dims = torch.float32, (r,)
+        out = loopir.Param("buf0", "out", torch.float32, [8])
+        st = loopir.Store(out, ir.sym, v, None)
+        prog.body = [
+            loopir.Mask(r, m),
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            st,
+        ]
+        self.assertIn("store buf0: unmasked across tailed r0_[8]", loopir.verify(prog))
+        st.mask = m
+        self.assertFalse(any("unmasked" in p for p in loopir.verify(prog)))
+        ws = loopir.Param("buf0_partial", "workspace", torch.float32, [4, 8])
+        prog.body.append(loopir.Store(ws, ir.sym, v, m))
+        self.assertIn(
+            "store buf0_partial: no chunk slot i_x // 16", loopir.verify(prog)
+        )
+        prog.body[-1].index = ir.sym + 8 * FloorDiv(ix.sym, 16)
+        self.assertFalse(any("chunk slot" in p for p in loopir.verify(prog)))
+        red = prog.value()
+        red.dtype, red.dims = torch.float32, (r,)
+        v.dims = (x, r)
+        prog.body[1:] = [loopir.Reduce("sum", v, [x], red)]
+        problems = loopir.verify(prog)
+        self.assertIn(f"sum {red}: over grid dim x[64] with no Partial", problems)
+        prog.partials["buf0"] = loopir.Partial("buf0", ws, "sum", torch.float32)
+        prog.body.append(loopir.Store(ws, ir.sym + 8 * FloorDiv(ix.sym, 16), red, m))
+        self.assertFalse(any("Partial" in p for p in loopir.verify(prog)))
 
     def test_index_repr(self):
         d = loopir.Dim("a0", 64)

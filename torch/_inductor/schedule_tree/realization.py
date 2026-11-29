@@ -39,7 +39,7 @@ from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
-from .loopir import Dim, Index
+from .loopir import Dim, GridDim, Index
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling, tiling_mismatch
 
@@ -96,6 +96,7 @@ class Realization:
     programs: int  # hint
     tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
     inductor: InductorPlan
+    grid: list[GridDim]  # the launch (Program.grid): the realizer's, copied
     looped: OrderedSet[Dim]  # the dims the lowering opens a Loop over
     index_dtype: torch.dtype = torch.int64  # an argreduce's lane index / accumulator
     # (member, atom) -> the member's own slot of a chunked dim, when it holds
@@ -475,9 +476,17 @@ def _realize_inductor_shaped(
         scalar_accumulators=scalar,
         combo=combo_mask is not None,
     )
-    real = Realization(list(dims.values()), indices, programs, tails, plan, looped)
+    grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
+    real = Realization(
+        list(dims.values()), indices, programs, tails, plan, grid, looped
+    )
     real.index_dtype = features.select_index_dtype()
     return real, ""
+
+
+def _launch_axes(layout: list[Any]) -> list[tuple[int, str]]:
+    """(launch axis, prefix) of the layout's grid trees: the realizer's launch."""
+    return [(g, p) for p, _, g in layout if g is not None]
 
 
 # ------------------------------------------- Inductor's rules on tree shapes
@@ -626,7 +635,8 @@ def _realize_chunked(
     indices.update(slots(rows))
     indices[k] = Index(k, r, 1, rnumel)
     plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
-    real = Realization([x, r], indices, _hint(parts), tails, plan, OrderedSet([x]))
+    grid, looped = [GridDim(x, chunk)], OrderedSet([x])
+    real = Realization([x, r], indices, _hint(parts), tails, plan, grid, looped)
     # a column member holding the rows in its own order flattens them that
     # way (the planner's node2 entries are div / mod of its own var order)
     for m in cols:
@@ -872,7 +882,10 @@ def _realize_generalized_levels(
     )
     programs = math.prod(_hint(n) for _, n in pw_trees)
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
-    real = Realization(list(dims.values()), indices, programs, tails, plan, looped)
+    grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
+    real = Realization(
+        list(dims.values()), indices, programs, tails, plan, grid, looped
+    )
     real.index_dtype = features.select_index_dtype()
     return real, ""
 

@@ -42,7 +42,6 @@ from .loopir import (
     Dim,
     Fold,
     gathered,
-    GridDim,
     Index,
     index_derived,
     IR_KWARGS,
@@ -1239,22 +1238,15 @@ class Lowering:
         self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
-        # the launch: the pointwise prefixes in axis order (Inductor's trees
-        # list y before x), x chunked under the chunked-grid plan
-        chunk, by_name = real.inductor.chunk, {d.name: d for d in real.dims}
-        grid = [
-            GridDim(by_name[p], chunk if p == "x" else None)
-            for p in "xyz"
-            if p in by_name
-        ]
+        chunked = [g.dim for g in real.grid if g.chunk is not None]
         indices = [
             ix
             for ix in real.indices.values()
-            if chunk is None or ix.dim.name != "x" or ix.length == ix.dim.extent
+            if ix.dim not in chunked or ix.length == ix.dim.extent
         ]
-        self.prog = Program(name, real.dims, indices=indices, grid=grid)
-        # "d is looped" is the realizer's decision, the lowering's input; the
-        # body says the same once it exists (Program.loop_dims)
+        # the launch and "d is looped" are the realizer's decisions, copied;
+        # the body says the same once it exists (Program.loop_dims, run)
+        self.prog = Program(name, real.dims, indices=indices, grid=real.grid)
         self.looped, self.grid_dims = real.looped, self.prog.grid_dims
 
     def define(
@@ -1268,8 +1260,7 @@ class Lowering:
         return v
 
     def is_seq(self, d: Dim) -> bool:
-        """A loop dim that is not the chunked grid dim."""
-        return d in self.looped and d not in self.grid_dims
+        return self.prog.is_seq(d, self.looped)
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
@@ -1547,7 +1538,7 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
-        if self.real.inductor.chunk is not None:
+        if any(g.chunk is not None for g in self.prog.grid):
             self.name_like_inductor()
         root = Region(self.prog.body, None, None)
         for d in self.prog.dims:
@@ -1559,6 +1550,10 @@ class Lowering:
         index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
         for s in sorted(self.syms - index_syms, key=str):
             self.prog.params.append(Param(str(s), "size", sym=s))
+        if self.prog.loop_dims() != self.looped:
+            raise AssertionError(
+                f"schedule_tree: loops {self.prog.loop_dims()} != {self.looped}"
+            )
         return self.prog
 
     def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:
