@@ -348,8 +348,10 @@ class Adapter(TritonKernel):
         pass
 
     def emit_entry(self, entry):
-        # an entry is spelled once per Env that binds its dim: a loop-dim
-        # entry in each loop body that uses it, the rest once at the top
+        # Inductor's entry emission: at an entry's first use, the symbols of
+        # each index name-sorted (SIMDKernel.codegen_indexing, which also
+        # replaces precomputed sizes); once per Env that binds its dim: a
+        # loop-dim entry in each loop body that uses it, the rest at the top
         if self.tree_env is None or self.root is None:
             raise AssertionError("entries are emitted inside an Env")
         env = self.tree_env if entry.prefix in self.loop_prefixes else self.root
@@ -407,9 +409,7 @@ class Emitter:
         self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}  # program slot -> range-tree entry
-        self.spelled_entries: OrderedSet[Any] = (
-            OrderedSet()
-        )  # entries some statement spells
+        self.order: list[Index] = []  # entries in the dry pass's emission order
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -434,17 +434,12 @@ class Emitter:
         return f"{self.prefix[d].upper()}BLOCK"
 
     def define_entry(self, ix: Index) -> None:
-        """Define a program slot's entry up front, in the slots' order
-        (Inductor's numbering, which is also its first-use order in nearly
-        every kernel: the TTIR cross-check reads instruction order), with
-        SIMDKernel.codegen_indexing's host-side precompute of a symbolic
-        product (ps0 = 384*s0). Only a slot some statement spells: the dry
-        pass (`name_sizes`) saw which, so an entry nothing uses is never
-        written and its product never becomes a kernel argument; entries the
-        spelling creates (combine_contiguous_dims) are written at first use."""
+        """Define a slot's entry ahead of the body, in the dry pass's order
+        (Inductor's finalize_indexing: every index expression in record order,
+        symbols name-sorted), with SIMDKernel.codegen_indexing's host-side
+        precompute of a symbolic product (ps0 = 384*s0); an entry the dry
+        pass never reached is never written."""
         e = self.entry[ix]
-        if e not in self.spelled_entries:
-            return
         sv = V.graph.sizevars
         reps = {ps: sv.lookup_precomputed_size(ps) for ps in e.precomputed_args()}
         if reps:
@@ -492,7 +487,7 @@ class Emitter:
             root = Env(None)
             k.root = k.tree_env = root
             self.prologue(root)
-            for ix in p.indices:
+            for ix in self.order:
                 if not ix.dim.looped:
                     self.define_entry(ix)
             self.region(root, p.body)
@@ -686,7 +681,12 @@ class Emitter:
                 for e in sizes:
                     k.rename_indexing(sympy.sympify(e))
         k.predicted = list(k.args.sizevars)
-        self.spelled_entries = scratch.emitted
+        # the entries the dry pass emitted, in its order: Inductor's
+        # finalize_indexing codegens every index expression ahead of the
+        # body, in record order with each expression's symbols name-sorted
+        # (codegen_indexing), which is this pass over the recorded statements
+        ix_of = {e: ix for ix, e in self.entry.items()}
+        self.order = [ix_of[e] for e in scratch.emitted if e in ix_of]
         k.root = k.tree_env = None
 
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
@@ -1644,7 +1644,7 @@ class Emitter:
         k.iteration_ranges_codegen_header(tree, child.header)
         if self.rflat and d is self.inner[-1]:
             k.codegen_reduction_indices(child.header)
-        for ix in self.p.indices:
+        for ix in self.order:
             if ix.dim is d:
                 self.define_entry(ix)
         self.region(child, lp.body)
