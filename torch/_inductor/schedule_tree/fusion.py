@@ -180,14 +180,17 @@ def _shadow_tree_record(
     # fifth entry was Dim.blocked, which is `axis is not None` for a grid dim
     # (a scalar grid dim has no tensor axis) and True otherwise
     axes = tensor_axes(real)
+    if plan.emitter is None:
+        raise AssertionError("schedule_tree: plan was not emitted")
+    kinds = {d: plan.emitter.p.kind(d) for d in real.dims}
     fingerprint: dict[str, Any] = {
         "dims": [
             (
                 d.name,
                 str(d.extent),
-                real.kind(d.name),
+                kinds[d],
                 axes[d.name],
-                axes[d.name] is not None or real.kind(d.name) != "grid",
+                axes[d.name] is not None or kinds[d] != "grid",
             )
             for d in real.dims
         ],
@@ -218,7 +221,7 @@ def _shadow_tree_record(
         tiling_mismatch=None if ip is None or ip.generalized else ip.tiling_mismatch,
         fingerprint=fingerprint,
         tree=plan.kernel.show(),
-        program=plan.emitter.p if plan.emitter is not None else None,
+        program=plan.emitter.p,
         opaque=sum(a.opaque for m in plan.members for a in m.accesses),
         mutations=sum(bool(m.mutates) for m in plan.members),
         aliases=sum(bool(m.alias_of) for m in plan.members),
@@ -233,8 +236,8 @@ def _shadow_tree_record(
             {
                 "name": d.name,
                 "extent": str(d.extent),
-                "kind": real.kind(d.name),
-                "blocked": axes[d.name] is not None or real.kind(d.name) != "grid",
+                "kind": kinds[d],
+                "blocked": axes[d.name] is not None or kinds[d] != "grid",
                 "axis": axes[d.name],
             }
             for d in real.dims

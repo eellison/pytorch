@@ -197,13 +197,8 @@ class Adapter(TritonKernel):
         # dim names and the plan: the IR does not carry it
         self.axis = {d: tensor_axes(real)[d.name] for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        # what the program says of its dims: the launch (grid), the dims the
-        # body loops over; a seq dim is looped and not grid
-        self.grid_dims = prog.grid_dims
-        self.looped = prog.loop_dims()
-        self.loop_prefixes = OrderedSet(
-            self.prefixes[d] for d in prog.dims if d in self.looped
-        )
+        self.grid_dims, self.looped = prog.grid_dims, prog.loop_dims()
+        self.loop_prefixes = OrderedSet(self.prefixes[d] for d in self.looped)
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         if config.triton.enable_pdl:
             # TritonKernel writes the PDL wait and launch into buffers the
@@ -269,7 +264,7 @@ class Adapter(TritonKernel):
                     i if grid_dim is None else grid_dim,
                     self,
                     pid_cache or {},
-                    is_loop=self.is_seq(d),
+                    is_loop=self.prog.is_seq(d),
                     tensor_dim=self.axis[d],
                     grid_dim=grid_dim,
                     has_zdim="z" in numels,
@@ -310,9 +305,6 @@ class Adapter(TritonKernel):
                 for tree in self.range_trees
             )
         )
-
-    def is_seq(self, d: Dim) -> bool:
-        return d in self.looped and d not in self.grid_dims
 
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
         """TritonKernel's section for a load or a bounds check: after the mask
@@ -473,7 +465,7 @@ class Emitter:
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
-            k.active = OrderedSet(self.prefix[d] for d in p.dims if not k.is_seq(d))
+            k.active = OrderedSet(self.prefix[d] for d in p.dims if not p.is_seq(d))
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= materialized(p)
             # inputs first: a read of a storage the kernel also overwrites
@@ -534,14 +526,14 @@ class Emitter:
             TritonKernel.codegen_reduction_numels(k, env.header)
         for d in self.p.dims:
             tree = self.tree_of[d]
-            if k.is_seq(d):
+            if self.p.is_seq(d):
                 base = k.iteration_ranges_ranges_code(tree)
                 env.header.writeline(f"{self.prefix[d]}base = {base}")
             else:
                 k.iteration_ranges_codegen_header(tree, env.header)
         if not self.rflat:
             return
-        if any(k.is_seq(d) for d in self.p.dims):
+        if any(self.p.is_seq(d) for d in self.p.dims):
             bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
             rbase = k.index_to_str(k._flatten_reduction_indices(bases))
             env.header.splice(f"rbase = {rbase}")
@@ -1419,7 +1411,7 @@ class Emitter:
             if e.loop is not None:
                 inside.append(e.loop.dim)
             e = e.parent
-        return any(self.k.is_seq(d) and d not in inside for d in s.axes)
+        return any(self.p.is_seq(d) and d not in inside for d in s.axes)
 
     def reduce(self, env: Env, s: Reduce) -> None:
         """TritonKernel.reduce_tile per axis, innermost first; a small-float

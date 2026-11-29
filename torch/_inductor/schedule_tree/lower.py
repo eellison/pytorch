@@ -687,7 +687,7 @@ class _Recorder(DefaultHandler):
             # one slice per program: the chunk count of a chunked dim (the
             # planner's ceil(rows / RSPLIT_SIZE)), else the grid level's size
             parts = hi.length
-            chunk = lw.real.chunk_of(hi.dim.name)
+            chunk = lw.prog.chunk_of(hi.dim)
             if chunk is not None:
                 parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
@@ -704,7 +704,7 @@ class _Recorder(DefaultHandler):
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
-        if hi is not None and lw.real.chunk_of(hi.dim.name) is not None:
+        if hi is not None and lw.prog.chunk_of(hi.dim) is not None:
             # stored after the chunk loop: the chunk slot has no tail there
             dims.discard(hi.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
@@ -1241,23 +1241,23 @@ class Lowering:
         self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
+        # the launch: the pointwise prefixes in axis order (Inductor's trees
+        # list y before x), x chunked under the chunked-grid plan
+        chunk, by_name = real.inductor.chunk, {d.name: d for d in real.dims}
+        grid = [
+            GridDim(by_name[p], chunk if p == "x" else None)
+            for p in "xyz"
+            if p in by_name
+        ]
         indices = [
             ix
             for ix in real.indices.values()
-            if real.chunk_of(ix.dim.name) is None or ix.length == ix.dim.extent
+            if chunk is None or ix.dim.name != "x" or ix.length == ix.dim.extent
         ]
-        by_name = {d.name: d for d in real.dims}
-        self.prog = Program(
-            name,
-            real.dims,
-            indices=indices,
-            grid=[GridDim(by_name[n], c) for n, c in real.grid],
-        )
-        # the realization's answers to "a Loop is opened over d" and "d is a
-        # grid dim": the lowering's inputs (the body says the same once it
-        # exists: Program.loop_dims / grid_dims)
-        self.looped = OrderedSet(d for d in real.dims if d.name in real.looped)
-        self.grid_dims = self.prog.grid_dims
+        self.prog = Program(name, real.dims, indices=indices, grid=grid)
+        # "d is looped" is the realizer's decision, the lowering's input; the
+        # body says the same once it exists (Program.loop_dims)
+        self.looped, self.grid_dims = real.looped, self.prog.grid_dims
 
     def define(
         self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
@@ -1513,7 +1513,7 @@ class Lowering:
         i = 0
         while i < len(ixs):
             ix = ixs[i]
-            if self.real.chunk_of(ix.dim.name) is None:
+            if self.prog.chunk_of(ix.dim) is None:
                 out.append(ix)
                 i += 1
                 continue
@@ -1554,7 +1554,7 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
-        if any(c is not None for _, c in self.real.grid):
+        if self.real.inductor.chunk is not None:
             self.name_like_inductor()
         root = Region(self.prog.body, None, None)
         for d in self.prog.dims:
@@ -1571,12 +1571,8 @@ class Lowering:
     def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:
         for ch in children:
             if isinstance(ch, TreeLoop):
-                dim = self.real.indices[ch.atom].dim
-                if (
-                    dim in self.looped
-                    and region.loop is not None
-                    and region.loop.dim is dim
-                ):
+                dim, lp = self.real.indices[ch.atom].dim, region.loop
+                if dim in self.looped and lp is not None and lp.dim is dim:
                     # another slot of the loop already open: no new loop
                     self._walk(ch.children, region, True)
                 elif dim in self.looped:

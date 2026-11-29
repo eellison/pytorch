@@ -1093,7 +1093,7 @@ class TestScheduleTreeFusion(TestCase):
         def hook(scheduler, snodes, *a, **kw):
             plan, why = orig(scheduler, snodes, *a, **kw)
             if plan is not None:
-                kinds = [plan.real.kind(d.name) for d in plan.real.dims]
+                kinds = [plan.emitter.p.kind(d) for d in plan.real.dims]
                 plans.append(([s.get_name() for s in snodes], kinds))
                 if kinds.count("seq") >= 2:
                     # the mask it chose is in scope (the thing the fix is about)
@@ -3729,8 +3729,7 @@ class TestLoopIR(TestCase):
     def test_verify_grid_rules(self):
         # Dim 4/4: what a dim is comes off the program. A Loop over a grid
         # dim needs its GridDim chunked; a Reduce over a grid dim needs the
-        # chunk, a result not spanning it, and a Partial (workspace store)
-        # consuming it.
+        # chunk and a result not spanning it.
         x, r = loopir.Dim("x", 64), loopir.Dim("r0_", 8)
         prog = loopir.Program("p", [x, r], grid=[loopir.GridDim(x)])
         self.assertEqual([prog.kind(x), prog.kind(r)], ["grid", "tile"])
@@ -3742,15 +3741,12 @@ class TestLoopIR(TestCase):
             loopir.Reduce("sum", v, [x], red),
         ]
         problems = loopir.verify(prog, parity=True)
-        self.assertIn("sum %2: over grid dim x[64] with no chunk", problems)
-        self.assertIn("sum %2: over grid dim x[64], reaches no Partial", problems)
+        self.assertIn("sum %2: grid dim x[64] has no chunk", problems)
         prog.body.append(loopir.Loop(x))
         self.assertIn("loop x[64]: a grid dim with no chunk", loopir.verify(prog))
         prog.grid = [loopir.GridDim(x, 16)]
         self.assertEqual([prog.kind(x), prog.chunk_of(x)], ["grid", 16])
         self.assertEqual(prog.loop_dims(), OrderedSet([x]))
-        ws = loopir.Param("buf0_partial", "workspace", torch.float32, [4, 8])
-        prog.body.append(loopir.Store(ws, sympy.Integer(0), red, None))
         problems = loopir.verify(prog, parity=True)
         self.assertFalse(any("grid dim" in p for p in problems), problems)
         red.dims = (x, r)

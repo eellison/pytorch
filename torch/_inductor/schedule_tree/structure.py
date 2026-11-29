@@ -1621,7 +1621,9 @@ class Kernel:
             else:
                 kind = ""
                 if real is not None and t.atom in real.indices:
-                    kind = f" ({real.kind(real.indices[t.atom].dim.name)})"
+                    dim = real.indices[t.atom].dim
+                    inner = "seq" if dim in real.looped else "tile"
+                    kind = f" ({'grid' if dim.name[0] in 'xyz' else inner})"
                 lines.append(
                     "  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:"
                 )

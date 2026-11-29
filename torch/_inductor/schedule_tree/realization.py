@@ -95,21 +95,8 @@ class Realization:
     programs: int  # hint
     tails: dict[str, bool]  # dim name -> lanes past the extent exist (mask needed)
     inductor: InductorPlan
+    looped: OrderedSet[Dim]  # the dims the lowering opens a Loop over
     index_dtype: torch.dtype = torch.int64  # an argreduce's lane index / accumulator
-    # the launch (Program.grid): dim names in launch-axis order (x, y, z) with
-    # the chunk of coordinates each program owns (None: one); and the dims the
-    # lowering opens a Loop over: the seq dims and the chunked grid dim
-    grid: list[tuple[str, sympy.Expr | None]] = dataclasses.field(default_factory=list)
-    looped: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
-
-    def chunk_of(self, name: str) -> sympy.Expr | None:
-        return next((c for n, c in self.grid if n == name), None)
-
-    def kind(self, name: str) -> str:
-        """grid | seq | tile for the shadow record and the printer."""
-        if any(n == name for n, _ in self.grid):
-            return "grid"
-        return "seq" if name in self.looped else "tile"
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -434,14 +421,14 @@ def _realize_inductor_shaped(
         slots.update(r_slots)
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
-    looped: OrderedSet[str] = OrderedSet()
+    looped: OrderedSet[Dim] = OrderedSet()
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
         if is_r and not red:
             continue
         dims[prefix] = Dim(prefix, numels[prefix])
         if is_r and not persistent:
-            looped.add(prefix)
+            looped.add(dims[prefix])
         tails[prefix] = not _constant_mask(
             prefix,
             numels[prefix],
@@ -477,23 +464,9 @@ def _realize_inductor_shaped(
         scalar_accumulators=scalar,
         combo=combo_mask is not None,
     )
-    real = Realization(
-        list(dims.values()),
-        indices,
-        programs,
-        tails,
-        plan,
-        grid=_launch(dims),
-        looped=looped,
-    )
+    real = Realization(list(dims.values()), indices, programs, tails, plan, looped)
     real.index_dtype = features.select_index_dtype()
     return real, ""
-
-
-def _launch(dims: dict[str, Dim]) -> list[tuple[str, sympy.Expr | None]]:
-    """The grid prefixes in launch-axis order (Inductor's x, y, z), each
-    owning one coordinate per program."""
-    return [(p, None) for p in ("x", "y", "z") if p in dims]
 
 
 # ------------------------------------------- Inductor's rules on tree shapes
@@ -634,15 +607,7 @@ def _realize_chunked(
         divisor = sv.simplify(divisor * sizes[a])
     indices[k] = Index(k, r, 1, rnumel)
     plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
-    real = Realization(
-        [x, r],
-        indices,
-        _hint(parts),
-        tails,
-        plan,
-        grid=[("x", int(chunk))],
-        looped=OrderedSet(["x"]),
-    )
+    real = Realization([x, r], indices, _hint(parts), tails, plan, OrderedSet([x]))
     real.index_dtype = features.select_index_dtype()
     return real, ""
 
@@ -888,16 +853,8 @@ def _realize_generalized_levels(
         persistent_hint=persistent_hint,
     )
     programs = math.prod(_hint(n) for _, n in pw_trees)
-    looped = OrderedSet(p for p in dims if prefix_is_reduction(p) and roles[p] == "seq")
-    real = Realization(
-        list(dims.values()),
-        indices,
-        programs,
-        tails,
-        plan,
-        grid=_launch(dims),
-        looped=looped,
-    )
+    looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
+    real = Realization(list(dims.values()), indices, programs, tails, plan, looped)
     real.index_dtype = features.select_index_dtype()
     return real, ""
 

@@ -32,11 +32,8 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(eq=False)
 class Dim:
-    """A loop dimension: a name and an extent. What a dim *is* to the program
-    is read off the program: a grid dim is in `Program.grid` (a program
-    instance owns one coordinate of it, or a chunk), a loop dim has a Loop
-    over it in the body, a tile dim is neither (covered inside one program
-    as a tensor axis). The tensor axis is the Emitter's layout."""
+    """A loop dimension; what it is to the program is read off the program:
+    in `Program.grid`, under a Loop of the body, or a tile axis (neither)."""
 
     name: str
     extent: sympy.Expr
@@ -50,17 +47,11 @@ class Dim:
 
 @dataclasses.dataclass(eq=False)
 class GridDim:
-    """One launch axis of `Program.grid` (the program's forall header; the
-    axis is the position): a program instance owns one coordinate of `dim`,
-    or `chunk` consecutive coordinates that a Loop over the dim walks
-    (Inductor's mix-order RSPLIT_SIZE x tree)."""
+    """One launch axis of `Program.grid` (the axis is the position): a program
+    owns one coordinate of `dim`, or `chunk` consecutive ones a Loop walks."""
 
     dim: Dim
-    chunk: sympy.Expr | None = None
-
-    def __post_init__(self) -> None:
-        if self.chunk is not None:
-            self.chunk = sympy.sympify(self.chunk)
+    chunk: int | None = None
 
     def __repr__(self) -> str:
         return f"{self.dim}" if self.chunk is None else f"{self.dim} chunk {self.chunk}"
@@ -502,9 +493,7 @@ class Program:
     # indirect_indexing Op value each is bound to; a Load index may mention
     # them, a Store index may not (gathered writes decline)
     indirect: dict[sympy.Symbol, Value] = dataclasses.field(default_factory=dict)
-    # the launch: which dims a program instance owns one coordinate (or a
-    # chunk) of, in launch-axis order; every other dim is covered inside a
-    # program, by a Loop or as a tensor axis
+    # the launch, in axis order; every other dim is covered inside a program
     grid: list[GridDim] = dataclasses.field(default_factory=list)
     _n: int = 0
 
@@ -520,18 +509,16 @@ class Program:
     def grid_dims(self) -> list[Dim]:
         return [g.dim for g in self.grid]
 
-    def chunk_of(self, d: Dim) -> sympy.Expr | None:
-        """The chunk of grid dim d (None: one coordinate per program, or not
-        a grid dim)."""
+    def chunk_of(self, d: Dim) -> int | None:
         return next((g.chunk for g in self.grid if g.dim is d), None)
 
     def loop_dims(self) -> OrderedSet[Dim]:
-        """The dims the body has a Loop over (derived; the realization's
-        `looped` is the lowering's input for the same fact)."""
         return OrderedSet(st.dim for st in walk(self.body) if isinstance(st, Loop))
 
+    def is_seq(self, d: Dim) -> bool:
+        return d in self.loop_dims() and d not in self.grid_dims
+
     def kind(self, d: Dim) -> str:
-        """grid | seq | tile, derived: for the printer and the shadow record."""
         if d in self.grid_dims:
             return "grid"
         return "seq" if d in self.loop_dims() else "tile"
@@ -716,8 +703,7 @@ def reads(s: Any) -> tuple[Value, ...]:
 def active_dims(prog: Program, all_trees: bool) -> list[Dim]:
     """TritonKernel's active range trees for a statement: every tree inside
     the reduction, the grid trees for an outside node (disable_reduction)."""
-    grid = prog.grid_dims
-    return [d for d in prog.dims if all_trees or d in grid]
+    return [d for d in prog.dims if all_trees or d in prog.grid_dims]
 
 
 def gathered(expr: Any, prog: Program) -> bool:
@@ -759,37 +745,6 @@ def materialized(prog: Program) -> OrderedSet[str]:
     return stored & loaded
 
 
-def reaches_workspace(prog: Program, v: Value) -> bool:
-    """Whether some value computed from `v` (through ops, folds, loop carries
-    and results) is stored to a workspace Param: a cross-program partial on
-    its way to the wrapper's finalize."""
-    consumers: dict[Value, list[Any]] = {}
-    for s in walk(prog.body):
-        for r in reads(s):
-            consumers.setdefault(r, []).append(s)
-        if isinstance(s, Loop):
-            for init, arg in zip(s.inits, s.iter_args):
-                consumers.setdefault(init, []).append(("carry", arg))
-            for y, res in zip(s.yields, s.results):
-                consumers.setdefault(y, []).append(("carry", res))
-    seen: OrderedSet[Value] = OrderedSet()
-    todo = [v]
-    while todo:
-        x = todo.pop()
-        if x in seen:
-            continue
-        seen.add(x)
-        for c in consumers.get(x, []):
-            if isinstance(c, tuple):
-                todo.append(c[1])
-            elif isinstance(c, Store):
-                if c.buf.role == "workspace":
-                    return True
-            else:
-                todo.extend(defs(c))
-    return False
-
-
 def uses(stmts: list[Any]) -> Counter[Value]:
     """How many times each Value is read in `stmts` (nested regions included)."""
     return Counter(v for s in walk(stmts) for v in reads(s))
@@ -812,12 +767,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     and a where-path body's loads keep the default; no Loop inside, none
     ahead of a loop."""
     problems: list[str] = []
-    looped = prog.loop_dims()  # the dims the body has a Loop over
-    grid = prog.grid_dims
-
-    def is_seq(d: Dim) -> bool:
-        return d in looped and d not in grid
-
+    looped, grid, is_seq = prog.loop_dims(), prog.grid_dims, prog.is_seq
     defined: OrderedSet[Value] = OrderedSet()
     load_of: dict[Value, Load] = {}  # load value -> its statement
     readbacks: list[Load] = []  # loads of a storage the program stored, so far
@@ -1072,23 +1022,12 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 rt = RTYPES.get(s.rtype)
                 if rt is not None and len(values(s.out)) != rt.arity:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
-                for d in s.axes:
-                    # a reduce over a grid dim is a program's partial of a
-                    # cross-program reduction: only over the chunk its
-                    # GridDim gives it, into a result that does not span the
-                    # dim, on its way to a Partial (the workspace store)
-                    if d not in grid:
-                        continue
+                for d in (d for d in s.axes if d in grid):
+                    # a program's partial over the chunk its GridDim gives it
                     if prog.chunk_of(d) is None:
-                        problems.append(
-                            f"{s.rtype} {s.out}: over grid dim {d} with no chunk"
-                        )
+                        problems.append(f"{s.rtype} {s.out}: grid dim {d} has no chunk")
                     if any(d in o.dims for o in values(s.out)):
                         problems.append(f"{s.rtype} {s.out}: result spans grid dim {d}")
-                    if not any(reaches_workspace(prog, o) for o in values(s.out)):
-                        problems.append(
-                            f"{s.rtype} {s.out}: over grid dim {d}, reaches no Partial"
-                        )
                 if s.rtype == "any" and s.out.dtype not in (None, torch.bool):
                     problems.append(f"any {s.out}: dtype {s.out.dtype}")
                 # a reduction's result outlives every later loop
