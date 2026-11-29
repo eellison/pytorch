@@ -11,6 +11,7 @@ the tree's own Triton emitter.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import os
 import re
@@ -279,7 +280,8 @@ def _absorbed(node: BaseSchedulerNode) -> list[SchedulerNode]:
 def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
     """The second-stage reduction over a lowering-split partial, when the tree
     can take it over: it is the partial's only user, reads nothing else, and
-    is a plain same-type reduction into a fixed/flexible buffer."""
+    is a plain same-type reduction into a fixed / flexible buffer or a cat
+    input's view of one (the wrapper finalize writes through it)."""
     if (
         not isinstance(snode, SchedulerNode)
         or not isinstance(snode.node, ir.ComputedBuffer)
@@ -298,7 +300,8 @@ def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
         or f.node._split_size is not None
         or f.node.get_reduction_type() != snode.node.get_reduction_type()
         or len(f.get_outputs()) != 1
-        or type(f.node.layout) not in (ir.FixedLayout, ir.FlexibleLayout)
+        or type(f.node.layout)
+        not in (ir.FixedLayout, ir.FlexibleLayout, ir.NonOwningLayout)
         or OrderedSet(d.name for d in f.read_writes.reads)
         != OrderedSet([out.get_name()])
     ):
@@ -487,6 +490,11 @@ def plan_kernel(
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
             return None, f"{m.name}: lowering-split member is not a split partial"
     count = metrics.generated_kernel_count
+    # a planning-time emission names no workspace of the graph: the
+    # codegen emission numbers them as Inductor does, in kernel order
+    ws_start = None if codegen else next(V.graph.workspace_id)
+    if ws_start is not None:
+        V.graph.workspace_id = itertools.count(ws_start)
     try:
         with V.graph.set_current_device(snodes[0].get_device()):
             real: Realization | None = None
@@ -551,6 +559,8 @@ def plan_kernel(
         return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias, n_scatter)
     finally:
         metrics.generated_kernel_count = count
+        if ws_start is not None:
+            V.graph.workspace_id = itertools.count(ws_start)
     plan = Plan(kernel, real, members, min_programs, renames, emitter, src)
     return plan, ""
 
@@ -909,6 +919,11 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
     snodes = list(node.members)
+    chunked = node.plan.kernel.chunked_vars
+    if chunked is not None:
+        chunked = (chunked[0], _tune_chunk(node.scheduler, snodes, node.plan, backend))
+        # the planner's codegen count: one per emitted mix-order kernel
+        metrics.codegen_mix_order_reduction += 1
     # realization is a pure function of the tree; recompute it on the current bodies
     plan, why = plan_kernel(
         node.scheduler,
@@ -919,13 +934,59 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.plan.renames,
         codegen=True,
         refined=node.plan.kernel.refined,
-        chunked=node.plan.kernel.chunked_vars,
+        chunked=chunked,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)
+
+
+def _tune_chunk(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], plan: Plan, backend: Any
+) -> int:
+    """The planner's split-size autotune (simd.py _codegen_mix_order_reduction)
+    at emission, for a chunked plan: the chunk is not a decision the
+    structure or legality sees, so the plan is re-made per candidate here,
+    each benchmarked through TritonKernel's harness; a candidate that does
+    not plan scores infinite."""
+    chunk_vars, chunk = plan.kernel.chunked_vars  # type: ignore[misc]
+    if (
+        config.deterministic
+        or config.triton.mix_order_reduction_split_size is not None
+        or not (
+            config.triton.mix_order_reduction_autotune_split_size
+            or config.max_autotune
+            or config.coordinate_descent_tuning
+        )
+    ):
+        return chunk
+    from ..codecache import PyCodeCache
+    from ..runtime.coordinate_descent_tuner import CoordescTuner
+
+    def bench(candidate: int) -> float:
+        with config.patch(benchmark_kernel=True):
+            cand, why = plan_or_decline(
+                scheduler,
+                snodes,
+                plan.kernel.split,
+                _grid_reduced_vars(plan),
+                plan.min_programs,
+                plan.renames,
+                refined=plan.kernel.refined,
+                chunked=(chunk_vars, candidate),
+            )
+        if cand is None:
+            log.debug("schedule_tree: split size %d does not plan: %s", candidate, why)
+            return float("inf")
+        mod = PyCodeCache.load(
+            cand.src.replace(str(Placeholder.KERNEL_NAME), "triton_")
+        )
+        ms, _ = backend.benchmark_codegened_module(mod)
+        return ms
+
+    return CoordescTuner.autotune_single_field(bench, chunk, 8)
 
 
 def codegen_node_via_tree(
@@ -995,98 +1056,6 @@ def _emit(
     V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
     if free:
         backend.free_buffers_in_scheduler()
-
-
-def codegen_mix_order_via_tree(
-    backend: Any,
-    node1: BaseSchedulerNode,
-    node2_reductions: list[SchedulerNode],
-    split_size: int,
-    node2_epilogue: list[SchedulerNode] = (),  # type: ignore[assignment]
-) -> bool:
-    """Stage 1 of MIX_ORDER.md: the planner decided (FusedMixOrderReductions
-    and its split size), the tree emits the kernel when its chunked-grid
-    plan takes the pair (node2's lowering-split partials cancelled back to
-    the unsplit reductions, their finalizes absorbed); otherwise the nodes
-    are restored and the planner emits, under a named fallback record.
-    node2's epilogue (pointwise consumers of the column sums) is the
-    planner's own kernel after the tree's, recorded by name."""
-    scheduler = node1.scheduler
-    snodes: list[BaseSchedulerNode] = list(node1.get_nodes()) + list(node2_reductions)
-    names = [s.get_name() for s in snodes]
-
-    def decline(why: str) -> bool:
-        shadow_log.append(ShadowRecord(names, "fallback", f"mix-order: {why}"))
-        return False
-
-    if (
-        not config.deterministic
-        and config.triton.mix_order_reduction_split_size is None
-        and (
-            config.triton.mix_order_reduction_autotune_split_size
-            or config.max_autotune
-            or config.coordinate_descent_tuning
-        )
-    ):
-        return decline("split-size autotune stays with the planner")
-    if config.triton.use_tensor_descriptor:
-        return decline("the device TMA spelling stays with the planner")
-    for node in [node1, *node2_reductions]:
-        why = _ineligible(scheduler, node)
-        if why is not None:
-            return decline(why)
-    renames: dict[str, str] = {}
-    restores: list[Callable[[], None]] = []
-    absorbed: list[SchedulerNode] = []
-
-    def restore() -> None:
-        for r in restores:
-            r()
-
-    for s in node2_reductions:
-        if not MixOrderReduction.is_split_reduction(s):
-            continue
-        f = split_finalize(s)
-        if f is None:
-            restore()
-            return decline(
-                f"{s.get_name()}: split partial without an absorbable finalize"
-            )
-        renames[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
-        absorbed.append(f)
-        restores.append(_cancel_split(s))
-    members = [Member.from_scheduler_node(s) for s in snodes]
-    cols = [m for m in members if m.snode in node2_reductions]
-    # the chunked-rows fact (CHUNKED_ROWS.md): the column members' reduce
-    # vars are the rows, chunked by the planner's split size
-    chunked = ({m.name: list(m.reduce_vars) for m in cols}, split_size)
-    plan, why = plan_kernel(
-        scheduler,
-        snodes,
-        renames=renames,
-        codegen=True,
-        chunked_only=True,
-        chunked=chunked,
-    )
-    if plan is None:
-        restore()
-        return decline(why)
-    if plan.real.inductor.chunk != split_size:
-        restore()
-        return decline(f"chunk {plan.real.inductor.chunk} != split size {split_size}")
-    for f in absorbed:
-        scheduler.removed_ops.add(f.get_name())
-    # the caller frees after node2's epilogue, as the planner does: the fused
-    # node's last uses include the epilogue's reads of the column sums
-    _emit(snodes, plan, backend, free=False)
-    if node2_epilogue:
-        epi = [n.get_name() for e in node2_epilogue for n in e.get_nodes()]
-        shadow_log.append(
-            ShadowRecord(
-                epi, "fallback", "mix-order: node2's epilogue, the planner's kernel"
-            )
-        )
-    return True
 
 
 def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
@@ -1195,7 +1164,6 @@ __all__ = [
     "Plan",
     "ScheduleTreeFusedNode",
     "ShadowRecord",
-    "codegen_mix_order_via_tree",
     "codegen_node_via_tree",
     "codegen_tree_node",
     "fuse_post_pass",

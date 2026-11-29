@@ -350,15 +350,6 @@ class MixOrderReduction:
         if not config.triton.mix_order_reduction:
             return False
 
-        # The schedule tree fuses the same pairs (row reductions + split
-        # column partials over row chunks) together with their pointwise
-        # neighbours; keep them apart here so its post-pass sees them.
-        if (
-            config.triton.schedule_tree_fusion
-            and config.triton.schedule_tree_mode != "replace"
-        ):
-            return False
-
         # TODO: Mix order reduction is not supported with cpp_wrapper yet
         if V.graph.cpp_wrapper:
             return False
@@ -5002,6 +4993,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     FusedStagedReduction,
                 ),
             )
+            and not _is_schedule_tree_node(x)
         ]
 
         foreach_nodes = [
@@ -5091,7 +5083,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         excluded_buffer_names = OrderedSet(
             buf_name
             for node in nodes
-            if isinstance(node, FusedMixOrderReductions)
+            if isinstance(node, FusedMixOrderReductions) or _is_schedule_tree_node(node)
             for buf_name in node.get_buffer_names()
         )
         filtered_nodes = []
@@ -5321,6 +5313,18 @@ def _is_schedule_tree_node(node: BaseSchedulerNode) -> bool:
     from .schedule_tree.fusion import ScheduleTreeFusedNode
 
     return isinstance(node, ScheduleTreeFusedNode)
+
+
+def _codegen_mix_order_via_tree(
+    scheduler: Scheduler, node: BaseSchedulerNode, backend: BaseScheduling
+) -> bool:
+    """The tree emits the fuser's mix-order pair under the flag; False leaves
+    it to the planner's codegen."""
+    if not config.triton.schedule_tree_fusion:
+        return False
+    from .schedule_tree.policy import codegen_mix_order
+
+    return codegen_mix_order(scheduler, node, backend)
 
 
 def _codegen_via_schedule_tree(
@@ -9914,6 +9918,8 @@ class Scheduler:
         """
         if isinstance(node2, FusedNestedReductions):
             return False
+        if _is_schedule_tree_node(node1) or _is_schedule_tree_node(node2):
+            return False  # a tree node's plan is final
 
         if isinstance(node1, FusedMixOrderReductions):
             if self._fusion_blocked_by_placement(node1, node2):
@@ -12227,7 +12233,9 @@ class Scheduler:
                 self.get_backend(device).codegen_staged_reduction(node)
             elif isinstance(node, FusedMixOrderReductions):
                 # pyrefly: ignore [unbound-name]
-                self.get_backend(device).codegen_mix_order_reduction(node)
+                backend = self.get_backend(device)
+                if not _codegen_mix_order_via_tree(self, node, backend):
+                    backend.codegen_mix_order_reduction(node)
             elif isinstance(node, (FusedSchedulerNode, SchedulerNode)):
                 # pyrefly: ignore [unbound-name]
                 backend = self.get_backend(device)

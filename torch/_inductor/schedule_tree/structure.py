@@ -1254,21 +1254,31 @@ class Kernel:
                     self.error = f"chunked rows differ: {rows} vs {atoms} ({name_})"
                     return
                 rows = atoms
-            for m in self.members:
-                held = [
+
+            # the flat order of R is the row side's (the planner flattens
+            # node1 by its own var order); a column member holding the rows
+            # in another order keeps it (grid_reduced), as the planner's
+            # node2 keeps its own entries
+
+            def held_rows(m: Member) -> list[str]:
+                return [
                     a
                     for v in m.vars
                     if v in m.var_digits
                     for a in m.atoms_of(v)
                     if a in rows
                 ]
+
+            for m in self.members:
+                if m.name not in col_vars and OrderedSet(held_rows(m)) == OrderedSet(
+                    rows
+                ):
+                    rows = held_rows(m)
+                    break
+            for m in self.members:
+                held = held_rows(m)
                 if m.name in col_vars:
-                    if held != rows:
-                        self.error = (
-                            f"chunked rows out of flat order in {m.name}: {held}"
-                        )
-                        return
-                    m.grid_reduced = list(rows)
+                    m.grid_reduced = held
                     continue
                 if any(a not in m.parallel for a in rows):
                     self.error = (
@@ -1309,23 +1319,22 @@ class Kernel:
         cols = [m for m in self.members if m.grid_reduced]
         groups: list[tuple[list[str], list[Member]]] = []
 
-        def collect(t: Any, path: list[str]) -> None:
-            own = [
-                c.member
-                for c in t.children
-                if isinstance(c, Leaf) and c.member not in cols
-            ]
-            if own:
-                groups.append(([a for a in path if a not in rows], own))
-            for c in t.children:
-                if isinstance(c, Loop):
-                    collect(c, path + [c.atom])
+        def collect(children: list[Any], path: list[str]) -> None:
+            # in placement order: a run of leaves is one group, a Loop recurses
+            run: list[Member] = []
+            for c in children:
+                if isinstance(c, Leaf):
+                    if c.member not in cols:
+                        run.append(c.member)
+                    continue
+                if run:
+                    groups.append(([a for a in path if a not in rows], run))
+                    run = []
+                collect(c.children, path + [c.atom])
+            if run:
+                groups.append(([a for a in path if a not in rows], run))
 
-        for t in self.root:
-            if isinstance(t, Loop):
-                collect(t, [t.atom])
-            elif t.member not in cols:
-                groups.append(([], [t.member]))
+        collect(self.root, [])
         col_path = [a for a in cols[0].loop_atoms if a not in rows] if cols else []
         if not groups or groups[-1][0] != col_path:
             groups.append((col_path, []))

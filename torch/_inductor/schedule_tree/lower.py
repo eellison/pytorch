@@ -1462,9 +1462,11 @@ class Lowering:
         if m.name not in self.leaves:
             partial = m.grid_reduced[0] if m.grid_reduced else None
             vars_ = []
+            own = self.real.member_indices
             for v in m.vars:
                 ixs = self.chunked_slots(
-                    [self.real.indices[a] for a in m.atoms_of(v)], m.ranges[v]
+                    [own.get((m.name, a), self.real.indices[a]) for a in m.atoms_of(v)],
+                    m.ranges[v],
                 )
                 vars_.append((v, m.ranges[v], ixs))
             leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)

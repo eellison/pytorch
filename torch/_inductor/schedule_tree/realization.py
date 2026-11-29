@@ -97,6 +97,11 @@ class Realization:
     inductor: InductorPlan
     looped: OrderedSet[Dim]  # the dims the lowering opens a Loop over
     index_dtype: torch.dtype = torch.int64  # an argreduce's lane index / accumulator
+    # (member, atom) -> the member's own slot of a chunked dim, when it holds
+    # the rows in another order than the kernel's flat order
+    member_indices: dict[tuple[str, str], Index] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def _hint(e: sympy.Expr) -> int:
@@ -519,19 +524,22 @@ def _chunked_shape(
         return None
     k = others[0]
     paths = kernel.paths()
-    if not paths or any(OrderedSet(p) != OrderedSet([*rows, k]) for _, p in paths):
+    full, row_set = OrderedSet([*rows, k]), OrderedSet(rows)
+    if not paths or any(not (row_set <= OrderedSet(p) <= full) for _, p in paths):
         return None
     cols = []
     for m in kernel.members:
         par, red = OrderedSet(m.parallel), OrderedSet(m.reduced)
         if m.grid_reduced:
-            if red != OrderedSet(rows) or par != OrderedSet([k]):
+            if red != row_set or par != OrderedSet([k]):
                 return None
             cols.append(m)
         elif m.is_reduction:
-            if red != OrderedSet([k]) or par != OrderedSet(rows):
+            if red != OrderedSet([k]) or par != row_set:
                 return None
-        elif par != OrderedSet([*rows, k]):
+        elif not (row_set <= par <= full):
+            # a pointwise along the rows only (a row stat's epilogue) is an
+            # x-only statement of the chunk loop
             return None
     return (list(rows), k, cols) if cols else None
 
@@ -601,13 +609,24 @@ def _realize_chunked(
     # the dim's own entry first (a var spanning the rows is `x0 = xindex`);
     # one div / mod slot per row atom, outer to inner in flat order
     indices = {x.name: Index(x.name, x)}
-    divisor = sympy.S.One
-    for a in reversed(rows):
-        indices[a] = Index(a, x, divisor, sizes[a])
-        divisor = sv.simplify(divisor * sizes[a])
+
+    def slots(order: list[str], tag: str = "") -> dict[str, Index]:
+        out, divisor = {}, sympy.S.One
+        for a in reversed(order):
+            out[a] = Index(a + tag, x, divisor, sizes[a])
+            divisor = sv.simplify(divisor * sizes[a])
+        return out
+
+    indices.update(slots(rows))
     indices[k] = Index(k, r, 1, rnumel)
     plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
     real = Realization([x, r], indices, _hint(parts), tails, plan, OrderedSet([x]))
+    # a column member holding the rows in its own order flattens them that
+    # way (the planner's node2 entries are div / mod of its own var order)
+    for m in cols:
+        if m.grid_reduced != rows:
+            for a, ix in slots(m.grid_reduced, f"@{m.name}").items():
+                real.member_indices[(m.name, a)] = ix
     real.index_dtype = features.select_index_dtype()
     return real, ""
 

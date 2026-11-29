@@ -3522,17 +3522,6 @@ class SIMDScheduling(BaseScheduling):
             node2
         )
 
-        if config.triton.schedule_tree_fusion:
-            from ..schedule_tree.fusion import codegen_mix_order_via_tree
-
-            if codegen_mix_order_via_tree(
-                self, node1, node2_reductions, split_size, node2_epilogue
-            ):
-                if node2_epilogue:
-                    self._codegen_nodes(node2_epilogue)
-                self.free_buffers_in_scheduler()
-                return
-
         converted_nodes = []
         for subnode in node2_reductions:
             subnode.cancel_reduction_split()
