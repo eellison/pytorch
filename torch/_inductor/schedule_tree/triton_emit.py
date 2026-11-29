@@ -46,14 +46,13 @@ from ..codegen.triton import (
     upcast_compute_type,
     update_constant_dtype,
 )
-from ..codegen.triton_combo_kernel import ComboKernel, SubKernelCode
-from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
+from ..codegen.triton_combo_kernel import ComboKernel
+from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
 from ..utils import (
     DelayReplaceLine,
     generate_assert,
     IndentedBuffer,
-    Placeholder,
     prefix_is_reduction,
     ScopedDict,
     triton_type,
@@ -218,7 +217,8 @@ class Adapter(TritonKernel):
         # record key of the statement being emitted, and where each size
         # argument was first spelled, the self-check of that prediction
         self.stmt_key: int | None = None
-        self.tree_body: IndentedBuffer | None = None  # a combo sub-kernel's body
+        # the Emitter's root buffer, until codegen_body splices it
+        self.tree_body: IndentedBuffer | None = None
         # a combo sub-kernel's op trace names a buffer by the argument its
         # line spelled; the Emitter declares every param up front, so
         # KernelArgs.input would hand back the out_ptr of a storage the kernel
@@ -341,6 +341,14 @@ class Adapter(TritonKernel):
     # constructed; here Emitter.prologue writes them, per dim, into its Env.
     def codegen_range_tree(self):
         pass
+
+    def codegen_body(self) -> None:
+        """The Emitter's root buffer is the kernel body (TritonKernel.codegen_kernel
+        and ComboKernel's sub-kernel codegen call this after the prologue, which
+        the Emitter leaves empty)."""
+        if self.tree_body is not None:
+            self.body.splice(self.tree_body)
+            self.tree_body = None
 
     def codegen_reduction_numels(self, buffer):
         pass
@@ -506,10 +514,8 @@ class Emitter:
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             k.active = OrderedSet(self.prefix.values())
-            if body_only:
-                k.tree_body = root.code
-                return root.code.getvalue()
-            return self.assemble(root.code)
+            k.tree_body = root.code
+            return root.code.getvalue() if body_only else k.codegen_kernel()
 
     def prologue(self, env: Env) -> None:
         """TritonKernel's prologue, per dim: rnumel and RBLOCK, each dim's
@@ -533,60 +539,6 @@ class Emitter:
             env.header.splice(f"rbase = {rbase}")
         else:
             k.codegen_reduction_indices(env.header)
-
-    def static_numels(self, code: IndentedBuffer) -> None:
-        """TritonKernel.codegen_static_numels: a static numel is restated as
-        a constant; a persistent dim's block and a scalar grid dim's block
-        are constexprs."""
-        k, sv = self.k, V.graph.sizevars
-        for d in self.p.dims:
-            tree, block = self.tree_of[d], self.block_name(d)
-            numel = sv.simplify(tree.numel)
-            if isinstance(numel, (sympy.Integer, int)):
-                code.writeline(f"{tree.prefix}numel = {int(numel)}")
-            if tree.is_reduction and k.persistent_reduction:
-                val = k._get_persistent_reduction_block(tree.numel)
-                code.writeline(f"{block}: tl.constexpr = {val}")
-            elif d in k.grid_dims and k.axis[d] is None:
-                code.writeline(f"{block}: tl.constexpr = 1")
-
-    def assemble(self, body: IndentedBuffer) -> str:
-        """TritonKernel.codegen_kernel around the Emitter's body."""
-        k = self.k
-        size_hints = k.size_hints()
-        argdefs, signature, mutated_args = k.kernel_signature()
-        triton_meta, inductor_meta = k.kernel_meta(argdefs, signature, mutated_args)
-        if not k.uses_tma:
-            inductor_meta.pop("tma_min_block_sizes", None)
-        k._filter_pdl(body)
-        triton_meta["configs"] = [
-            config_of(
-                signature,
-                skip_cpp_wrapper_input_tensor_alignment=True,
-                pointer_range_override=k.pointer_range_override(),
-            )
-        ]
-        k.triton_meta, k.inductor_meta = triton_meta, inductor_meta
-        code = IndentedBuffer()
-        code.splice(k.gen_common_triton_imports())
-        driver = "cpu" if V.graph.get_current_device_or_throw().type == "cpu" else "gpu"
-        code.splice(f"triton_helpers.set_driver_to_{driver}()")
-        for helper in k.helper_functions:
-            code.writeline("")
-            code.splice(helper)
-        code.splice(
-            k.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
-        )
-        code.writeline(
-            f"def {Placeholder.KERNEL_NAME}({', '.join(x.full_name() for x in argdefs)}):"
-        )
-        with code.indent():
-            self.static_numels(code)
-            for old, new in k.args.aliases():
-                code.writeline(f"{old} = {new}")
-            code.splice(k._named_constant_defs)
-            code.splice(body)
-        return code.getvalue()
 
     def declare(self, prm: Param) -> None:
         # the argument a param is spelled with is fixed here: a read of a
@@ -1692,24 +1644,11 @@ class TreeComboKernel(ComboKernel):
     """Inductor's ComboKernel over the tree's Adapters: partition, dispatch,
     heuristics, meta, static numels, block baking, the shared-body form and
     the launch are its own code; each sub-kernel's body is the Emitter's
-    root buffer (`Adapter.tree_body`, `Emitter.source(body_only=True)`).
+    root buffer, spliced by `Adapter.codegen_body` when ComboKernel asks
+    for it (`Emitter.source(body_only=True)` leaves it on the Adapter).
     `call_kernel` names the shadow record the hook appended."""
 
     record: Any = None
-
-    def _codegen_sub_kernel_bodies(self) -> list[SubKernelCode]:
-        out: list[SubKernelCode] = []
-        for num, sub_kernel in enumerate(self.sub_kernels):
-            setup = IndentedBuffer()
-            sub_setup = self.codegen_static_numels_sub_kernel(setup, sub_kernel, num)
-            body = sub_kernel.tree_body
-            sub_kernel._filter_pdl(body)
-            uniquify = (
-                [] if self.per_subkernel_blocks else sub_setup.uniquify_block_sizes
-            )
-            body = self.uniquify_block_sizes(body, num, uniquify)
-            out.append(SubKernelCode(setup, body, sub_setup.lhs_names))
-        return out
 
     def call_kernel(self, name: str) -> None:
         if self.record is not None:
