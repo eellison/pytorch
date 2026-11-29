@@ -185,9 +185,9 @@ def _shadow_tree_record(
             (
                 d.name,
                 str(d.extent),
-                d.kind,
+                real.kind(d.name),
                 axes[d.name],
-                axes[d.name] is not None or d.kind != "grid",
+                axes[d.name] is not None or real.kind(d.name) != "grid",
             )
             for d in real.dims
         ],
@@ -233,8 +233,8 @@ def _shadow_tree_record(
             {
                 "name": d.name,
                 "extent": str(d.extent),
-                "kind": d.kind,
-                "blocked": axes[d.name] is not None or d.kind != "grid",
+                "kind": real.kind(d.name),
+                "blocked": axes[d.name] is not None or real.kind(d.name) != "grid",
                 "axis": axes[d.name],
             }
             for d in real.dims

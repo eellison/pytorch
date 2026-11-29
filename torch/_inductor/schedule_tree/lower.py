@@ -42,6 +42,7 @@ from .loopir import (
     Dim,
     Fold,
     gathered,
+    GridDim,
     Index,
     index_derived,
     IR_KWARGS,
@@ -341,7 +342,7 @@ class _Recorder(DefaultHandler):
             while (
                 region.parent is not None
                 and region.loop.dim not in span
-                and region.loop.dim.chunk is None
+                and self.lw.prog.chunk_of(region.loop.dim) is None
             ):
                 region = region.parent
         chain = self.region.chain()
@@ -457,12 +458,12 @@ class _Recorder(DefaultHandler):
         if not self.in_reduction:
             return False
         span = OrderedSet(dims) | self.lw.span_of(self.pred)
-        reduced = [d for d in self.lw.prog.dims if d.kind != "grid"]
+        reduced = [d for d in self.lw.prog.dims if d not in self.lw.grid_dims]
         if any(d in span for d in reduced):
             return False
         sv = V.graph.sizevars
         return all(
-            d.kind == "seq" or sv.statically_known_gt(d.extent, 0) for d in reduced
+            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in reduced
         )
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
@@ -548,7 +549,7 @@ class _Recorder(DefaultHandler):
                 active = [
                     d
                     for d in active_dims(lw.prog, self.in_reduction)
-                    if d.kind != "seq" or d in open_loops
+                    if not lw.is_seq(d) or d in open_loops
                 ]
                 direct = lw.prog.index_dims(index, indirect=False)
                 if any(d not in direct for d in active) and not self.invariant(dims):
@@ -686,17 +687,16 @@ class _Recorder(DefaultHandler):
             # one slice per program: the chunk count of a chunked dim (the
             # planner's ceil(rows / RSPLIT_SIZE)), else the grid level's size
             parts = hi.length
-            if hi.dim.chunk is not None:
-                parts = V.graph.sizevars.simplify(
-                    (hi.dim.extent + hi.dim.chunk - 1) // hi.dim.chunk
-                )
+            chunk = lw.real.chunk_of(hi.dim.name)
+            if chunk is not None:
+                parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
             part = hi.sym
-            if hi.dim.chunk is not None:
+            if chunk is not None:
                 # the chunk slot of a chunked grid dim: the program's index
-                part = FloorDiv(lw.real.indices[hi.dim.name].sym, hi.dim.chunk)
+                part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
             buf, index, spelled = ws, index + numel * part, None
         else:
             buf = lw.param(name, "out")
@@ -704,7 +704,7 @@ class _Recorder(DefaultHandler):
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
-        if hi is not None and hi.dim.chunk is not None:
+        if hi is not None and lw.real.chunk_of(hi.dim.name) is not None:
             # stored after the chunk loop: the chunk slot has no tail there
             dims.discard(hi.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
@@ -762,7 +762,8 @@ class _Recorder(DefaultHandler):
         )
 
         prog, reduced, rt = self.lw.prog, self.leaf.reduced, RTYPES[rtype]
-        tile = [d for d in reduced if d.kind == "tile"]
+        grid = self.lw.grid_dims
+        tile = [d for d in reduced if d not in self.lw.looped and d not in grid]
         seq = [lp for lp in reversed(self.region.loops) if lp.dim in reduced]
         vals = value if isinstance(value, tuple) else (value,)
         if not seq and rtype == "online_softmax_reduce" and len(vals) == 1:
@@ -795,7 +796,7 @@ class _Recorder(DefaultHandler):
         # accum += tl.sum(v, 0)); a seq loop under use_scalar_accumulators
         per_step = eligible and (
             self.lw.real.inductor.scalar_accumulators
-            or any(lp.dim.chunk is not None for lp in seq)
+            or any(prog.chunk_of(lp.dim) is not None for lp in seq)
         )
         if per_step and arg:
             raise NotImplementedError("schedule_tree: per-step carry of an argreduce")
@@ -859,13 +860,13 @@ class _Recorder(DefaultHandler):
                 mine = OrderedSet(
                     ix.dim for _, _, slots in self.leaf.vars for ix in slots
                 )
-                if any(d.chunk is not None for d in level):
+                if any(prog.chunk_of(d) is not None for d in level):
                     # the chunk of a chunked grid loop: only its own lanes
                     # take the identity (lanes of the other dims are never
                     # stored); the planner's tl.where(xmask, v, identity)
                     mine = OrderedSet(level)
                 mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
-                if mask is None and any(d.kind == "seq" for d in level):
+                if mask is None and any(self.lw.is_seq(d) for d in level):
                     # TritonKernel spells a scalar `1.0` lane weight into
                     # online_softmax_reduce here; a Reduce input is a Value
                     raise NotImplementedError(
@@ -917,7 +918,7 @@ class _Recorder(DefaultHandler):
         reduced = self.leaf.reduced
         if self.pred is not None:
             raise NotImplementedError(f"schedule_tree: ops.{name} under ops.masked")
-        if any(d.kind == "seq" for d in reduced):
+        if any(self.lw.is_seq(d) for d in reduced):
             if name != "scan":
                 raise NotImplementedError(
                     f"schedule_tree: ops.{name} across {reduced} (Inductor: persistent only)"
@@ -969,7 +970,7 @@ class _Recorder(DefaultHandler):
             outs = tuple(self.lw.prog.value() for _ in vals)
             stmt = Scan(rtype, _one(vals), axis, _one(outs))
             partial = self.along(stmt, outs, dtypes)
-            if axis.kind != "seq":
+            if not self.lw.is_seq(axis):
                 return partial
             return self.looped_scan(axis, rtype, outs, dtypes)
 
@@ -1003,7 +1004,7 @@ class _Recorder(DefaultHandler):
             for d in prog.dims
             if d in lw.vector
             and d is not axis
-            and (d.kind != "seq" or any(d is l.dim for l in body.loops))
+            and (not lw.is_seq(d) or any(d is l.dim for l in body.loops))
         ]
         accs, finish = self.open_carry(lp, body, dims, idents, acc_dtypes, scan=True)
         (partial,), (acc,) = partials, accs
@@ -1119,7 +1120,7 @@ class _Recorder(DefaultHandler):
             for d in prog.dims
             if d in self.lw.vector
             and not any(d is x for x in done)
-            and (d.kind != "seq" or any(d is l.dim for l in inside))
+            and (not self.lw.is_seq(d) or any(d is l.dim for l in inside))
         ]
         carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
@@ -1243,9 +1244,20 @@ class Lowering:
         indices = [
             ix
             for ix in real.indices.values()
-            if ix.dim.chunk is None or ix.length == ix.dim.extent
+            if real.chunk_of(ix.dim.name) is None or ix.length == ix.dim.extent
         ]
-        self.prog = Program(name, real.dims, indices=indices)
+        by_name = {d.name: d for d in real.dims}
+        self.prog = Program(
+            name,
+            real.dims,
+            indices=indices,
+            grid=[GridDim(by_name[n], c) for n, c in real.grid],
+        )
+        # the realization's answers to "a Loop is opened over d" and "d is a
+        # grid dim": the lowering's inputs (the body says the same once it
+        # exists: Program.loop_dims / grid_dims)
+        self.looped = OrderedSet(d for d in real.dims if d.name in real.looped)
+        self.grid_dims = self.prog.grid_dims
 
     def define(
         self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
@@ -1256,6 +1268,10 @@ class Lowering:
         v.dims, v.dtype = self.ordered(span), dtype
         self.region_of[v] = region
         return v
+
+    def is_seq(self, d: Dim) -> bool:
+        """A loop dim that is not the chunked grid dim."""
+        return d in self.looped and d not in self.grid_dims
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
@@ -1497,7 +1513,7 @@ class Lowering:
         i = 0
         while i < len(ixs):
             ix = ixs[i]
-            if ix.dim.chunk is None:
+            if self.real.chunk_of(ix.dim.name) is None:
                 out.append(ix)
                 i += 1
                 continue
@@ -1538,11 +1554,11 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
-        if any(d.chunk is not None for d in self.prog.dims):
+        if any(c is not None for _, c in self.real.grid):
             self.name_like_inductor()
         root = Region(self.prog.body, None, None)
         for d in self.prog.dims:
-            if not d.looped:
+            if d not in self.looped:
                 self.define_mask(d, root)
         self._walk(self.kernel.root, root, False)
         for d in self.prog.dims:
@@ -1556,10 +1572,14 @@ class Lowering:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim = self.real.indices[ch.atom].dim
-                if dim.looped and region.loop is not None and region.loop.dim is dim:
+                if (
+                    dim in self.looped
+                    and region.loop is not None
+                    and region.loop.dim is dim
+                ):
                     # another slot of the loop already open: no new loop
                     self._walk(ch.children, region, True)
-                elif dim.looped:
+                elif dim in self.looped:
                     # a seq dim, or the within-chunk slot of a chunked grid
                     # dim (the loop over the program's chunk)
                     lp = Loop(dim, loc=self.prog.tick())
@@ -1579,7 +1599,7 @@ class Lowering:
             stride = sympy.Mul(*[ix.length for ix in ixs])
             if not V.graph.sizevars.statically_known_equals(stride, rng):
                 bound = sympy.Lt(expr, rng)
-                inner = [ix.dim for ix in ixs if ix.dim.kind != "grid"]
+                inner = [ix.dim for ix in ixs if ix.dim not in self.grid_dims]
                 if not inner:
                     raise NotImplementedError(
                         f"{leaf.name}: bound {bound} on a grid-only var"

@@ -95,8 +95,6 @@ from .structure import FINALIZE_OPS
 if TYPE_CHECKING:
     from .realization import Realization
 
-_GRID_PREFIXES = ("x", "y", "z")
-
 
 def _identity_for(constant: Any, src_dtype: torch.dtype, dtype: torch.dtype) -> Any:
     """TritonKernel.reduction's update_constant_dtype: an integer identity at
@@ -199,7 +197,13 @@ class Adapter(TritonKernel):
         # dim names and the plan: the IR does not carry it
         self.axis = {d: tensor_axes(real)[d.name] for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        self.loop_prefixes = OrderedSet(self.prefixes[d] for d in prog.dims if d.looped)
+        # what the program says of its dims: the launch (grid), the dims the
+        # body loops over; a seq dim is looped and not grid
+        self.grid_dims = prog.grid_dims
+        self.looped = prog.loop_dims()
+        self.loop_prefixes = OrderedSet(
+            self.prefixes[d] for d in prog.dims if d in self.looped
+        )
         self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         if config.triton.enable_pdl:
             # TritonKernel writes the PDL wait and launch into buffers the
@@ -256,7 +260,7 @@ class Adapter(TritonKernel):
         trees = []
         for i, d in enumerate(self.prog.dims):
             prefix = self.prefixes[d]
-            grid_dim = _GRID_PREFIXES.index(prefix) if d.kind == "grid" else None
+            grid_dim = self.grid_dims.index(d) if d in self.grid_dims else None
             trees.append(
                 IterationRangesRoot(
                     f"{prefix}index",
@@ -265,7 +269,7 @@ class Adapter(TritonKernel):
                     i if grid_dim is None else grid_dim,
                     self,
                     pid_cache or {},
-                    is_loop=d.kind == "seq",
+                    is_loop=self.is_seq(d),
                     tensor_dim=self.axis[d],
                     grid_dim=grid_dim,
                     has_zdim="z" in numels,
@@ -306,6 +310,9 @@ class Adapter(TritonKernel):
                 for tree in self.range_trees
             )
         )
+
+    def is_seq(self, d: Dim) -> bool:
+        return d in self.looped and d not in self.grid_dims
 
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
         """TritonKernel's section for a load or a bounds check: after the mask
@@ -397,10 +404,10 @@ class Emitter:
         self.k = Adapter(prog, nodes, real)
         self.prefix = self.k.prefixes
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
-        self.inner = [d for d in prog.dims if d.kind != "grid"]
+        self.inner = [d for d in prog.dims if d not in self.k.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
         # loop, carries and partial stores take codegen_body's spellings
-        self.chunked = next((d for d in prog.dims if d.chunk is not None), None)
+        self.chunked = next((g.dim for g in prog.grid if g.chunk is not None), None)
         self.posts: OrderedSet[Any] = OrderedSet()  # statements of chunk_posts()
         self.step_tail: tuple[Env, str] | None = None  # chunk step's increment
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
@@ -466,7 +473,7 @@ class Emitter:
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
-            k.active = OrderedSet(self.prefix[d] for d in p.dims if d.kind != "seq")
+            k.active = OrderedSet(self.prefix[d] for d in p.dims if not k.is_seq(d))
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= materialized(p)
             # inputs first: a read of a storage the kernel also overwrites
@@ -488,7 +495,7 @@ class Emitter:
             k.root = k.tree_env = root
             self.prologue(root)
             for ix in self.order:
-                if not ix.dim.looped:
+                if ix.dim not in k.looped:
                     self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
@@ -527,14 +534,14 @@ class Emitter:
             TritonKernel.codegen_reduction_numels(k, env.header)
         for d in self.p.dims:
             tree = self.tree_of[d]
-            if d.kind == "seq":
+            if k.is_seq(d):
                 base = k.iteration_ranges_ranges_code(tree)
                 env.header.writeline(f"{self.prefix[d]}base = {base}")
             else:
                 k.iteration_ranges_codegen_header(tree, env.header)
         if not self.rflat:
             return
-        if any(d.kind == "seq" for d in self.p.dims):
+        if any(k.is_seq(d) for d in self.p.dims):
             bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
             rbase = k.index_to_str(k._flatten_reduction_indices(bases))
             env.header.splice(f"rbase = {rbase}")
@@ -554,7 +561,7 @@ class Emitter:
             if tree.is_reduction and k.persistent_reduction:
                 val = k._get_persistent_reduction_block(tree.numel)
                 code.writeline(f"{block}: tl.constexpr = {val}")
-            elif d.kind == "grid" and k.axis[d] is None:
+            elif d in k.grid_dims and k.axis[d] is None:
                 code.writeline(f"{block}: tl.constexpr = 1")
 
     def assemble(self, body: IndentedBuffer) -> str:
@@ -700,7 +707,7 @@ class Emitter:
             ops = {o.out: (i, o) for i, o in enumerate(s.body) if isinstance(o, Op)}
             slots = zip(s.iter_args, s.inits, s.yields, s.results)
             for i, (arg, init, y, res) in enumerate(slots):
-                if s.dim.chunk is not None:
+                if self.p.chunk_of(s.dim) is not None:
                     name = f"accum{i}"  # codegen_body's mix-order carries
                 else:
                     name = f"_acc{self.nacc}"
@@ -734,7 +741,7 @@ class Emitter:
 
         out: OrderedSet[int] = OrderedSet()
         for lp in walk(self.p.body):
-            if not isinstance(lp, Loop) or lp.dim.chunk is None:
+            if not isinstance(lp, Loop) or self.p.chunk_of(lp.dim) is None:
                 continue
             by_out = {o: s for s in lp.body for o in defs(s)}
             users: dict[Any, list[Any]] = {}
@@ -853,7 +860,7 @@ class Emitter:
         """TritonKernel's layout per body: index entries and masks, then loads,
         compute, stores, post; a nested loop flushes what precedes it. A load
         under a computed predicate stays in compute order."""
-        looped = any(d.looped for d in self.p.dims)
+        looped = bool(self.k.looped)
         ordered = env.parent is None and looped  # until the first loop
         nxt: Loop | None = None  # the next loop of this region, if any
         for i, s in enumerate(stmts):
@@ -1301,15 +1308,11 @@ class Emitter:
             # as TritonKernel: a store inside the reduction sees every tree (an
             # address that does not span them all is broadcast, dense_indexing),
             # a store outside it and a reduction's own store the grid trees
-            kinds = (
-                ("grid",)
-                if s.reduction or not s.in_reduction
-                else ("grid", "seq", "tile")
-            )
+            grid_only = s.reduction or not s.in_reduction
             k.active = OrderedSet(
                 self.prefix[d]
                 for d in self.p.dims
-                if d.kind in kinds and self.prefix[d] in saved
+                if (d in k.grid_dims or not grid_only) and self.prefix[d] in saved
             )
         else:
             k.active = OrderedSet(
@@ -1416,7 +1419,7 @@ class Emitter:
             if e.loop is not None:
                 inside.append(e.loop.dim)
             e = e.parent
-        return any(d.kind == "seq" and d not in inside for d in s.axes)
+        return any(self.k.is_seq(d) and d not in inside for d in s.axes)
 
     def reduce(self, env: Env, s: Reduce) -> None:
         """TritonKernel.reduce_tile per axis, innermost first; a small-float
@@ -1635,7 +1638,7 @@ class Emitter:
                 inits.writeline(f"{name} = {v}")
                 v = k.create_cse_var(name, ValueRanges.unknown(), v.dtype, v.shape)
             self.val[arg] = v
-        if d.chunk is not None:
+        if self.p.chunk_of(d) is not None:
             self.chunk_loop(env, lp, inits)
             return
         child = Env(env, lp)

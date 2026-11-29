@@ -1093,7 +1093,7 @@ class TestScheduleTreeFusion(TestCase):
         def hook(scheduler, snodes, *a, **kw):
             plan, why = orig(scheduler, snodes, *a, **kw)
             if plan is not None:
-                kinds = [d.kind for d in plan.real.dims]
+                kinds = [plan.real.kind(d.name) for d in plan.real.dims]
                 plans.append(([s.get_name() for s in snodes], kinds))
                 if kinds.count("seq") >= 2:
                     # the mask it chose is in scope (the thing the fix is about)
@@ -3202,9 +3202,9 @@ class TestLoopIR(TestCase):
         self.assertIsNone(scan_rtype(argmax, 2))
 
     def test_verify_scan_keeps_its_axis(self):
-        grid = loopir.Dim("x", 32, "grid")
-        tile = loopir.Dim("r0_", 512, "tile")
-        prog = loopir.Program("p", [grid, tile])
+        grid = loopir.Dim("x", 32)
+        tile = loopir.Dim("r0_", 512)
+        prog = loopir.Program("p", [grid, tile], grid=[loopir.GridDim(grid)])
         v, s, k, i, sk, si = (prog.value() for _ in range(6))
         for x in (v, s, k, i, sk, si):
             x.dtype, x.dims = torch.float32, (grid, tile)
@@ -3228,7 +3228,7 @@ class TestLoopIR(TestCase):
         # a broadcast operand (x[:, None] scanned over r) is within the result
         s.dims, v.dims = (grid, tile), (grid,)
         self.assertEqual(loopir.verify(prog, parity=True), [])
-        other = loopir.Dim("r1_", 8, "tile")
+        other = loopir.Dim("r1_", 8)
         v.dims = (grid, tile, other)
         self.assertEqual(
             loopir.verify(prog, parity=True),
@@ -3246,9 +3246,9 @@ class TestLoopIR(TestCase):
         # an op combines its args, a load is unknown (absent)
         from torch.utils._sympy.value_ranges import ValueRanges
 
-        d = loopir.Dim("a0", 64, "grid")
+        d = loopir.Dim("a0", 64)
         ix = loopir.Index("l0", d)
-        prog = loopir.Program("p", [d], indices=[ix])
+        prog = loopir.Program("p", [d], indices=[ix], grid=[loopir.GridDim(d)])
         with V.set_graph_handler(_FakeGraph()):
             i, c, s, ld = (prog.value() for _ in range(4))
             buf = loopir.Param("in0", "in", torch.float32, [64], [1])
@@ -3285,9 +3285,9 @@ class TestLoopIR(TestCase):
         from torch.utils._sympy.value_ranges import ValueRanges
 
         s0 = sympy.Symbol("s0", integer=True, positive=True)
-        d = loopir.Dim("a0", s0, "grid")
+        d = loopir.Dim("a0", s0)
         ix = loopir.Index("l0", d)
-        prog = loopir.Program("p", [d], indices=[ix])
+        prog = loopir.Program("p", [d], indices=[ix], grid=[loopir.GridDim(d)])
         i = prog.value()
         prog.body = [loopir.Op("index_expr", (ix.sym, torch.int64), {}, i)]
         with V.set_graph_handler(_FakeGraph()):
@@ -3301,15 +3301,15 @@ class TestLoopIR(TestCase):
         # a loop dim has a tail iff a Mask of it is in the loop's body (the
         # lowering writes one exactly when the realization says so); no
         # stored bounds, no size-var proof
-        d = loopir.Dim("r", 96, "seq")
+        d = loopir.Dim("r", 96)
         lp = loopir.Loop(d)
         self.assertFalse(lp.tailed())
         lp.body.append(loopir.Mask(d, loopir.Value(1, torch.bool, (d,))))
         self.assertTrue(lp.tailed())
 
     def test_verify_catches_carry_and_tail_errors(self):
-        seq = loopir.Dim("a1", 96, "seq")
-        tile = loopir.Dim("a2", 256, "tile")
+        seq = loopir.Dim("a1", 96)
+        tile = loopir.Dim("a2", 256)
         prog = loopir.Program("p", [seq, tile])
         init, acc, v, out, res, red = (prog.value() for _ in range(6))
         init.dims = acc.dims = out.dims = res.dims = (tile,)
@@ -3414,10 +3414,10 @@ class TestLoopIR(TestCase):
         # a buffer stored inside a loop is complete for the program once the
         # loop closes: a later loop may read it back at another index (a
         # slice); while the loop is open only the same-index read-back is legal
-        x = loopir.Dim("a0", 64, "grid")
-        s1 = loopir.Dim("a1", 32, "seq")
-        s2 = loopir.Dim("a2", 31, "seq")
-        prog = loopir.Program("p", [x, s1, s2])
+        x = loopir.Dim("a0", 64)
+        s1 = loopir.Dim("a1", 32)
+        s2 = loopir.Dim("a2", 31)
+        prog = loopir.Program("p", [x, s1, s2], grid=[loopir.GridDim(x)])
         buf = loopir.Param("buf0", "out", torch.float32, [64, 32], [32, 1])
         c, m1, m2, ld = (prog.value() for _ in range(4))
         c.dims, c.dtype = (x,), torch.float32
@@ -3475,8 +3475,8 @@ class TestLoopIR(TestCase):
         # a value made in a Masked body is used later only as the result or
         # under the same predicate; a direct result is a Load carrying other;
         # a where-path body's loads keep the default other; no Loop inside
-        x = loopir.Dim("a0", 64, "grid")
-        prog = loopir.Program("p", [x])
+        x = loopir.Dim("a0", 64)
+        prog = loopir.Program("p", [x], grid=[loopir.GridDim(x)])
         inp = loopir.Param("in0", "in", torch.float32, [64], [1])
         c, p0, ld, inner, out = (prog.value() for _ in range(5))
         for t in (c, ld, inner, out):
@@ -3544,7 +3544,7 @@ class TestLoopIR(TestCase):
             any("where-path load" in p for p in loopir.verify(prog, parity=True))
         )
         m.body[0].other = 0.0
-        m.body.append(loopir.Loop(loopir.Dim("a1", 8, "seq")))
+        m.body.append(loopir.Loop(loopir.Dim("a1", 8)))
         self.assertTrue(
             any("a loop opens inside" in p for p in loopir.verify(prog, parity=True))
         )
@@ -3555,9 +3555,9 @@ class TestLoopIR(TestCase):
         # and the where-pair (result, yield); verify accepts it, and refuses
         # a Step outside its loop, a LastLane keeping its axis, and a Scan
         # along a loop dim outside that loop
-        x = loopir.Dim("x", 64, "grid")
-        r = loopir.Dim("r0_", 8192, "seq")
-        prog = loopir.Program("p", [x, r])
+        x = loopir.Dim("x", 64)
+        r = loopir.Dim("r0_", 8192)
+        prog = loopir.Program("p", [x, r], grid=[loopir.GridDim(x)])
         inp = loopir.Param("in", "in", torch.float32, [64, 8192], [8192, 1])
         out = loopir.Param("out", "out", torch.float32, [64, 8192], [8192, 1])
         i_x, i_r = sympy.Symbol("i_x"), sympy.Symbol("i_r0_")
@@ -3624,8 +3624,8 @@ class TestLoopIR(TestCase):
         # the store-cache and scatter rules key on a Store's mode: the
         # printer shows it (an index_put accumulate is `mode=atomic_add`)
         ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
-        x = loopir.Dim("a0", 64, "grid")
-        prog = loopir.Program("p", [x])
+        x = loopir.Dim("a0", 64)
+        prog = loopir.Program("p", [x], grid=[loopir.GridDim(x)])
         out = loopir.Param("out", "out", torch.float32, [1024], [1])
         idx, v, m = (prog.value() for _ in range(3))
         for t in (idx, v):
@@ -3649,7 +3649,8 @@ class TestLoopIR(TestCase):
         # a combo kernel's cross-program rules: no storage written by two
         # sub-kernels, none written by one and read by another
         def prog(name, ins, outs):
-            p = loopir.Program(name, [loopir.Dim("x", 64, "grid")])
+            x = loopir.Dim("x", 64)
+            p = loopir.Program(name, [x], grid=[loopir.GridDim(x)])
             p.params = [loopir.Param(b, "in", torch.float32, [64], [1]) for b in ins]
             p.params += [loopir.Param(b, "out", torch.float32, [64], [1]) for b in outs]
             return p
@@ -3669,8 +3670,8 @@ class TestLoopIR(TestCase):
         # a scattered storage (gathered address or a store mode) is never
         # loaded and stored exactly once; the mode is None or atomic_add
         ind = sympy.Symbol("indirect0", integer=True, nonnegative=True)
-        x = loopir.Dim("a0", 64, "grid")
-        prog = loopir.Program("p", [x])
+        x = loopir.Dim("a0", 64)
+        prog = loopir.Program("p", [x], grid=[loopir.GridDim(x)])
         out = loopir.Param("out", "out", torch.float32, [1024], [1])
         idx, v, g = (prog.value() for _ in range(3))
         for t in (idx, v, g):
@@ -3725,13 +3726,45 @@ class TestLoopIR(TestCase):
         prog.body[1].mode = None
         self.assertEqual(loopir.verify(prog, parity=True), [])
 
+    def test_verify_grid_rules(self):
+        # Dim 4/4: what a dim is comes off the program. A Loop over a grid
+        # dim needs its GridDim chunked; a Reduce over a grid dim needs the
+        # chunk, a result not spanning it, and a Partial (workspace store)
+        # consuming it.
+        x, r = loopir.Dim("x", 64), loopir.Dim("r0_", 8)
+        prog = loopir.Program("p", [x, r], grid=[loopir.GridDim(x)])
+        self.assertEqual([prog.kind(x), prog.kind(r)], ["grid", "tile"])
+        v, red = prog.value(), prog.value()
+        v.dtype = red.dtype = torch.float32
+        v.dims, red.dims = (x, r), (r,)
+        prog.body = [
+            loopir.Op("constant", (1.0, torch.float32), {}, v),
+            loopir.Reduce("sum", v, [x], red),
+        ]
+        problems = loopir.verify(prog, parity=True)
+        self.assertIn("sum %2: over grid dim x[64] with no chunk", problems)
+        self.assertIn("sum %2: over grid dim x[64], reaches no Partial", problems)
+        prog.body.append(loopir.Loop(x))
+        self.assertIn("loop x[64]: a grid dim with no chunk", loopir.verify(prog))
+        prog.grid = [loopir.GridDim(x, 16)]
+        self.assertEqual([prog.kind(x), prog.chunk_of(x)], ["grid", 16])
+        self.assertEqual(prog.loop_dims(), OrderedSet([x]))
+        ws = loopir.Param("buf0_partial", "workspace", torch.float32, [4, 8])
+        prog.body.append(loopir.Store(ws, sympy.Integer(0), red, None))
+        problems = loopir.verify(prog, parity=True)
+        self.assertFalse(any("grid dim" in p for p in problems), problems)
+        red.dims = (x, r)
+        self.assertIn(
+            "sum %2: result spans grid dim x[64]", loopir.verify(prog, parity=True)
+        )
+
     def test_index_repr(self):
-        d = loopir.Dim("a0", 64, "seq")
+        d = loopir.Dim("a0", 64)
         self.assertEqual(repr(loopir.Index("x0", d)), "x0=a0")
         self.assertEqual(repr(loopir.Index("x1", d, 8, 4)), "x1=(a0//8)%4")
 
     def test_tuple_statements_print(self):
-        tile = loopir.Dim("a2", 256, "tile")
+        tile = loopir.Dim("a2", 256)
         prog = loopir.Program("p", [tile])
         v = [prog.value() for _ in range(7)]
         acc, out = (v[0], v[1], v[2]), (v[3], v[4], v[5])
@@ -3747,14 +3780,16 @@ class TestLoopIR(TestCase):
         # an EMA across the sequential dim: loop state that is not a reduction
         # fold (no Fold, no identity), carried as an explicit iter arg
         g, seq, tile = (
-            loopir.Dim("a0", 64, "grid"),  # no tensor axis: a scalar grid dim
-            loopir.Dim("a1", 128, "seq"),
-            loopir.Dim("a2", 256, "tile"),
+            loopir.Dim("a0", 64),  # no tensor axis: a scalar grid dim
+            loopir.Dim("a1", 128),
+            loopir.Dim("a2", 256),
         )
         ig, iseq, itile = (loopir.Index(d.name, d) for d in (g, seq, tile))
         x = loopir.Param("arg0_1", "in", torch.float32, [64, 128, 256])
         y = loopir.Param("buf0", "out", torch.float32, [64, 256])
-        prog = loopir.Program("ema", [g, seq, tile], [x, y], [ig, iseq, itile])
+        prog = loopir.Program(
+            "ema", [g, seq, tile], [x, y], [ig, iseq, itile], grid=[loopir.GridDim(g)]
+        )
         v = [prog.value() for _ in range(8)]
         lp = loopir.Loop(
             seq, iter_args=[v[1]], inits=[v[0]], yields=[v[5]], results=[v[6]]

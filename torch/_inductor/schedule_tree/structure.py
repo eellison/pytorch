@@ -1621,7 +1621,7 @@ class Kernel:
             else:
                 kind = ""
                 if real is not None and t.atom in real.indices:
-                    kind = f" ({real.indices[t.atom].dim.kind})"
+                    kind = f" ({real.kind(real.indices[t.atom].dim.name)})"
                 lines.append(
                     "  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:"
                 )
