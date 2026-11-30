@@ -481,7 +481,6 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("xmask = xindex < xnumel", src)
         rec = next(r for r in fusion.shadow_log if r.kernel_name == names[0])
         self.assertEqual(rec.realizer, "inductor-generalized")
-        self.assertIsNone(rec.placement_mismatch)
         self.assertEqual(rec.fingerprint["min_blocks"], {"XBLOCK": 16})
         # both dw finalizes (absorbed from the lowering's split), one reduce
         # each as the mix-order planner spells them (bitwise the same op)

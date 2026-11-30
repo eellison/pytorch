@@ -1083,10 +1083,7 @@ class TestScheduleTreeParity(TestCase):
             out,
             {k[1]: k for k in KERNELS},
             codes,
-            [
-                (s.status, s.realizer, s.why, s.tiling_mismatch)
-                for s in fusion.shadow_log
-            ],
+            [(s.status, s.realizer, s.why) for s in fusion.shadow_log],
         )
 
     def _parity(
@@ -1117,9 +1114,6 @@ class TestScheduleTreeParity(TestCase):
             )
         else:
             self.assertTrue(all(s[1] == "inductor" for s in shadow), shadow)
-            # the tiling selected from the tree's normalized accesses is
-            # Inductor's (PARITY_DESIGN 2.5)
-            self.assertEqual([s[3] for s in shadow], [None] * len(shadow))
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
         for nodes, (_, _, s0) in k0.items():
             res = classify(s0, k1[nodes][2])

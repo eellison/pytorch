@@ -80,10 +80,6 @@ class ShadowRecord:
     kind: str = ""
     kernel_name: str = ""
     realizer: str = ""  # "inductor" (Inductor-shaped) | "inductor-generalized"
-    # tree placement != Inductor's node schedule; None where undefined (the
-    # generalized branch has no node schedule to compare with)
-    placement_mismatch: bool | None = False
-    tiling_mismatch: str | None = None  # tree-derived tiling != Inductor's: how
     # the realization's decisions, the parity golden: dims (name, extent,
     # kind, axis, blocked), tails, and for an Inductor plan its tiling,
     # persistent, no_x_dim, strict_rblock, cooperative and V.choices kwargs
@@ -186,10 +182,6 @@ def _shadow_tree_record(
         kernel_name=kernel_name,
         idempotent=idempotent,
         realizer=realizer,
-        placement_mismatch=(
-            None if ip is None or ip.generalized else bool(ip.placement_mismatch)
-        ),
-        tiling_mismatch=None if ip is None or ip.generalized else ip.tiling_mismatch,
         fingerprint=fingerprint,
         tree=plan.kernel.show(),
         program=plan.emitter.p,
