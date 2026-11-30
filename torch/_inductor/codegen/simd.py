@@ -113,6 +113,33 @@ def get_max_tiles(default: int = 2) -> int:
     return max_tiles if max_tiles is not None else default
 
 
+def range_tree_layout(
+    numels: dict[str, sympy.Expr], no_r_dim: bool, no_x_dim: bool
+) -> list[tuple[str, int | None, int | None]]:
+    """(prefix, tensor_dim, grid_dim) of each range tree a kernel with these
+    numels has, in range-tree order: pointwise tensor dims are z, y, x, the
+    reduction ones follow; grid dims are x, y, z."""
+    active_prefixes = [prefix for prefix in all_prefixes if prefix in numels]
+    grid_dims = ["x", "y", "z"]
+    pointwise_tensor_dims = list(reversed(grid_dims))
+    reduction_dims = ["r0_", "r1_"]
+    if no_x_dim:
+        tensor_dims = reduction_dims
+    elif no_r_dim:
+        tensor_dims = pointwise_tensor_dims
+    else:
+        tensor_dims = pointwise_tensor_dims + reduction_dims
+    tensor_dim_map = {
+        prefix: i
+        for i, prefix in enumerate(p for p in tensor_dims if p in active_prefixes)
+    }
+    grid_dim_map = {prefix: i for i, prefix in enumerate(grid_dims)}
+    return [
+        (prefix, tensor_dim_map.get(prefix), grid_dim_map.get(prefix))
+        for prefix in active_prefixes
+    ]
+
+
 @dataclasses.dataclass
 class IterationRanges:
     """
@@ -166,6 +193,97 @@ class IterationRanges:
     def symt(self) -> SymT:
         prefix_to_symt = {prefix: symt for symt, prefix in prefix_str.items()}
         return prefix_to_symt[self.prefix]
+
+
+def vars_and_sizes(
+    entries: list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]],
+    numel: sympy.Expr,
+    mint: Callable[[sympy.Expr, sympy.Expr], sympy.Symbol],
+) -> tuple[list[sympy.Symbol], list[sympy.Expr]]:
+    """The vars of one range tree used by an index with the gaps filled in,
+    outermost first, and their sizes. `entries` are the tree's entries the
+    index reads as (symbol, divisor, length); `mint(divisor, length)` names
+    the entry for an unused range (IterationRangesRoot.lookup, or a key on
+    the schedule tree's side, where a member's slots are not entries yet)."""
+    sizevars = V.graph.sizevars
+
+    def get_sort_key(
+        x: tuple[sympy.Symbol, sympy.Expr, sympy.Expr],
+    ) -> tuple[int, bool]:
+        """
+        Gets the key for sorting nodes. When two nodes have the
+        same divisor, the node with length as 1 should be handled
+        first so the current divisor is not changed after multiplied
+        node.length. Returns `not length_is_one_hint` for ascending
+        sort.
+        """
+        divisor_hint = sizevars.optimization_hint(x[1])
+        length_is_one_hint = sizevars.optimization_hint(x[2]) == 1
+        return (divisor_hint, not length_is_one_hint)
+
+    divisor = sympy.S.One
+    index_vars: list[sympy.Symbol] = []
+    sizes: list[sympy.Expr] = []
+
+    def add(symbol: sympy.Symbol, length: sympy.Expr) -> None:
+        nonlocal divisor
+        index_vars.append(symbol)
+        sizes.append(length)
+        divisor = divisor * length
+
+    for symbol, entry_divisor, length in sorted(entries, key=get_sort_key):
+        if not sizevars.statically_known_equals(entry_divisor, divisor):
+            # fill in unused index var
+            gap = FloorDiv(entry_divisor, divisor)
+            add(mint(divisor, gap), gap)
+            divisor = entry_divisor
+        add(symbol, length)
+    if not sizevars.statically_known_equals(numel, divisor):
+        # fill in unused index var
+        gap = FloorDiv(numel, divisor)
+        add(mint(divisor, gap), gap)
+
+    return [*reversed(index_vars)], [*reversed(sizes)]
+
+
+def combine_contiguous_dims(
+    index: sympy.Expr,
+    entries: list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]],
+    numel: sympy.Expr,
+    mint: Callable[[sympy.Expr, sympy.Expr], sympy.Symbol],
+) -> sympy.Expr:
+    """Merge the contiguous entries of one range tree that `index` reads
+    (SIMDKernel._combine_contiguous_dims); arguments as `vars_and_sizes`.
+    The schedule tree predicts TritonKernel's printed address with the same
+    call, so a change here moves both."""
+    if isinstance(index, (sympy.Integer, sympy.Symbol)):
+        return index
+    index_vars, sizes = vars_and_sizes(entries, numel, mint)
+    if len(sizes) <= 1:
+        return index
+    new_sizes, reindex, _prune = V.graph.sizevars._simplify_loops(
+        index_vars, sizes, index_prevent_reordering([index], index_vars, sizes)
+    )
+    if new_sizes == sizes:
+        return index
+    divisor = sympy.S.One
+    new_index_vars: list[sympy.Symbol] = []
+    for length in reversed(new_sizes):
+        new_index_vars.append(mint(divisor, length))
+        divisor = divisor * length
+    new_index_vars.reverse()
+    return sympy_subs(index, dict(zip(index_vars, reindex(new_index_vars))))
+
+
+def mix_order_split_size(numel_hint: int, device: torch.device) -> int:
+    """Rows per program of a mix-order reduction: `mix_order_reduction_split_size`
+    when set, else a power of two giving ~8 waves of programs over the SMs,
+    clamped to [16, 128]. Shared with the schedule tree's split move."""
+    if config.triton.mix_order_reduction_split_size is not None:
+        return config.triton.mix_order_reduction_split_size
+    num_sm = DeviceProperties.create(device).multi_processor_count
+    split_size = max(last_power_of_2(numel_hint // (num_sm * 8)), 16)
+    return min(split_size, 128)
 
 
 class IterationRangesRoot(IterationRanges):
@@ -307,47 +425,23 @@ class IterationRangesRoot(IterationRanges):
     def construct(self, lengths: list[sympy.Expr]) -> list[sympy.Symbol]:
         return [e.symbol() for e in self.construct_entries(lengths)]
 
+    def entries_in(
+        self, index: sympy.Expr
+    ) -> list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]]:
+        """(symbol, divisor, length) of this tree's entries used in index"""
+        nodes = [V.kernel.range_tree_nodes.get(s) for s in index.free_symbols]
+        return [
+            (n.symbol(), n.divisor, n.length) for n in nodes if n and n.root is self
+        ]
+
+    def mint(self, divisor: sympy.Expr, length: sympy.Expr) -> sympy.Symbol:
+        return self.lookup(divisor, length).symbol()
+
     def vars_and_sizes(
         self, index: sympy.Expr
     ) -> tuple[list[sympy.Symbol], list[sympy.Expr]]:
         """Figure out vars from this tree used in index"""
-
-        def get_sort_key(x: IterationRangesEntry) -> tuple[int, bool]:
-            """
-            Gets the key for sorting nodes. When two nodes have the
-            same divisor, the node with length as 1 should be handled
-            first so the current divisor is not changed after multiplied
-            node.length. Returns `not length_is_one_hint` for ascending
-            sort.
-            """
-            divisor_hint = V.graph.sizevars.optimization_hint(x.divisor)
-            length_is_one_hint = V.graph.sizevars.optimization_hint(x.length) == 1
-            return (divisor_hint, not length_is_one_hint)
-
-        nodes = [V.kernel.range_tree_nodes.get(s) for s in index.free_symbols]
-        nodes = [n for n in nodes if n and n.root is self]
-        nodes.sort(key=lambda x: get_sort_key(x))
-        divisor = sympy.S.One
-        index_vars = []
-        sizes = []
-
-        def add(node):
-            nonlocal divisor
-            index_vars.append(node.symbol())
-            sizes.append(node.length)
-            divisor = divisor * node.length
-
-        for node in nodes:
-            if not V.graph.sizevars.statically_known_equals(node.divisor, divisor):
-                # fill in unused index var
-                add(self.lookup(divisor, FloorDiv(node.divisor, divisor)))
-                divisor = node.divisor
-            add(node)
-        if not V.graph.sizevars.statically_known_equals(self.numel, divisor):
-            # fill in unused index var
-            add(self.lookup(divisor, FloorDiv(self.numel, divisor)))
-
-        return [*reversed(index_vars)], [*reversed(sizes)]
+        return vars_and_sizes(self.entries_in(index), self.numel, self.mint)
 
 
 class IterationRangesEntry(IterationRanges):
@@ -663,36 +757,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         numels: dict[str, sympy.Expr],
         no_x_dim: bool,
     ) -> list[IterationRangesRoot]:
-        active_prefixes = OrderedSet(
-            prefix for prefix in all_prefixes if prefix in numels
-        )
         no_r_dim = not inside_reduction or not is_reduction
-
-        def filtered_index_map(seq, mask) -> dict[Any, int]:
-            return {
-                val: idx for idx, val in enumerate(val for val in seq if val in mask)
-            }
-
-        grid_dims = ["x", "y", "z"]
-        pointwise_tensor_dims = list(reversed(grid_dims))
-        reduction_dims = ["r0_", "r1_"]
-        if no_x_dim:
-            tensor_dims = reduction_dims
-        elif no_r_dim:
-            tensor_dims = pointwise_tensor_dims
-        else:
-            tensor_dims = pointwise_tensor_dims + reduction_dims
-
-        # Filter out unused tensor dims.
-        # Convert to dicts for O(1) index lookup.
-        tensor_dim_map = filtered_index_map(tensor_dims, active_prefixes)
-        grid_dim_map = filtered_index_map(grid_dims, all_prefixes)
-
+        layout = range_tree_layout(numels, no_r_dim, no_x_dim)
         range_trees = []
-        for i, prefix in enumerate(active_prefixes):
+        for i, (prefix, tensor_dim, grid_dim) in enumerate(layout):
             is_reduction = prefix_is_reduction(prefix)
-            tensor_dim = tensor_dim_map.get(prefix)
-            grid_dim = grid_dim_map.get(prefix)
             index = i if grid_dim is None else grid_dim
             range_trees.append(
                 IterationRangesRoot(
@@ -780,19 +849,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """
         More aggressive simplification to merge contiguous dims
         """
-        if isinstance(index, (sympy.Integer, sympy.Symbol)):
-            return index
-        index_vars, sizes = tree.vars_and_sizes(index)
-        if len(sizes) <= 1:
-            return index
-        new_sizes, reindex, _prune = V.graph.sizevars._simplify_loops(
-            index_vars, sizes, index_prevent_reordering([index], index_vars, sizes)
+        return combine_contiguous_dims(
+            index, tree.entries_in(index), tree.numel, tree.mint
         )
-        if new_sizes == sizes:
-            return index
-        new_index_vars = tree.construct(new_sizes)
-        new_index = sympy_subs(index, dict(zip(index_vars, reindex(new_index_vars))))
-        return new_index
 
     def disable_reduction(self) -> contextlib.AbstractContextManager[None]:
         should_flush = self.range_trees[-1].is_loop or self.cooperative_reduction
@@ -3366,25 +3425,11 @@ class SIMDScheduling(BaseScheduling):
     def _codegen_mix_order_reduction(self, node1, node2):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
 
-        def _pick_split_size():
-            # the overridden has highest priority
-            if config.triton.mix_order_reduction_split_size is not None:
-                return config.triton.mix_order_reduction_split_size
-
-            # heuristics based on number of SMs
-            device_prop = DeviceProperties.create(node1.get_device())
-            num_sm = device_prop.multi_processor_count
-            estimated_num_splits = num_sm * 8
-
-            # split_size is decided based on hint.
-            # optimization_hint is fine here: the result is clamped to [16, 128],
-            # so any fallback value still produces a valid split size.
-            numel_hint = V.graph.sizevars.optimization_hint(numel)
-            split_size = max(last_power_of_2(numel_hint // estimated_num_splits), 16)
-            split_size = min(split_size, 128)
-            return split_size
-
-        split_size = _pick_split_size()
+        # optimization_hint is fine here: the result is clamped to [16, 128],
+        # so any fallback value still produces a valid split size.
+        split_size = mix_order_split_size(
+            V.graph.sizevars.optimization_hint(numel), node1.get_device()
+        )
 
         # pyrefly: ignore [bad-assignment]
         metrics.codegen_mix_order_reduction += 1
