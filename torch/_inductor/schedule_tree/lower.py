@@ -475,7 +475,7 @@ class _Recorder(DefaultHandler):
                 active = [
                     d
                     for d in active_dims(lw.prog, self.in_reduction)
-                    if not lw.is_seq(d) or d in open_loops
+                    if not lw.is_loop(d) or d in open_loops
                 ]
                 direct = lw.prog.index_dims(index, indirect=False)
                 if any(d not in direct for d in active) and not self.invariant(dims):
@@ -777,7 +777,7 @@ class _Recorder(DefaultHandler):
                     # stored); the planner's tl.where(xmask, v, identity)
                     mine = OrderedSet(level)
                 mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
-                if mask is None and any(self.lw.is_seq(d) for d in level):
+                if mask is None and any(self.lw.is_loop(d) for d in level):
                     # TritonKernel spells a scalar `1.0` lane weight into
                     # online_softmax_reduce here; a Reduce input is a Value
                     raise NotImplementedError(
@@ -829,7 +829,7 @@ class _Recorder(DefaultHandler):
         reduced = self.leaf.reduced
         if self.pred is not None:
             raise NotImplementedError(f"schedule_tree: ops.{name} under ops.masked")
-        if any(self.lw.is_seq(d) for d in reduced):
+        if any(self.lw.is_loop(d) for d in reduced):
             if name != "scan":
                 raise NotImplementedError(
                     f"schedule_tree: ops.{name} across {reduced} (Inductor: persistent only)"
@@ -881,7 +881,7 @@ class _Recorder(DefaultHandler):
             outs = tuple(self.lw.prog.value() for _ in vals)
             stmt = Scan(rtype, _one(vals), axis, _one(outs))
             partial = self.along(stmt, outs, dtypes)
-            if not self.lw.is_seq(axis):
+            if not self.lw.is_loop(axis):
                 return partial
             return self.looped_scan(axis, rtype, outs, dtypes)
 
@@ -915,7 +915,7 @@ class _Recorder(DefaultHandler):
             for d in prog.dims
             if d in lw.vector
             and d is not axis
-            and (not lw.is_seq(d) or any(d is l.dim for l in body.loops))
+            and (not lw.is_loop(d) or any(d is l.dim for l in body.loops))
         ]
         accs, finish = self.open_carry(lp, body, dims, idents, acc_dtypes, scan=True)
         (partial,), (acc,) = partials, accs
@@ -1031,7 +1031,7 @@ class _Recorder(DefaultHandler):
             for d in prog.dims
             if d in self.lw.vector
             and not any(d is x for x in done)
-            and (not self.lw.is_seq(d) or any(d is l.dim for l in inside))
+            and (not self.lw.is_loop(d) or any(d is l.dim for l in inside))
         ]
         carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
@@ -1170,8 +1170,8 @@ class Lowering:
         self.region_of[v] = region
         return v
 
-    def is_seq(self, d: Dim) -> bool:
-        return self.prog.is_seq(d, self.looped)
+    def is_loop(self, d: Dim) -> bool:
+        return self.prog.is_loop(d, self.looped)
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
@@ -1326,8 +1326,8 @@ class Lowering:
         spanning two trees is `size2 * outer + inner`), each entry at the
         place of the var's innermost slot in that tree with the var's length
         (IterationRangesRoot.construct_entries); the var's slots are that
-        entry's digits. None when some var's slots are not one contiguous
-        digit chain per tree (a tree-realized layout: no entry names it)."""
+        entry's splits. None when some var's slots are not one contiguous
+        split chain per tree (a tree-realized layout: no entry names it)."""
         sv = V.graph.sizevars
         out: dict[sympy.Symbol, sympy.Expr] = {}
         for sym, (_, rng, ixs) in zip(leaf.syms, leaf.vars):
@@ -1534,8 +1534,8 @@ class Lowering:
             exprs.append(
                 sum(
                     (
-                        p * slot(producer.digit_atom[(v, p)])
-                        for p, _ in producer.var_digits[v]
+                        p * slot(producer.split_atom[(v, p)])
+                        for p, _ in producer.var_splits[v]
                     ),
                     sympy.S.Zero,
                 )

@@ -1,11 +1,11 @@
 """Kernel structure: dims, roles, split/merge unification, the tree, placement.
 
 Every member node's loop vars and every buffer coordinate are refined into
-mixed-radix digits until all accesses agree; digits linked by an access are
+mixed-radix splits until all accesses agree; splits linked by an access are
 unioned into atoms ("the same loop dim" across nodes). Splits such as
 D -> D/G x G or rows -> chunks x rows_per_chunk fall out of this. Extents are
-sympy expressions: a var whose range is not a multiple of its digit chain gets
-a bounded (ceil) top digit, which is the shape every dynamic split has.
+sympy expressions: a var whose range is not a multiple of its split chain gets
+a bounded (ceil) top split, which is the shape every dynamic split has.
 
 Per node an atom is parallel (the node's output varies along it) or reduced.
 A kernel is the set of grid atoms (parallel for every member) plus a tree of
@@ -83,7 +83,7 @@ class Cmp:
         return self.sv.simplify(sympy.cancel(sympy.sympify(q) / sympy.sympify(p)))
 
     def order(self, items: list[Any]) -> list[Any] | None:
-        """Sort expressions non-decreasingly (ties allowed: a digit may have
+        """Sort expressions non-decreasingly (ties allowed: a split may have
         size 1); None if some pair is incomparable."""
         out: list[Any] = []
         for x in items:
@@ -131,9 +131,9 @@ def _norm_div(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol], cmp: Cmp) -> sympy
 @dataclasses.dataclass(frozen=True)
 class Term:
     var: sympy.Symbol
-    lo: sympy.Expr  # digit place of the term's lowest digit
+    lo: sympy.Expr  # split place of the term's lowest split
     hi: sympy.Expr | None  # exclusive upper place; None = the var's top
-    stride: sympy.Expr  # buffer stride of the lowest digit
+    stride: sympy.Expr  # buffer stride of the lowest split
 
 
 def _distribute_mod(
@@ -186,7 +186,7 @@ def terms(
     ranges: dict[sympy.Symbol, sympy.Expr],
     cmp: Cmp,
 ) -> tuple[list[Term], sympy.Expr]:
-    """Split index into one Term per node var digit span plus a constant.
+    """Split index into one Term per node var sub-dim plus a constant.
     Divisors and moduli may be size expressions; a FloorDiv or ModularIndexing
     of anything but a single node var is non-separable."""
     vs = OrderedSet(vars_)
@@ -232,11 +232,11 @@ class Access:
     buf: str
     index: sympy.Expr
     terms: list[Term]  # all terms (legality works on `index` itself)
-    full: list[Term]  # terms that cover a whole digit span: these unify
+    full: list[Term]  # terms that cover a whole sub-dim: these unify
     const: sympy.Expr
     is_write: bool
     view: tuple[Any, ...]
-    # a read whose index does not separate into digit spans (a wrapped or
+    # a read whose index does not separate into sub-dims (a wrapped or
     # clamped expression of several node vars): no terms, no breakpoints, not
     # part of the buffer's views or the coalescing scores; emitted as written.
     # It must not read a buffer produced in the same kernel (legality).
@@ -247,7 +247,7 @@ class Access:
 def _offset_outside(
     const: sympy.Expr, stride: sympy.Expr, n: sympy.Expr, span: sympy.Expr, cmp: Cmp
 ) -> bool:
-    """The constant offset does not land inside this digit span: it is a whole
+    """The constant offset does not land inside this sub-dim: it is a whole
     number of spans, or lies below the span's stride."""
     if const.is_Integer and stride.is_Integer and n.is_Integer:
         return (int(const) // int(stride)) % int(n) == 0
@@ -257,7 +257,7 @@ def _offset_outside(
 def _full_terms(
     ts: list[Term], const: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr], cmp: Cmp
 ) -> list[Term]:
-    """Terms whose span is a whole digit of the buffer: the span divides the
+    """Terms whose span is a whole split of the buffer: the span divides the
     next-outer stride and the constant offset does not land inside the span.
     Anything else is an affine sub-range read (stride, offset, extent) and is
     left to legality."""
@@ -449,8 +449,8 @@ class Member:
         self.read_bufs = OrderedSet(b for b, _ in reads)
         self.write_bufs = OrderedSet(b for b, _ in writes)
         # filled by unify()
-        self.var_digits: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
-        self.digit_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
+        self.var_splits: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
+        self.split_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
         self.bounded: OrderedSet[sympy.Symbol] = OrderedSet()
         self.parallel: list[str] = []
         self.reduced: list[str] = []  # reduced in the kernel (loops / tiles)
@@ -469,7 +469,7 @@ class Member:
             self.cmp.eq(a.stride, b.stride) for a, b in itertools.combinations(wide, 2)
         ):
             # two terms at one stride (an unfold's i + j: overlapping windows)
-            # are not digits of the buffer: no structure, emitted as written;
+            # are not splits of the buffer: no structure, emitted as written;
             # legality refuses any in-kernel reader of such a write
             return Access(buf, index, [], [], sympy.S.Zero, is_w, (), True)
         full = _full_terms(ts, c, self.ranges, self.cmp)
@@ -633,7 +633,7 @@ class Member:
 
     def atoms_of(self, v: sympy.Symbol) -> list[str]:
         """Atoms of var v, outer to inner."""
-        return [self.digit_atom[(v, p)] for p, _ in reversed(self.var_digits[v])]
+        return [self.split_atom[(v, p)] for p, _ in reversed(self.var_splits[v])]
 
 
 class _UF:
@@ -654,7 +654,7 @@ class _UF:
 class _Points:
     """Breakpoints of one var or buffer: hard split places plus soft ends. A
     var starts at its place 1; a buffer has no place of its own unless the
-    kernel writes it (the writer's stride-1 digit): an input's places are
+    kernel writes it (the writer's stride-1 split): an input's places are
     only those its readers' terms and the split seeds put there, so a term
     refines its var only where another access put a place inside its span
     (INDEX_EXPR_DIGITS.md: the base point mapped through a term's `lo` was
@@ -681,22 +681,22 @@ class _Points:
         return True
 
 
-Digit = tuple[sympy.Expr, sympy.Expr, str, sympy.Symbol, sympy.Expr]
+Split = tuple[sympy.Expr, sympy.Expr, str, sympy.Symbol, sympy.Expr]
 
 
-def _chains(m: Member) -> dict[str, list[Digit]]:
-    """The member's flat digit chains per role, innermost digit first: (flat
+def _chains(m: Member) -> dict[str, list[Split]]:
+    """The member's flat split chains per role, innermost split first: (flat
     place, size, atom, var, place within the var), the flat place being the
-    digit's place within its var times the ranges of the inner vars of the
+    split's place within its var times the ranges of the inner vars of the
     same role (the node's row-major index, as Inductor's is_compatible reads
     the node's ranges)."""
-    out: dict[str, list[Digit]] = {}
+    out: dict[str, list[Split]] = {}
     for role, vs in (("iter", m.iter_vars), ("reduce", m.reduce_vars)):
-        chain: list[Digit] = []
+        chain: list[Split] = []
         inner: sympy.Expr = sympy.S.One
         for v in reversed(vs):
-            for p, q in m.var_digits.get(v, []):
-                chain.append((p * inner, q / p, m.digit_atom[(v, p)], v, p))
+            for p, q in m.var_splits.get(v, []):
+                chain.append((p * inner, q / p, m.split_atom[(v, p)], v, p))
             inner = inner * m.ranges[v]
         out[role] = chain
     return out
@@ -708,30 +708,30 @@ def default_align(
     """unify's post-pass: co-iterate by Inductor's grouping (REALIZER_SHAPES.md).
     Inductor's node schedule co-iterates nodes of one numel with no access
     linking them; here the members the parsed links left on their own loop
-    vars take the reference's when their flat digit chains agree. The
+    vars take the reference's when their flat split chains agree. The
     reference is the first reduction member, else the first linked member,
     else the first member; its atoms are the kernel's. Every other atom is a
     candidate; the members holding candidates form components (connected
     through candidate atoms), each matched through one anchor, its first
     member in topological order: the anchor's iter chain against the
     reference's iter chain and its reduce chain against the reference's,
-    digit by digit by flat place and size (`Cmp.eq`; a symbolic place it
+    split by split by flat place and size (`Cmp.eq`; a symbolic place it
     cannot prove is no match), an atom the anchor already shares with the
     reference having to sit where the reference has it. A pointwise anchor
     whose chain does not match the reference's iter chain may match its
     iter chain followed by its reduce chain (Inductor's `numel == numel *
-    rnumel` with is_compatible: the reduce digits innermost), taking the
+    rnumel` with is_compatible: the reduce splits innermost), taking the
     reduce loop vars; its placement, inside the reduction's loop or in a
     sibling loop after it, is `_insert`'s and Inductor's node schedule's
     as before. A rename is per loop var, applied to every holder; a
     component renames every candidate the match names or nothing.
-    When no arm matches because one candidate digit spans a run of
-    reference digits at its flat place (resnet's max-pool `p0[1024]` against
-    `l0[64] x l1[16]`), the third arm asks for a split of that digit at the
+    When no arm matches because one candidate sub-dims a run of
+    reference splits at its flat place (resnet's max-pool `p0[1024]` against
+    `l0[64] x l1[16]`), the third arm asks for a split of that split at the
     first reference boundary: a seed `{(member, var position): place}` the
     caller feeds back through `Kernel`'s split refinement, after which the
     pieces match by flat place and size. Only the candidate is ever split;
-    a reference digit spanning several candidate digits is no match.
+    a reference split spanning several candidate splits is no match.
     Legality proves every in-kernel read on the real indices after.
     Returns ((member, arm) pairs, the wanted split): the arm is "" or " (r)".
     A component is renamed through its anchor's chain only: a member of it
@@ -776,7 +776,7 @@ def default_align(
             comp[a] = root
 
     def match(
-        chain: list[Digit], ref_chain: list[Digit], rename: dict[str, str]
+        chain: list[Split], ref_chain: list[Split], rename: dict[str, str]
     ) -> bool:
         if len(chain) != len(ref_chain):
             return False
@@ -790,8 +790,8 @@ def default_align(
                 return False
         return True
 
-    def seed(anchor: Member, chain: list[Digit], ref_chain: list[Digit]) -> bool:
-        # the first candidate digit that spans whole reference digits from
+    def seed(anchor: Member, chain: list[Split], ref_chain: list[Split]) -> bool:
+        # the first candidate split that spans whole reference splits from
         # its flat place: cut it at the first boundary
         j = 0
         for fp, q, a, v, p in chain:
@@ -830,7 +830,7 @@ def default_align(
                 continue
             # the third arm: a split seed, applied by the caller's refinement.
             # A pointwise anchor whose iter chain spans numel * rnumel is
-            # seeded against `iter ++ reduce` (the reduce digits innermost),
+            # seeded against `iter ++ reduce` (the reduce splits innermost),
             # not against the iter chain of a reference whose total it does
             # not share (a dropout mask over a softmax row x its 8 columns
             # splits 68248 at 8, not at 8531)
@@ -857,7 +857,7 @@ def default_align(
             if not any(a in rename for a in m.parallel + m.reduced):
                 continue
             aligned.append((m.name, arm))
-            m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
+            m.split_atom = {k: rename.get(a, a) for k, a in m.split_atom.items()}
             m.parallel = [rename.get(a, a) for a in m.parallel]
             m.reduced = [rename.get(a, a) for a in m.reduced]
             m.reads = {
@@ -877,11 +877,11 @@ def unify(
     cmp: Cmp | None = None,
     split: dict[tuple[str, int], int] | None = None,
 ) -> dict[str, sympy.Expr]:
-    """Refine members' vars and buffers into digits until all accesses agree;
-    union digits linked by an access. An input has no place of its own (see
-    _Points). Fills each member's digits, atoms and
+    """Refine members' vars and buffers into splits until all accesses agree;
+    union splits linked by an access. An input has no place of its own (see
+    _Points). Fills each member's splits, atoms and
     roles; returns atom -> size. Members whose structure cannot be expressed
-    (non-divisible chain, incomparable symbolic places, two digits of one var
+    (non-divisible chain, incomparable symbolic places, two splits of one var
     on one atom) get `bad` set."""
     cmp = cmp or Cmp()
     written = OrderedSet(b for m in members for b in m.write_bufs)
@@ -943,7 +943,7 @@ def unify(
                         continue
                     changed |= vp.add(cmp.div(q, t.stride) * t.lo, end, cmp)
 
-    # digit chains: splits (all inside the span) plus a top. The top is the
+    # split chains: splits (all inside the span) plus a top. The top is the
     # var's range when the chain divides it, else the smallest end at or
     # beyond the range that it divides, else R * ceil(range / R) for the
     # outermost split R (a masked split: the var is bounded and the lowering
@@ -979,7 +979,7 @@ def unify(
         if chains.get(a.buf) is None and a.full:
             bad.setdefault(m.name, f"non-divisible split of buffer {a.buf}")
 
-    def digits(
+    def splits(
         chain: list[sympy.Expr], lo: sympy.Expr, hi: sympy.Expr
     ) -> list[tuple[sympy.Expr, sympy.Expr]]:
         ps = [p for p in chain if cmp.leq(lo, p) and cmp.leq(p, hi)]
@@ -996,7 +996,7 @@ def unify(
             ch = chains[(m.name, t.var)]
             if ch is None:
                 continue
-            for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+            for p, _ in splits(ch, t.lo, term_hi(ch, t)):
                 uf.union(
                     ("v", m.name, t.var, p),
                     ("b", a.buf, cmp.sv.simplify(t.stride * cmp.div(p, t.lo))),
@@ -1023,7 +1023,7 @@ def unify(
         return names[a]
 
     for m in members:
-        m.var_digits, m.digit_atom, m.bounded = {}, {}, OrderedSet()
+        m.var_splits, m.split_atom, m.bounded = {}, {}, OrderedSet()
         m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
         seen: OrderedSet[str] = OrderedSet()
         for i, v in enumerate(m.vars):
@@ -1033,16 +1033,16 @@ def unify(
             if not cmp.eq(ch[-1], m.ranges[v]):
                 m.bounded.add(v)
             ds = list(itertools.pairwise(ch))
-            m.var_digits[v] = ds
+            m.var_splits[v] = ds
             atoms = []
             for p, _ in ds:
                 raw = uf.find(("v", m.name, v, p))
                 a_ = name(raw)
-                m.digit_atom[(v, p)] = a_
+                m.split_atom[(v, p)] = a_
                 if raw in conflicts:
                     bad.setdefault(m.name, f"conflicting sizes on atom {a_}")
                 if a_ in seen:
-                    bad.setdefault(m.name, f"two digits of {m.name} on atom {a_}")
+                    bad.setdefault(m.name, f"two splits of {m.name} on atom {a_}")
                 seen.add(a_)
                 atoms.append(a_)
             (m.parallel if i < m.n_iter else m.reduced).extend(reversed(atoms))
@@ -1052,7 +1052,7 @@ def unify(
                 ch = chains[(m.name, t.var)]
                 if ch is None:
                     continue
-                for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+                for p, _ in splits(ch, t.lo, term_hi(ch, t)):
                     atoms_.add(name(uf.find(("v", m.name, t.var, p))))
             (m.writes if a.is_write else m.reads).setdefault(
                 a.buf, OrderedSet()
@@ -1173,7 +1173,7 @@ class Kernel:
             m, v = named[n], named[n].vars[i]
             if (n, i) in self.refined:
                 pieces = "x".join(
-                    str(q / p) for p, q in reversed(m.var_digits.get(v, []))
+                    str(q / p) for p, q in reversed(m.var_splits.get(v, []))
                 )
                 self.moves.append(f"size_default:{n} (split {m.ranges[v]}={pieces})")
             else:
@@ -1188,9 +1188,6 @@ class Kernel:
                 break
             aligned += more
         self.moves += [f"size_default:{n}{arm}" for n, arm in aligned]
-        self.moves += [
-            f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque
-        ]
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
         # (row atoms in flat order, chunk) and the input it was keyed by
@@ -1199,7 +1196,7 @@ class Kernel:
         levels: dict[str, str] = {}  # member name -> grid-reduced atom
         for name_, v in (grid_reduced or {}).items():
             m = next(x for x in members if x.name == name_)
-            if v in m.var_digits:
+            if v in m.var_splits:
                 levels[name_] = m.atoms_of(v)[0]
         # (reader, writer, storage) -> the reader's maps onto the writer's write
         # of the storage's old value: all identity (Inductor's fusable_weak_dep:
@@ -1249,7 +1246,7 @@ class Kernel:
             col_vars, chunk = chunked
             for name_, vs in col_vars.items():
                 m = self.by_name[name_]
-                atoms = [a for v in vs if v in m.var_digits for a in m.atoms_of(v)]
+                atoms = [a for v in vs if v in m.var_splits for a in m.atoms_of(v)]
                 if not atoms or any(a not in m.reduced for a in atoms):
                     self.error = f"chunked rows: {name_} does not reduce {atoms}"
                     return
@@ -1267,7 +1264,7 @@ class Kernel:
                 return [
                     a
                     for v in m.vars
-                    if v in m.var_digits
+                    if v in m.var_splits
                     for a in m.atoms_of(v)
                     if a in rows
                 ]
@@ -1294,7 +1291,7 @@ class Kernel:
             self.chunked = (rows, chunk)
             self.finalize["chunk"] = "wrapper"
             for name_ in col_vars:
-                self.moves.append(f"chunk:{name_}.{{{', '.join(rows)}}}")
+                self.moves.append(f"blocked:{name_}.{{{', '.join(rows)}}}")
         common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
         for m in self.members[1:]:
             common &= OrderedSet(m.parallel + m.grid_reduced)
@@ -1608,10 +1605,10 @@ class Kernel:
     def show(self, real: Any = None) -> str:
         """The placement tree over the kernel's loop vars (l0, l1, ...; a
         node var is a product of loop vars); with a realization, each loop
-        var is marked tile or seq as realized."""
+        var is marked block or loop as realized."""
         head = f"loop vars {dict(sorted(self.sizes.items()))} grid {self.grid}"
         if self.chunked:
-            head += f" chunk {{{', '.join(self.chunked[0])}}} x {self.chunked[1]}"
+            head += f" blocked {{{', '.join(self.chunked[0])}}} x {self.chunked[1]}"
         if self.finalize:
             head += f" finalize {self.finalize}"
         lines = [head]
@@ -1634,7 +1631,7 @@ class Kernel:
                 kind = ""
                 if real is not None and t.atom in real.indices:
                     dim = real.indices[t.atom].dim
-                    inner = "seq" if dim in real.looped else "tile"
+                    inner = "loop" if dim in real.looped else "block"
                     kind = f" ({'grid' if dim.name[0] in 'xyz' else inner})"
                 lines.append(
                     "  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:"
@@ -1659,7 +1656,7 @@ def _view_box(
     strides form a mixed radix (each at least the span of the dims below:
     an address decodes to one multi-index), the view has the base's strides,
     and its offset decomposes over them, largest stride first, with every
-    digit's range inside the base's. None when any step is unproven."""
+    split's range inside the base's. None when any step is unproven."""
     bsize, bstride = base
     if len(size) != len(bsize):
         return None
@@ -1710,10 +1707,10 @@ def _disjoint_views(m: Member, a: str, o: Member, b: str, cmp: Cmp) -> int | Non
 
 
 def contiguous_atom(m: Member, a: Access) -> str | None:
-    """The atom of the stride-1 digit of an access, if any."""
+    """The atom of the stride-1 split of an access, if any."""
     for t in a.terms:
-        if t.stride == 1 and (t.var, t.lo) in m.digit_atom:
-            return m.digit_atom[(t.var, t.lo)]
+        if t.stride == 1 and (t.var, t.lo) in m.split_atom:
+            return m.split_atom[(t.var, t.lo)]
     return None
 
 
@@ -1725,9 +1722,9 @@ def min_strides(members: list[Member]) -> dict[str, sympy.Expr]:
         for a in m.accesses:
             for t in a.terms:
                 hi = t.hi if t.hi is not None else m.ranges[t.var]
-                for p, _ in m.var_digits.get(t.var, []):
+                for p, _ in m.var_splits.get(t.var, []):
                     if cmp.leq(t.lo, p) and cmp.leq(p, hi):
-                        atom = m.digit_atom[(t.var, p)]
+                        atom = m.split_atom[(t.var, p)]
                         s = cmp.sv.simplify(t.stride * cmp.div(p, t.lo))
                         if atom not in out or cmp.lt(s, out[atom]):
                             out[atom] = s

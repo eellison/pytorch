@@ -202,9 +202,9 @@ def _slots(
                 divisor, need, i = divisor * size, sv.simplify(need / size), i - 1
             elif sv.statically_known_multiple_of(size, need):
                 for m in kernel.members:
-                    for v, ds in m.var_digits.items():
+                    for v, ds in m.var_splits.items():
                         for p, _ in ds:
-                            if m.digit_atom[(v, p)] == a:
+                            if m.split_atom[(v, p)] == a:
                                 key = (m.name, m.vars.index(v))
                                 return None, {key: sv.simplify(p * need)}
                 return None, None
@@ -704,7 +704,7 @@ def _realize_generalized_levels(
     chunked: dict[str, tuple[str, sympy.Expr, int]] = {}  # hi -> (lo, rows, chunk)
     for name, pos in kernel.split:
         m, v = kernel.by_name[name], kernel.by_name[name].vars[pos]
-        atoms = m.atoms_of(v) if v in m.var_digits else []
+        atoms = m.atoms_of(v) if v in m.var_splits else []
         if len(atoms) == 2 and atoms[0] in kernel.finalize:
             hi, lo = atoms
             chunked[hi] = (lo, m.ranges[v], int(kernel.sizes[lo]))

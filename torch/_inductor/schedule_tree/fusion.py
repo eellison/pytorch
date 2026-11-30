@@ -92,7 +92,7 @@ class ShadowRecord:
     # lowering at codegen reproduced the fusion-time program text (None: the
     # kernel was lowered once)
     idempotent: bool | None = None
-    opaque: int = 0  # accesses emitted as written (no digit spans)
+    opaque: int = 0  # accesses emitted as written (no sub-dims)
     mutations: int = 0  # members writing a second name of a graph buffer's storage
     aliases: int = 0  # members writing a view of another buffer (a cat input)
     scatters: int = 0  # members writing through a gathered address
@@ -429,7 +429,7 @@ def plan_kernel(
     split = dict(split or {})
     refined = OrderedSet(refined or ())
     kernel = Kernel(members, split, grid_reduced, refined, chunked)
-    # the size default's third arm: a candidate digit split at a reference
+    # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
         if kernel.error or not kernel.wanted_split:
@@ -573,7 +573,7 @@ def _split_candidates(
             a for o in members if o is not m for a in o.parallel
         )
         for v in m.reduce_vars:
-            atoms = OrderedSet(m.atoms_of(v)) if v in m.var_digits else OrderedSet()
+            atoms = OrderedSet(m.atoms_of(v)) if v in m.var_splits else OrderedSet()
             if not atoms & parallel_elsewhere:
                 continue
             rows = sv.optimization_hint(m.ranges[v])
@@ -585,7 +585,7 @@ def _split_candidates(
                 for o in members
                 if o.is_reduction
                 for u in o.reduce_vars
-                if u in o.var_digits and atoms & OrderedSet(o.atoms_of(u))
+                if u in o.var_splits and atoms & OrderedSet(o.atoms_of(u))
             }
             if (
                 all(splittable(o.rtype) for o in members if o.name in levels)
