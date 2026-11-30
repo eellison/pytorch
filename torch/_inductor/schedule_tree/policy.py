@@ -82,9 +82,10 @@ def _plan_pair(
     ]
     members = [Member.from_scheduler_node(s) for s in snodes]
     if chunk is None:
-        chunk = split_chunk(
-            V.graph.sizevars.optimization_hint(nrow), snodes[0].get_device()
-        )
+        device = snodes[0].get_device()
+        if device is None:
+            raise AssertionError(f"{snodes[0].get_name()}: no device")
+        chunk = split_chunk(V.graph.sizevars.optimization_hint(nrow), device)
     chunked = ({m.name: list(m.reduce_vars) for m in members[len(row) :]}, chunk)
     plan, why = plan_or_decline(
         scheduler,

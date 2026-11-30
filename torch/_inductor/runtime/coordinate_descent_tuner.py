@@ -193,9 +193,15 @@ class CoordescTuner:
             return True
 
         min_block = (self.inductor_meta.get("min_blocks") or {}).get(name)
-        legacy = {"XBLOCK": "min_xblock", "R0_BLOCK": "min_rblock"}.get(name)
-        if legacy is not None and self.inductor_meta.get(legacy) is not None:
-            min_block = max(min_block or 1, self.inductor_meta[legacy])
+        legacy = (
+            self.inductor_meta.get("min_xblock")
+            if name == "XBLOCK"
+            else self.inductor_meta.get("min_rblock")
+            if name == "R0_BLOCK"
+            else None
+        )
+        if legacy is not None:
+            min_block = max(min_block or 1, legacy)
         if min_block is not None and val < min_block:
             return True
 

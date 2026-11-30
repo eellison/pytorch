@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import sympy
 
@@ -41,6 +41,7 @@ from ..codegen.simd import (
 )
 from ..codegen.triton import (
     is_sympy_integer_like,
+    TritonCSE,
     TritonKernel,
     TritonOverrides,
     TritonSymbols,
@@ -580,6 +581,8 @@ class Emitter:
                     if q.role == "workspace" and q.dtype == prm.dtype
                 ]
                 total = sympy.Add(*[sympy.Mul(*q.shape) for q in same])
+                if prm.dtype is None:
+                    raise AssertionError(f"workspace {prm.name} has no dtype")
                 ptr, outer, off = k.args.workspace(total, False, dtype=prm.dtype)
                 for q in same:
                     self.workspace[q] = (ptr, outer, off)
@@ -696,7 +699,7 @@ class Emitter:
         identity guard feeding it and the fold into the carry."""
         from .loopir import defs, reads
 
-        out: OrderedSet[int] = OrderedSet()
+        out: OrderedSet[Any] = OrderedSet()
         for lp in walk(self.p.body):
             if not isinstance(lp, Loop) or self.p.chunk_of(lp.dim) is None:
                 continue
@@ -752,6 +755,8 @@ class Emitter:
                 lo, hi = sv(off), sv(off + size)
             reduced = f"{outer}[{lo} : {hi}].view({parts}, {numel}).{op}(dim=0)"
             buffer = V.graph.get_buffer(part.buf)
+            if not isinstance(buffer, ir.Buffer):
+                raise AssertionError(f"partial output {part.buf} is {type(buffer)}")
             shape = [sv(s) for s in buffer.get_layout().size]
             reduced += f".view([{', '.join(shape)}])"
             spec = buffer.get_output_spec()
@@ -775,8 +780,9 @@ class Emitter:
     def tile_shape(self, dims: list[Dim]) -> tuple[str, ...]:
         shape = ["1"] * self.k.triton_tensor_ndim()
         for d in dims:
-            if self.k.axis[d] is not None:
-                shape[self.k.axis[d]] = self.block_name(d)
+            axis = self.k.axis[d]
+            if axis is not None:
+                shape[axis] = self.block_name(d)
         return tuple(shape)
 
     def mask(self, env: Env, s: Mask) -> None:
@@ -1010,6 +1016,8 @@ class Emitter:
                 # value's shape and dtype as the lowering typed it
                 dtype, shape = s.out.dtype, self.tile_shape(list(s.out.dims))
                 v = constant_repr(v)
+            if dtype is None:
+                raise AssertionError(f"reduction identity for {s.out} has no dtype")
             c = update_constant_dtype(args[2], s.kwargs["identity_dtype"], dtype)
             self.val[s.out] = self.k.cse.generate(
                 self.k.compute,
@@ -1365,12 +1373,13 @@ class Emitter:
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         outs = values(s.out)
         step = env.loop is not None and env.loop.dim is self.chunked
-        if step and any(d is self.chunked for d in s.axes):
+        chunked = self.chunked
+        if step and chunked is not None and any(d is chunked for d in s.axes):
             # the per-step chunk of a chunked grid loop, as codegen_body
             # spells it: the plain reduce along the chunk axis, unbroadcast
             # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts);
             # the split move's tile reduce takes the whole-tile path
-            (v,), (out,), axis = vals, outs, self.k.axis[self.chunked]
+            (v,), (out,), axis = vals, outs, self.k.axis[chunked]
             fn = get_triton_reduction_function(s.rtype)
             shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
             res = k.cse.generate(code, f"{fn}({v}, {axis})", dtype=v.dtype, shape=shape)
@@ -1390,7 +1399,8 @@ class Emitter:
             v, i = vals
             expr = f"tl.broadcast_to({i}, {v}.shape)"
             vals[1] = k.cse.generate(code, expr, dtype=i.dtype, shape=v.shape)
-        dims = sorted(s.axes, key=lambda d: -k.axis[d])
+        # a reduced dim is a tile axis (the realization gives it one)
+        dims = sorted(s.axes, key=lambda d: -cast(int, k.axis[d]))
         for d in dims:
             last = d is dims[-1]
             # TritonKernel's final_reduction casts the result inline
@@ -1423,6 +1433,8 @@ class Emitter:
             )
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):
+            if dt is None:
+                raise AssertionError(f"reduce result {o} has no dtype")
             self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
             self.outside.add(self.val[o])  # TritonKernel.reduction's results (6504)
             # a reduce result is never re-broadcast (a per-step chunk enters
@@ -1432,8 +1444,14 @@ class Emitter:
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
         outs = values(s.out)
-        for out, val in zip(outs, values(s.value)):
+        # the init constants, one per accumulator component
+        consts: tuple[Any, ...] = (
+            tuple(s.value) if isinstance(s.value, (tuple, list)) else (s.value,)
+        )
+        for out, val in zip(outs, consts):
             dt = out.dtype
+            if dt is None:
+                raise AssertionError(f"accumulator {out} has no dtype")
             if s.scan:
                 expr = k.scan_acc_init_expr(dt)
             else:
@@ -1486,7 +1504,8 @@ class Emitter:
                 "schedule_tree: a tuple fold read outside its loop"
             )
         (acc,), (v,) = accs, vals
-        expr = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)
+        # a string, or the ops handler's variable (then generate returns it)
+        expr: Any = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)
         shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
         if mask is not None:
             # TritonKernel's spelling: combine, then keep acc off the mask
@@ -1501,7 +1520,11 @@ class Emitter:
         helper."""
         k = self.k
         vals = tuple(self.val[v] for v in values(s.value))
-        dtypes = tuple(o.dtype for o in values(s.out))
+        if any(o.dtype is None for o in values(s.out)):
+            raise AssertionError(f"{type(s).__name__} result without a dtype")
+        dtypes: tuple[torch.dtype, ...] = tuple(
+            cast(torch.dtype, o.dtype) for o in values(s.out)
+        )
         if isinstance(s, Scan):
             fn = ir.REDUCTION_COMBINE_FN[s.rtype]
 
@@ -1556,7 +1579,10 @@ class Emitter:
             for key in [key for key, v in d.items() if v not in self.outside]:
                 del d[key]
             e = e.parent
-        self.k.cse._load_index_states.clear()  # TritonCSE.invalidate's half
+        cse = self.k.cse
+        if not isinstance(cse, TritonCSE):
+            raise AssertionError(f"expected TritonCSE, got {type(cse).__name__}")
+        cse._load_index_states.clear()  # TritonCSE.invalidate's half
 
     def loop(self, env: Env, lp: Loop) -> None:
         """The loop body is built in a child env and spliced after the parent

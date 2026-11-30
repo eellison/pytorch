@@ -267,8 +267,9 @@ class _Recorder(DefaultHandler):
             # branch issues every load inside the step loop
             while (
                 region.parent is not None
-                and region.loop.dim not in span
-                and self.lw.prog.chunk_of(region.loop.dim) is None
+                and (loop := region.loop) is not None
+                and loop.dim not in span
+                and self.lw.prog.chunk_of(loop.dim) is None
             ):
                 region = region.parent
         chain = self.region.chain()
@@ -546,11 +547,14 @@ class _Recorder(DefaultHandler):
             raise NotImplementedError(
                 f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
             )
+        body = producer.member.body
+        if body is None:
+            raise AssertionError(f"schedule_tree: {producer.name} has no body")
         self.recomputing += 1
         saved, self.leaf = self.leaf, producer
         lw.recompute_value = None
         try:
-            producer.member.body(exprs, [])
+            body(exprs, [])
         finally:
             self.leaf = saved
             self.recomputing -= 1
@@ -746,6 +750,7 @@ class _Recorder(DefaultHandler):
                 else "argmin_with_value"
             )
         elif rt.arity > 1:
+            mid_rtype, mid_dtypes = rtype, ()
             out_dtypes = (
                 tuple(dtype)
                 if isinstance(dtype, (tuple, list))
@@ -753,6 +758,7 @@ class _Recorder(DefaultHandler):
             )
         else:
             out_dtypes = (dtype,)
+            mid_rtype, mid_dtypes = rtype, ()
         done: list[Dim] = []
         for i, level in enumerate(levels):
             last = i == len(levels) - 1
@@ -777,9 +783,9 @@ class _Recorder(DefaultHandler):
                     raise NotImplementedError(
                         "schedule_tree: per-step carry without a step mask"
                     )
-                idents = ir.Reduction.default_value(rtype, src_dtype)
-                idents = (
-                    tuple(idents) if isinstance(idents, (tuple, list)) else (idents,)
+                default = ir.Reduction.default_value(rtype, src_dtype)
+                idents: tuple[Any, ...] = (
+                    tuple(default) if isinstance(default, (tuple, list)) else (default,)
                 )
                 masked = []
                 for v, c in zip(vals, idents):
@@ -972,7 +978,7 @@ class _Recorder(DefaultHandler):
         key = ("sort", axis, vals, stable, descending)
 
         def make() -> Any:
-            outs = tuple(self.lw.prog.value() for _ in vals)
+            outs = (self.lw.prog.value(), self.lw.prog.value())
             stmt = Sort(vals, axis, outs, stable, descending)
             return self.along(stmt, outs, dtypes)
 
@@ -1271,6 +1277,8 @@ class Lowering:
             # a read renamed to a fallback mutator's output (a MutationOutput,
             # NoneLayout) is described by the storage it stands for; the
             # pointer is the real storage's either way (KernelArgs.input)
+            if isinstance(buf, ir.TorchBindObject):
+                raise NotImplementedError(f"schedule_tree: torchbind input {name}")
             desc = buf
             if not isinstance(buf.layout, ir.Layout):
                 desc = V.graph.get_buffer(real.get(name, name))
@@ -1483,9 +1491,11 @@ class Lowering:
                 raise NotImplementedError(f"{leaf.name}: {var} overruns its slots")
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
-        n = leaf.member.n_iter
+        n, body = leaf.member.n_iter, leaf.member.body
+        if body is None:
+            raise AssertionError(f"schedule_tree: {leaf.name} has no body")
         with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
-            leaf.member.body(leaf.syms[:n], leaf.syms[n:])
+            body(leaf.syms[:n], leaf.syms[n:])
 
     def recompute_exprs(
         self, consumer: Leaf, buf: str, index: sympy.Expr

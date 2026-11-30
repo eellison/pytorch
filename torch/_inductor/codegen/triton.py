@@ -3637,17 +3637,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     # The current env's buffers and CSE scope, read and assigned through the
     # kernel as before (Kernel.__init__, swap_buffers, indirect_load, the
     # template subgraph swap and the schedule tree's Emitter all assign them).
-    body = _env_field("body")
-    indexing_code = _env_field("indexing_code")
-    loads = _env_field("loads")
-    compute = _env_field("compute")
-    stores = _env_field("stores")
+    # Kernel / SIMDKernel own these as plain attributes, and pyrefly wants an
+    # override to be an attribute too; the env indirection is the point here.
+    body = _env_field("body")  # pyrefly: ignore [bad-override]
+    indexing_code = _env_field("indexing_code")  # pyrefly: ignore [bad-override]
+    loads = _env_field("loads")  # pyrefly: ignore [bad-override]
+    compute = _env_field("compute")  # pyrefly: ignore [bad-override]
+    stores = _env_field("stores")  # pyrefly: ignore [bad-override]
     post_loop_combine = _env_field("post_loop_combine")
     post_loop_store = _env_field("post_loop_store")
-    cse = _env_field("cse")
-    range_trees = _env_field("roots")
-    _load_mask = _env_field("pred")
-    _load_other = _env_field("pred_other")
+    cse = _env_field("cse")  # pyrefly: ignore [bad-assignment]
+    range_trees = _env_field("roots")  # pyrefly: ignore [bad-assignment]
+    _load_mask = _env_field("pred")  # pyrefly: ignore [bad-assignment]
+    _load_other = _env_field("pred_other")  # pyrefly: ignore [bad-assignment]
 
     def open_segment(self) -> None:
         """Start the next body segment: a level over the current env whose CSE
@@ -5656,8 +5658,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return f"{value}[{', '.join(sizes)}]", new_shape
 
     def reduction_collapse_dims(
-        self, buffer, value: CSEVariable, dtype: torch.dtype
-    ) -> CSEVariable:
+        self, buffer, value: CSEVariable | str, dtype: torch.dtype | None
+    ) -> CSEVariable | str:
         """
         Reshape to RBLOCK, collapsing all reduction dims.
         """
@@ -5704,7 +5706,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """Accumulator init: one statement per component, named after the
         result var (`_ACC_COMPONENTS`)."""
         default = ir.Reduction.default_accumulator(rtype, src_dtype)
-        defaults = default if isinstance(default, tuple) else (default,)
+        defaults: tuple[Any, ...] = (
+            default if isinstance(default, tuple) else (default,)
+        )
         acc_dtype, acc_type = upcast_acc_dtype(src_dtype), triton_acc_type(src_dtype)
         shape_str, accs = f"[{', '.join(shape)}]", []
         for i, pattern in enumerate(_ACC_COMPONENTS.get(rtype, ("_{}",))):
@@ -5774,7 +5778,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         buffer,
         rtype: str,
         src_dtype: torch.dtype,
-        values: tuple[CSEVariable, ...],
+        values: tuple[CSEVariable | str, ...],
         dtype: torch.dtype | None = None,
         axis: int | None = None,
         out: Sequence[CSEVariable | None] | None = None,
@@ -5806,14 +5810,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return self._reduce_argreduce(
                 buffer, rtype, value, index, axis, out, whole_tile, resize
             )
+        # the string lane index belongs to the argreduce above
+        if not all(isinstance(v, CSEVariable) for v in values):
+            raise AssertionError(f"reduce_tile {rtype}: string operand in {values}")
+        tiles = cast(tuple[CSEVariable, ...], values)
         if is_welford_reduction(rtype):
-            return self._reduce_welford(buffer, values, dtype, axis, out, resize)
+            return self._reduce_welford(buffer, tiles, dtype, axis, out, resize)
         if rtype == "online_softmax_reduce":
-            mx, sm = values
+            mx, sm = tiles
             if out is None:
                 _, shape = resize("_", mx.shape)
-                out = (self.cse.newvar(dtype=dtype, shape=shape) for _ in values)
+                out = tuple(self.cse.newvar(dtype=dtype, shape=shape) for _ in tiles)
             rmax, rsum = out
+            if rmax is None or rsum is None:
+                raise AssertionError("online_softmax_reduce: out needs two variables")
             policy = f"{config.use_fast_math}, {config.strict_signed_zero}"
             fn = "triton_helpers.online_softmax_reduce("
             call = f"{fn}\n    {mx}, {sm}, {axis},\n    {policy})"
@@ -5821,9 +5831,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             lines += [f"{r} = {resize(f'{r}', None)[0]}" for r in (rmax, rsum)]
             buffer.splice("\n".join(lines))
             return (rmax, rsum)
-        if len(values) != 1:
+        if len(tiles) != 1:
             raise NotImplementedError(f"reduce_tile: {rtype}")
-        (value,) = values
+        (value,) = tiles
         rblock = self._strict_reduction_rblock()
         strict = rblock is not None and rtype in ("sum", "prod")
         fn = get_triton_reduction_function(rtype)
@@ -5861,12 +5871,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if strict and self.persistent_reduction and not multirow:
             # The persistent tile reduce is the loop's single step: the identity
             # leads so its order matches the looped accumulator.
-            identity = constant_repr(ir.Reduction.default_value(rtype, src_dtype))
+            identity = constant_repr(
+                cast("float | int", ir.Reduction.default_value(rtype, src_dtype))
+            )
             expr = f"{identity} {'*' if rtype == 'prod' else '+'} ({expr})"
 
-        if out is None:
+        var = out[0] if out is not None else None
+        if var is None:
             return (self.cse.generate(buffer, expr, dtype=dtype, shape=shape),)
-        (var,) = out
         buffer.splice(f"{var} = {expr}")
         return (var,)
 
@@ -6194,10 +6206,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                             f"expected masked_value to be a Sequence, got "
                             f"{type(masked_value)}"
                         )
-                    result_sum = self.cse.newvar(
-                        dtype=dtype, shape=cast(CSEVariable, result_var).shape
-                    )
-                    vals, out = tuple(masked_value), (result_var, result_sum)
+                    result_max = cast(CSEVariable, result_var)
+                    result_sum = self.cse.newvar(dtype=dtype, shape=result_max.shape)
+                    vals, out = tuple(masked_value), (result_max, result_sum)
                     result_var = self.reduce_tile(
                         self.compute, reduction_type, src_dtype, vals, dtype, out=out
                     )
@@ -6234,6 +6245,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
             if scalar_loop or scalar_argreduce or scalar_online_softmax:
                 self.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
+            # a plain reduction's accumulators; a tuple default's branch below
+            # splats its own
+            accs: tuple[CSEVariable, ...] = ()
+            accumulator: CSEVariable | None = None
             if not isinstance(default, tuple):
                 if reduction_type == "dot":
                     dense_sizes = self.dense_size_list()
@@ -6354,10 +6369,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self.fold(
                     self.compute, reduction_type, src_dtype, accs, vals, step_mask
                 )
-                result_sum = self.cse.newvar(
-                    dtype=dtype, shape=cast(Any, result_var).shape
-                )
-                out = (result_var, result_sum)
+                result_max = cast(CSEVariable, result_var)
+                result_sum = self.cse.newvar(dtype=dtype, shape=result_max.shape)
+                out = (result_max, result_sum)
                 result_var = self.reduce_tile(
                     self.post_loop_combine,
                     reduction_type,
@@ -6377,17 +6391,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 chunk = self.reduce_tile(
                     self.compute, reduction_type, src_dtype, (masked,), torch_acc_type
                 )
-                self.fold(
-                    self.compute, reduction_type, src_dtype, (accumulator,), chunk, None
-                )
+                self.fold(self.compute, reduction_type, src_dtype, accs, chunk, None)
                 self.post_loop_combine.writeline(f"{result_var} = {accumulator}")
             else:
+                (accumulator,) = accs
                 mask = None if reduction_type == "dot" else step_mask
                 self.fold(
                     self.compute,
                     reduction_type,
                     src_dtype,
-                    (accumulator,),
+                    accs,
                     (value,),
                     mask,
                 )
@@ -6937,6 +6950,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if partial_scan_var.shape is not None:
             shape = list(partial_scan_var.shape)
             shape[-1] = "1"
+        if partial_scan_var.dtype is None:
+            raise AssertionError(f"scan value {partial_scan_var} has no dtype")
         return self.cse.generate(
             self.compute,
             f"triton_helpers.select_one(({partial_scan_var}), {base} == ({block} - 1), dim=-1, keep_dims=True)",
@@ -7827,7 +7842,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 mutated_args.add(argname.name)
 
         # pyrefly: ignore [bad-assignment]
-        mutated_args = sorted(mutated_args)
+        mutated_names = sorted(mutated_args)
 
         for tree in self.active_range_trees():
             sizearg = SizeArg(f"{tree.prefix}numel", tree.numel)
@@ -7861,7 +7876,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if self.mix_order_reduction:
             add_constexpr_arg("RSPLIT_SIZE")
             add_constexpr_arg("NUM_STAGES")
-        return argdefs, signature, mutated_args
+        return argdefs, signature, mutated_names
 
     def kernel_meta(
         self, argdefs: list[ArgName], signature: list[Any], mutated_args: list[str]

@@ -704,9 +704,10 @@ def _realize_generalized_levels(
     chunked: dict[str, tuple[str, sympy.Expr, int]] = {}  # hi -> (lo, rows, chunk)
     for name, pos in kernel.split:
         m, v = kernel.by_name[name], kernel.by_name[name].vars[pos]
-        hi, *lo = m.atoms_of(v) if v in m.var_digits else [None]
-        if hi in kernel.finalize and len(lo) == 1:
-            chunked[hi] = (lo[0], m.ranges[v], int(kernel.sizes[lo[0]]))
+        atoms = m.atoms_of(v) if v in m.var_digits else []
+        if len(atoms) == 2 and atoms[0] in kernel.finalize:
+            hi, lo = atoms
+            chunked[hi] = (lo, m.ranges[v], int(kernel.sizes[lo]))
     lo_atoms = OrderedSet(lo for lo, _, _ in chunked.values())
     numel = sympy_product(
         chunked[a][1] if a in chunked else kernel.sizes[a] for a in grid
