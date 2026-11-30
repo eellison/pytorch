@@ -542,7 +542,8 @@ class TestOnlineSoftmax(TestCase):
 class TestScalarAccumulators(TestCase):
     """Per-row accumulators for large non-persistent inner reductions."""
 
-    MARKER = "online_softmax_reduce_scalar_combine"
+    # The per-row step reduces the tile, then folds (max, sum) into the carry.
+    MARKER = "online_softmax_combine_with_sum("
     HINT = "AutotuneHint.SCALAR_ACCUMULATORS"
     COMBO_KERNEL_CONFIG = {
         "combo_kernels": True,
@@ -638,10 +639,14 @@ class TestScalarAccumulators(TestCase):
 
     def test_unmasked_loop(self):
         # xnumel 1 and rnumel a multiple of the largest R0_BLOCK need no masks,
-        # so the combine receives a literal True mask.
+        # so the tile reduce weighs every element with a literal 1.0.
         x = torch.randn(1, 65536, device=GPU_TYPE)
         _, code = self.check_codegen(_prepare_softmax, x, -1)
-        self.assertRegex(code, r"scalar_combine\(\s+\S+, \S+, \S+, True, 1,")
+        one_weight = (
+            r"(\w+) = 1\.0\n(?:.*\n)*?"
+            r".*= triton_helpers\.online_softmax_reduce\(\n\s+\w+, \1, 1,"
+        )
+        self.assertRegex(code, one_weight)
 
     def test_combo_kernel_uses_vector_path(self):
         def f(x, y):
@@ -689,8 +694,8 @@ class TestScalarAccumulators(TestCase):
         x[8].fill_(float("inf"))
         x[9, 8192] = float("nan")
         _, code = self.check_codegen(f, x, marker=self.HINT)
-        self.assertIn("_block = triton_helpers.max_with_first_index(", code)
-        self.assertIn("_block = triton_helpers.min_with_index(", code)
+        self.assertIn(" = triton_helpers.max_with_first_index(", code)
+        self.assertIn(" = triton_helpers.min_with_index(", code)
         self.assertIn("tl.full([XBLOCK, 1], ", code)
 
     def test_arg_reductions_alone_stay_vector(self):
@@ -707,7 +712,8 @@ class TestScalarAccumulators(TestCase):
 
         x = torch.randn(16, 8200, device=GPU_TYPE)
         _, code = self.check_codegen(f, x, marker=self.HINT)
-        self.assertEqual(code.count("tl.full([XBLOCK, 1], "), 3)
+        # three plain per-row carries plus the softmax (max, sum) pair
+        self.assertEqual(code.count("tl.full([XBLOCK, 1], "), 5)
 
     def test_narrow_int_sum_beside_softmax(self):
         def f(x):
@@ -727,7 +733,7 @@ class TestScalarAccumulators(TestCase):
         if dtype.is_floating_point:
             x[2, 100] = float("nan")
         _, code = self.check_codegen(f, x, marker=self.HINT)
-        self.assertIn("_block = triton_helpers.max_with_index(", code)
+        self.assertIn(" = triton_helpers.max_with_index(", code)
 
     def test_welford_stays_vector(self):
         x = torch.randn(64, 8193, device=GPU_TYPE)
