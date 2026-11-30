@@ -164,6 +164,22 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 
+def constant_mask(
+    numel: sympy.Expr, max_block: int, grid_dim: int | None, has_zdim: bool
+) -> bool:
+    """Whether a range tree's mask is superfluous: its numel is a multiple of
+    every block it can be launched with, and, for the y grid, the launch fits
+    the y grid cap (see Note: Constant mask optimisation in
+    TritonKernel._has_constant_mask)."""
+    if V.graph.sizevars.statically_known_multiple_of(numel, max_block):
+        return (
+            grid_dim != 1
+            or has_zdim
+            or V.graph.sizevars.statically_known_leq(numel, get_max_y_grid())
+        )
+    return False
+
+
 def get_triton_reduction_function(reduction_type):
     use_helper = reduction_type in ("any", "max", "min", "prod", "fmax")
     module = "triton_helpers" if use_helper else "tl"
@@ -3400,6 +3416,96 @@ ARG_REDUCTION_TYPES = (
 )
 PLAIN_REDUCTION_TYPES = ("sum", "prod", "max", "min", "xor_sum")
 
+def scalar_accumulators(
+    features: SIMDKernelFeatures,
+    tiling_scores: Any,
+    num_reduction_dims: int,
+    cooperative: bool,
+    combo: bool,
+) -> bool:
+    """
+    Per-row accumulators for every reduction of a large inner reduction
+    loop: each block is reduced along the reduction dim before it is folded
+    into the running state, so only the per-row state stays live. The path
+    is taken around an online softmax, whose shapes were swept; the arg and
+    plain reductions fused with it (Domino cross entropy) are scalarized
+    alongside. The size, load and full-size output limits come from that
+    sweep.
+    """
+    if (
+        not config.triton.scalar_accumulators
+        # Which signed zero wins a strict max depends on the reduction
+        # block, so strict mode keeps the single-config vector path.
+        or config.strict_signed_zero
+        or combo
+        or cooperative
+        # Nested and sub-parent reductions emit extra nodes into the grid.
+        or features.indexing_node_schedule is not features.node_schedule
+        or num_reduction_dims != 1
+        or torch.version.hip is not None
+        or V.graph.get_current_device_or_throw().type != "cuda"
+        or V.graph.sizevars.optimization_hint(features.reduction_numel) <= 4096
+        or features.get_reduction_hint(tiling_scores) != ReductionHint.INNER
+    ):
+        return False
+    online_softmax_nodes = 0
+    for node in features.reduction_nodes():
+        buf = node.node
+        # tl.reduce cannot take int1; bool-typed reductions keep the vector
+        # path, which casts after the loop.
+        if not isinstance(buf, ir.ComputedBuffer) or buf.get_dtype() == torch.bool:
+            return False
+        reduction_type = buf.get_reduction_type()
+        if reduction_type == "online_softmax_reduce":
+            online_softmax_nodes += 1
+        elif reduction_type not in ARG_REDUCTION_TYPES + PLAIN_REDUCTION_TYPES:
+            return False
+    # The sweep covered kernels with one or two online softmaxes.
+    if online_softmax_nodes not in (1, 2):
+        return False
+    nodes = OrderedSet(features.scheduler_nodes())
+    produced = OrderedSet(
+        buf.get_name() for node in nodes for buf in node.get_outputs()
+    )
+    loads = OrderedSet(
+        dep
+        for node in nodes
+        for dep in node.read_writes.reads
+        if isinstance(dep, dependencies.MemoryDep) and dep.name not in produced
+    )
+    if len(loads) > 3:
+        return False
+    sizevars = V.graph.sizevars
+    full_numel = sizevars.optimization_hint(features.numel * features.reduction_numel)
+    full_size_outputs = sum(
+        any(user.node not in nodes for user in buf.users)
+        and sizevars.optimization_hint(buf.node.get_numel()) >= full_numel
+        for node in nodes
+        for buf in node.get_outputs()
+    )
+    return full_size_outputs <= 1
+
+
+def update_constant_dtype(
+    constant: Any, src_dtype: torch.dtype, dst_dtype: torch.dtype
+) -> Any:
+    "update reduction constant mask value to match dst_dtype"
+
+    # int is the only mask which may not fit within lower bitwidth,
+    # because float uses inf/-inf
+    if src_dtype.is_floating_point or src_dtype == torch.bool:
+        return constant
+
+    if src_dtype == dst_dtype or constant == 0:
+        return constant
+
+    if constant == torch.iinfo(src_dtype).max:
+        return torch.iinfo(dst_dtype).max
+    elif constant == torch.iinfo(src_dtype).min:
+        return torch.iinfo(dst_dtype).min
+    else:
+        return constant
+
 
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     """A class to represent a triton kernel and helpers to generate
@@ -5503,70 +5609,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     @functools.cached_property
     def use_scalar_accumulators(self) -> bool:
-        """
-        Per-row accumulators for every reduction of a large inner reduction
-        loop: each block is reduced along the reduction dim before it is folded
-        into the running state, so only the per-row state stays live. The path
-        is taken around an online softmax, whose shapes were swept; the arg and
-        plain reductions fused with it (Domino cross entropy) are scalarized
-        alongside. The size, load and full-size output limits come from that
-        sweep.
-        """
-        features = self.features
-        if (
-            not config.triton.scalar_accumulators
-            # Which signed zero wins a strict max depends on the reduction
-            # block, so strict mode keeps the single-config vector path.
-            or config.strict_signed_zero
-            or self.is_combo_kernel
-            or self.cooperative_reduction
-            # Nested and sub-parent reductions emit extra nodes into the grid.
-            or features.indexing_node_schedule is not features.node_schedule
-            or self.num_reduction_dims != 1
-            or torch.version.hip is not None
-            or V.graph.get_current_device_or_throw().type != "cuda"
-            or V.graph.sizevars.optimization_hint(features.reduction_numel) <= 4096
-            or features.get_reduction_hint(self.tiling_scores) != ReductionHint.INNER
-        ):
-            return False
-        online_softmax_nodes = 0
-        for node in features.reduction_nodes():
-            buf = node.node
-            # tl.reduce cannot take int1; bool-typed reductions keep the vector
-            # path, which casts after the loop.
-            if not isinstance(buf, ir.ComputedBuffer) or buf.get_dtype() == torch.bool:
-                return False
-            reduction_type = buf.get_reduction_type()
-            if reduction_type == "online_softmax_reduce":
-                online_softmax_nodes += 1
-            elif reduction_type not in ARG_REDUCTION_TYPES + PLAIN_REDUCTION_TYPES:
-                return False
-        # The sweep covered kernels with one or two online softmaxes.
-        if online_softmax_nodes not in (1, 2):
-            return False
-        nodes = OrderedSet(features.scheduler_nodes())
-        produced = OrderedSet(
-            buf.get_name() for node in nodes for buf in node.get_outputs()
+        return scalar_accumulators(
+            self.features,
+            self.tiling_scores,
+            self.num_reduction_dims,
+            self.cooperative_reduction,
+            self.is_combo_kernel,
         )
-        loads = OrderedSet(
-            dep
-            for node in nodes
-            for dep in node.read_writes.reads
-            if isinstance(dep, dependencies.MemoryDep) and dep.name not in produced
-        )
-        if len(loads) > 3:
-            return False
-        sizevars = V.graph.sizevars
-        full_numel = sizevars.optimization_hint(
-            features.numel * features.reduction_numel
-        )
-        full_size_outputs = sum(
-            any(user.node not in nodes for user in buf.users)
-            and sizevars.optimization_hint(buf.node.get_numel()) >= full_numel
-            for node in nodes
-            for buf in node.get_outputs()
-        )
-        return full_size_outputs <= 1
 
     def use_scalar_online_softmax(
         self, value: CSEVariable | tuple[CSEVariable, ...]
@@ -5853,24 +5902,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if self.persistent_reduction:
             default = ir.Reduction.default_value(reduction_type, src_dtype)
-
-            def update_constant_dtype(constant, src_dtype, dst_dtype):
-                "update reduction constant mask value to match dst_dtype"
-
-                # int is the only mask which may not fit within lower bitwidth,
-                # because float uses inf/-inf
-                if src_dtype.is_floating_point or src_dtype == torch.bool:
-                    return constant
-
-                if src_dtype == dst_dtype or constant == 0:
-                    return constant
-
-                if constant == torch.iinfo(src_dtype).max:
-                    return torch.iinfo(dst_dtype).max
-                elif constant == torch.iinfo(src_dtype).min:
-                    return torch.iinfo(dst_dtype).min
-                else:
-                    return constant
 
             def _mask_value(value, default) -> CSEVariable:
                 default = update_constant_dtype(default, src_dtype, value.dtype)
@@ -6853,6 +6884,100 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         return self.helper_functions.add(helper.getvalue(), base_name=helper_name)
 
+    def scan_masks(self) -> list[str]:
+        """The range-tree masks a scan's results carry (every tree)."""
+        masks = OrderedSet(tree.mask_name() for tree in self.range_trees)
+        self.filter_masks(masks)
+        return sorted(masks)
+
+    def scan_broadcast(self, value: CSEVariable, dtype: torch.dtype) -> CSEVariable:
+        """A scan operand cast to its compute dtype and broadcast to the dense
+        tile (tl.associative_scan wants every operand at the full shape)."""
+        value_dtype = self.cse.generate(
+            self.compute,
+            f"{value}.to({triton_compute_type(dtype)})",
+            dtype=dtype,
+            shape=value.shape,
+        )
+        return self.cse.generate(
+            self.compute,
+            f"tl.broadcast_to({value_dtype}, {self.dense_size_str()})",
+            dtype=dtype,
+            shape=tuple(self.dense_size_list()),
+        )
+
+    def scan_acc_init_expr(self, dtype: torch.dtype) -> str:
+        """The text of a looped scan's carry init: a [.., 1] tile of nan (a
+        floating dtype) or 0, in the accumulator dtype; the first step's
+        select discards it."""
+        reduced_size = self.dense_size_list()
+        reduced_size[-1] = "1"
+        default = "float('nan')" if dtype.is_floating_point else "0"
+        return (
+            f"tl.full([{', '.join(reduced_size)}], {default}, {triton_acc_type(dtype)})"
+        )
+
+    def scan_acc_init(self, dtype: torch.dtype) -> CSEVariable:
+        """A looped scan's carry, written to the body ahead of the loop."""
+        reduced_size = self.dense_size_list()
+        reduced_size[-1] = "1"
+        accumulator = self.cse.newvar(dtype=dtype, shape=reduced_size)
+        self.body.writeline(f"{accumulator} = {self.scan_acc_init_expr(dtype)}")
+        return accumulator
+
+    def scan_partial(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Callable[
+            [tuple[CSEVariable, ...], tuple[CSEVariable, ...]], tuple[CSEVariable, ...]
+        ],
+        broadcasted_values: Sequence[CSEVariable],
+        masks: list[str],
+        helper: str | None = None,
+    ) -> tuple[CSEVariable, ...]:
+        """The inclusive scan of the dense tile along the reduction axis:
+        `tl.associative_scan` with the lifted combine, one line for every
+        operand (CSE'd as one), the results carrying `masks`."""
+        if helper is None:
+            helper = self._lift_helper(combine_fn, tuple(broadcasted_values), dtypes)
+        dim = self.triton_tensor_ndim() - self.num_reduction_dims
+
+        def csv(values):
+            return " ".join(f"{value}," for value in values)
+
+        line = f"tl.associative_scan(({csv(broadcasted_values)}), {dim}, {helper})"
+        n = len(broadcasted_values)
+        cache_keys = [f"{line}, {i}, {masks}" for i in range(n)]
+        if all(self.cse.contains(cache_key) for cache_key in cache_keys):
+            return tuple(self.cse.get(cache_key) for cache_key in cache_keys)
+        result_vars = [
+            self.cse.newvar(dtype=dtype, shape=value.shape)
+            for (dtype, value) in zip(dtypes, broadcasted_values)
+        ]
+        self.compute.writeline(f"{csv(result_vars)} = {line}")
+        for result_var, cache_key in zip(result_vars, cache_keys):
+            if masks:
+                result_var.mask_vars = masks  # type: ignore[attr-defined]
+            self.cse.put(cache_key, result_var)
+        return tuple(result_vars)
+
+    def scan_last_lane(
+        self, partial_scan_var: CSEVariable, base: str = "rbase", block: str = "RBLOCK"
+    ) -> CSEVariable:
+        """The last lane of a partial scan along the reduction axis, kept as
+        size 1 (tl.reduce has no non-commutative form, so the step's running
+        total is selected, not reduced)."""
+        shape = None
+        if partial_scan_var.shape is not None:
+            shape = list(partial_scan_var.shape)
+            shape[-1] = "1"
+        return self.cse.generate(
+            self.compute,
+            f"triton_helpers.select_one(({partial_scan_var}), {base} == ({block} - 1), dim=-1, keep_dims=True)",
+            dtype=upcast_compute_type(partial_scan_var.dtype),
+            shape=shape,
+        )
+
     def scan(
         self,
         dtypes: tuple[torch.dtype, ...],
@@ -6868,9 +6993,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             raise AssertionError("expected inside_reduction")
         if self.cooperative_reduction:
             raise AssertionError("TODO")
-        masks = OrderedSet(tree.mask_name() for tree in self.range_trees)
-        self.filter_masks(masks)
-        masks = sorted(masks)
+        masks = self.scan_masks()
         if self._load_mask:
             raise AssertionError("ops.scan not supported inside ops.masked")
 
@@ -6880,84 +7003,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         dtypes = tuple(upcast_compute_type(dtype) for dtype in dtypes)
         cse_compute = functools.partial(self.cse.generate, self.compute)
         combine_helper_fn = self._lift_helper(combine_fn, values, dtypes)
-        dim = self.triton_tensor_ndim() - self.num_reduction_dims
 
         for value, dtype in zip(values, dtypes):
-            value_dtype = self.cse.generate(
-                self.compute,
-                f"{value}.to({triton_compute_type(dtype)})",
-                dtype=dtype,
-                shape=value.shape,
-            )
-            value = self.cse.generate(
-                self.compute,
-                f"tl.broadcast_to({value_dtype}, {self.dense_size_str()})",
-                dtype=dtype,
-                shape=tuple(self.dense_size_list()),
-            )
-            broadcasted_values.append(value)
-
-            acc_type = triton_acc_type(dtype)
-
+            broadcasted_values.append(self.scan_broadcast(value, dtype))
             if not self.persistent_reduction:
-                reduced_size = self.dense_size_list()
-                reduced_size[-1] = "1"
-                accumulator = self.cse.newvar(dtype=dtype, shape=reduced_size)
-                reduced_size_str = f"[{', '.join(reduced_size)}]"
+                accumulators.append(self.scan_acc_init(dtype))
 
-                default = "float('nan')" if dtype.is_floating_point else "0"
-                self.body.writeline(
-                    f"{accumulator} = tl.full({reduced_size_str}, {default}, {acc_type})"
-                )
-
-                accumulators.append(accumulator)
-
-        def csv(values):
-            return " ".join(f"{value}," for value in values)
-
-        def cse_multiple(line, values, masks, dtypes):
-            n = len(values)
-            cache_keys = [f"{line}, {i}, {masks}" for i in range(n)]
-            if all(self.cse.contains(cache_key) for cache_key in cache_keys):
-                return [self.cse.get(cache_key) for cache_key in cache_keys]
-            result_vars = [
-                self.cse.newvar(dtype=dtype, shape=value.shape)
-                for (dtype, value) in zip(dtypes, values)
-            ]
-            self.compute.writeline(
-                f"{csv(result_vars)} = {line}",
-            )
-            for result_var, cache_key in zip(result_vars, cache_keys):
-                if masks:
-                    result_var.mask_vars = masks  # type: ignore[attr-defined]
-                self.cse.put(cache_key, result_var)
-            return tuple(result_vars)
-
-        partial_scan_vars = cse_multiple(
-            f"tl.associative_scan(({csv(broadcasted_values)}), {dim}, {combine_helper_fn})",
-            broadcasted_values,
-            masks,
-            dtypes,
+        partial_scan_vars = self.scan_partial(
+            dtypes, combine_fn, broadcasted_values, masks, combine_helper_fn
         )
 
         if not self.persistent_reduction:
-            # tl.reduce doesn't work for non-commutative operators, so instead
-            # of repeating the scan op as a reduction, we use sum to select the
-            # last scan value
-            def _partial_scan_shape(var):
-                if var.shape is None:
-                    return None
-                else:
-                    shape = list(var.shape)
-                    shape[-1] = "1"
-                    return shape
-
             partial_reduce_vars = [
-                cse_compute(
-                    f"triton_helpers.select_one(({partial_scan_var}), rbase == (RBLOCK - 1), dim=-1, keep_dims=True)",
-                    dtype=upcast_compute_type(partial_scan_var.dtype),
-                    shape=_partial_scan_shape(partial_scan_var),
-                )
+                self.scan_last_lane(partial_scan_var)
                 for partial_scan_var in partial_scan_vars
             ]
             accs_next = combine_fn(tuple(accumulators), tuple(partial_reduce_vars))
@@ -7738,34 +7796,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return ()
         return None
 
-    def codegen_kernel(self, name=None) -> str:
-        """
-        Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
-        metadata, and benchmarking infra.
-        """
-
-        code = IndentedBuffer()
-
+    def size_hints(self) -> dict[str, int]:
+        """Per range tree, the next power of two of its numel hint."""
         size_hints = {}
         for prefix, numel in self.numels.items():
             if prefix_is_reduction(prefix) and not self.inside_reduction:
                 continue
-
             numel_hint = V.graph.sizevars.optimization_hint(numel)
-            size_hint = next_power_of_2(int(numel_hint))
-            size_hints[prefix] = size_hint
+            size_hints[prefix] = next_power_of_2(int(numel_hint))
+        return size_hints
 
-        if name is None:
-            code.splice(self.gen_common_triton_imports())
-            device_type = V.graph.get_current_device_or_throw().type
-            if device_type == "cpu":
-                code.splice("triton_helpers.set_driver_to_cpu()")
-            else:
-                code.splice("triton_helpers.set_driver_to_gpu()")
-
-            if config.benchmark_kernel:
-                code.splice(self.imports_for_benchmark_kernel())
-
+    def kernel_signature(self) -> tuple[list[ArgName], list[Any], list[str]]:
+        """The generated kernel's argdefs and signature (buffers, size vars,
+        numel args, block constexprs) and its mutated argument names."""
         argdefs, _, signature, _ = self.args.python_argdefs()
         # maps actual expression to SizeArg if it is in sizevars replacements
         for i, arg in enumerate(signature):
@@ -7849,7 +7892,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if self.mix_order_reduction:
             add_constexpr_arg("RSPLIT_SIZE")
             add_constexpr_arg("NUM_STAGES")
+        return argdefs, signature, mutated_args
 
+    def kernel_meta(
+        self, argdefs: list[ArgName], signature: list[Any], mutated_args: list[str]
+    ) -> tuple[TritonMeta, dict[str, Any]]:
+        """triton_meta (its configs are added once the body is known) and
+        inductor_meta of the generated kernel."""
         triton_meta_signature = signature_to_meta(
             signature, size_dtype=self.index_dtype, argdefs=argdefs
         )
@@ -7887,15 +7936,76 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
-
-        # Triton compiler includes equal_to_1 args into constants even
-        # when they are not constexpr. otherwise there may be a segfault
-        # during launching the Inductor-compiled Triton kernel.
-        # https://github.com/pytorch/pytorch/issues/120478#issuecomment-1962822307
-        # https://github.com/triton-lang/triton/blob/231efe9ed2d200be0f69a07c298e4342b08efe3d/python/triton/runtime/jit.py#L384
         for arg_num in equal_1_arg_indices(signature):  # type: ignore[index]
             triton_meta["constants"][signature[arg_num].name] = 1  # type: ignore[index,union-attr]
+        return triton_meta, inductor_meta
 
+    def heuristics_decorator(
+        self,
+        size_hints: dict[str, int],
+        signature: list[Any],
+        triton_meta: TritonMeta,
+        inductor_meta: dict[str, Any],
+    ) -> str:
+        """The @triton_heuristics decorator line for this kernel."""
+        if self.fixed_config:
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    config={self.fixed_config.config!r},
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r}
+                )
+                @triton.jit
+            """
+        elif self.inside_reduction:
+            reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    size_hints={size_hints!r},
+                    reduction_hint={reduction_hint},
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r}
+                )
+                @triton.jit
+            """
+        else:
+            hint = select_tile_hint(size_hints, signature)
+            tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
+            heuristics_line = f"""
+                @triton_heuristics.{self._get_heuristic()}(
+                    size_hints={size_hints!r}, {tile_hint}
+                    filename=__file__,
+                    triton_meta={triton_meta!r},
+                    inductor_meta={inductor_meta!r},
+                    min_elem_per_thread={self.min_elem_per_thread}
+                )
+                @triton.jit
+            """
+        return heuristics_line
+
+    def codegen_kernel(self, name=None) -> str:
+        """
+        Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
+        metadata, and benchmarking infra.
+        """
+
+        code = IndentedBuffer()
+        size_hints = self.size_hints()
+        if name is None:
+            code.splice(self.gen_common_triton_imports())
+            device_type = V.graph.get_current_device_or_throw().type
+            if device_type == "cpu":
+                code.splice("triton_helpers.set_driver_to_cpu()")
+            else:
+                code.splice("triton_helpers.set_driver_to_gpu()")
+
+            if config.benchmark_kernel:
+                code.splice(self.imports_for_benchmark_kernel())
+
+        argdefs, signature, mutated_args = self.kernel_signature()
+        triton_meta, inductor_meta = self.kernel_meta(argdefs, signature, mutated_args)
         self.triton_meta = triton_meta
         self.inductor_meta = inductor_meta
 
@@ -7935,42 +8045,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline("")
             code.splice(helper)
 
-        if self.fixed_config:
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    config={self.fixed_config.config!r},
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r}
-                )
-                @triton.jit
-            """
-        elif self.inside_reduction:
-            reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    size_hints={size_hints!r},
-                    reduction_hint={reduction_hint},
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r}
-                )
-                @triton.jit
-            """
-        else:
-            hint = select_tile_hint(size_hints, signature)
-            tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
-            heuristics_line = f"""
-                @triton_heuristics.{self._get_heuristic()}(
-                    size_hints={size_hints!r}, {tile_hint}
-                    filename=__file__,
-                    triton_meta={triton_meta!r},
-                    inductor_meta={inductor_meta!r},
-                    min_elem_per_thread={self.min_elem_per_thread}
-                )
-                @triton.jit
-            """
-        code.splice(heuristics_line)
+        code.splice(
+            self.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
+        )
         kernel_name = name or str(Placeholder.KERNEL_NAME)
         code.writeline(
             f"def {kernel_name}({', '.join(x.full_name() for x in argdefs)}):"
@@ -8317,14 +8394,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # only use a constant mask if ynumel < max_ygrid.
         # It's faster to avoid masking at all.  But it is sound to always
         # mask.
-        if V.graph.sizevars.statically_known_multiple_of(tree.numel, max_block):
-            return (
-                tree.grid_dim != 1
-                or tree.has_zdim
-                or V.graph.sizevars.statically_known_leq(tree.numel, get_max_y_grid())
-            )
-
-        return False
+        return constant_mask(tree.numel, max_block, tree.grid_dim, tree.has_zdim)
 
     def _has_constant_xmask(self) -> bool:
         xtree = self.range_trees[0]
