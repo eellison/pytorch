@@ -534,14 +534,14 @@ class _Recorder(DefaultHandler):
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
-            return self.cached(value)
+            return value
         key = (name, index)
         if key in lw.recomputed:
             return lw.recomputed[key]
         producer, exprs, identity = lw.recompute_exprs(self.leaf, name, index)
         if identity:  # same coordinates on every write atom: the stored value itself
-            lw.recomputed[key] = self.cached(value)
-            return lw.recomputed[key]
+            lw.recomputed[key] = value
+            return value
         if producer.member.is_reduction:
             raise NotImplementedError(
                 f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
@@ -561,14 +561,6 @@ class _Recorder(DefaultHandler):
             )
         lw.recomputed[key] = value
         return value
-
-    def cached(self, value: Any) -> Any:
-        """A stored value served to a later ops.load from the store cache, as
-        CSEProxy's store_cache serves it: the same variable, but the reader's
-        body sees a load (BoundVars: unbounded, dominating what it feeds), so
-        the ops computed on it from here have no value range. The Op spells
-        nothing (the Emitter binds it to the stored value's variable)."""
-        return self.lw.op(self.region, "load_cached", (value,))
 
     def store(
         self,
@@ -1249,8 +1241,6 @@ class Lowering:
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
         """The op's result dtype by Inductor's propagation rules; the IR's
         own markers are not op arguments."""
-        if name == "load_cached":
-            return args[0].dtype
         rule = getattr(DtypePropagationOpsHandler(), name, None)
         if rule is None:
             return None
