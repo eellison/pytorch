@@ -17,7 +17,6 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
-import functools
 import itertools
 from typing import Any, TYPE_CHECKING
 
@@ -41,7 +40,6 @@ from .loopir import (
     default_other,
     Dim,
     Fold,
-    gathered,
     Index,
     index_derived,
     IR_KWARGS,
@@ -255,75 +253,6 @@ class _Recorder(DefaultHandler):
             return None, canon
         spelled = self.canon(expr, spell=True)
         return (None if spelled == canon else spelled), canon
-
-    def line_key(self, addr: sympy.Expr, in_reduction: bool) -> tuple[Any, str]:
-        """TritonKernel.load's line, as far as record time knows it: the address
-        as prepare_indexing prints it (simplified under the entries' ranges,
-        the contiguous entries of a tree combined: `simplify_indexing`) over
-        canonical entry names, and its eviction clause's class (`last`: a
-        broadcast or uncoalesced address; `later`: the loaded-again decision
-        inside a reduction; empty: none). Two loads with one line are one
-        load (Inductor's text CSE), one value: its reduction cache, its
-        counts and everything downstream follow. A member's slots are not
-        entries of the kernel until spelled, so the names are keys here, not
-        program symbols."""
-        from ..codegen.simd import combine_contiguous_dims
-
-        sv, prog = V.graph.sizevars, self.lw.prog
-        slots = {ix.sym: ix for ix in prog.indices}
-        ranges = {ix.sym: ix.length for ix in prog.indices}
-        printed = addr
-        if addr.free_symbols & OrderedSet(ranges):
-            printed = sv.simplify_with_ranges(addr, ranges)
-
-        def name(dim: Dim, divisor: Any, length: Any) -> sympy.Symbol:
-            return sympy.Symbol(
-                f"k_{dim.name}_{divisor}_{length}", integer=True, nonnegative=True
-            )
-
-        for d in prog.dims:
-            entries = [
-                (x, slots[x].divisor, slots[x].length)
-                for x in printed.free_symbols
-                if x in slots and slots[x].dim is d
-            ]
-            printed = combine_contiguous_dims(
-                printed, entries, d.extent, functools.partial(name, d)
-            )
-        names = {
-            x: name(slots[x].dim, slots[x].divisor, slots[x].length)
-            for x in printed.free_symbols
-            if x in slots
-        }
-        printed = printed.xreplace(names) if names else printed
-        # TritonKernel.load's policy off the raw address: is_broadcasted over the
-        # active trees, get_strides_of_load's unit stride in some tree
-        active = active_dims(prog, in_reduction)
-        covered = dict.fromkeys(active, sympy.S.One)
-        for x in addr.free_symbols:
-            ix = slots.get(x)
-            if ix is not None and ix.dim in covered:
-                covered[ix.dim] = covered[ix.dim] * ix.length
-        broadcast = not gathered(addr, prog) and any(
-            not sv.statically_known_equals(covered[d], d.extent) for d in active
-        )
-        flat = {
-            d: sympy.Symbol(f"d_{d.name}", integer=True, nonnegative=True)
-            for d in prog.dims
-        }
-        tile = {
-            ix.sym: ModularIndexing(flat[ix.dim], ix.divisor, ix.length)
-            for ix in prog.indices
-        }
-        in_tile = sympy_subs(addr, tile)
-        coalesced = any(
-            sympy_subs(in_tile, {f: 1}) - sympy_subs(in_tile, {f: 0}) == 1
-            for f in flat.values()
-        )
-        policy = (
-            "last" if broadcast or not coalesced else "later" if in_reduction else ""
-        )
-        return printed, policy
 
     def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
         """Where a memory op on `expr` is issued: the outermost region that
@@ -575,26 +504,18 @@ class _Recorder(DefaultHandler):
                     out,
                     self.in_reduction,
                     spelled=spelled,
-                    line_key=line,
                 )
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
                 return lw.define(out, span, buf.dtype, region)
 
-            # keyed on TritonKernel's load line: the spelled `other` (a
+            # keyed on the canonical address, mask and the spelled `other` (a
             # where-path body's default-other load hits an earlier direct-path
-            # load of the same address only when the two spell the same), the
-            # address as the member prints it and the eviction clause's class
-            # (`line_key`): two spellings of one address are two loads (`x1`
-            # vs `x2 // 2048`), a split and a flat spelling that print alike
-            # are one, a per-row load hoisted out of the loop (`evict_last`)
-            # and the epilogue's reload outside the reduction (no clause) are
-            # two, as Inductor's text CSE has them
-            line = self.line_key(
-                index if spelled is None else spelled, self.in_reduction
-            )
-            key = ("load", buf, index, mask, type(other).__name__, other, line)
+            # load of the same address only when the two spell the same): one
+            # Load per address per region chain, whatever the members'
+            # spellings or TritonKernel's eviction clauses would have said
+            key = ("load", buf, index, mask, type(other).__name__, other)
             if index.is_number:
                 # a scalar load is kept per segment, as an op: TritonKernel
                 # keeps its broadcast across a loop close (outside_loop_vars),

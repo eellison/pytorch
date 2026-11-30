@@ -416,7 +416,6 @@ class Emitter:
         # (every load's final var, a store's value outside the reduction, a
         # reduction's results); close_loop_cse drops every other entry
         self.outside: OrderedSet[Any] = OrderedSet()
-        self.load_of_var: dict[Any, Load] = {}  # a load line's var -> its first Load
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -1098,7 +1097,6 @@ class Emitter:
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
         k = self.k
-        recorded_index = index
         index = k._reuse_load_index_basis(name, index)
         is_gathered = gathered(s.index, self.p)
         scalar = is_sympy_integer_like(index)
@@ -1184,22 +1182,6 @@ class Emitter:
             counts[name] -= 1
             if not is_gathered:
                 k.num_load -= 1
-            first = self.load_of_var.get(v)
-            if (
-                k.parity
-                and first is not None
-                and first.line_key != s.line_key
-                and index is recorded_index
-            ):
-                # the lowering kept these two Loads apart (its record-time key
-                # predicted two lines) and the text merged them: the
-                # prediction was wrong (a split-basis rewrite of the address
-                # is the one legitimate merge, LOAD_KEY / basis_reuse)
-                raise NotImplementedError(
-                    f"schedule_tree: load key: {s.buf.name}[{s.index}] text-hit"
-                    f" {first.buf.name}[{first.index}] (keys {s.line_key!r} vs {first.line_key!r})"
-                )
-        self.load_of_var.setdefault(v, s)
         # TritonKernel names a range-tree mask by its string; the program's
         # bound mask var (the override) would ride along as an object and
         # meet its own name again through a gathered index (`xmask & xmask`)
