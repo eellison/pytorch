@@ -181,6 +181,31 @@ class ImplDetailTest(MockSchedulerTest):
         # make sure new_var_ranges is refreshed by invalidating the cache.
         self.assertTrue(len(new_var_ranges) == 1)  # 2 dimensions get merged
 
+    @inductor_config.patch({"loop_ordering_after_fusion": True})
+    def test_merge_loops_refreshes_fused_node(self):
+        """Scheduler.merge_loops merges each member's loops; the fused node's
+        deps and the coalesce analysis cached on them must follow, as after a
+        reorder, or the tiling is scored on the pre-merge accesses."""
+        from types import SimpleNamespace
+
+        snodes = [
+            SchedulerNode(
+                V.graph.scheduler,
+                self._create_computed_buffer_ax2((1024, 2048), (2048, 1)),
+            )
+            for _ in range(2)
+        ]
+        for order, snode in enumerate(snodes):
+            snode.min_order = snode.max_order = order
+            snode.min_input_distance = snode.max_input_distance = 0
+        fused = FusedSchedulerNode(V.graph.scheduler, snodes)
+        before = fused.get_coalesce_analysis()
+        self.assertEqual(len(before.norm_read_writes.var_ranges), 2)
+        Scheduler.merge_loops(SimpleNamespace(nodes=[fused]))
+        self.assertEqual(len(snodes[0]._sizes[0]), 1)  # the members merged
+        after = fused.get_coalesce_analysis()
+        self.assertEqual(len(after.norm_read_writes.var_ranges), 1)
+
     def test_reorder_invalidates_tiling_cache(self):
         buf = self._create_computed_buffer_ax2()
         snode = SchedulerNode(V.graph.scheduler, buf)

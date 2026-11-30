@@ -6849,6 +6849,13 @@ class Scheduler:
                 # FusedSchedulerNode having different merged loops.
                 # Skip CPU backend for now.
 
+            # The merged members have new deps (a read of a sibling's output
+            # may now coincide with its write); the group's merged deps and
+            # the caches on them (coalesce analysis, tiling) follow, as after
+            # a reorder (FusedSchedulerNode.reorder_loops_by_dep_pair).
+            if isinstance(node, FusedSchedulerNode):
+                refresh_group_node_dependencies(node)
+
     def fuse_nodes(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         """
         Combine eligible nodes into FusedSchedulerNodes.
