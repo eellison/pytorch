@@ -204,7 +204,7 @@ def normalized_read_writes(
     for m in members:
         subs = {}
         for v in m.vars:
-            if v not in m.var_digits:
+            if v not in m.var_splits:
                 return None
             e = _var_expr(m, v, group_var)
             if e is None:
@@ -231,8 +231,8 @@ def _var_expr(
     and in the var, i.e. the place of the piece's last atom in both."""
     expr = sympy.S.Zero
     prev: sympy.Symbol | None = None
-    for p, _ in m.var_digits[v]:  # inner to outer
-        a = m.digit_atom[(v, p)]
+    for p, _ in m.var_splits[v]:  # inner to outer
+        a = m.split_atom[(v, p)]
         if a not in group_var:
             return None
         n, after = group_var[a]

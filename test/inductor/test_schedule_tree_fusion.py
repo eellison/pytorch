@@ -523,7 +523,7 @@ class TestScheduleTreeFusion(TestCase):
         recs = [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
         self.assertEqual(len(recs), n_chunked, [r.why for r in fusion.shadow_log])
         rec = recs[0]
-        self.assertEqual(sum(m.startswith("chunk:") for m in rec.moves), n_cols)
+        self.assertEqual(sum(m.startswith("blocked:") for m in rec.moves), n_cols)
         self.assertFalse(
             any(m.startswith(("split:", "grid_reduce:")) for m in rec.moves)
         )
@@ -821,8 +821,8 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(OrderedSet(col.reduced), OrderedSet(R))
             self.assertEqual(k.finalize, {"chunk": "wrapper"})
             self.assertEqual(
-                [m for m in k.moves if m.startswith("chunk:")],
-                [f"chunk:op1.{{{', '.join(R)}}}"],
+                [m for m in k.moves if m.startswith("blocked:")],
+                [f"blocked:op1.{{{', '.join(R)}}}"],
             )
             shape = _chunked_shape(k)
             self.assertIsNotNone(shape)
@@ -1310,7 +1310,7 @@ class TestScheduleTreeFusion(TestCase):
             if plan is not None:
                 kinds = [plan.emitter.p.kind(d) for d in plan.real.dims]
                 plans.append(([s.get_name() for s in snodes], kinds))
-                if kinds.count("seq") >= 2:
+                if kinds.count("loop") >= 2:
                     # the mask it chose is in scope (the thing the fix is about)
                     self.assertEqual(loopir.verify(plan.emitter.p, parity=True), [])
             return plan, why
@@ -1322,7 +1322,7 @@ class TestScheduleTreeFusion(TestCase):
         with unittest.mock.patch.object(fusion, "plan_kernel", hook):
             out = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])
         self._close(out, ref, dict(rtol=1e-5, atol=1e-5))
-        two_loops = [p for p in plans if len(p[0]) >= 2 and p[1].count("seq") >= 2]
+        two_loops = [p for p in plans if len(p[0]) >= 2 and p[1].count("loop") >= 2]
         self.assertTrue(two_loops, plans)
 
     def test_post_pass_static_split_declines_by_name(self):
@@ -1539,7 +1539,7 @@ class TestScheduleTreeLegality(TestCase):
     def test_scan_write_shared_atom_pins_the_lane(self):
         # under Inductor's node schedule the consumer sits in the scan's loop
         # (the atom is shared): rule 3 pins the slot to the consumer's own
-        # digit, so a broadcast read of lane 5 declines
+        # split, so a broadcast read of lane 5 declines
         k = self._scan(
             _node(
                 "op1",
@@ -1579,7 +1579,7 @@ class TestScheduleTreeLegality(TestCase):
         self.assertIn("along op0's scanned atom l1 at another lane", k.error or "")
 
     def test_reduction_write_has_no_reduced_slot(self):
-        # a reduction's store addresses its parallel digits only
+        # a reduction's store addresses its parallel splits only
         k = self._kernel(
             [
                 _node(
@@ -1612,7 +1612,7 @@ class TestScheduleTreeLegality(TestCase):
 
     def test_padded_write_identity(self):
         # pyhpc / BERT: read back at the write's own index; identity map on
-        # both slots, the padded digit linked by the size default
+        # both slots, the padded split linked by the size default
         k = self._padded(
             _node(
                 "op1",
@@ -1870,7 +1870,7 @@ class TestScheduleTreeLegality(TestCase):
         for name in ("op0", "op2"):
             m = k.by_name[name]
             self.assertEqual(list(m.bounded), [d0])
-            self.assertEqual(m.var_digits[d0], [(1, 128), (128, 1024)])
+            self.assertEqual(m.var_splits[d0], [(1, 128), (128, 1024)])
         self.assertEqual(list(k.by_name["op1"].bounded), [])
 
     @parametrize("rows", [30001, None])  # None: dynamic
@@ -1912,7 +1912,7 @@ class TestScheduleTreeLegality(TestCase):
             m = k.by_name[name]
             v = d0 if name == "op0" else d1
             self.assertEqual(list(m.bounded), [v])
-            self.assertEqual(m.var_digits[v], [(1, 64), (64, 64 * chunks)])
+            self.assertEqual(m.var_splits[v], [(1, 64), (64, 64 * chunks)])
         self.assertEqual(k.by_name["op1"].grid_reduced, [k.grid[0]])
         self.assertEqual(k.finalize, {k.grid[0]: "wrapper"})
         if rows == 30001:
@@ -1997,7 +1997,7 @@ split node var op1.d1 -> (l1[469], l0[64])
 
     def test_symbolic_place_split(self):
         # a transpose through a symbolic radix: op1 splits d0 at place s and
-        # legality digitizes FloorDiv(d0, s) / ModularIndexing(d0, 1, s)
+        # legality rewrites in splits FloorDiv(d0, s) / ModularIndexing(d0, 1, s)
         g, s = self._symbolic_graph()
         with V.set_graph_handler(g):
             k = Kernel(
@@ -2206,7 +2206,7 @@ split node var op1.d1 -> (l1[469], l0[64])
             return sorted(m for m in k.moves if m.startswith("size_default"))
 
         with V.set_graph_handler(_FakeGraph()):
-            # LM loss: the pointwise's vocab digit is linked by nothing
+            # LM loss: the pointwise's vocab split is linked by nothing
             k = Kernel(
                 [
                     _node("op0", [(d0, N)], [(d1, R)], [("t", d0)], [("s", d0)], "sum"),
@@ -2226,7 +2226,7 @@ split node var op1.d1 -> (l1[469], l0[64])
                 k.by_name["op0"].parallel + k.by_name["op0"].reduced,
             )
             # BERT #001: a numel * rnumel pointwise with no dependency on the
-            # reduction, the padded stride leaving its x digit unlinked
+            # reduction, the padded stride leaving its x split unlinked
             k = Kernel(
                 [
                     _node(
@@ -2255,7 +2255,7 @@ split node var op1.d1 -> (l1[469], l0[64])
                 k.by_name["op797"].parallel,
                 k.by_name["op802"].parallel + k.by_name["op802"].reduced,
             )
-            # partial link (mobilenet_v3's shape): the outer reduce digit linked
+            # partial link (mobilenet_v3's shape): the outer reduce split linked
             # through w, the inner one private; matched by flat place
             k = Kernel(
                 [
@@ -2342,8 +2342,8 @@ split node var op1.d1 -> (l1[469], l0[64])
 
         p0, p1, q0, q1 = sympy.symbols("p0 p1 q0 q1", integer=True, nonnegative=True)
 
-        def digits(k, name, v):
-            return [(str(p), str(q)) for p, q in k.by_name[name].var_digits[v]]
+        def splits(k, name, v):
+            return [(str(p), str(q)) for p, q in k.by_name[name].var_splits[v]]
 
         def sdm(k):
             return sorted(m for m in k.moves if m.startswith("size_default"))
@@ -2375,8 +2375,8 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ]
             )
             self.assertIsNone(k.error, k.error)
-            self.assertEqual(digits(k, "A", p1), [("1", "256")])
-            self.assertEqual(digits(k, "B", p1), [("1", "256")])
+            self.assertEqual(splits(k, "A", p1), [("1", "256")])
+            self.assertEqual(splits(k, "B", p1), [("1", "256")])
             self.assertEqual(sdm(k), ["size_default:B"])
             k = Kernel(
                 [
@@ -2397,8 +2397,8 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ]
             )
             self.assertIsNone(k.error, k.error)
-            self.assertEqual(digits(k, "A", p0), [("1", "256")])
-            self.assertEqual(digits(k, "B", q0), [("1", "256")])
+            self.assertEqual(splits(k, "A", p0), [("1", "256")])
+            self.assertEqual(splits(k, "B", q0), [("1", "256")])
             self.assertEqual(sdm(k), ["size_default:B"])
             # negative controls: an in-kernel producer keeps its place 1, so
             # the consumer's p // 8 still splits p at 8
@@ -2409,9 +2409,9 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ]
             )
             self.assertIsNone(k.error, k.error)
-            self.assertEqual(digits(k, "C", p0), [("1", "8"), ("8", "256")])
+            self.assertEqual(splits(k, "C", p0), [("1", "8"), ("8", "256")])
             # the partial link w[p % 64] against a (8, 32) partner: the partner's
-            # point 32 splits p and links the inner digits
+            # point 32 splits p and links the inner splits
             k = Kernel(
                 [
                     _node(
@@ -2432,11 +2432,11 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIsNone(k.error, k.error)
             self.assertEqual(
-                k.by_name["A"].digit_atom[(p0, sympy.S.One)],
-                k.by_name["B"].digit_atom[(q1, sympy.S.One)],
+                k.by_name["A"].split_atom[(p0, sympy.S.One)],
+                k.by_name["B"].split_atom[(q1, sympy.S.One)],
             )
             # the rotary term against a (128, 32) partner reading the table
-            # densely: full alignment, the lane digit at 2 linked to the partner's
+            # densely: full alignment, the lane split at 2 linked to the partner's
             k = Kernel(
                 [
                     _node(
@@ -2457,15 +2457,15 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIsNone(k.error, k.error)
             self.assertEqual(
-                k.by_name["A"].digit_atom[(p1, sympy.Integer(2))],
-                k.by_name["B"].digit_atom[(q1, sympy.S.One)],
+                k.by_name["A"].split_atom[(p1, sympy.Integer(2))],
+                k.by_name["B"].split_atom[(q1, sympy.S.One)],
             )
 
     def test_size_default_split_seed(self):
         # REALIZER_SHAPES.md arm 3 (resnet18's max-pool + BN apply): op17's
         # read of buf14 as [16, 64, 3136] splits op14's p0 into 64 x 16;
         # op15 reads the same input but writes its own buffer, so its p0
-        # stays one digit of 1024. The default asks for the split at the
+        # stays one split of 1024. The default asks for the split at the
         # first reference boundary; re-unified, the pieces match by flat
         # place and the kernel is one grid
         taps = [-113, -112, -111, -1, 0, 1, 111, 112, 113]
@@ -2514,8 +2514,8 @@ split node var op1.d1 -> (l1[469], l0[64])
     def test_size_default_respects_roles_and_links(self):
         # mix-order sum(0)/sum(1): both vars are linked through the parsed read
         # of x, nothing private, the default does not fire; a lonely member
-        # whose iter digit has only a reduce-sized match stays apart (an iter
-        # digit never joins a reduce loop var)
+        # whose iter split has only a reduce-sized match stays apart (an iter
+        # split never joins a reduce loop var)
         with V.set_graph_handler(_FakeGraph()):
             k = Kernel(
                 [
@@ -2591,7 +2591,7 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertIsNone(k.error, k.error)
             # unify cut the producer's 4s columns into (4, s): the offset s is
-            # one step of the 4-digit, zero on the others
+            # one step of the 4-split, zero on the others
             _, rmaps = k.read_maps[("op1", "y")]
             (rm,) = rmaps.values()
             offs = sorted(str(off) for off, _, _, _ in rm.values())
@@ -2854,7 +2854,7 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertIn("share storage cat", sibling.error or "")
             # two views of one base are allowed when their layouts prove them
             # disjoint: the base's strides form a mixed radix, each view has
-            # them, its offset decomposes into digits inside the base, and
+            # them, its offset decomposes into splits inside the base, and
             # some dim's ranges are disjoint (cat's slices along the cat dim)
             base = ([8, 32, 14, 14], [6272, 196, 14, 1])
 
@@ -2935,10 +2935,10 @@ split node var op1.d1 -> (l1[469], l0[64])
 
     def test_non_injective_access_is_opaque(self):
         # two terms at one stride (an unfold's i + j, overlapping windows) are
-        # not digits of the buffer: the access is opaque, the member keeps
+        # not splits of the buffer: the access is opaque, the member keeps
         # its structure from its ranges; no member may read such a write; a
         # window read of an input shared by two members plans (opaque input);
-        # a size-1 term at the same stride is injective and stays a digit map
+        # a size-1 term at the same stride is injective and stays a split map
         window = FloorDiv(d0, 3) + ModularIndexing(d0, 1, 3)
         with V.set_graph_handler(_FakeGraph()):
             m = _node(
@@ -2949,7 +2949,7 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertIsNone(k.error, k.error)
             self.assertEqual([a.opaque for a in m.accesses if a.is_write], [True])
             self.assertEqual(list(map(str, k.sizes.values())), ["4089"])
-            self.assertIn("opaque:op1.y", k.moves)
+            self.assertNotIn("opaque", " ".join(k.moves))
             k = Kernel(
                 [
                     _node(
@@ -3017,7 +3017,6 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertIsNone(k.error, k.error)
             acc = [a for a in k.members[0].accesses if a.buf == "bounds"]
             self.assertEqual([(a.opaque, a.terms) for a in acc], [(True, [])])
-            self.assertIn("opaque:op0.bounds", k.moves)
             k = Kernel(
                 [
                     _node("opb", [(d0, 9999)], [], [("x", d0)], [("bounds", d0)]),
@@ -3989,7 +3988,7 @@ class TestLoopIR(TestCase):
         # chunk and a result not spanning it.
         x, r = loopir.Dim("x", 64), loopir.Dim("r0_", 8)
         prog = loopir.Program("p", [x, r], grid=[loopir.GridDim(x)])
-        self.assertEqual([prog.kind(x), prog.kind(r)], ["grid", "tile"])
+        self.assertEqual([prog.kind(x), prog.kind(r)], ["grid", "block"])
         v, red = prog.value(), prog.value()
         v.dtype = red.dtype = torch.float32
         v.dims, red.dims = (x, r), (r,)

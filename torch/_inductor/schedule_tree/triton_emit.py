@@ -264,7 +264,7 @@ class Adapter(TritonKernel):
                     i if grid_dim is None else grid_dim,
                     self,
                     pid_cache or {},
-                    is_loop=self.prog.is_seq(d),
+                    is_loop=self.prog.is_loop(d),
                     tensor_dim=self.axis[d],
                     grid_dim=grid_dim,
                     has_zdim="z" in numels,
@@ -486,7 +486,7 @@ class Emitter:
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
-            k.active = OrderedSet(d.name for d in p.dims if not p.is_seq(d))
+            k.active = OrderedSet(d.name for d in p.dims if not p.is_loop(d))
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= materialized(p)
             # inputs first: a read of a storage the kernel also overwrites
@@ -546,14 +546,14 @@ class Emitter:
             TritonKernel.codegen_reduction_numels(k, env.header)
         for d in self.p.dims:
             tree = self.tree_of[d]
-            if self.p.is_seq(d):
+            if self.p.is_loop(d):
                 base = k.iteration_ranges_ranges_code(tree)
                 env.header.writeline(f"{d.name}base = {base}")
             else:
                 k.iteration_ranges_codegen_header(tree, env.header)
         if not self.rflat:
             return
-        if any(self.p.is_seq(d) for d in self.p.dims):
+        if any(self.p.is_loop(d) for d in self.p.dims):
             bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
             rbase = k.index_to_str(k._flatten_reduction_indices(bases))
             env.header.splice(f"rbase = {rbase}")
@@ -1358,7 +1358,7 @@ class Emitter:
         results; one inside the loop (a per-step chunk) or over tile dims
         reduces a whole tile."""
         inside = [e.loop.dim for e in env.chain() if e.loop is not None]
-        return any(self.p.is_seq(d) and d not in inside for d in s.axes)
+        return any(self.p.is_loop(d) and d not in inside for d in s.axes)
 
     def reduce(self, env: Env, s: Reduce) -> None:
         """TritonKernel.reduce_tile per axis, innermost first; a small-float

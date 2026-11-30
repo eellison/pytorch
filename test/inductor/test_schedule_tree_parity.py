@@ -74,7 +74,7 @@ def _eval_index(expr: str, temps: bool = False) -> str | None:
     for k, pt in enumerate(_SAMPLES):
         env = dict(pt, rindex=pt["r0_index"])
         # by definition order (tmp99 before tmp100), as the SSA renaming: a
-        # renumbering across a digit boundary must not swap the opaque values
+        # renumbering across a split boundary must not swap the opaque values
         env.update({n: _KS[k] + 7 * i for i, n in enumerate(_sorted_names(free))})
         try:
             vals.append(int(eval(expr, {"__builtins__": {}}, env)))
@@ -277,7 +277,7 @@ def _canon_assert(s: str) -> str:
     for k, pt in enumerate(_SAMPLES):
         env: dict[str, Any] = dict(pt, rindex=pt["r0_index"])
         # by definition order (tmp99 before tmp100), as the SSA renaming: a
-        # renumbering across a digit boundary must not swap the opaque values
+        # renumbering across a split boundary must not swap the opaque values
         env.update({n: _KS[k] + 7 * i for i, n in enumerate(_sorted_names(free))})
         env.update({n: bool(k % 2) for n in masks})
         try:
@@ -1653,7 +1653,7 @@ class TestScheduleTreeParity(TestCase):
         # index_put(accumulate) at unfold(iota) indices: Inductor folds the
         # index into the affine, non-injective x0 // 3 + x0 % 3 under
         # tl.atomic_add; two terms at one stride make the write opaque (no
-        # digits), the member keeps its structure from its range
+        # splits), the member keeps its structure from its range
         n, w = 1365, 3
 
         def fn(a, c, base):
@@ -2495,7 +2495,7 @@ class TestScheduleTreeParity(TestCase):
         # INDEX_EXPR_DIGITS.md: the positional sin/cos table is an affine
         # linking read whose (p // 2) % 32 term used to split the lane var at
         # 2 through the buffer's base point, spelling the cat predicate
-        # `x0 % 2` through the tree's digits (GPT-J's 224 hunks). An input
+        # `x0 % 2` through the tree's splits (GPT-J's 224 hunks). An input
         # has no place of its own: the var stays whole, the text is Inductor's
         # (test_rotary_pairs_coiterate is the gathered-table variant)
         self._rotary(gathered=False)
@@ -2673,7 +2673,7 @@ class TestScheduleTreeParity(TestCase):
         # REALIZER_SHAPES.md arm 3 (resnet18 / resnext50 / dp_cifar10): the
         # training max-pool's values and offsets nodes iterate (N*C, H, W)
         # while the channels-last copy of the values splits N*C into (N, C);
-        # the offsets node shares no buffer with the copy, so its 1024 digit
+        # the offsets node shares no buffer with the copy, so its 1024 split
         # spans the reference's 64 x 16 at the same flat place: a split seed,
         # then the pieces align, and Inductor's (y 1024, x 3136) kernel comes
         # out identical

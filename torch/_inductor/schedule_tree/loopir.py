@@ -512,7 +512,7 @@ class Program:
     def loop_dims(self) -> OrderedSet[Dim]:
         return OrderedSet(st.dim for st in walk(self.body) if isinstance(st, Loop))
 
-    def is_seq(self, d: Dim, looped: OrderedSet[Dim] | None = None) -> bool:
+    def is_loop(self, d: Dim, looped: OrderedSet[Dim] | None = None) -> bool:
         """Looped and not grid; `looped` from a caller that holds the set
         (verify's memo, the lowering's realizer-given set before the body)."""
         looped = self.loop_dims() if looped is None else looped
@@ -521,7 +521,7 @@ class Program:
     def kind(self, d: Dim) -> str:
         if d in self.grid_dims:
             return "grid"
-        return "seq" if d in self.loop_dims() else "tile"
+        return "loop" if d in self.loop_dims() else "block"
 
     def index_dims(self, expr: sympy.Expr, indirect: bool = True) -> list[Dim]:
         """Dims of the indices an expression uses, in program dim order; an
@@ -776,8 +776,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     looped, grid = prog.loop_dims(), prog.grid_dims
     tailed, has_ws = tailed_dims(prog), has_workspace_store(prog)
 
-    def is_seq(d: Dim) -> bool:
-        return prog.is_seq(d, looped)
+    def is_loop(d: Dim) -> bool:
+        return prog.is_loop(d, looped)
 
     defined: OrderedSet[Value] = OrderedSet()
     readbacks: list[Load] = []  # loads of a storage the program stored, so far
@@ -1090,7 +1090,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         problems.append(f"{what} {s.out}: result drops {s.axis}")
                 # Mask's rule: along a loop dim only inside that dim's loop
                 # (the loop dim is the body's tile axis there)
-                if is_seq(s.axis) and not any(lp.dim is s.axis for lp in loops):
+                if is_loop(s.axis) and not any(lp.dim is s.axis for lp in loops):
                     problems.append(
                         f"{what} {s.out}: loop dim {s.axis} outside its loop"
                     )
@@ -1104,12 +1104,12 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 want = tuple(d for d in s.value.dims if d is not s.axis)
                 if s.out.dims != want:
                     problems.append(f"last lane {s.out}: dims {s.out.dims} != {want}")
-                if is_seq(s.axis) and not any(lp.dim is s.axis for lp in loops):
+                if is_loop(s.axis) and not any(lp.dim is s.axis for lp in loops):
                     problems.append(
                         f"last lane {s.out}: loop dim {s.axis} outside its loop"
                     )
             elif isinstance(s, Step):
-                if not is_seq(s.dim) or not any(lp.dim is s.dim for lp in loops):
+                if not is_loop(s.dim) or not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"step {s.out}: loop dim {s.dim} outside its loop")
                 if s.out.dtype not in (None, torch.bool) or s.out.dims:
                     problems.append(f"step {s.out}: not a scalar i1")

@@ -5,20 +5,20 @@ every element it reads was written by the same program in the same iteration
 of every loop the two share. Proven arithmetically on the affine-after-split
 form (no solver; unproven = reject):
 
-  1. the producer's write index, in its digit symbols, is an injective strided
-     map from its write digits to storage: every parallel digit (a size-1
-     digit may be absent), plus any reduced digit the index addresses (a scan
+  1. the producer's write index, in its split symbols, is an injective strided
+     map from its write splits to storage: every parallel split (a size-1
+     split may be absent), plus any reduced split the index addresses (a scan
      or sort writes one element per lane; a reduction's write addresses none
      and its value is the loop's result). Strides ascend and each is at least
      the previous slot's stride times its size; a padded layout leaves gaps
      between slots, a dense one has none;
-  2. every consumer read index, in the consumer's digit symbols, decomposes
+  2. every consumer read index, in the consumer's split symbols, decomposes
      term by term into those slots (coefficient = k * slot stride, 0 <= k)
      with a static offset that the strides absorb exactly, and no slot
-     overflows its size given the digit ranges (interval bound per slot => the
+     overflows its size given the split ranges (interval bound per slot => the
      whole read stays inside the written elements and decodes without
      carries); a term may span consecutive slots only across dense boundaries;
-  3. a slot on a shared loop var is pinned to the consumer's own digit on that
+  3. a slot on a shared loop var is pinned to the consumer's own split on that
      var (one term, k = 1, offset 0); a slot on a reduced loop var the consumer
      does not share is readable only after the producer's loop closes, which
      the lowering's sibling-region reload (barrier) provides and verify()
@@ -37,23 +37,23 @@ from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from .structure import _norm_div, _size_expr, Cmp, Member
 
 
-def _digit_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
+def _split_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
     return sympy.Symbol(
         f"{tag}_{v}_{p}".replace(" ", ""), integer=True, nonnegative=True
     )
 
 
-def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | None:
-    """Exact rewrite of index into m's digit symbols; None if a FloorDiv or
-    ModularIndexing is not aligned with the var's digit places."""
+def in_splits(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | None:
+    """Exact rewrite of index into m's split symbols; None if a FloorDiv or
+    ModularIndexing is not aligned with the var's split places."""
     var_expr: dict[sympy.Symbol, sympy.Expr] = {}
-    for v, ds in m.var_digits.items():
-        var_expr[v] = sum((_digit_sym(tag, v, p) * p for p, _ in ds), sympy.S.Zero)
+    for v, ds in m.var_splits.items():
+        var_expr[v] = sum((_split_sym(tag, v, p) * p for p, _ in ds), sympy.S.Zero)
 
     def span(
         v: sympy.Symbol, lo: sympy.Expr, hi: sympy.Expr | None
     ) -> sympy.Expr | None:
-        ds = m.var_digits.get(v)
+        ds = m.var_splits.get(v)
         if ds is None:
             return None
         places = [p for p, _ in ds] + [ds[-1][1]]
@@ -64,7 +64,7 @@ def digitize(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | N
         out = sympy.S.Zero
         for p, q in ds:
             if cmp.leq(lo, p) and (hi is None or cmp.leq(q, hi)):
-                out += _digit_sym(tag, v, p) * cmp.div(p, lo)
+                out += _split_sym(tag, v, p) * cmp.div(p, lo)
         return out
 
     index = sympy.sympify(index)
@@ -108,8 +108,8 @@ def _linear(
 
 def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     """(w0, [(stride, size, atom)] ascending, [boundary i -> i+1 is dense])
-    if the write is an injective strided map of p's write digits (rule 1:
-    its parallel digits, plus the reduced digits the index addresses; a scan
+    if the write is an injective strided map of p's write splits (rule 1:
+    its parallel splits, plus the reduced splits the index addresses; a scan
     or sort writes along its reduced atom, a reduction's write never does),
     else an error string. A reduced slot is pinned by rule 3 where the reader
     shares the atom; where it does not, the read happens after the producer's
@@ -117,21 +117,21 @@ def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
     identity index (a tile atom: the lowering's store-cache shortcut; any
     other read of a scan recomputes a reduction, which it declines)."""
     syms = {
-        _digit_sym("p", v, pl): (v, pl)
-        for v, ds in p.var_digits.items()
+        _split_sym("p", v, pl): (v, pl)
+        for v, ds in p.var_splits.items()
         for pl, _ in ds
     }
-    w = digitize(windex, p, "p", cmp)
+    w = in_splits(windex, p, "p", cmp)
     if w is None:
-        return "write index is not affine in the digits"
+        return "write index is not affine in the splits"
     lin = _linear(w, list(syms))
     if lin is None:
         return "nonlinear write index"
     w0, coefs = lin
     slots = []
     for s, (v, pl) in syms.items():
-        atom = p.digit_atom[(v, pl)]
-        size = cmp.div(dict(p.var_digits[v])[pl], pl)
+        atom = p.split_atom[(v, pl)]
+        size = cmp.div(dict(p.var_splits[v])[pl], pl)
         if s not in coefs:
             if atom in p.parallel and not cmp.eq(size, 1):
                 return f"write does not depend on parallel atom {atom}"
@@ -182,7 +182,7 @@ def check_edge(
 ) -> tuple[str | None, dict[sympy.Expr, ReadMap]]:
     """(None, read maps) if every read of buf by c is proven same-program on
     the shared atoms given p's write, else (reason, {}). The read map of each
-    read index (producer atom -> offset and consumer digits) lets the lowering
+    read index (producer atom -> offset and consumer splits) lets the lowering
     recompute a pointwise producer at the consumer's coordinates."""
     err, maps = _check_edge(c, p, buf, shared, cmp, read_buf or buf)
     return (err, {}) if err else (None, maps)
@@ -199,7 +199,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     if wdeps[0].indirect:
         return f"{c.name} reads {buf}, a scatter of {p.name}", maps
     if wdeps[0].opaque:
-        # no digits: a non-injective write (overlapping windows)
+        # no splits: a non-injective write (overlapping windows)
         return f"{c.name} reads {buf}, an opaque write of {p.name}", maps
     if not rdeps:
         return f"{c.name} has no indexed read of {buf}", maps
@@ -216,8 +216,8 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     for a in shared:
         if a not in slot_atoms:
             size1 = any(
-                cmp.eq(dict(p.var_digits[v])[pl], pl)
-                for (v, pl), b in p.digit_atom.items()
+                cmp.eq(dict(p.var_splits[v])[pl], pl)
+                for (v, pl), b in p.split_atom.items()
                 if b == a
             )
             if not size1:
@@ -226,15 +226,15 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                     maps,
                 )
     csyms = {
-        _digit_sym("c", v, pl): (v, pl)
-        for v, ds in c.var_digits.items()
+        _split_sym("c", v, pl): (v, pl)
+        for v, ds in c.var_splits.items()
         for pl, _ in ds
     }
     for rd in rdeps:
-        r = digitize(rd.index, c, "c", cmp)
+        r = in_splits(rd.index, c, "c", cmp)
         if r is None:
             return (
-                f"{c.name} reads {buf} with a non-digit-aligned index {rd.index}",
+                f"{c.name} reads {buf} with a non-split-aligned index {rd.index}",
                 maps,
             )
         lin = _linear(r, list(csyms))
@@ -288,7 +288,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                 )
             slot_terms[home[0]].append((sym, home[1]))
 
-        # a consumer term whose extent spans several producer digits is checked
+        # a consumer term whose extent spans several producer splits is checked
         # against the merged (flattened) size of consecutive slots; a shared slot
         # never merges (it must carry the program's own coordinate exactly), nor
         # does a slot across a padded boundary (the gap is never written)
@@ -296,7 +296,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
             hi = slot_off[atom]
             for sym, k in slot_terms[atom]:
                 v, pl = csyms[sym]
-                hi = hi + k * (cmp.div(dict(c.var_digits[v])[pl], pl) - 1)
+                hi = hi + k * (cmp.div(dict(c.var_splits[v])[pl], pl) - 1)
             return hi
 
         groups: list[list[int]] = []
@@ -326,26 +326,26 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         for s, size, atom in slots:
             # a shared slot, or a reduced slot the consumer does not share, is
             # read at the consumer's own lane only: the identity term through
-            # the same digit (a sibling loop over the same atom reads it so;
+            # the same split (a sibling loop over the same atom reads it so;
             # any other lane would be a recompute of a scan, which the
             # lowering declines, so legality says so itself)
             if atom not in shared and atom not in p.reduced:
                 continue
             ts = slot_terms[atom]
             pinned = cmp.eq(slot_off[atom], 0) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
-            same_digit = pinned and c.digit_atom[csyms[ts[0][0]]] == atom
+            same_split = pinned and c.split_atom[csyms[ts[0][0]]] == atom
             if atom in shared:
                 if not pinned:
                     return (
                         f"{c.name} reads {buf} at another program's coordinate on shared atom {atom}",
                         maps,
                     )
-                if not same_digit:
+                if not same_split:
                     return (
-                        f"{c.name} reads {buf} on shared atom {atom} through a different digit",
+                        f"{c.name} reads {buf} on shared atom {atom} through a different split",
                         maps,
                     )
-            elif not same_digit:
+            elif not same_split:
                 return (
                     f"{c.name} reads {buf} along {p.name}'s scanned atom {atom} at another lane",
                     maps,
@@ -359,7 +359,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                 rels.append(rel)
                 off_flat = off_flat + slot_off[a_] * rel
                 parts_flat += [
-                    (c.digit_atom[csyms[sym]], k * rel) for sym, k in slot_terms[a_]
+                    (c.split_atom[csyms[sym]], k * rel) for sym, k in slot_terms[a_]
                 ]
                 rel = cmp.sv.simplify(rel * n_)
             for l, div in zip(group, rels):
@@ -370,4 +370,4 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     return None, maps
 
 
-__all__ = ["check_edge", "digitize", "strided_write"]
+__all__ = ["check_edge", "in_splits", "strided_write"]
