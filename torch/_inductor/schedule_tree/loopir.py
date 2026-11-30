@@ -626,10 +626,7 @@ def ranges(prog: Program) -> dict[Value, Any]:
                             syms[sym] = r
                 elif s.name == "where" and s.kwargs.get("full"):
                     r = arg(s.args[1])
-                elif s.name == "load_cached" or any(
-                    isinstance(a, Value) and a in dominated for a in s.args
-                ):
-                    # a store-cache hit is the reader's load: unbounded
+                elif any(isinstance(a, Value) and a in dominated for a in s.args):
                     dominated.add(s.out)
                 elif s.name in ("index_expr", "value_expr"):
                     # BoundVars.get_index: the expression's bound, a constant's too
