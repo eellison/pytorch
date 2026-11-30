@@ -59,7 +59,6 @@ WINDOW = 4  # how far ahead in the schedule a partner may be
 class Plan:
     kernel: Kernel
     real: Realization
-    members: list[Member]
     min_programs: int = 1
     # lowering-split partial buffer -> its finalize's output, which the tree's
     # own finalize produces instead (the partial buffer is never materialized)
@@ -223,14 +222,16 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         tree=plan.kernel.show(),
         program=plan.emitter.p,
-        opaque=sum(a.opaque for m in plan.members for a in m.accesses),
-        mutations=sum(bool(m.mutates) for m in plan.members),
-        aliases=sum(bool(m.alias_of) for m in plan.members),
-        scatters=sum(bool(m.scatters) for m in plan.members),
+        opaque=sum(a.opaque for m in plan.kernel.members for a in m.accesses),
+        mutations=sum(bool(m.mutates) for m in plan.kernel.members),
+        aliases=sum(bool(m.alias_of) for m in plan.kernel.members),
+        scatters=sum(bool(m.scatters) for m in plan.kernel.members),
         rng=sum(
-            1 for m in plan.members if m.body is not None and m.body.has_op("load_seed")
+            1
+            for m in plan.kernel.members
+            if m.body is not None and m.body.has_op("load_seed")
         ),
-        gathers=sum(a.indirect for m in plan.members for a in m.accesses),
+        gathers=sum(a.indirect for m in plan.kernel.members for a in m.accesses),
         moves=list(plan.kernel.moves),
         tails=dict(real.tails),
         dims=[
@@ -416,23 +417,18 @@ def _has_intermediate(
     )
 
 
-def _why(
-    reason: str,
-    n_opaque: int,
-    n_gathers: int = 0,
-    n_rng: int = 0,
-    n_alias: int = 0,
-    n_scatter: int = 0,
-) -> str:
+def _why(reason: str, members: list[Member]) -> str:
     """Decline reason, tagged when the members hold opaque or gathered
     accesses, draw random numbers, write aliases or scatter, so the census
     can tell declines such a member may explain."""
     counts = {
-        "opaque": n_opaque,
-        "gathers": n_gathers,
-        "rng": n_rng,
-        "alias": n_alias,
-        "scatter": n_scatter,
+        "opaque": sum(a.opaque for m in members for a in m.accesses),
+        "gathers": sum(a.indirect for m in members for a in m.accesses),
+        "rng": sum(
+            1 for m in members if m.body is not None and m.body.has_op("load_seed")
+        ),
+        "alias": sum(bool(m.alias_of) for m in members),
+        "scatter": sum(bool(m.scatters) for m in members),
     }
     tags = [f"{k}={n}" for k, n in counts.items() if n]
     return f"{reason} [{', '.join(tags)}]" if tags else reason
@@ -478,13 +474,8 @@ def plan_kernel(
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
         kernel = Kernel(members, split, grid_reduced, refined, chunked)
-    n_opaque = sum(a.opaque for m in members for a in m.accesses)
-    n_gathers = sum(a.indirect for m in members for a in m.accesses)
-    n_rng = sum(1 for m in members if m.body is not None and m.body.has_op("load_seed"))
-    n_alias = sum(bool(m.alias_of) for m in members)
-    n_scatter = sum(bool(m.scatters) for m in members)
     if kernel.error:
-        return None, _why(kernel.error, n_opaque, n_gathers, n_rng, n_alias, n_scatter)
+        return None, _why(kernel.error, members)
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -515,9 +506,7 @@ def plan_kernel(
                     split.update(res)
                     kernel = Kernel(members, split, grid_reduced, refined, chunked)
                     if kernel.error:
-                        return None, _why(
-                            kernel.error, n_opaque, n_gathers, n_rng, n_alias
-                        )
+                        return None, _why(kernel.error, members)
                 else:
                     why = "tiling boundaries did not settle after 4 refinements"
             if inductor_only and real is not None and real.inductor.generalized:
@@ -528,14 +517,7 @@ def plan_kernel(
                     f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
                 )
             if real is None:
-                return None, _why(
-                    f"inductor realization: {why}",
-                    n_opaque,
-                    n_gathers,
-                    n_rng,
-                    n_alias,
-                    n_scatter,
-                )
+                return None, _why(f"inductor realization: {why}", members)
             # Inductor rewrites the body right before its codegen (int32
             # strength reduction, index_expr -> value_expr where the value
             # reaches data) and after its kernel's index-dtype guard
@@ -556,12 +538,12 @@ def plan_kernel(
                 combo.kernel.create_sub_kernel(emitter.k)
                 src = emitter.source(body_only=True)
     except NotImplementedError as e:
-        return None, _why(str(e), n_opaque, n_gathers, n_rng, n_alias, n_scatter)
+        return None, _why(str(e), members)
     finally:
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
-    plan = Plan(kernel, real, members, min_programs, renames, emitter, src)
+    plan = Plan(kernel, real, min_programs, renames, emitter, src)
     return plan, ""
 
 
@@ -623,9 +605,7 @@ def _split_candidates(
             if not atoms & parallel_elsewhere:
                 continue
             rows = sv.optimization_hint(m.ranges[v])
-            chunk = split_chunk(rows, m.snode.get_device())
-            while chunk > 16 and rows < min_programs * chunk:
-                chunk //= 2
+            chunk = split_chunk(rows, m.snode.get_device(), min_programs)
             if rows < 2 * chunk:
                 continue
             levels = {
@@ -681,9 +661,7 @@ def _chunk_candidate(
         nrow = sv.optimization_hint(
             sympy.Mul(*[c.ranges[v] for c in cols[:1] for v in c.reduce_vars])
         )
-        chunk = split_chunk(nrow, cols[0].snode.get_device())
-        while chunk > 16 and nrow < min_programs * chunk:
-            chunk //= 2
+        chunk = split_chunk(nrow, cols[0].snode.get_device(), min_programs)
         if nrow < 2 * chunk:
             return None
         return ({c.name: list(c.reduce_vars) for c in cols}, chunk)

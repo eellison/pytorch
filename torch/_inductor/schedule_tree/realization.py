@@ -28,13 +28,14 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
+from ..codegen.simd import mix_order_split_size
 from ..codegen.simd_kernel_features import (
     DisableReduction,
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
-from ..runtime.runtime_utils import last_power_of_2, next_power_of_2
+from ..runtime.hints import get_warp_size, TRITON_MAX_BLOCK
+from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
@@ -290,6 +291,18 @@ def realize_inductor(
     return res, why
 
 
+def _entry_order(dims: dict[str, Dim], slots: dict[str, Any]) -> dict[str, Index]:
+    """Inductor's entry order: per range tree, innermost slot first."""
+    indices: dict[str, Index] = {}
+    for prefix in dims:
+        for a, (p, divisor, length) in sorted(
+            slots.items(), key=lambda kv: _hint(kv[1][1])
+        ):
+            if p == prefix:
+                indices[a] = Index(a, dims[prefix], divisor, length)
+    return indices
+
+
 def _realize_inductor_shaped(
     kernel: Kernel,
     snodes: list[Any],
@@ -445,14 +458,7 @@ def _realize_inductor_shaped(
             strict_rblock,
             combo_mask is not None,
         )
-    # Inductor's entry order: per range tree, innermost slot first
-    indices: dict[str, Index] = {}
-    for prefix in dims:
-        for a, (p, divisor, length) in sorted(
-            slots.items(), key=lambda kv: _hint(kv[1][1])
-        ):
-            if p == prefix:
-                indices[a] = Index(a, dims[prefix], divisor, length)
+    indices = _entry_order(dims, slots)
     programs = math.prod(_hint(n) for _, n in pw_trees)
     kwargs.update(
         override_persistent_reduction=persistent,
@@ -834,14 +840,7 @@ def _realize_generalized_levels(
             True,
             None,
         )
-    # Inductor's entry order: per range tree, innermost slot first
-    indices: dict[str, Index] = {}
-    for prefix in dims:
-        for a, (p, divisor, length) in sorted(
-            slots.items(), key=lambda kv: _hint(kv[1][1])
-        ):
-            if p == prefix:
-                indices[a] = Index(a, dims[prefix], divisor, length)
+    indices = _entry_order(dims, slots)
     features = SIMDKernelFeatures(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,
@@ -878,16 +877,14 @@ def _realize_generalized_levels(
     return real, ""
 
 
-def split_chunk(rows: int, device: torch.device) -> int:
-    """Rows per program for the split move: Inductor's mix-order
-    `_pick_split_size` (one program per ~8 waves of SMs over the rows, a
-    power of two clamped to [16, 128]; `mix_order_reduction_split_size`
-    overrides)."""
-    if config.triton.mix_order_reduction_split_size is not None:
-        return config.triton.mix_order_reduction_split_size
-    num_sm = DeviceProperties.create(device).multi_processor_count
-    chunk = max(last_power_of_2(rows // (num_sm * 8)), 16)
-    return min(chunk, 128)
+def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
+    """Rows per program for the split move: Inductor's mix-order rule
+    (`simd.mix_order_split_size`), halved while fewer than `min_programs`
+    programs would result (the post-pass's policy)."""
+    chunk = mix_order_split_size(rows, device)
+    while chunk > 16 and rows < min_programs * chunk:
+        chunk //= 2
+    return chunk
 
 
 __all__ = [

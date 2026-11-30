@@ -352,6 +352,17 @@ def combine_contiguous_dims(
     return sympy_subs(index, dict(zip(index_vars, reindex(new_index_vars))))
 
 
+def mix_order_split_size(numel_hint: int, device: torch.device) -> int:
+    """Rows per program of a mix-order reduction: `mix_order_reduction_split_size`
+    when set, else a power of two giving ~8 waves of programs over the SMs,
+    clamped to [16, 128]. Shared with the schedule tree's split move."""
+    if config.triton.mix_order_reduction_split_size is not None:
+        return config.triton.mix_order_reduction_split_size
+    num_sm = DeviceProperties.create(device).multi_processor_count
+    split_size = max(last_power_of_2(numel_hint // (num_sm * 8)), 16)
+    return min(split_size, 128)
+
+
 class IterationRangesRoot(IterationRanges):
     """
     Root of a iteration range tree that represents a single
@@ -3494,25 +3505,11 @@ class SIMDScheduling(BaseScheduling):
     def _codegen_mix_order_reduction(self, node1, node2):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
 
-        def _pick_split_size():
-            # the overridden has highest priority
-            if config.triton.mix_order_reduction_split_size is not None:
-                return config.triton.mix_order_reduction_split_size
-
-            # heuristics based on number of SMs
-            device_prop = DeviceProperties.create(node1.get_device())
-            num_sm = device_prop.multi_processor_count
-            estimated_num_splits = num_sm * 8
-
-            # split_size is decided based on hint.
-            # optimization_hint is fine here: the result is clamped to [16, 128],
-            # so any fallback value still produces a valid split size.
-            numel_hint = V.graph.sizevars.optimization_hint(numel)
-            split_size = max(last_power_of_2(numel_hint // estimated_num_splits), 16)
-            split_size = min(split_size, 128)
-            return split_size
-
-        split_size = _pick_split_size()
+        # optimization_hint is fine here: the result is clamped to [16, 128],
+        # so any fallback value still produces a valid split size.
+        split_size = mix_order_split_size(
+            V.graph.sizevars.optimization_hint(numel), node1.get_device()
+        )
 
         # pyrefly: ignore [bad-assignment]
         metrics.codegen_mix_order_reduction += 1
