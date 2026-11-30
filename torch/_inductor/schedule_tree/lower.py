@@ -679,19 +679,17 @@ class _Recorder(DefaultHandler):
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            # one slice per program: the chunk count of a chunked dim (the
-            # planner's ceil(rows / RSPLIT_SIZE)), else the grid level's size
-            parts = hi.length
+            # one slice per program: the chunk slot of the chunked grid dim
             chunk = lw.prog.chunk_of(hi.dim)
-            if chunk is not None:
-                parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
+            if chunk is None:
+                raise NotImplementedError(
+                    f"schedule_tree: partial over unchunked {hi.dim}"
+                )
+            parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
-            part = hi.sym
-            if chunk is not None:
-                # the chunk slot of a chunked grid dim: the program's index
-                part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
+            part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
             buf, index, spelled = ws, index + numel * part, None
         else:
             buf = lw.param(name, "out")
@@ -699,15 +697,15 @@ class _Recorder(DefaultHandler):
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
-        if hi is not None and lw.prog.chunk_of(hi.dim) is not None:
-            # stored after the chunk loop: the chunk slot has no tail there
+        if hi is not None:
+            # the chunk slot is the program's index: no tail
             dims.discard(hi.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
         if mask is None:
             # a value spanning a predicated dim its mask does not cover would
             # store garbage lanes (the Emitter trusted this of the IR before)
             for d in lw.span_of(value) - OrderedSet(self.index_dims(index)):
-                if lw.real.tails[d.name] or lw.bounds.get(d):
+                if lw.real.tails[d.name]:
                     raise NotImplementedError(
                         f"schedule_tree: unmasked store spans {d}"
                     )
@@ -757,8 +755,7 @@ class _Recorder(DefaultHandler):
         )
 
         prog, reduced, rt = self.lw.prog, self.leaf.reduced, RTYPES[rtype]
-        grid = self.lw.grid_dims
-        tile = [d for d in reduced if d not in self.lw.looped and d not in grid]
+        tile = [d for d in reduced if d not in self.lw.looped]  # a chunk: a tile
         seq = [lp for lp in reversed(self.region.loops) if lp.dim in reduced]
         vals = value if isinstance(value, tuple) else (value,)
         if not seq and rtype == "online_softmax_reduce" and len(vals) == 1:
@@ -1212,12 +1209,7 @@ class Lowering:
         self.leaves: dict[str, Leaf] = {}
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
-        self.dim_mask: dict[
-            Dim, Any
-        ] = {}  # per dim: its tail/bounds predicate, or None
-        # per dim, the member vars whose range its slots overrun (`bound`):
-        # lowered into the dim's mask by define_mask, nothing after reads them
-        self.bounds: dict[Dim, list[sympy.Expr]] = {}
+        self.dim_mask: dict[Dim, Any] = {}  # per dim: its tail predicate, or None
         # a load's value -> its statement: the masked direct-path check reads it
         # (the Load may sit outside the Masked body: hoisted, or a CSE hit)
         self.load_stmt: dict[Any, Load] = {}
@@ -1349,19 +1341,11 @@ class Lowering:
 
     def define_mask(self, d: Dim, region: Region) -> None:
         """The dim's tail (the realization says whether lanes past the extent
-        exist) and-ed with its bounds (vars whose range the dims overrun)."""
+        exist)."""
         m = None
         if self.real.tails[d.name]:
             m = self.define(self.prog.value(), OrderedSet([d]), torch.bool, region)
             region.stmts.append(Mask(d, m))
-        for b in self.bounds.get(d, []):
-            lhs = self.op(region, "index_expr", (b.lhs, torch.int32))
-            if b.rhs.is_number:
-                rhs = self.op(region, "constant", (int(b.rhs), torch.int32))
-            else:
-                rhs = self.op(region, "index_expr", (b.rhs, torch.int32))
-            v = self.op(region, "lt", (lhs, rhs))
-            m = v if m is None else self.op(region, "and_", (m, v))
         self.dim_mask[d] = m
 
     def param(self, name: str, role: str) -> Param:
@@ -1579,17 +1563,13 @@ class Lowering:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
     def bound(self, leaf: Leaf) -> None:
-        for (var, rng, ixs), expr in zip(leaf.vars, leaf.exprs()):
+        """A var whose slots overrun its range would need a bound in a dim's
+        mask; none arises (the split move's ragged chunk is the dim's own
+        tail since Dim 6, measured over the census), so one declines."""
+        for var, rng, ixs in leaf.vars:
             stride = sympy.Mul(*[ix.length for ix in ixs])
             if not V.graph.sizevars.statically_known_equals(stride, rng):
-                bound = sympy.Lt(expr, rng)
-                inner = [ix.dim for ix in ixs if ix.dim not in self.grid_dims]
-                if not inner:
-                    raise NotImplementedError(
-                        f"{leaf.name}: bound {bound} on a grid-only var"
-                    )
-                if bound not in self.bounds.setdefault(inner[-1], []):
-                    self.bounds[inner[-1]].append(bound)
+                raise NotImplementedError(f"{leaf.name}: {var} overruns its slots")
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
         n = leaf.member.n_iter

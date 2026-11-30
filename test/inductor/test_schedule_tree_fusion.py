@@ -405,9 +405,10 @@ class TestScheduleTreeFusion(TestCase):
         # the lowering split the column sum (partial + finalize): the tree takes
         # the partial back as the unsplit reduction, absorbs the finalize and
         # re-splits with its own chunk (16 rows, Inductor's rsplit rule); the
-        # per-level rule tiles the 16 rows (r0_) and loops the 768 columns
-        # (r1_), so the row stat is one pass over the columns and the sum a
-        # second, nothing loaded under a second mask and one rsqrt
+        # 16 rows are the program's tile over the chunked grid dim (x, XBLOCK
+        # pinned; Dim 6) and the 768 columns loop (r0_), so the row stat is
+        # one pass over the columns and the sum a second, nothing loaded
+        # under a second mask and one rsqrt
         args = (
             torch.randn(rows, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
@@ -425,7 +426,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(names, tree[:1], (names, tree))
         src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        self.assertEqual(src.count("for r1_offset in tl.range("), 2)
+        self.assertEqual(src.count("for r0_offset in tl.range("), 2)
         self.assertEqual(src.count("libdevice.rsqrt"), 1)
         self.assertIn(".sum(dim=0)", codes[0])
         self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
@@ -470,15 +471,17 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(names[:1], tree[:1], (names, tree))
         src = codes[0][codes[0].index(f"def {names[0]}") :]
         src = src[: src.index("\n\n\n")]
-        self.assertIn("for r1_offset in tl.range(0, r1_numel, R1_BLOCK)", src)
-        self.assertIn("'min_blocks': {'R0_BLOCK': 16}", codes[0])
+        # Dim 6: the 16-row chunk is the x tile (XBLOCK pinned to 16, the
+        # columns r0_); the ragged tail is xmask, not an index bound
+        self.assertIn("for r0_offset in tl.range(0, r0_numel, R0_BLOCK)", src)
+        self.assertIn("'min_blocks': {'XBLOCK': 16}", codes[0])
         self.assertIn("@triton_heuristics.reduction(", codes[0])
         self.assertEqual(src.count("tl.store(ws_ptr + ("), 2)
-        self.assertIn("tl.full([1, 1], 8191, tl.int32)", src)
+        self.assertIn("xmask = xindex < xnumel", src)
         rec = next(r for r in fusion.shadow_log if r.kernel_name == names[0])
         self.assertEqual(rec.realizer, "inductor-generalized")
         self.assertIsNone(rec.placement_mismatch)
-        self.assertEqual(rec.fingerprint["min_blocks"], {"R0_BLOCK": 16})
+        self.assertEqual(rec.fingerprint["min_blocks"], {"XBLOCK": 16})
         # both dw finalizes (absorbed from the lowering's split), one reduce
         # each as the mix-order planner spells them (bitwise the same op)
         self.assertEqual(codes[0].count(".sum(dim=1)"), 0)

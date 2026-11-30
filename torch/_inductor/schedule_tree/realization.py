@@ -716,8 +716,19 @@ def _realize_generalized_levels(
     union: list[str] = []
     for path in paths:
         union += [a for a in path if a not in union]
-    numel = sympy_product(kernel.sizes[a] for a in grid)
-    runion = sympy_product(kernel.sizes[a] for a in union)
+    # the split move's (hi, lo): one chunked grid dim over the var's rows, hi
+    # its chunk slot, lo its within-chunk slot, the program's tile the chunk
+    chunked: dict[str, tuple[str, sympy.Expr, int]] = {}  # hi -> (lo, rows, chunk)
+    for name, pos in kernel.split:
+        m, v = kernel.by_name[name], kernel.by_name[name].vars[pos]
+        hi, *lo = m.atoms_of(v) if v in m.var_digits else [None]
+        if hi in kernel.finalize and len(lo) == 1:
+            chunked[hi] = (lo[0], m.ranges[v], int(kernel.sizes[lo[0]]))
+    lo_atoms = OrderedSet(lo for lo, _, _ in chunked.values())
+    numel = sympy_product(
+        chunked[a][1] if a in chunked else kernel.sizes[a] for a in grid
+    )
+    runion = sympy_product(kernel.sizes[a] for a in union if a not in lo_atoms)
     nodes = [m.snode for m in members]
     # the levels the loads are contiguous along (ReductionHint.INNER is about
     # the reduced variable's stride in the loads; a stride-1 store along a
@@ -739,6 +750,9 @@ def _realize_generalized_levels(
         # tree, named at its first appearance
         prod = 1
         for a in path:
+            if a in lo_atoms:
+                prod *= int(kernel.sizes[a])  # the chunk is the program's tile
+                continue
             extent = kernel.sizes[a]
             prefix = r_prefix.get(a)
             if prefix is None:
@@ -775,11 +789,13 @@ def _realize_generalized_levels(
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
     # is a split seed the caller refines with (as a grid boundary is); a
     # boundary between levels changes nothing, the levels are the trees
+    grid_numel = sympy_product(kernel.sizes[a] for a in grid)  # the nodes' own
     for path in paths:
         under = [m for m, p in placed if p == path[: len(p)]]
-        rnumel = sympy_product(kernel.sizes[a] for a in path)
+        rpath = [a for a in path if a not in lo_atoms]
+        rnumel = sympy_product(kernel.sizes[a] for a in rpath)
         sel = select_tiling(
-            kernel, grid, path, [m.snode for m in under], numel, rnumel, under
+            kernel, grid, rpath, [m.snode for m in under], grid_numel, rnumel, under
         )
         if sel is None:
             continue
@@ -789,7 +805,7 @@ def _realize_generalized_levels(
             for p, n in path_tiling.items()
             if prefix_is_reduction(p)
         ]
-        r_slots, split = _slots(kernel, path, r_trees)
+        r_slots, split = _slots(kernel, rpath, r_trees)
         if r_slots is None and split is not None:
             return split, f"reduce tiling {path_tiling} cuts inside a level of {path}"
     if n_r > 4:
@@ -800,9 +816,9 @@ def _realize_generalized_levels(
     # grid atom (x the stride-1 one) when Inductor's split does not cut at
     # the atoms
     scores: dict[str, sympy.Expr] | None = None
-    scalar = any_tile and len(grid) <= 1
+    scalar = any_tile and len(grid) <= 1 and not chunked
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
-    if not scalar:
+    if not scalar and not chunked:
         selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
         if selected is not None:
             (tiling, scores), _ = selected
@@ -818,6 +834,7 @@ def _realize_generalized_levels(
                 pw_trees = None
             else:
                 slots.update(pw_slots)
+    pinned: dict[str, int] = {}  # a chunked grid prefix -> its chunk
     if pw_trees is None:
         scores = None
         pw_trees = [(p, kernel.sizes[a]) for p, a in zip(("x", "y", "z"), grid)]
@@ -827,6 +844,14 @@ def _realize_generalized_levels(
                 for p, a in zip(("x", "y", "z"), grid)
             }
         )
+        for i, (p, a) in enumerate(zip(("x", "y", "z"), grid)):
+            if a in chunked:
+                lo, rows, pinned[p] = chunked[a]
+                pw_trees[i], slots[a] = (
+                    (p, rows),
+                    (p, sympy.Integer(pinned[p]), kernel.sizes[a]),
+                )
+                slots[lo] = (p, sympy.S.One, sympy.Integer(pinned[p]))
         if not grid:
             pw_trees = [("x", sympy.S.One)]
     if sum(r == "tile" for r in roles.values()) > 1 and len(pw_trees) > 1:
@@ -850,7 +875,9 @@ def _realize_generalized_levels(
             True,
             None,
         )
-    indices = _entry_order(dims, slots)
+    # a chunked dim's own entry first (a var spanning the rows is `x0 = xindex`)
+    indices = {p: Index(p, dims[p]) for p in pinned}
+    indices.update(_entry_order(dims, slots))
     features = SIMDKernelFeatures(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,
@@ -865,6 +892,8 @@ def _realize_generalized_levels(
                 min_blocks[f"{prefix.upper()}BLOCK"] = next_power_of_2(
                     int(numels[prefix])
                 )
+    for p, chunk in pinned.items():
+        min_blocks[f"{p.upper()}BLOCK"] = chunk  # with the Adapter's hint: pinned
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -880,9 +909,12 @@ def _realize_generalized_levels(
         min_blocks=min_blocks,
         persistent_hint=persistent_hint,
     )
-    programs = math.prod(_hint(n) for _, n in pw_trees)
+    programs = math.prod(
+        _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
+        for p, n in pw_trees
+    )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
-    grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
+    grid = [GridDim(dims[p], pinned.get(p)) for _, p in sorted(_launch_axes(layout))]
     real = Realization(
         list(dims.values()), indices, programs, tails, plan, grid, looped
     )

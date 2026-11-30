@@ -34,6 +34,7 @@ from torch.utils._triton import get_triton_version
 from .. import config, ir
 from ..codegen.common import CSEVariable, DeferredLine
 from ..codegen.simd import (
+    CantSplit,
     constant_repr,
     DerivedIterationRangesRoot,
     IterationRangesRoot,
@@ -49,6 +50,7 @@ from ..codegen.triton import (
 from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
+from ..runtime.runtime_utils import next_power_of_2
 from ..utils import (
     DelayReplaceLine,
     generate_assert,
@@ -208,7 +210,7 @@ class Adapter(TritonKernel):
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
-        if chunk is not None:
+        if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
             # RSPLIT_SIZE spellings (header, signature, inductor_meta, grid)
             self.rsplit_size = int(chunk)
@@ -331,6 +333,16 @@ class Adapter(TritonKernel):
             return f"{entry.mask_name()} = tl.full([{ones}], True, tl.int1)"
         return super().create_constant_mask(entry)
 
+    @property  # TritonKernel's is a cached_property
+    def add_persistent_rblock(self) -> bool:
+        """Inductor's 2-D looped-reduction heuristic simulates its node
+        schedule over the kernel's tiling; a member whose rows are the grid
+        (the split move's column sum) has no such mapping: the flag stays off."""
+        try:
+            return super().add_persistent_rblock
+        except CantSplit:
+            return False
+
     def size_hints(self) -> dict[str, int]:
         """A persistent generalized kernel's reduce trees are body constants,
         so Inductor's heuristics see one reduction hint, the largest tile a
@@ -341,6 +353,10 @@ class Adapter(TritonKernel):
             for p in [p for p in hints if prefix_is_reduction(p)]:
                 hints.pop(p)
             hints["r0_"] = plan.persistent_hint
+        for g in self.prog.grid:
+            if g.chunk is not None and g.dim not in self.prog.loop_dims():
+                # the tile over the dim is its chunk: hint cap + min_blocks floor
+                hints[self.prefixes[g.dim]] = next_power_of_2(int(g.chunk))
         return hints
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
@@ -1374,10 +1390,12 @@ class Emitter:
         code = k.compute if whole else env.combine
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         outs = values(s.out)
-        if self.chunked is not None and any(d is self.chunked for d in s.axes):
+        step = env.loop is not None and env.loop.dim is self.chunked
+        if step and any(d is self.chunked for d in s.axes):
             # the per-step chunk of a chunked grid loop, as codegen_body
             # spells it: the plain reduce along the chunk axis, unbroadcast
-            # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts)
+            # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts);
+            # the split move's tile reduce takes the whole-tile path
             (v,), (out,), axis = vals, outs, self.k.axis[self.chunked]
             fn = get_triton_reduction_function(s.rtype)
             shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
