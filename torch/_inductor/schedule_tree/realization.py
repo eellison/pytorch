@@ -41,7 +41,7 @@ from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .loopir import Dim, GridDim, Index
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
-from .tiling import select_tiling, tiling_mismatch
+from .tiling import select_tiling
 
 
 if TYPE_CHECKING:
@@ -55,16 +55,8 @@ class InductorPlan:
     tiling: dict[str, sympy.Expr]
     kernel_kwargs: dict[str, Any]  # features, tiling_scores, overrides
     persistent: bool
-    # the tree's own placement differed from Inductor's node schedule
-    # (Phase-1 shadow for the placement rule that will replace it)
-    placement_mismatch: bool = False
-    # the tiling selected from the tree's normalized accesses (tiling.py)
-    # differed from Inductor's: how (shadow for (F), the tiling that will
-    # replace the node-schedule oracle)
-    tiling_mismatch: str | None = None
     # the generalized branch (a tree shape Inductor has no node schedule for:
-    # realized by Inductor's rules per level, see _realize_generalized); the
-    # two shadows above are undefined there and recorded as None
+    # realized by Inductor's rules per level, see _realize_generalized)
     generalized: bool = False
     no_x_dim: bool = False  # scalar grid: Inductor's XBLOCK = 1 idiom
     # a tile level's block pinned to its extent in a looped kernel
@@ -326,13 +318,11 @@ def _realize_inductor_shaped(
     except NotImplementedError as e:
         return None, f"node schedule: {e}"
     natural = kernel.root
-    own = kernel.show()
     kernel.replan(kernel.grid, _inductor_tree(kernel, node_schedule, red))
     if kernel.error:
         why = kernel.error
         kernel.replan(kernel.grid, natural)
         return None, f"illegal on Inductor's loop structure: {why}"
-    placement_mismatch = kernel.show() != own
     coalesce = None
     if config.triton.coalesce_tiling_analysis:
         try:
@@ -345,12 +335,11 @@ def _realize_inductor_shaped(
                 None,
                 f"tiling: Inductor's coalescing analysis fails on a static shape ({e})",
             )
-    # the tiling is selected from the tree's normalized accesses (F);
-    # Inductor's own selection (E) stays as the shadow it is compared with
-    theirs = backend.get_tiling_and_scores(node_schedule, numel, rnumel, coalesce)
+    # the tiling is selected from the tree's normalized accesses
     if coalesce is None:
-        tiling, scores = theirs
-        mismatch = None
+        tiling, scores = backend.get_tiling_and_scores(
+            node_schedule, numel, rnumel, coalesce
+        )
     else:
         ordered = [kernel.by_name[s.get_name()] for s in snodes]
         selected = select_tiling(
@@ -358,10 +347,7 @@ def _realize_inductor_shaped(
         )
         if selected is None:
             return None, "Inductor's var split does not cut at the atoms"
-        (tiling, scores), norm = selected
-        mismatch = tiling_mismatch(
-            kernel, (tiling, scores), norm, theirs, coalesce.norm_read_writes, grid, red
-        )
+        (tiling, scores), _ = selected
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
@@ -468,8 +454,6 @@ def _realize_inductor_shaped(
         tiling,
         kwargs,
         persistent,
-        placement_mismatch,
-        mismatch,
         strict_rblock=strict_rblock,
         cooperative=bool(cooperative),
         scalar_accumulators=scalar,
