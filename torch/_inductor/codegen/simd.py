@@ -891,45 +891,24 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                     # scroll to next group with remaining elements
                     current_group += 1
 
-                # When fusing a node whose flat iteration size spans three
-                # consecutive kernel groups, decompose it across those groups.
-                # This covers both bmm-style [z, y, x, 1] groups and nested
-                # reduction [outer, groups, local] groups.
-                if current_group + 2 < len(remaining) and sv.statically_known_gt(
-                    size, remaining[current_group] * remaining[current_group + 1]
-                ):
-                    # need to break size in three
-                    if not sv.statically_known_multiple_of(
-                        size, remaining[current_group] * remaining[current_group + 1]
-                    ):
-                        raise CantSplit(
-                            size,
-                            remaining[current_group] * remaining[current_group + 1],
-                        )
-
-                    size1 = remaining[current_group]
-                    size2 = remaining[current_group + 1]
-                    size3 = FloorDiv(size, size1 * size2)
-                    return_getters.append(
-                        # pyrefly: ignore [bad-argument-type]
-                        make_combined(
-                            [size2, size3],
-                            [
-                                add_range(current_group, size1),
-                                add_range(current_group + 1, size2),
-                                add_range(current_group + 2, size3),
-                            ],
-                        )
-                    )
-
-                # Two-dimensional tiling: split size across current_group and next group.
-                elif current_group + 1 < len(remaining) and (
-                    sv.statically_known_gt(size, remaining[current_group])
-                    or
-                    # statically_known_gt(size, remaining) may return False for symbolic
-                    # expressions like 64*u0 vs u0, because both could be 0. Similarly for
-                    # backed expressions like s25*(((s70 - 5)//4)) - s25 and
-                    # (s25*(((s70 - 5)//4)) - s25)*64.
+                # A node whose flat iteration size spans several consecutive
+                # kernel groups is decomposed across them: whole groups, then
+                # the quotient in the next one. This covers bmm-style
+                # [z, y, x, 1] groups, nested reduction [outer, groups, local]
+                # groups, and a 3-D pointwise tiling over a reduction.
+                groups_left = len(remaining) - current_group
+                n_pieces = 1
+                # three or more pieces: the size exceeds the whole groups taken
+                for j in range(groups_left, 2, -1):
+                    whole = remaining[current_group : current_group + j - 1]
+                    if sv.statically_known_gt(size, sympy_product(whole)):
+                        n_pieces = j
+                        break
+                if n_pieces == 1 and groups_left >= 2:
+                    # two pieces. statically_known_gt(size, remaining) may return
+                    # False for symbolic expressions like 64*u0 vs u0, because
+                    # both could be 0. Similarly for backed expressions like
+                    # s25*(((s70 - 5)//4)) - s25 and (s25*(((s70 - 5)//4)) - s25)*64.
                     # We want to assume tensor sizes are not 0 and pass the gt
                     # using the following logic.
                     #
@@ -938,26 +917,21 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                     # and assuming A!=0
                     # A must be > B .
                     #
-                    sv.statically_known_gt(FloorDiv(size, remaining[current_group]), 1)
-                ):
-                    # need to break size in two
-                    if not sv.statically_known_multiple_of(
-                        size, remaining[current_group]
+                    first = remaining[current_group]
+                    if sv.statically_known_gt(size, first) or sv.statically_known_gt(
+                        FloorDiv(size, first), 1
                     ):
-                        raise CantSplit(size, remaining[current_group])
-
-                    size1 = remaining[current_group]
-                    size2 = FloorDiv(size, remaining[current_group])
-                    return_getters.append(
-                        # pyrefly: ignore [bad-argument-type]
-                        make_combined(
-                            [size2],
-                            [
-                                add_range(current_group, size1),
-                                add_range(current_group + 1, size2),
-                            ],
-                        )
-                    )
+                        n_pieces = 2
+                if n_pieces > 1:
+                    whole = remaining[current_group : current_group + n_pieces - 1]
+                    taken = sympy_product(whole)
+                    if not sv.statically_known_multiple_of(size, taken):
+                        raise CantSplit(size, taken)
+                    pieces = [*whole, FloorDiv(size, taken)]
+                    g = current_group
+                    ids = [add_range(g + i, p) for i, p in enumerate(pieces)]
+                    # pyrefly: ignore [bad-argument-type]
+                    return_getters.append(make_combined(pieces[1:], ids))
                 else:
                     if current_group >= len(remaining):
                         raise CantSplit(size, 0)
