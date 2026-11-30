@@ -970,12 +970,8 @@ class CachingAutotuner(KernelInterface):
                 reduction_kwargs, key=triton_config.kwargs.__getitem__
             )
             new_rblock = triton_config.kwargs[largest_rkwarg] // 2
-            min_rblock = self.inductor_meta.get("min_rblock")
-            if (
-                min_rblock is not None
-                and largest_rkwarg.startswith("R0_BLOCK")
-                and new_rblock < min_rblock
-            ):
+            floors = _block_minimums(self.inductor_meta)
+            if new_rblock < _block_floor(floors, largest_rkwarg):
                 continue
             new_config = copy.deepcopy(triton_config)
             new_config.kwargs[largest_rkwarg] = new_rblock
@@ -1009,11 +1005,7 @@ class CachingAutotuner(KernelInterface):
                     halved = triton_config.kwargs[kwarg] // 2
                     # A block that is already 1 would halve to 0 (invalid -> Triton
                     # compile error). Skip the candidate rather than emit a 0 block.
-                    if halved < 1 or (
-                        min_rblock is not None
-                        and kwarg.startswith("R0_BLOCK")
-                        and halved < min_rblock
-                    ):
+                    if halved < 1 or halved < _block_floor(floors, kwarg):
                         too_small = True
                         break
                     all_halved.kwargs[kwarg] = halved
@@ -3817,54 +3809,51 @@ def _cap_native_matmul_configs(configs: list[Config], r0_block: int) -> list[Con
     return unique_configs(capped_configs)
 
 
+def _block_minimums(inductor_meta: InductorMeta) -> dict[str, int]:
+    """Per-block floors: ``min_blocks`` ({"R1_BLOCK": 8, ...}) merged with the
+    two-entry spelling ``min_xblock`` / ``min_rblock``. A floor equal to the
+    size hint pins the block (configs never exceed the hint), which a kernel
+    that reduces a whole tile in one ``tl.sum`` needs."""
+    out = dict(inductor_meta.get("min_blocks") or {})
+    for key, meta_key in (("XBLOCK", "min_xblock"), ("R0_BLOCK", "min_rblock")):
+        if (minimum := inductor_meta.get(meta_key)) is not None:
+            out[key] = max(out.get(key, 1), minimum)
+    return out
+
+
+def _block_floor(floors: dict[str, int], name: str) -> int:
+    """The floor of a block kwarg; a combo sub-kernel's suffixed name
+    (``R0_BLOCK_1``) takes its base name's."""
+    return floors.get(name, floors.get(re.sub(r"_\d+$", "", name), 1))
+
+
 def _enforce_reduction_config_block_minimums(
     configs: list[Config],
     size_hints: dict[str, int],
     inductor_meta: InductorMeta,
 ) -> list[Config]:
-    min_xblock = inductor_meta.get("min_xblock")
-    min_rblock = inductor_meta.get("min_rblock")
-    if min_xblock is None and min_rblock is None:
+    floors = _block_minimums(inductor_meta)
+    if not floors:
         return configs
 
     for cfg in configs:
-        if frozenset(("YBLOCK", "ZBLOCK", "R1_BLOCK")) & cfg.kwargs.keys():
-            raise AssertionError(
-                f"min_xblock/min_rblock only support 2D X/R0 configs: {cfg}"
-            )
-        has_xblock = "XBLOCK" in cfg.kwargs
-        has_rblock = "R0_BLOCK" in cfg.kwargs
-        if not (has_xblock or has_rblock):
+        blocks = [k for k in cfg.kwargs if k.endswith("BLOCK")]
+        if not blocks:
             continue
 
-        x_floor = min_xblock if min_xblock is not None else 1
-        r_floor = min_rblock if min_rblock is not None else 1
-        target_tile_product = (cfg.kwargs["XBLOCK"] if has_xblock else 1) * (
-            cfg.kwargs["R0_BLOCK"] if has_rblock else 1
-        )
+        def product() -> int:
+            return math.prod(cfg.kwargs[b] for b in blocks)
 
-        if has_xblock:
-            cfg.kwargs["XBLOCK"] = max(cfg.kwargs["XBLOCK"], x_floor)
-        if has_rblock:
-            cfg.kwargs["R0_BLOCK"] = max(cfg.kwargs["R0_BLOCK"], r_floor)
-
-        def current_tile_product() -> int:
-            return (cfg.kwargs["XBLOCK"] if has_xblock else 1) * (
-                cfg.kwargs["R0_BLOCK"] if has_rblock else 1
-            )
-
-        def shrink_to_budget(name: str, floor: int) -> None:
-            while (
-                name in cfg.kwargs
-                and current_tile_product() > target_tile_product
-                and cfg.kwargs[name] > floor
-            ):
-                cfg.kwargs[name] //= 2
-
+        target = product()
+        for b in blocks:
+            cfg.kwargs[b] = max(cfg.kwargs[b], floors.get(b, 1))
         # Preserve the autotuner's original tile-size budget where possible:
-        # raising one block to satisfy a floor should shrink the other block.
-        shrink_to_budget("R0_BLOCK", r_floor)
-        shrink_to_budget("XBLOCK", x_floor)
+        # raising a block to its floor shrinks the others, reduction blocks
+        # first (largest first), then the pointwise ones, never below a floor.
+        order = sorted(blocks, key=lambda b: (not b.startswith("R"), -cfg.kwargs[b]))
+        for b in order:
+            while product() > target and cfg.kwargs[b] > floors.get(b, 1):
+                cfg.kwargs[b] //= 2
 
         check_max_block(cfg.kwargs)
         check_config(
@@ -3874,7 +3863,7 @@ def _enforce_reduction_config_block_minimums(
             znumel=size_hints.get("z") if "ZBLOCK" in cfg.kwargs else None,
         )
 
-    return configs
+    return unique_configs(configs)
 
 
 def _num_warps(
@@ -4232,9 +4221,8 @@ def _combo_coordesc_min_block_sizes(
         if sub_meta.get("uses_tma")
         else {}
     )
-    for key, meta_key in (("XBLOCK", "min_xblock"), ("R0_BLOCK", "min_rblock")):
-        if (minimum := sub_meta.get(meta_key)) is not None:
-            minimums[key] = max(minimums.get(key, 1), minimum)
+    for key, minimum in _block_minimums(sub_meta).items():
+        minimums[key] = max(minimums.get(key, 1), minimum)
     return minimums
 
 

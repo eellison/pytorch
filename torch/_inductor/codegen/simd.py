@@ -690,6 +690,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.rsplit_size = 0
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
+        # per-block floors beyond the two above (a tile level's block pinned
+        # to its extent): {"R1_BLOCK": 8, ...}
+        self.min_blocks: dict[str, int] = {}
         self.saved_partial_accumulate: list[PartialAccumulate] = []
         self._index_dtype = self.features.select_index_dtype()
 
