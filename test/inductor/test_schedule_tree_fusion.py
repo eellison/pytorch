@@ -1326,6 +1326,62 @@ class TestScheduleTreeFusion(TestCase):
         two_loops = [p for p in plans if len(p[0]) >= 2 and p[1].count("seq") >= 2]
         self.assertTrue(two_loops, plans)
 
+    def test_post_pass_static_split_declines_by_name(self):
+        # fuzz case 155 (CORPUS_ERRORS.md, Nov 29): the post-pass offered
+        # op0 + op1 + op2 to the Inductor-shaped realizer and Inductor's
+        # coalescing analysis asserted (CantSplit 65 by 3 on static shapes),
+        # an internal-error decline with a fallback; it is a named decline now
+        from torch._inductor.codegen.simd import CantSplit
+        from torch._inductor.schedule_tree import realization
+
+        def f(x):
+            v = torch.relu(x)
+            side = v
+            v = v.permute(1, 2, 0)
+            v = v * v
+            return v.reshape(-1, v.shape[-1]), (side * 2).sum(-1)
+
+        x = torch.randn(3, 3, 65, device=GPU_TYPE)
+        ref = f(x)
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            {
+                "triton.schedule_tree_mode": "take_all",
+                "triton.schedule_tree_min_programs": 1,
+                "triton.coalesce_tiling_analysis": True,
+            }
+        ):
+            out = torch.compile(f, fullgraph=True)(x)
+        self._close(out, ref, dict(rtol=1e-5, atol=1e-5))
+        # the wrapper itself, whichever candidate the post-pass tries: a
+        # CantSplit (or its assertion) out of the analysis is the named decline
+        torch._dynamo.reset()
+        start = len(fusion.shadow_log)
+        boom = unittest.mock.patch.object(
+            realization,
+            "analyze_memory_coalescing_for_nodes",
+            side_effect=CantSplit(65, 3),
+        )
+        settings = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_mode": "replace",
+            "triton.coalesce_tiling_analysis": True,
+            "force_disable_caches": True,
+        }
+        with boom, inductor_config.patch(settings):
+            y = torch.randn(64, 97, device=GPU_TYPE)
+            out = torch.compile(lambda t: torch.sin(t) * 3 + 1, fullgraph=True)(y)
+        self.assertEqual(out, torch.sin(y) * 3 + 1)
+        records = fusion.shadow_log[start:]
+        self.assertTrue(records, "the tree planned nothing")
+        self.assertFalse([r.why for r in records if r.kind == "internal"], records)
+        # plan_kernel prefixes and tags the realization's reason
+        named = [
+            r for r in records if "tiling: Inductor's coalescing analysis" in str(r.why)
+        ]
+        self.assertTrue(named, [(r.status, r.why) for r in records])
+        self.assertEqual({r.kind for r in named}, {"unsupported"})
+
     def test_flag_off_is_todays_code(self):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             args = (

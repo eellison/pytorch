@@ -28,7 +28,7 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
-from ..codegen.simd import mix_order_split_size
+from ..codegen.simd import CantSplit, mix_order_split_size
 from ..codegen.simd_kernel_features import (
     DisableReduction,
     EnableReduction,
@@ -341,11 +341,18 @@ def _realize_inductor_shaped(
         kernel.replan(kernel.grid, natural)
         return None, f"illegal on Inductor's loop structure: {why}"
     placement_mismatch = kernel.show() != own
-    coalesce = (
-        analyze_memory_coalescing_for_nodes(snodes)
-        if config.triton.coalesce_tiling_analysis
-        else None
-    )
+    coalesce = None
+    if config.triton.coalesce_tiling_analysis:
+        try:
+            coalesce = analyze_memory_coalescing_for_nodes(snodes)
+        except (CantSplit, AssertionError) as e:
+            # Inductor's analysis splits each node's ranges against the
+            # candidate's group and asserts when a static split fails; its own
+            # fuser does not offer it such pairs, the post-pass does
+            return (
+                None,
+                f"tiling: Inductor's coalescing analysis fails on a static shape ({e})",
+            )
     # the tiling is selected from the tree's normalized accesses (F);
     # Inductor's own selection (E) stays as the shadow it is compared with
     theirs = backend.get_tiling_and_scores(node_schedule, numel, rnumel, coalesce)
