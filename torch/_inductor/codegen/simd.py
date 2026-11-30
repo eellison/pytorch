@@ -113,6 +113,83 @@ def get_max_tiles(default: int = 2) -> int:
     return max_tiles if max_tiles is not None else default
 
 
+@dataclasses.dataclass(eq=False)
+class Env:
+    """One nesting level of a kernel's generated code: the buffers its
+    statements are written to and the CSE scope they are generated under. A
+    kernel has a root env; a template subgraph swaps another in; loop
+    bodies become their own levels as the levels take over the reduction
+    loop (B, a2-a5)."""
+
+    parent: Env | None = None
+    body: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    indexing_code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    loads: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    compute: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    stores: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    post_loop_combine: IndentedBuffer = dataclasses.field(
+        default_factory=IndentedBuffer
+    )
+    post_loop_store: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
+    cse: Any = None
+    # the range trees bound at this level (the root's; a segment shares them)
+    roots: list[Any] = dataclasses.field(default_factory=list)
+    # entries spelled at this level: a loop tree's entry is spelled once per
+    # body segment, a non-loop tree's once per kernel (its root env)
+    emitted: OrderedSet[Any] = dataclasses.field(default_factory=OrderedSet)
+    # the masked region's predicate and `other` (ops.masked, via mask_loads)
+    pred: Any = None
+    pred_other: Any = None
+    # per range tree, whether its mask is constant (shared with segments)
+    constant: dict[int, bool] = dataclasses.field(default_factory=dict)
+
+    def segment(self) -> Env:
+        """The next body segment: a level over this one that shares its
+        buffers and range trees and spells the loop trees' entries afresh."""
+        return Env(
+            parent=self,
+            body=self.body,
+            indexing_code=self.indexing_code,
+            loads=self.loads,
+            compute=self.compute,
+            stores=self.stores,
+            post_loop_combine=self.post_loop_combine,
+            post_loop_store=self.post_loop_store,
+            cse=self.cse,
+            roots=self.roots,
+            pred=self.pred,
+            pred_other=self.pred_other,
+            constant=self.constant,
+        )
+
+    def emit_entry(self, entry: IterationRangesEntry) -> None:
+        """Spell `entry` unless this level (or, for an entry of a non-loop
+        tree, the kernel) has already."""
+        if entry.root.is_loop:
+            level = self
+        else:
+            level = self
+            while level.parent is not None:
+                level = level.parent
+        if entry in level.emitted:
+            return
+        level.emitted.add(entry)
+        entry.kernel.codegen_iteration_ranges_entry(entry)
+
+
+def _env_field(name: str) -> property:
+    def get(self: Any) -> Any:
+        return getattr(self.env, name)
+
+    def set_(self: Any, value: Any) -> None:
+        setattr(self.env, name, value)
+
+    def delete(self: Any) -> None:
+        setattr(self.env, name, None)
+
+    return property(get, set_, delete)
+
+
 def range_tree_layout(
     numels: dict[str, sympy.Expr], no_r_dim: bool, no_x_dim: bool
 ) -> list[tuple[str, int | None, int | None]]:
@@ -465,22 +542,22 @@ class IterationRangesEntry(IterationRanges):
             root=parent.root,
         )
         self.parent = parent
-        self.codegen = functools.lru_cache(None)(self._codegen)
         self.expr = expr
+        self.fixed_name: str | None = None  # set_name: spelled by the template
 
     def __repr__(self) -> str:
         return f"IterationRangesEntry({self.name}, {self.divisor}, {self.length}, {self.expr}, {self.var_ranges})"
 
     def set_name(self, name: str) -> None:
-        self.codegen = lambda: name  # type: ignore[assignment]
-        self.codegen.cache_clear = lambda: None  # type: ignore[method-assign]
+        self.fixed_name = name
         self.name = name
 
     def cache_clear(self) -> None:
-        self.codegen.cache_clear()
+        pass  # emission state lives on the kernel's envs
 
-    def _codegen(self) -> str:
-        V.kernel.codegen_iteration_ranges_entry(self)
+    def codegen(self) -> str:
+        if self.fixed_name is None:
+            V.kernel.emit_entry(self)
         return self.name
 
     def precomputed_args(self) -> list[sympy.Expr]:

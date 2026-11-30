@@ -2150,7 +2150,8 @@ if TYPE_CHECKING:
 
 
 class CSE(Generic[CSEVariableType, AugmentedKeyT]):
-    """Common subexpression elimination"""
+    """Common subexpression elimination: names generated expressions once and
+    reuses the name within the current scope (see push_scope / invalidate)."""
 
     def __init__(
         self,
@@ -2174,6 +2175,12 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         self.iter_buffer_ids: itertools.count[int] = iter_buffers or itertools.count()
         self.invalidated_stores: OrderedSet[str] = OrderedSet()
         self.varname_map: dict[str, CSEVariableType] = varname_map or {}
+
+    def push_scope(self) -> None:
+        """Start a scope: the entries made from here on are a layer over the
+        current ones (a body segment, up to the next reduction loop flush);
+        invalidate() collapses the layers with its keep filter."""
+        self._cache = ScopedDict(self._cache)
 
     def invalidate(self, keep_vars: OrderedSet[CSEVariable]) -> None:
         for name, tmp in [*self.store_cache.items()]:

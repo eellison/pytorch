@@ -121,8 +121,10 @@ from .common import (
     WorkspaceZeroMode,
 )
 from .simd import (
+    _env_field,
     constant_repr,
     DerivedIterationRangesRoot,
+    Env,
     IterationRanges,
     IterationRangesEntry,
     IterationRangesRoot,
@@ -3570,6 +3572,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.fixed_config = fixed_config
         self.is_combo_kernel: bool = is_combo_kernel
         self.per_subkernel_blocks: bool = per_subkernel_blocks
+        # the root env: the body buffers, range trees and CSE scope the base
+        # classes set up below live on it (the properties after __init__)
+        self.env: Env = Env()
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
         # Cache of values that can be reused for the prologue.
@@ -3577,6 +3582,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.prologue: IndentedBuffer = IndentedBuffer()
         self.post_loop_combine: IndentedBuffer = IndentedBuffer()
         self.post_loop_store: IndentedBuffer = IndentedBuffer()
+        self.open_segment()  # the first body segment, over the root's buffers
         # Derived families share constants emitted in the function prologue.
         self._named_constants: dict[str, str] = {}
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
@@ -3627,6 +3633,36 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.has_load_with_contiguous_rdim = False
         # We track the store name since a store can be canceled later
         self.stores_with_contiguous_rdim: list[str] = []
+
+    # The current env's buffers and CSE scope, read and assigned through the
+    # kernel as before (Kernel.__init__, swap_buffers, indirect_load, the
+    # template subgraph swap and the schedule tree's Emitter all assign them).
+    body = _env_field("body")
+    indexing_code = _env_field("indexing_code")
+    loads = _env_field("loads")
+    compute = _env_field("compute")
+    stores = _env_field("stores")
+    post_loop_combine = _env_field("post_loop_combine")
+    post_loop_store = _env_field("post_loop_store")
+    cse = _env_field("cse")
+    range_trees = _env_field("roots")
+    _load_mask = _env_field("pred")
+    _load_other = _env_field("pred_other")
+
+    def open_segment(self) -> None:
+        """Start the next body segment: a level over the current env whose CSE
+        entries are a scope and whose loop-tree entries are spelled afresh."""
+        self.env = self.env.segment()
+        self.cse.push_scope()
+
+    def close_segment(self) -> None:
+        """End the body segment at a loop flush: back to the level below;
+        invalidate() has collapsed the CSE scope."""
+        if self.env.parent is not None:
+            self.env = self.env.parent
+
+    def emit_entry(self, entry: IterationRangesEntry) -> None:
+        self.env.emit_entry(entry)
 
     @property
     def uses_tma(self) -> bool:
@@ -7162,13 +7198,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dtype=var.dtype,
                         shape=("R0_BLOCK",),
                     )
-                    import unittest
-
-                    with unittest.mock.patch.object(self, "compute", self.body):
-                        updated = combine_fn(
-                            accumname2var[name],
-                            newval,
-                        )
+                    compute = self.compute
+                    self.compute = self.body
+                    try:
+                        updated = combine_fn(accumname2var[name], newval)
+                    finally:
+                        self.compute = compute
                     self.body.writeline(f"{name} = {updated}")
 
             for idx in range(len(self.saved_partial_accumulate)):
@@ -7247,7 +7282,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
                 # Invalidate any cache entries that came from inside the loop.
                 self.cse.invalidate(self.outside_loop_vars)
-                tree.cache_clear()
         else:
             self.body.splice(self.indexing_code)
             self.body.splice(self.loads)
@@ -7274,6 +7308,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.stores.clear()
         self.post_loop_combine.clear()
         self.post_loop_store.clear()
+        if loop_trees and self.inside_reduction and not self.mix_order_reduction:
+            # a flushed loop ends the body segment: the loop trees' entries
+            # are spelled again in the next one
+            self.close_segment()
+            self.open_segment()
 
     def kernel_benchmark_extra_args(self) -> list[str]:
         args = []
@@ -8334,10 +8373,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def filter_masks(self, mask_vars: OrderedSet[str]) -> None:
         for tree in self.range_trees:
-            if self._has_constant_mask(tree):
+            if self.constant_mask(tree):
                 mask_vars.discard(tree.mask_name())
 
         mask_vars.discard("None")
+
+    def constant_mask(self, tree: IterationRangesRoot) -> bool:
+        """Whether the tree's mask is constant, decided once per kernel by
+        _has_constant_mask and kept on the env."""
+        constant = self.env.constant
+        key = id(tree)
+        if key not in constant:
+            constant[key] = self._has_constant_mask(tree)
+        return constant[key]
 
     @cache_on_self
     def get_reduction_prefixes(self) -> list[str]:

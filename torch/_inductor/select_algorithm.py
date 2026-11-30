@@ -63,6 +63,7 @@ from .codegen.common import (
     WorkspaceArg,
     WorkspaceZeroMode,
 )
+from .codegen.simd import Env
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller
 from .codegen.triton import (
@@ -356,6 +357,9 @@ class PartialRender:
 # templates
 
 
+_ENV_FIELDS = ("body", "compute", "indexing_code", "loads", "stores", "cse")
+
+
 @dataclasses.dataclass()
 class SubgraphInfo:
     body: IndentedBuffer
@@ -377,6 +381,7 @@ class SubgraphInfo:
     # to renamed prologue variables (e.g. "_prologue_x_xindex").  Used by
     # prologue hooks to apply text-level renames in a structured way.
     root_var_renames: dict[str, str] = dataclasses.field(default_factory=dict)
+    env: Any = None  # the subgraph's Env once entered (select_algorithm.Env)
 
     def __post_init__(self):
         self.only_copy_if_non_none_fields = (
@@ -760,13 +765,35 @@ class TritonTemplateKernel(TritonKernel):
         old_state = {
             key.name: getattr(self, key.name)
             for key in dataclasses.fields(SubgraphInfo)
+            if key.name not in _ENV_FIELDS
         }
+        old_env = self.env
 
         if body_name not in self.subgraph_bodies:
             raise AssertionError(body_name)
 
         subgraph = self.subgraph_bodies[body_name]
+        # the subgraph's buffers, CSE scope and entry emission state are an
+        # env of their own, kept across re-entries; a subgraph without a CSE
+        # of its own shares the current one, and all share the range trees
+        if subgraph.env is None:
+            subgraph.env = Env(
+                body=subgraph.body,
+                indexing_code=subgraph.indexing_code,
+                loads=subgraph.loads,
+                compute=subgraph.compute,
+                stores=subgraph.stores,
+                post_loop_combine=old_env.post_loop_combine,
+                post_loop_store=old_env.post_loop_store,
+                cse=subgraph.cse if subgraph.cse is not None else old_env.cse,
+                roots=old_env.roots,
+            )
+        self.env = subgraph.env
+        if subgraph.range_trees is not None:
+            self.env.roots = subgraph.range_trees
         for key, value in subgraph.to_dict().items():
+            if key in _ENV_FIELDS:
+                continue
             if value is None and key in subgraph.only_copy_if_non_none_fields:
                 continue
             setattr(self, key, value)
@@ -783,8 +810,11 @@ class TritonTemplateKernel(TritonKernel):
             **{
                 key.name: getattr(self, key.name)
                 for key in dataclasses.fields(SubgraphInfo)
-            }
+                if key.name != "env"
+            },
+            env=self.env,
         )
+        self.env = old_env
         for key, value in old_state.items():
             setattr(self, key, value)
 
