@@ -1108,7 +1108,7 @@ class TestScheduleTreeParity(TestCase):
             self.assertEqual(loopir.verify(prog, parity=True), [])
         # a bug is never an acceptable fallback, whatever the fixture expects
         self.assertFalse(
-            [s for s in shadow if fusion.decline_kind(s[2]) == "internal"], shadow
+            [s for s in shadow if fusion.kind_of(s[2]) == "internal"], shadow
         )
         if expect_fallback:
             self.assertTrue(

@@ -14,9 +14,9 @@ import dataclasses
 import itertools
 import logging
 import os
-import re
 import traceback
 from typing import Any, TYPE_CHECKING
+from typing_extensions import Self
 
 import sympy
 
@@ -106,59 +106,30 @@ class ShadowRecord:
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
-            self.kind = decline_kind(self.why)
+            self.kind = kind_of(self.why)
 
 
-# Decline kinds, by the reason's text (every decline names itself; the
-# table is the one place the names are read back). `unsupported`: no
-# spelling in the tree yet (ops, reduction types, carries, store modes, node
-# kinds, realizations); `illegal`: a proof the tree could not make (read
-# maps, write density, unification, placement, mutation / alias / scatter
-# rules, Inductor's loop structure); `internal`: a Python error in planning,
-# lowering or emission (a bug: counted by `plan_or_decline`, never silent;
-# the suites fail on one and the clean census gate requires none).
-_UNSUPPORTED = re.compile(
-    r"planner-owned|template epilogue|combo / foreach|^node type |not a triton gpu node"
-    r"|not a ComputedBuffer|non-MemoryDep read|unbacked symbols|aliasing output \("
-    r"|\bops\.|reduction type |per-step carry|cooperative reduction|mix-order reduction"
-    r"|fixed config|multi-kernel|native matmul|kernel benchmark|kernel type "
-    r"|store mode|split partial of|welford across tile and loop|data-dependent random offset"
-    r"|reads reduction .* at other coordinates|recompute of .* produced no value"
-    r"|masked body result is not its load|not Inductor-shaped|no feasible realization"
-    r"|no grid dimension|no triton backend|a grid-reduced member|node schedule: "
-    r"|ambiguous alias of "
-    r"| param |partial output spec|tuple fold read outside|grid / .* inner dims"
-    r"|unmasked store spans|^no plan$|several loop paths|\d+ grid atoms|PDL"
-    r"|\d+ loop nests on distinct atoms|programs after the split move"
-    r"|sibling tile levels under a blocked grid|reduce tiling .* cuts inside a level"
-    r"|^mix-order: |chunked rows|chunked grid"
-)
-_ILLEGAL = re.compile(
-    r"write index|nonlinear write|write does not depend|write depends on|write strides?"
-    r"|write not dense|between the write's strides|writes .* \d+ times|a scatter of"
-    r"|has no indexed read|an opaque write of|through its view"
-    r"|through a gathered index|through an opaque index|reads .* nonlinearly"
-    r"|non-static offset|negative offset|non-digit-aligned|not decomposable"
-    r"|fits no write slot|reads .* past atom|another program's coordinate"
-    r"|through a different digit|is not a write dim|non-separable|at another lane"
-    r"|breakpoint propagation|non-divisible|conflicting sizes|two digits of"
-    r"|does not reduce|grid-reduced by .* but not split|placed before its producer"
-    r"|finalized after the kernel|share storage|is overwritten"
-    r"|reads the old value|storage is written by|written by .* and "
-    r"|grid \(.*\) != group|illegal on Inductor's loop structure|var split does not cut"
-    r"|tiling boundaries did not settle|lowering-split member is not a split partial"
-    r"|without a proven edge|no read map|bound .* on a grid-only var"
-)
+# a str subclass cannot declare a nonempty __slots__, and the attribute is the point
+class Decline(str):  # noqa: SLOT000
+    """A decline's reason with its kind, decided where the decline is made:
+    `illegal` (structure / legality: a proof the tree could not make),
+    `unsupported` (no spelling in the tree yet: ops, reduction types, carries,
+    store modes, node kinds, realizations, the hooks' named declines) or
+    `internal` (a Python error in planning, lowering or emission: a bug,
+    counted by `plan_or_decline`, never silent; the suites fail on one and the
+    clean census gate requires none). Composites keep the first decline's
+    kind. A plain str where a Decline is expected reads as `unsupported`."""
+
+    kind: str
+
+    def __new__(cls, why: str, kind: str = "unsupported") -> Self:
+        self = super().__new__(cls, why)
+        self.kind = kind
+        return self
 
 
-def decline_kind(why: str) -> str:
-    if why.startswith("internal error"):
-        return "internal"
-    if _ILLEGAL.search(why):
-        return "illegal"
-    if _UNSUPPORTED.search(why):
-        return "unsupported"
-    return "unclassified"
+def kind_of(why: Any) -> str:
+    return getattr(why, "kind", "unsupported")
 
 
 shadow_log: list[ShadowRecord] = []
@@ -417,7 +388,7 @@ def _has_intermediate(
     )
 
 
-def _why(reason: str, members: list[Member]) -> str:
+def _why(reason: str, members: list[Member], kind: str) -> Decline:
     """Decline reason, tagged when the members hold opaque or gathered
     accesses, draw random numbers, write aliases or scatter, so the census
     can tell declines such a member may explain."""
@@ -431,7 +402,7 @@ def _why(reason: str, members: list[Member]) -> str:
         "scatter": sum(bool(m.scatters) for m in members),
     }
     tags = [f"{k}={n}" for k, n in counts.items() if n]
-    return f"{reason} [{', '.join(tags)}]" if tags else reason
+    return Decline(f"{reason} [{', '.join(tags)}]" if tags else reason, kind)
 
 
 def plan_kernel(
@@ -462,7 +433,7 @@ def plan_kernel(
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
-            return None, f"{m.name}: {m.bad}"
+            return None, Decline(f"{m.name}: {m.bad}")
     split = dict(split or {})
     refined = OrderedSet(refined or ())
     kernel = Kernel(members, split, grid_reduced, refined, chunked)
@@ -475,7 +446,7 @@ def plan_kernel(
         refined |= OrderedSet(kernel.wanted_split)
         kernel = Kernel(members, split, grid_reduced, refined, chunked)
     if kernel.error:
-        return None, _why(kernel.error, members)
+        return None, _why(kernel.error, members, "illegal")
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -506,7 +477,7 @@ def plan_kernel(
                     split.update(res)
                     kernel = Kernel(members, split, grid_reduced, refined, chunked)
                     if kernel.error:
-                        return None, _why(kernel.error, members)
+                        return None, _why(kernel.error, members, "illegal")
                 else:
                     why = "tiling boundaries did not settle after 4 refinements"
             if inductor_only and real is not None and real.inductor.generalized:
@@ -517,7 +488,9 @@ def plan_kernel(
                     f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
                 )
             if real is None:
-                return None, _why(f"inductor realization: {why}", members)
+                return None, _why(
+                    f"inductor realization: {why}", members, "unsupported"
+                )
             # Inductor rewrites the body right before its codegen (int32
             # strength reduction, index_expr -> value_expr where the value
             # reaches data) and after its kernel's index-dtype guard
@@ -538,7 +511,7 @@ def plan_kernel(
                 combo.kernel.create_sub_kernel(emitter.k)
                 src = emitter.source(body_only=True)
     except NotImplementedError as e:
-        return None, _why(str(e), members)
+        return None, _why(str(e), members, "unsupported")
     finally:
         metrics.generated_kernel_count = count
         if ws_start is not None:
@@ -566,7 +539,9 @@ def plan_or_decline(
             if "schedule_tree" in frame.filename:
                 site = f" @ {os.path.basename(frame.filename)}:{frame.lineno}"
                 break
-        return None, f"internal error: {type(e).__name__}: {e}{site}"
+        return None, Decline(
+            f"internal error: {type(e).__name__}: {e}{site}", "internal"
+        )
 
 
 def _programs_alone(
@@ -728,19 +703,23 @@ def _plan_with_split(
         )
         if cand is not None and cand.real.programs >= min_programs:
             return cand, why2
-        why += f"; chunked {chunked[1]}: {why2 or f'{cand.real.programs} programs'}"
+        why = Decline(
+            f"{why}; chunked {chunked[1]}: {why2 or f'{cand.real.programs} programs'}",
+            kind_of(why),
+        )
     for split, levels in _split_candidates(members, min_programs):
         cand, why2 = plan_or_decline(
             scheduler, snodes, split, levels, min_programs, renames
         )
         if cand is not None and cand.real.programs >= min_programs:
             return cand, why2
-        why += f"; split {split}: {why2 or f'{cand.real.programs} programs'}"
-    if short is not None:
-        return (
-            None,
-            f"{short.real.programs} programs after the split move (< {min_programs}); {why}",
+        why = Decline(
+            f"{why}; split {split}: {why2 or f'{cand.real.programs} programs'}",
+            kind_of(why),
         )
+    if short is not None:
+        text = f"{short.real.programs} programs after the split move (< {min_programs}); {why}"
+        return None, Decline(text, kind_of(why))
     return None, why
 
 
@@ -1085,7 +1064,8 @@ def combo_via_tree(
     def decline(why: str) -> None:
         # the ComboKernel below counted itself; Inductor's will count again
         metrics.generated_kernel_count = count
-        shadow_log.append(ShadowRecord(names, "fallback", f"combo: {why}"))
+        # the pair stays the planner's: no tree spelling, whatever the inner reason
+        shadow_log.append(ShadowRecord(names, "fallback", Decline(f"combo: {why}")))
         return None
 
     if config.triton.use_tensor_descriptor:
@@ -1141,6 +1121,8 @@ def combo_via_tree(
 __all__ = [
     "Plan",
     "ScheduleTreeFusedNode",
+    "Decline",
+    "kind_of",
     "ShadowRecord",
     "codegen_node_via_tree",
     "codegen_tree_node",

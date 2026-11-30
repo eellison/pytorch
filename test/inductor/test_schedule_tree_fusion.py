@@ -4,6 +4,7 @@ import importlib
 import inspect
 import re
 import unittest
+from unittest import mock
 
 import sympy
 
@@ -3588,42 +3589,28 @@ class TestLoopIR(TestCase):
         self.assertEqual(out.kwargs, {"XBLOCK": 2, "R0_BLOCK": 128})
 
     def test_decline_kinds(self):
-        # every decline names itself; the kind is read off the name
-        unsupported = [
-            "op3: ops.scan",
-            "op1: reduction type custom",
-            "inductor realization: per-step carry (scalar accumulators)",
-            "planner-owned (deferred): mix-order reduction",
-            "op2: not a ComputedBuffer",
-            "schedule_tree: store mode atomic_max",
-            "inductor realization: not Inductor-shaped: op1 loops over ['l2'], neither grid nor the reduce path",
-            "tree realization: no grid dimension [opaque=2]",
-            "op4: ambiguous alias of buf7",
-        ]
-        illegal = [
-            "op1->op2 via buf3: write strides not provably disjoint at loop var l6 (stride 128 below 5216) [opaque=1]",
-            "op1 reads y between the write's strides (offset 1)",
-            "op2 reads buf1 through a gathered index",
-            "op0: non-divisible or unordered split of p1",
-            "buf0's storage is written by op1 and scattered by op2",
-            "op2: buf4 and op1's buf3 share storage buf2",
-            "op2 reads y, an opaque write of op1",
-            "d reads the old value of buf2 through its view buf0",
-            "grid (128, 64) != group (8192, 1)",
-            "schedule_tree: op2 reads buf1 without a proven edge",
-        ]
-        for why in unsupported:
-            self.assertEqual(fusion.decline_kind(why), "unsupported", why)
-        self.assertEqual(
-            fusion.decline_kind("internal error: KeyError: r1_[2048] @ lower.py:357"),
-            "internal",
-        )
-        for why in illegal:
-            self.assertEqual(fusion.decline_kind(why), "illegal", why)
-        self.assertEqual(fusion.decline_kind("something new"), "unclassified")
+        # the kind is decided where the decline is made, not read off its text
         rec = fusion.ShadowRecord(["op0"], "fallback", "op0: ops.sort")
-        self.assertEqual(rec.kind, "unsupported")
+        self.assertEqual((rec.kind, rec.why), ("unsupported", "op0: ops.sort"))
+        rec = fusion.ShadowRecord(["op0"], "fallback", fusion.Decline("x", "illegal"))
+        self.assertEqual((rec.kind, rec.why), ("illegal", "x"))
         self.assertEqual(fusion.ShadowRecord(["op0"], "tree").kind, "")
+        self.assertEqual(fusion.kind_of("plain text"), "unsupported")
+        self.assertEqual(fusion.kind_of(fusion.Decline("e", "internal")), "internal")
+        # the composite of a legality decline keeps its kind
+        why = fusion.Decline("op1 reads y between the write's strides", "illegal")
+        self.assertEqual(
+            fusion.kind_of(fusion.Decline(f"{why}; split p1: no", fusion.kind_of(why))),
+            "illegal",
+        )
+        # the producers: an injected planning error is internal
+        with mock.patch.object(
+            fusion, "plan_kernel", side_effect=KeyError("r1_[2048]")
+        ):
+            plan, why = fusion.plan_or_decline(None, [])
+        self.assertIsNone(plan)
+        self.assertEqual(fusion.kind_of(why), "internal")
+        self.assertTrue(str(why).startswith("internal error: KeyError"))
 
     def test_verify_reload_after_loop(self):
         # a buffer stored inside a loop is complete for the program once the
