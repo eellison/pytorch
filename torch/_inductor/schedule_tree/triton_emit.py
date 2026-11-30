@@ -192,12 +192,10 @@ class Adapter(TritonKernel):
         self.root: Env | None = None
         # dims are named by Inductor's prefixes; numels and kwargs are the
         # realization's (Inductor's own, or its rules per loop path)
-        self.prefixes = {d: d.name for d in prog.dims}
         # Triton's tensor axis per dim (None: a scalar grid dim), from the
         # dim names and the plan: the IR does not carry it
         self.axis = {d: tensor_axes(real)[d.name] for d in prog.dims}
         numels, kwargs = real.inductor.tiling, real.inductor.kernel_kwargs
-        self.tails = {self.prefixes[d]: real.tails[d.name] for d in prog.dims}
         if config.triton.enable_pdl:
             # TritonKernel writes the PDL wait and launch into buffers the
             # Emitter does not bind (body, post_loop_combine); their place
@@ -254,7 +252,7 @@ class Adapter(TritonKernel):
     ):
         trees = []
         for i, d in enumerate(self.prog.dims):
-            prefix = self.prefixes[d]
+            prefix = d.name
             grid = self.prog.grid_dims
             grid_dim = grid.index(d) if d in grid else None
             trees.append(
@@ -272,7 +270,7 @@ class Adapter(TritonKernel):
                 )
             )
         if self.real.inductor.combo and not any(
-            prefix_is_reduction(self.prefixes[d]) for d in self.prog.dims
+            prefix_is_reduction(d.name) for d in self.prog.dims
         ):
             # a combo sub-kernel keeps Inductor's unit r tree: ComboKernel
             # writes `r0_numel = 1` from it (codegen_static_numels_sub_kernel
@@ -311,7 +309,7 @@ class Adapter(TritonKernel):
     def loop_prefixes(self) -> OrderedSet[str]:
         """Not cached: a LoopIR pass may run between construction and emission
         (the range trees' is_loop is the one thing fixed at construction)."""
-        return OrderedSet(self.prefixes[d] for d in self.prog.loop_dims())
+        return OrderedSet(d.name for d in self.prog.loop_dims())
 
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
         """TritonKernel's section for a load or a bounds check: after the mask
@@ -356,7 +354,7 @@ class Adapter(TritonKernel):
         for g in self.prog.grid:
             if g.chunk is not None and g.dim not in self.prog.loop_dims():
                 # the tile over the dim is its chunk: hint cap + min_blocks floor
-                hints[self.prefixes[g.dim]] = next_power_of_2(int(g.chunk))
+                hints[g.dim.name] = next_power_of_2(int(g.chunk))
         return hints
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
@@ -401,7 +399,7 @@ class Adapter(TritonKernel):
     def _has_constant_mask(self, tree):
         # a combo sub-kernel's unit r tree is no program dim: masked (as
         # TritonKernel answers for it under is_combo_kernel), never asked
-        return not self.tails.get(tree.prefix, True)
+        return not self.real.tails.get(tree.prefix, True)
 
 
 class Emitter:
@@ -423,7 +421,6 @@ class Emitter:
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
         self.k = Adapter(prog, real)
-        self.prefix = self.k.prefixes
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
@@ -459,7 +456,7 @@ class Emitter:
     # ---------------------------------------------------------------- kernel
 
     def block_name(self, d: Dim) -> str:
-        return f"{self.prefix[d].upper()}BLOCK"
+        return f"{d.name.upper()}BLOCK"
 
     def define_entry(self, ix: Index) -> None:
         """Define a slot's entry ahead of the body, in the dry pass's order
@@ -489,7 +486,7 @@ class Emitter:
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
-            k.active = OrderedSet(self.prefix[d] for d in p.dims if not p.is_seq(d))
+            k.active = OrderedSet(d.name for d in p.dims if not p.is_seq(d))
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= materialized(p)
             # inputs first: a read of a storage the kernel also overwrites
@@ -536,7 +533,7 @@ class Emitter:
                 )
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
-            k.active = OrderedSet(self.prefix.values())
+            k.active = OrderedSet(d.name for d in p.dims)
             k.tree_body = root.code
             return root.code.getvalue() if body_only else k.codegen_kernel()
 
@@ -551,7 +548,7 @@ class Emitter:
             tree = self.tree_of[d]
             if self.p.is_seq(d):
                 base = k.iteration_ranges_ranges_code(tree)
-                env.header.writeline(f"{self.prefix[d]}base = {base}")
+                env.header.writeline(f"{d.name}base = {base}")
             else:
                 k.iteration_ranges_codegen_header(tree, env.header)
         if not self.rflat:
@@ -1096,7 +1093,7 @@ class Emitter:
         mask = None if s.mask is None else self.val[s.mask]
         # as TritonKernel: outside nodes see only the grid trees; loads of the
         # reduction (hoisted ones included) see every tree
-        with self.active(self.prefix[d] for d in active_dims(self.p, s.in_reduction)):
+        with self.active(d.name for d in active_dims(self.p, s.in_reduction)):
             self._load(code, s, ptr, name, dtype, index, mask, counts)
 
     def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
@@ -1262,15 +1259,15 @@ class Emitter:
             # a store outside it and a reduction's own store the grid trees
             grid_only = s.reduction or not s.in_reduction
             prefixes = [
-                self.prefix[d]
+                d.name
                 for d in self.p.dims
-                if (d in self.p.grid_dims or not grid_only) and self.prefix[d] in saved
+                if (d in self.p.grid_dims or not grid_only) and d.name in saved
             ]
         else:
             prefixes = [
-                self.prefix[d]
+                d.name
                 for d in self.p.dims
-                if self.prefix[d] in saved and (k.axis[d] is None or d in spans)
+                if d.name in saved and (k.axis[d] is None or d in spans)
             ]
         with self.active(prefixes):
             index = self.address(s)
@@ -1291,7 +1288,7 @@ class Emitter:
                 pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
                 inner = [d for d in self.p.dims if d is not self.chunked]
                 strides = [
-                    [f"{self.prefix[e]}numel" for e in inner[i + 1 :]]
+                    [f"{e.name}numel" for e in inner[i + 1 :]]
                     for i in range(len(inner))
                 ]
                 off = " + ".join(
@@ -1299,7 +1296,7 @@ class Emitter:
                     for d, st in zip(inner, strides)
                 )
                 mask = " & ".join(self.tree_of[d].mask_name() for d in inner)
-                numel_s = " * ".join(f"{self.prefix[d]}numel" for d in inner)
+                numel_s = " * ".join(f"{d.name}numel" for d in inner)
                 code.writeline(
                     f"tl.store({ptr} + ({pid}) * {numel_s} + {off}, {v}, {mask})"
                 )
@@ -1501,7 +1498,7 @@ class Emitter:
                 if loop is None:
                     raise AssertionError("welford_reduce fold outside a loop")
                 # Inductor's flattened loop offset when the kernel defines it
-                offset = "roffset" if self.rflat else f"{self.prefix[loop.dim]}offset"
+                offset = "roffset" if self.rflat else f"{loop.dim.name}offset"
                 first = f"{offset} == 0"
             res = k.fold(code, s.rtype, vals[0].dtype, accs, vals, mask, first=first)
             for o, r in zip(outs, res):
@@ -1551,7 +1548,7 @@ class Emitter:
         """TritonKernel.scan's select of the block's last lane; the base and
         block names are the flattened ones in a parity kernel, the dim's own
         otherwise (the rflat rule)."""
-        p = self.prefix[s.axis]
+        p = s.axis.name
         base, block = (
             ("rbase", "RBLOCK") if self.rflat else (f"{p}base", f"{p.upper()}BLOCK")
         )
@@ -1561,7 +1558,7 @@ class Emitter:
         """The loop's iteration predicate, spelled inline where it is read
         (`roffset > 0`, as TritonKernel.scan writes it): a variable named by
         its text, no line."""
-        offset = "roffset" if self.rflat else f"{self.prefix[s.dim]}offset"
+        offset = "roffset" if self.rflat else f"{s.dim.name}offset"
         self.val[s.out] = self.k.create_cse_var(
             f"{offset} > 0", ValueRanges.unknown(), torch.bool, ()
         )
@@ -1589,7 +1586,7 @@ class Emitter:
         flushes, so anything the body defines in the parent (an entry of a
         top-level dim, as TritonKernel writes to its body) precedes the loop."""
         k, d = self.k, lp.dim
-        p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
+        p, block, tree = d.name, self.block_name(d), self.tree_of[d]
         inits = IndentedBuffer()
         for arg, init in zip(lp.iter_args, lp.inits):
             name, v = self.acc_name[arg], self.val[init]
@@ -1648,7 +1645,7 @@ class Emitter:
         carries are final after the loop (no post-loop combine, no
         scalar-accumulator hint)."""
         d = lp.dim
-        p, block, tree = self.prefix[d], self.block_name(d), self.tree_of[d]
+        p, block, tree = d.name, self.block_name(d), self.tree_of[d]
         child = Env(env, lp)
         self.bind(child)
         if self.real.tails[d.name]:

@@ -455,7 +455,7 @@ class _Recorder(DefaultHandler):
         if not self.in_reduction:
             return False
         span = OrderedSet(dims) | self.lw.span_of(self.pred)
-        reduced = [d for d in self.lw.prog.dims if d not in self.lw.grid_dims]
+        reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
         if any(d in span for d in reduced):
             return False
         sv = V.graph.sizevars
@@ -1239,7 +1239,7 @@ class Lowering:
         # the launch and "d is looped" are the realizer's decisions, copied;
         # the body says the same once it exists (Program.loop_dims, run)
         self.prog = Program(name, real.dims, indices=indices, grid=real.grid)
-        self.looped, self.grid_dims = real.looped, self.prog.grid_dims
+        self.looped = real.looped
 
     def define(
         self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region

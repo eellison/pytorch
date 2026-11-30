@@ -113,15 +113,6 @@ def _hint(e: sympy.Expr) -> int:
 # ---------------------------------------------------------------- Inductor's realization
 
 
-def inductor_shape(kernel: Kernel) -> tuple[list[str], list[str]] | None:
-    """(grid atoms, reduce atoms in loop order) when every reduction member
-    reduces the same atoms under one loop path and every pointwise member is
-    at the root (parallel == grid) or under that whole path; None otherwise
-    (`inductor_shape_reason` says why)."""
-    shape, _ = _inductor_shape(kernel)
-    return shape
-
-
 def inductor_shape_reason(kernel: Kernel) -> str:
     return _inductor_shape(kernel)[1]
 
@@ -284,10 +275,13 @@ def realize_inductor(
     be Inductor's) an Inductor-shaped kernel Inductor itself emits otherwise
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
+    shape, _ = _inductor_shape(kernel)
+    if shape is None:
+        return _realize_generalized(kernel, snodes, chunked_only)
     res, why = _realize_inductor_shaped(
-        kernel, snodes, backend, chunked_only, combo_mask
+        kernel, shape, snodes, backend, chunked_only, combo_mask
     )
-    if res is None and not inductor_only and inductor_shape(kernel) is not None:
+    if res is None and not inductor_only:
         return _realize_generalized(kernel, snodes, chunked_only)
     return res, why
 
@@ -306,6 +300,7 @@ def _entry_order(dims: dict[str, Dim], slots: dict[str, Any]) -> dict[str, Index
 
 def _realize_inductor_shaped(
     kernel: Kernel,
+    shape: tuple[list[str], list[str]],
     snodes: list[Any],
     backend: TritonScheduling,
     chunked_only: bool,
@@ -317,9 +312,6 @@ def _realize_inductor_shaped(
     from ..codegen.triton import TritonKernel
 
     sv = V.graph.sizevars
-    shape = inductor_shape(kernel)
-    if shape is None:
-        return _realize_generalized(kernel, snodes, chunked_only)
     grid, red = shape
     numel = sympy_product(kernel.sizes[a] for a in grid)
     rnumel = sympy_product(kernel.sizes[a] for a in red)
@@ -484,10 +476,9 @@ def _realize_inductor_shaped(
         combo=combo_mask is not None,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
-    real = Realization(
-        list(dims.values()), indices, programs, tails, plan, grid, looped
-    )
-    real.index_dtype = features.select_index_dtype()
+    index_dtype = features.select_index_dtype()
+    args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
+    real = Realization(*args, index_dtype)
     return real, ""
 
 
@@ -643,14 +634,15 @@ def _realize_chunked(
     indices[k] = Index(k, r, 1, rnumel)
     plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
     grid, looped = [GridDim(x, chunk)], OrderedSet([x])
-    real = Realization([x, r], indices, _hint(parts), tails, plan, grid, looped)
+    index_dtype = features.select_index_dtype()
+    args = ([x, r], indices, _hint(parts), tails, plan, grid, looped, index_dtype)
+    real = Realization(*args)
     # a column member holding the rows in its own order flattens them that
     # way (the planner's node2 entries are div / mod of its own var order)
     for m in cols:
         if m.grid_reduced != rows:
             for a, ix in slots(m.grid_reduced, f"@{m.name}").items():
                 real.member_indices[(m.name, a)] = ix
-    real.index_dtype = features.select_index_dtype()
     return real, ""
 
 
@@ -922,10 +914,9 @@ def _realize_generalized_levels(
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
     grid = [GridDim(dims[p], pinned.get(p)) for _, p in sorted(_launch_axes(layout))]
-    real = Realization(
-        list(dims.values()), indices, programs, tails, plan, grid, looped
-    )
-    real.index_dtype = features.select_index_dtype()
+    index_dtype = features.select_index_dtype()
+    args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
+    real = Realization(*args, index_dtype)
     return real, ""
 
 
@@ -942,7 +933,6 @@ def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
 __all__ = [
     "InductorPlan",
     "Realization",
-    "inductor_shape",
     "realize_inductor",
     "split_chunk",
 ]
