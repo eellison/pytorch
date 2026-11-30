@@ -30,6 +30,7 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 
 if TYPE_CHECKING:
+    from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import (
         BaseSchedulerNode,
         FusedSchedulerNode,
@@ -544,6 +545,59 @@ def apply_var_mapping(
     }
 
 
+def node_access_exprs(
+    body: "LoopBody", inputs: OrderedSet[str], outputs: OrderedSet[str]
+) -> tuple[dict[sympy.Expr, OrderedSet[str]], dict[sympy.Expr, OrderedSet[str]]]:
+    """A node body's read and write expressions per buffer, keyed by the raw
+    body expression (the normalization's unit of deduplication)."""
+    # TODO - will the names for all the inputs/outputs accurately
+    # reflect mutation, or do I need to remap with mutation_real_name
+    n_reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
+    n_writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
+    for inp in inputs:
+        for expr in body.get_all_read_expr(inp):
+            n_reads[expr].add(inp)
+    for out in outputs:
+        for expr in body.get_all_write_expr(out):
+            n_writes[expr].add(out)
+    return n_reads, n_writes
+
+
+def merge_normalized_accesses(
+    own: dict[sympy.Expr, OrderedSet[str]],
+    var_map: dict[sympy.Symbol, sympy.Expr],
+    fused: dict[sympy.Expr, OrderedSet[str]],
+) -> None:
+    """Map one node's accesses into the normalized vars and merge them into
+    the fused table. Two body expressions of one node that map alike keep
+    the later one's buffers (a dict comprehension); across nodes the buffer
+    sets union. The schedule tree's tiling mirrors this block exactly: what
+    is scored is a heuristic input."""
+
+    # We create Identity sympy.Functions to prevent expansion to int64,
+    # unwrap for tiling analysis.
+    def remove_identity(expr: sympy.Expr) -> sympy.Expr:
+        return expr.replace(Identity, lambda x: x)
+
+    mapped = {sympy_subs(remove_identity(e), var_map): v for e, v in own.items()}
+    for expr, buf_names in mapped.items():
+        fused[expr] |= buf_names
+
+
+def simplify_normalized_accesses(
+    reads: dict[sympy.Expr, OrderedSet[str]],
+    writes: dict[sympy.Expr, OrderedSet[str]],
+    ranges: dict[sympy.Symbol, sympy.Expr],
+) -> tuple[dict[sympy.Expr, OrderedSet[str]], dict[sympy.Expr, OrderedSet[str]]]:
+    """The fused tables with their keys simplified under the normalized
+    ranges; keys that simplify alike keep the later one's buffers."""
+    simplify = V.graph.sizevars.simplify_with_ranges
+    return (
+        {simplify(r, ranges): v for r, v in reads.items()},
+        {simplify(w, ranges): v for w, v in writes.items()},
+    )
+
+
 def extract_normalized_read_writes(
     node: Union["_FusedNodeView", "FusedSchedulerNode", "SchedulerNode"],
 ) -> FusedNormalizedReadsWrites | None:
@@ -580,20 +634,7 @@ def extract_normalized_read_writes(
             continue
 
         body = n._body
-
-        n_reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-        n_writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
-
-        # TODO - will the names for all the inputs/outputs accurately
-        # reflect mutation, or do I need to remap with mutation_real_name
-        for inp in inputs:
-            for expr in body.get_all_read_expr(inp):
-                n_reads[expr].add(inp)
-
-        for out in outputs:
-            for expr in body.get_all_write_expr(out):
-                n_writes[expr].add(out)
-
+        n_reads, n_writes = node_access_exprs(body, inputs, outputs)
         if not n_reads and not n_writes:
             continue
 
@@ -631,32 +672,10 @@ def extract_normalized_read_writes(
             new_ranges,
             return_getters_groups,
         )
+        merge_normalized_accesses(n_reads, var_map, reads)
+        merge_normalized_accesses(n_writes, var_map, writes)
 
-        # We create Identity sympy.Functions to prevent expansion to int64,
-        # unwrap for tiling analysis.
-        def remove_identity(expr: sympy.Expr) -> sympy.Expr:
-            return expr.replace(Identity, lambda x: x)
-
-        n_reads_new = {
-            sympy_subs(remove_identity(read), var_map): v for read, v in n_reads.items()
-        }
-        n_writes_new = {
-            sympy_subs(remove_identity(write), var_map): v
-            for write, v in n_writes.items()
-        }
-
-        for expr, buf_names in n_reads_new.items():
-            reads[expr] |= buf_names
-
-        for expr, buf_names in n_writes_new.items():
-            writes[expr] |= buf_names
-
-    reads = {
-        V.graph.sizevars.simplify_with_ranges(r, ranges): v for r, v in reads.items()
-    }
-    writes = {
-        V.graph.sizevars.simplify_with_ranges(w, ranges): v for w, v in writes.items()
-    }
+    reads, writes = simplify_normalized_accesses(reads, writes, ranges)
 
     fused_out = FusedNormalizedReadsWrites(
         norm_pw_vars,  # type: ignore[arg-type]
@@ -726,6 +745,122 @@ class CoalesceVarAnalysis:
     suggested_split: VarTiling | None = None
 
 
+MIN_TILING_BLOCK = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class AccessScore:
+    """One memory access scored for tiling: the var it coalesces on (or
+    broadcasts over), its bytes (buffer-size clamped, writes doubled), and
+    for an uncoalesced access the var splits that would coalesce it."""
+
+    var: sympy.Symbol | None
+    bytes: int
+    suggestions: dict[sympy.Symbol, dict[int, int]]  # var -> factor -> bytes
+
+
+def score_access(
+    memory_expr: sympy.Expr,
+    var_ranges: dict[sympy.Symbol, int],
+    buf_names: OrderedSet[str],
+    is_write: bool,
+    innermost_var: sympy.Symbol | None,
+) -> AccessScore | None:
+    """Score one normalized access; None when it touches no elements."""
+    size = get_score(memory_expr, var_ranges, buf_names)
+    if size == 0:
+        return None
+
+    # accesses with indirect expressions are never coalesced
+    indirect_expr = has_indirect_access(memory_expr)
+
+    if indirect_expr:
+        maybe_coalesced_var = None
+    else:
+        maybe_coalesced_var = find_coalesced_var(memory_expr, var_ranges)
+        # while broadcasting vars are not technically coalesced,
+        # accesses at least stay in cache, so they provide most of the benefit.
+        # treat the same for now.
+        if maybe_coalesced_var is None:
+            maybe_coalesced_var = find_broadcast_var(memory_expr, var_ranges)
+
+    total_score = 0
+    for buf_name in buf_names:
+        if (buf := V.graph.try_get_buffer(buf_name)) and (
+            buf_size := try_get_buf_size(buf_name)
+        ):
+            # constrain by buf size since we'll read at most that many elements
+            # score could be more through either masking or by broadcasting (e.g. x // 16)
+            total_score += min(buf_size, size) * buf.dtype.itemsize
+
+    # coalesced writes more important
+    total_score *= 2 if is_write else 1
+
+    if maybe_coalesced_var:
+        # Check if the coalescing is already achieved in 1D iteration.
+        # Skip the innermost variable: it always varies across threads,
+        # so its coalescing is always real.
+        already_coalesced_1d = False
+        if innermost_var is not None and maybe_coalesced_var != innermost_var:
+            # Evaluate stride at two points (0->1 and 1->2) to catch
+            # non-linear expressions that only look coalesced at the origin.
+            subs = dict.fromkeys(var_ranges, 0)
+            try:
+                val_0 = sympy_subs(memory_expr, subs)
+                subs[innermost_var] = 1
+                val_1 = sympy_subs(memory_expr, subs)
+                stride_01 = val_1 - val_0
+                if stride_01 in (0, 1):
+                    subs[innermost_var] = 2
+                    val_2 = sympy_subs(memory_expr, subs)
+                    stride_12 = val_2 - val_1
+                    if stride_12 in (0, 1):
+                        already_coalesced_1d = True
+            except (ZeroDivisionError, TypeError):
+                pass
+
+        var = innermost_var if already_coalesced_1d else maybe_coalesced_var
+        return AccessScore(var, total_score, {})
+
+    suggestions: dict[sympy.Symbol, dict[int, int]] = defaultdict(Counter)
+    if indirect_expr or total_score == 0:
+        return AccessScore(None, total_score, suggestions)
+
+    expr_subs = dict.fromkeys(var_ranges.keys(), 0)
+    for v in memory_expr.free_symbols & var_ranges.keys():
+        del expr_subs[v]
+        single_var_expr = sympy_subs(memory_expr, expr_subs)
+        expr_subs[v] = 0
+
+        if len(single_var_expr.free_symbols) != 1:
+            continue
+
+        tiling_factor = solve_for_tiling(single_var_expr)
+
+        if (
+            tiling_factor is None
+            or not tiling_factor.is_constant()
+            or not tiling_factor.is_integer
+        ):
+            continue
+
+        tiling_factor = int(tiling_factor)
+        if not V.graph.sizevars.statically_known_lt(tiling_factor, var_ranges[v]):
+            continue
+
+        # TODO - if a var is in the middle, such as [n0, n1, n2]
+        # n1 can be split beyond range
+
+        if not all(
+            V.graph.sizevars.statically_known_lt(MIN_TILING_BLOCK, block)
+            for block in (tiling_factor, var_ranges[v] // tiling_factor)
+        ):
+            continue
+
+        suggestions[v][tiling_factor] += total_score
+    return AccessScore(None, total_score, suggestions)
+
+
 def _analyze_memory_coalescing(
     fused_node: Union["_FusedNodeView", "FusedSchedulerNode", "SchedulerNode"],
 ) -> CoalesceVarAnalysis | None:
@@ -749,13 +884,22 @@ def _analyze_memory_coalescing(
 
     if norm_read_writes is None:
         return None
+    return analyze_normalized(norm_read_writes)
 
+
+def analyze_normalized(
+    norm_read_writes: FusedNormalizedReadsWrites,
+) -> CoalesceVarAnalysis:
+    """Score normalized reads and writes per coalescing var and find the var
+    split that would coalesce the most uncoalesced bytes."""
     reads = norm_read_writes.reads
     writes = norm_read_writes.writes
     var_ranges = norm_read_writes.var_ranges
 
     coalesced_by_var: dict[sympy.Symbol, int] = Counter()
     uncoalesced_addrs: dict[sympy.Expr, int] = Counter()
+    # map from var -> tiling -> total_score
+    tiling_scores: dict[sympy.Expr, dict[int, int]] = defaultdict(Counter)
 
     # Only check pointwise-only kernels
     index_vars = norm_read_writes.index_vars
@@ -769,64 +913,18 @@ def _analyze_memory_coalescing(
         # pyrefly: ignore [bad-argument-type]
         ((False, item) for item in writes.items()),
     ):
-        size = get_score(memory_expr, var_ranges, buf_names)
-        if size == 0:
+        scored = score_access(
+            memory_expr, var_ranges, buf_names, not is_read, innermost_var
+        )
+        if scored is None:
             continue
-
-        # accesses with indirect expressions are never coalesced
-        indirect_expr = has_indirect_access(memory_expr)
-
-        if indirect_expr:
-            maybe_coalesced_var = None
-        else:
-            maybe_coalesced_var = find_coalesced_var(memory_expr, var_ranges)
-            # while broadcasting vars are not technically coalesced,
-            # accesses at least stay in cache, so they provide most of the benefit.
-            # treat the same for now.
-            if maybe_coalesced_var is None:
-                maybe_coalesced_var = find_broadcast_var(memory_expr, var_ranges)
-
-        total_score = 0
-        for buf_name in buf_names:
-            if (buf := V.graph.try_get_buffer(buf_name)) and (
-                buf_size := try_get_buf_size(buf_name)
-            ):
-                # constrain by buf size since we'll read at most that many elements
-                # score could be more through either masking or by broadcasting (e.g. x // 16)
-                total_score += min(buf_size, size) * buf.dtype.itemsize
-
-        # coalesced writes more important
-        total_score *= 1 if is_read else 2
-
-        if maybe_coalesced_var:
-            # Check if the coalescing is already achieved in 1D iteration.
-            # Skip the innermost variable: it always varies across threads,
-            # so its coalescing is always real.
-            already_coalesced_1d = False
-            if innermost_var is not None and maybe_coalesced_var != innermost_var:
-                # Evaluate stride at two points (0->1 and 1->2) to catch
-                # non-linear expressions that only look coalesced at the origin.
-                subs = dict.fromkeys(var_ranges, 0)
-                try:
-                    val_0 = sympy_subs(memory_expr, subs)
-                    subs[innermost_var] = 1
-                    val_1 = sympy_subs(memory_expr, subs)
-                    stride_01 = val_1 - val_0
-                    if stride_01 in (0, 1):
-                        subs[innermost_var] = 2
-                        val_2 = sympy_subs(memory_expr, subs)
-                        stride_12 = val_2 - val_1
-                        if stride_12 in (0, 1):
-                            already_coalesced_1d = True
-                except (ZeroDivisionError, TypeError):
-                    pass
-
-            if not already_coalesced_1d:
-                coalesced_by_var[maybe_coalesced_var] += total_score
-            else:
-                coalesced_by_var[innermost_var] += total_score
-        else:
-            uncoalesced_addrs[memory_expr] += total_score
+        if scored.var is not None:
+            coalesced_by_var[scored.var] += scored.bytes
+            continue
+        uncoalesced_addrs[memory_expr] += scored.bytes
+        for v, factors in scored.suggestions.items():
+            for factor, score in factors.items():
+                tiling_scores[v][factor] += score
 
     if not uncoalesced_addrs:
         return CoalesceVarAnalysis(
@@ -834,54 +932,6 @@ def _analyze_memory_coalescing(
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
         )
-
-    # map from var -> tiling -> total_score
-    tiling_scores: dict[sympy.Expr, dict[int, int]] = defaultdict(Counter)
-
-    for uncoalesced_expr, addr_score in uncoalesced_addrs.items():
-        if has_indirect_access(uncoalesced_expr):
-            continue
-
-        expr_subs = dict.fromkeys(var_ranges.keys(), 0)
-        for v in uncoalesced_expr.free_symbols & var_ranges.keys():
-            # skip non iter/reduce var variables
-            if v not in var_ranges:
-                continue
-            # skip small addrs
-            if addr_score == 0:
-                continue
-
-            del expr_subs[v]
-            single_var_expr = sympy_subs(uncoalesced_expr, expr_subs)
-            expr_subs[v] = 0
-
-            if len(single_var_expr.free_symbols) != 1:
-                continue
-
-            tiling_factor = solve_for_tiling(single_var_expr)
-
-            if (
-                tiling_factor is None
-                or not tiling_factor.is_constant()
-                or not tiling_factor.is_integer
-            ):
-                continue
-
-            tiling_factor = int(tiling_factor)
-            if not V.graph.sizevars.statically_known_lt(tiling_factor, var_ranges[v]):
-                continue
-
-            # TODO - if a var is in the middle, such as [n0, n1, n2]
-            # n1 can be split beyond range
-
-            MIN_TILING_BLOCK = 8
-            if not all(
-                V.graph.sizevars.statically_known_lt(MIN_TILING_BLOCK, block)
-                for block in (tiling_factor, var_ranges[v] // tiling_factor)
-            ):
-                continue
-
-            tiling_scores[v][tiling_factor] += addr_score
 
     if len(tiling_scores) == 0:
         return CoalesceVarAnalysis(
