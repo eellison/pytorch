@@ -1,5 +1,8 @@
 # Owner(s): ["module: inductor"]
 
+import importlib
+import inspect
+import re
 import unittest
 
 import sympy
@@ -2064,6 +2067,19 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
         self.assertIsNone(m.bad)
 
+    def test_structure_is_hint_free(self):
+        # structure and legality must be hint-invariant and guard-free; only
+        # the realizers' scoring may read hints, through optimization_hint
+        banned = re.compile(
+            r"\bsize_hints?\(|\bguard_\w+\(|\bevaluate_expr\(|guarding_hint"
+        )
+        for name in ("structure", "legality", "lower", "realization", "tiling"):
+            mod = importlib.import_module(f"torch._inductor.schedule_tree.{name}")
+            hits = [
+                ln for ln in inspect.getsource(mod).splitlines() if banned.search(ln)
+            ]
+            self.assertEqual(hits, [], name)
+
 
 class TestLoopIR(TestCase):
     def test_rtypes_match_inductor(self):
@@ -2078,6 +2094,22 @@ class TestLoopIR(TestCase):
             self.assertEqual(rt.identity(torch.float32), ident, name)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.float16), torch.float32)
         self.assertEqual(loopir.RTYPES["sum"].acc_dtypes(torch.int8), torch.int32)
+
+    def test_scan_rtype_names_the_combine(self):
+        # the lowering names a scan's combine by its trace against the rtype
+        # table: cumsum's ops.add is `sum`, cumprod's ops.mul is `prod`;
+        # logcumsumexp's helper and cummax's ties-right argmax are no entry
+        from torch._inductor import ir
+        from torch._inductor.schedule_tree.lower import scan_rtype
+        from torch._inductor.virtualized import ops as vops
+
+        self.assertEqual(scan_rtype(lambda a, b: (vops.add(a[0], b[0]),), 1), "sum")
+        self.assertEqual(scan_rtype(lambda a, b: (vops.mul(a[0], b[0]),), 1), "prod")
+        self.assertIsNone(scan_rtype(lambda a, b: (vops.add(vops.exp(a[0]), b[0]),), 1))
+        argmax = ir.get_reduction_combine_fn(
+            "argmax", torch.float32, arg_break_ties_left=False
+        )
+        self.assertIsNone(scan_rtype(argmax, 2))
 
     def test_verify_scan_keeps_its_axis(self):
         grid = loopir.Dim("x", 32)

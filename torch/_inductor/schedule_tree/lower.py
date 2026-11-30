@@ -1,0 +1,1634 @@
+"""Schedule tree + member LoopBodys -> loopir.Program.
+
+Lowering walks the tree and runs every member body once under a recording
+ops handler. The only decisions made here are structural: where a
+reduction's result lives (tile reduce vs. carried across a sequential loop),
+split-reduction partials, the masks (one i1 value per dim
+per region for its tail and bounds, and-ed onto the memory ops that index
+that dim or whose value spans it; `ops.masked` predicates are folded into the
+same values), and how a read of a produced buffer is served: a value defined
+in an enclosing region is reused, one defined in a sibling region (an earlier
+reduction loop) is re-loaded (the buffer is marked must-keep), and a read at
+other coordinates recomputes the pointwise producer there, through the read
+map legality proved. Every produced buffer is stored; Inductor's
+kernel-exit pass drops the stores of buffers no later kernel reads.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import itertools
+from typing import Any, TYPE_CHECKING
+
+import sympy
+
+import torch
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.symbol import symbol_is_type, SymT
+
+from .. import ir
+from ..dtype_propagation import DtypePropagationOpsHandler
+from ..ops_handler import DefaultHandler
+from ..utils import sympy_index_symbol_with_prefix, sympy_subs
+from ..virtualized import V
+from .legality import identity_map
+from .loopir import (
+    _acc_upcast,
+    active_dims,
+    Barrier,
+    default_other,
+    Dim,
+    Fold,
+    gathered,
+    Index,
+    index_derived,
+    IR_KWARGS,
+    LastLane,
+    Load,
+    Loop,
+    Mask,
+    Masked,
+    Op,
+    Param,
+    Partial,
+    Program,
+    RANDOM_OPS,
+    Reduce,
+    RTYPES,
+    Scan,
+    Sort,
+    Splat,
+    Step,
+    Store,
+    Value,
+)
+from .realization import tensor_axes
+from .structure import (
+    Kernel,
+    Leaf as TreeLeaf,
+    Loop as TreeLoop,
+    Member,
+    splittable,
+    storage_of,
+)
+
+
+if TYPE_CHECKING:
+    from .realization import Realization
+
+
+@dataclasses.dataclass
+class Leaf:
+    member: Member
+    vars: list[
+        tuple[sympy.Symbol, sympy.Expr, list[Index]]
+    ]  # (var, range, index slots outer..inner)
+    partial_over: Index | None = (
+        None  # the member's grid-reduced level: it writes a partial per program
+    )
+    # the body runs on one placeholder symbol per var; `subs` is each one's
+    # value in the program's indices (exprs()), `spell` its value in the
+    # member's own coordinates (Inductor's range-tree entries, Load.spelled)
+    syms: list[sympy.Symbol] = dataclasses.field(default_factory=list)
+    subs: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(default_factory=dict)
+    spell: dict[sympy.Symbol, sympy.Expr] | None = None  # None: no Inductor spelling
+
+    @property
+    def name(self) -> str:
+        return self.member.name
+
+    @property
+    def reduced(self) -> list[Dim]:
+        slots = [ix for _, _, ixs in self.vars[self.member.n_iter :] for ix in ixs]
+        return list(OrderedSet(ix.dim for ix in slots))  # Dim is eq=False: by identity
+
+    def exprs(self) -> list[sympy.Expr]:
+        out = []
+        for _, _, ixs in self.vars:
+            expr, stride = sympy.S.Zero, sympy.S.One
+            for ix in reversed(ixs):
+                expr, stride = expr + ix.sym * stride, stride * ix.length
+            out.append(expr)
+        return out
+
+
+@dataclasses.dataclass(eq=False)
+class Region:
+    """One nesting level of the program: the top, a loop body or an
+    ops.masked body. A Value is defined in one region and visible from it and
+    the regions nested in it."""
+
+    stmts: list[Any]  # prog.body, Loop.body or Masked.body
+    parent: Region | None
+    loop: Loop | None  # the loop this region is the body of
+    masked: Masked | None = None  # the ops.masked this region is the body of
+    other: Any = None  # a direct-path body's `other` (mask_loads(value=other))
+
+    def chain(self) -> list[Region]:
+        return (self.parent.chain() if self.parent else []) + [self]
+
+    @property
+    def pred(self) -> Any:
+        """The ops.masked predicate in force: the innermost Masked's."""
+        for r in reversed(self.chain()):
+            if r.masked is not None:
+                return r.masked.pred
+        return None
+
+    @property
+    def scope(self) -> Region:
+        """The loop body or top level the record-time caches live in: a
+        Masked region scopes the predicate, and the caches key on it
+        (TritonCSE.augment_key) under the enclosing level, so two masked
+        bodies under one predicate share, as TritonKernel's do."""
+        r = self
+        while r.masked is not None and r.parent is not None:
+            r = r.parent
+        return r
+
+    @property
+    def loops(self) -> list[Loop]:
+        return [r.loop for r in self.chain() if r.loop is not None]
+
+    def before(self, child: Region, stmt: Any) -> None:
+        """Anchor `stmt` ahead of the loop whose body is `child` (a region
+        nested in this one): inserted in this region's statements right
+        before the Loop, so hoisted statements sit in the scope that defines
+        them, in record order; `loc` says they were recorded after the loop
+        opened, which is what the Emitter's section rule reads."""
+        if child.loop is None:
+            raise AssertionError("before(): the child region is not a loop body")
+        self.stmts.insert(self.stmts.index(child.loop), stmt)
+
+
+class _Recorder(DefaultHandler):
+    def __init__(
+        self, lw: Lowering, leaf: Leaf, region: Region, in_reduction: bool
+    ) -> None:
+        self.lw, self.leaf, self.region = lw, leaf, region
+        self.in_reduction = in_reduction  # the leaf sits under a reduce loop
+        self.recomputing = 0
+
+    @property
+    def pred(self) -> Any:
+        """The ops.masked predicate in force (the enclosing Masked's)."""
+        return self.region.pred
+
+    @property
+    def masked_other(self) -> Any:
+        """The `other` the loads of a direct-path ops.masked body carry
+        (TritonKernel's mask_loads(value=other)); None on the where path."""
+        for r in reversed(self.region.chain()):
+            if r.masked is not None:
+                return r.other if r.masked.direct else None
+        return None
+
+    def depth(self, v: Any) -> int:
+        """Position in the current region chain of the region defining `v`;
+        a value from a sibling masked body under the same predicate (a CSE
+        hit there) counts as the current region's."""
+        chain = self.region.chain()
+        r = self.lw.region_of[v]
+        return chain.index(r) if r in chain else len(chain) - 1
+
+    def indirect_indexing(
+        self, var: Any, size: Any, check: bool = True, wrap_neg: bool = True
+    ) -> Any:
+        """ops.indirect_indexing: a data-dependent index. The Op's value is
+        bound to a fresh SymT.INDIRECT symbol that the body's set_indirect
+        shim substitutes into the addresses that follow; the Emitter spells
+        the value through TritonKernel's CSEProxy (wrap-negative, bounds
+        assert) and maps the symbol to the TMP symbol it returns."""
+        lw = self.lw
+        out = lw.op(
+            self.region,
+            "indirect_indexing",
+            (var,),
+            {"size": sympy.sympify(size), "check": check, "wrap_neg": wrap_neg},
+        )
+        # a fresh symbol per call: the body's set_indirect shim substitutes
+        # it for its own placeholder sequentially (LoopBody.replace_indirect),
+        # so a symbol that names another placeholder of the same body would
+        # be rewritten again by the next substitution (a wrong address).
+        # Values are shared through `canon` at the access instead
+        sym = sympy_index_symbol_with_prefix(SymT.INDIRECT, len(lw.prog.indirect))
+        lw.prog.indirect[sym] = out
+        return sym
+
+    def canon(self, expr: Any, spell: bool = False) -> Any:
+        """A body index in the program's indices (with `spell`, in the
+        member's own coordinates: Load.spelled), its indirect symbols
+        canonicalized: every symbol bound to one indirect_indexing value
+        spells as the first symbol bound to it, so a second member gathering
+        through the same index records the same address and the gather and
+        everything after it CSE, as Inductor's do through its store cache
+        (else the welford behind an embedding is lowered twice and
+        num_reduction over-counts)."""
+        if not isinstance(expr, sympy.Expr):
+            return expr
+        expr = sympy_subs(expr, (self.leaf.spell or {}) if spell else self.leaf.subs)
+        ind = self.lw.prog.indirect
+        subs = {}
+        for sym in expr.free_symbols:
+            v = ind.get(sym)
+            if v is not None:
+                first = next(s0 for s0, v0 in ind.items() if v0 is v)
+                if first is not sym:
+                    subs[sym] = first
+        return expr.xreplace(subs) if subs else expr
+
+    def spelled(self, expr: sympy.Expr) -> tuple[sympy.Expr | None, sympy.Expr]:
+        """The address as the member spells it: its body index over Inductor's
+        range-tree entries for this member's vars, unsimplified, which is
+        what TritonKernel.load reads its eviction policy off (`original_index`:
+        `ModularIndexing(x1 + 512*y0, 512, 8)` is not coalesced in y though
+        it prints as `y0 % 8`) and prints through prepare_indexing (its CSE
+        key). Two members spell one address two ways (`x1` for a split var,
+        `x2 // 2048` for a flat one) and Inductor keeps both loads, the
+        policy of each its own. None under a recompute (the body runs on
+        another member's coordinates: no Inductor spelling). Returned with
+        the canonical address, which every caller needs too."""
+        canon = self.canon(expr)
+        if self.recomputing or self.leaf.spell is None:
+            return None, canon
+        spelled = self.canon(expr, spell=True)
+        return (None if spelled == canon else spelled), canon
+
+    def line_key(self, addr: sympy.Expr, in_reduction: bool) -> tuple[Any, str]:
+        """TritonKernel.load's line, as far as record time knows it: the address
+        as prepare_indexing prints it (simplified under the entries' ranges,
+        the contiguous entries of a tree combined: `simplify_indexing`) over
+        canonical entry names, and its eviction clause's class (`last`: a
+        broadcast or uncoalesced address; `later`: the loaded-again decision
+        inside a reduction; empty: none). Two loads with one line are one
+        load (Inductor's text CSE), one value: its reduction cache, its
+        counts and everything downstream follow. A member's slots are not
+        entries of the kernel until spelled, so the names are keys here, not
+        program symbols."""
+        from ..codegen.simd import combine_contiguous_dims
+
+        sv, prog = V.graph.sizevars, self.lw.prog
+        slots = {ix.sym: ix for ix in prog.indices}
+        ranges = {ix.sym: ix.length for ix in prog.indices}
+        printed = addr
+        if addr.free_symbols & OrderedSet(ranges):
+            printed = sv.simplify_with_ranges(addr, ranges)
+
+        def name(dim: Dim, divisor: Any, length: Any) -> sympy.Symbol:
+            return sympy.Symbol(
+                f"k_{dim.name}_{divisor}_{length}", integer=True, nonnegative=True
+            )
+
+        for d in prog.dims:
+            entries = [
+                (x, slots[x].divisor, slots[x].length)
+                for x in printed.free_symbols
+                if x in slots and slots[x].dim is d
+            ]
+            printed = combine_contiguous_dims(
+                printed, entries, d.extent, functools.partial(name, d)
+            )
+        names = {
+            x: name(slots[x].dim, slots[x].divisor, slots[x].length)
+            for x in printed.free_symbols
+            if x in slots
+        }
+        printed = printed.xreplace(names) if names else printed
+        # TritonKernel.load's policy off the raw address: is_broadcasted over the
+        # active trees, get_strides_of_load's unit stride in some tree
+        active = active_dims(prog, in_reduction)
+        covered = dict.fromkeys(active, sympy.S.One)
+        for x in addr.free_symbols:
+            ix = slots.get(x)
+            if ix is not None and ix.dim in covered:
+                covered[ix.dim] = covered[ix.dim] * ix.length
+        broadcast = not gathered(addr, prog) and any(
+            not sv.statically_known_equals(covered[d], d.extent) for d in active
+        )
+        flat = {
+            d: sympy.Symbol(f"d_{d.name}", integer=True, nonnegative=True)
+            for d in prog.dims
+        }
+        tile = {
+            ix.sym: ModularIndexing(flat[ix.dim], ix.divisor, ix.length)
+            for ix in prog.indices
+        }
+        in_tile = sympy_subs(addr, tile)
+        coalesced = any(
+            sympy_subs(in_tile, {f: 1}) - sympy_subs(in_tile, {f: 0}) == 1
+            for f in flat.values()
+        )
+        policy = (
+            "last" if broadcast or not coalesced else "later" if in_reduction else ""
+        )
+        return printed, policy
+
+    def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
+        """Where a memory op on `expr` is issued: the outermost region that
+        binds the dims it spans (TritonKernel lifts loop-invariant loads out
+        of the loop), never under a predicate (a computed predicate is bound
+        where it was computed) and never above the region defining an
+        indirect value in `expr`. Returns the region and, when it is an
+        ancestor of the current one, the loop body the statement precedes."""
+        region = self.region
+        if self.pred is None:
+            # a chunked grid loop hoists nothing: codegen_body's mix-order
+            # branch issues every load inside the step loop
+            while (
+                region.parent is not None
+                and region.loop.dim not in span
+                and self.lw.prog.chunk_of(region.loop.dim) is None
+            ):
+                region = region.parent
+        chain = self.region.chain()
+        for sym in expr.free_symbols:
+            v = self.lw.prog.indirect.get(sym)
+            if v is not None and self.depth(v) > chain.index(region):
+                region = chain[self.depth(v)]
+        if region is self.region:
+            return region, None
+        return region, next(r for r in chain if r.parent is region)
+
+    def place(self, region: Region, stmt: Any) -> None:
+        """Append `stmt` to `region`, or ahead of the loop the current region
+        sits under when `region` is an ancestor."""
+        if region is self.region:
+            region.stmts.append(stmt)
+        else:
+            inner = next(r for r in self.region.chain() if r.parent is region)
+            region.before(inner, stmt)
+
+    def check_bounds(self, expr: Any, size: Any, lower: bool, upper: bool) -> None:
+        """ops.check_bounds: the kernel asserts a composite address is in
+        range (a scatter's or a clamped gather's). An Op with the address as
+        data, anchored in the leaf region where the body asks for it (its
+        symbols are bound there); spelled through CSEProxy.check_bounds."""
+        expr = self.canon(expr)
+        self.lw.note_syms(expr, size)
+        kw = {"expr": expr, "size": size, "lower": lower, "upper": upper}
+        # anchored as a load of that address would be: TritonKernel hoists a
+        # loop-invariant check ahead of the loop with the loads it belongs to
+        span = OrderedSet(self.index_dims(expr)) | self.lw.span_of(self.pred)
+        region, before = self.anchor(expr, span)
+        self.lw.op(region, "check_bounds", (), kw, before=before)
+
+    def load_seed(self, name: str, offset: Any) -> Any:
+        """ops.load_seed: the seed of a random op, a scalar read of the graph's
+        seeds buffer at a constant index. Not a Load (no index, mask or other;
+        never an access): an Op on the buffer's Param, which the Emitter spells
+        through CSEProxy with the index lifted to a load_seed_offset argument."""
+        buf = self.lw.param(name, "in")
+        return self.lw.op(self.region, "load_seed", (buf,), {"offset": int(offset)})
+
+    def _rand(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        """ops.rand / randn / randint64: the stream position is the offset
+        value, which must come from indices alone (`index_derived`)."""
+        off = args[1]
+        if not (isinstance(off, Value) and off in index_derived(self.lw.prog)):
+            raise NotImplementedError(
+                f"schedule_tree: data-dependent random offset in ops.{name}"
+            )
+        return self.lw.op(self.region, name, args, kwargs)
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        args = tuple(self.canon(a) for a in args)
+        if name in RANDOM_OPS:
+            return self._rand(name, args, kwargs)
+        if name == "bucketize":
+            # ops.bucketize reads its boundaries (and sorter) whole: a pointer
+            # with no index. The params are declared here, in record order,
+            # so the kernel's arguments come in Inductor's order (its
+            # args.input at the op); the Emitter spells the op through
+            # TritonKernel.bucketize, which spells the same pointer
+            for whole in (args[1], args[5]):
+                if whole is not None:
+                    self.lw.param(whole[0], "in")
+        return self.lw.op(self.region, name, args, kwargs)
+
+    # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
+
+    def cse(self, key: tuple[Any, ...], make: Any, region: Region | None = None) -> Any:
+        # keyed on the predicate in force and kept per enclosing level, as
+        # TritonCSE.augment_key partitions by the load mask's name
+        cache, key = self.lw.cache, (key, self.pred)
+        for r in reversed(self.region.scope.chain()):
+            if (r, key) in cache:
+                return cache[(r, key)]
+        v = cache[((region or self.region).scope, key)] = make()
+        return v
+
+    def conj(self, preds: list[Any]) -> Any:
+        """The conjunction of masks, recorded in the deepest region that
+        defines its operands: a conjunction of root masks first wanted inside
+        a loop is placed ahead of that loop, where a hoisted load can use it
+        (the Emitter spells tree-mask conjunctions inline, so placement is
+        not text). Under an ops.masked predicate nothing is hoisted: the
+        conjunction belongs to the body (TritonKernel's CSE scope)."""
+        m = None
+        chain = self.region.chain()
+        for p in filter(None, preds):
+            if m is None:
+                m = p
+                continue
+            depth = len(chain) - 1
+            if self.pred is None:
+                depth = max(self.depth(v) for v in (m, p))
+            region = chain[depth]
+            before = chain[depth + 1] if depth + 1 < len(chain) else None
+            m = self.lw.op(region, "and_", (m, p), before=before)
+        return m
+
+    def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
+        return self.conj([self.lw.dim_mask[d] for d in dims] + list(extra))
+
+    def index_dims(self, index: sympy.Expr) -> list[Dim]:
+        return self.lw.prog.index_dims(index)
+
+    def invariant(self, dims: list[Dim]) -> bool:
+        """TritonKernel._reduction_invariant_indexing_shape: inside the
+        reduction, a masked load whose address and predicate do not depend on
+        the reduction coordinate keeps its [XBLOCK, 1] shape and no reduction
+        mask; a fixed-size (tile) reduction axis can be left out only when its
+        extent is provably positive, a loop runs no body when empty."""
+        if not self.in_reduction:
+            return False
+        span = OrderedSet(dims) | self.lw.span_of(self.pred)
+        reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
+        if any(d in span for d in reduced):
+            return False
+        sv = V.graph.sizevars
+        return all(
+            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in reduced
+        )
+
+    def masked(self, mask: Any, body: Any, other: Any) -> Any:
+        """ops.masked as a Masked region: its body records under the
+        conjoined predicate (new mask first, as TritonKernel.mask_loads),
+        with TritonKernel.masked's decision taken from the body's graph before
+        it runs: when every output of the body is a raw load of a buffer this
+        kernel does not produce (and not an unspec scalar), the loads inside
+        take `other` and the result is the load itself; otherwise the loads
+        keep their default `other` and the result is where(pred, result,
+        other) with `other` a full tile, recorded after the region. The
+        predicate is dropped from the result's mask_vars either way."""
+        from ..codegen.triton_utils import should_unwrap_unspec_arg
+
+        produced = OrderedSet(self.lw.kernel.producers(self.leaf.member).values())
+        outs = (
+            list(body.graph.find_nodes(op="output")) if hasattr(body, "graph") else []
+        )
+        direct = bool(outs)
+        for node in outs:
+            for arg in node.args:
+                if (
+                    getattr(arg, "target", None) != "load"
+                    or arg.args[1] in produced
+                    or should_unwrap_unspec_arg(arg.args[1])
+                ):
+                    direct = False
+        pred = self.conj([mask, self.pred])
+        m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
+        saved = self.region
+        saved.stmts.append(m)
+        self.region = Region(m.body, saved, None, m)
+        self.region.other = other
+        try:
+            result = body()
+        finally:
+            self.region = saved
+        m.result = result
+        if direct:
+            ld = self.lw.load_stmt.get(result)
+            if ld is None or ld.other != other:
+                raise NotImplementedError(
+                    "schedule_tree: masked body result is not its load"
+                )
+            return result
+        # `other` spelled as a full tile of the result's shape, selected by the
+        # conjoined predicate (TritonKernel.masked's new_mask), which the
+        # Emitter then drops from the result's mask_vars as TritonKernel does
+        return self.lw.op(self.region, "where", (pred, result, other), {"full": True})
+
+    def load(self, name: str, index: sympy.Expr) -> Any:
+        """ops.load: a Load of an input (one per member spelling of an
+        address, cached per region chain), a read of a value stored earlier
+        in this region chain, a read-back of a buffer a sibling region
+        stored, or a recompute of a pointwise producer at other coordinates."""
+        lw = self.lw
+        spelled, index = self.spelled(index)
+        name = self.leaf.member.renamed_reads.get(name, name)
+        defined = lw.defs.get(name)
+        reload = False
+        if defined is not None and defined[2] not in self.region.chain():
+            # defined in a sibling region (an earlier loop): the buffer is
+            # complete by now, so keep it and read it back, a barrier ahead
+            # of every read (TritonKernel's invalidated_stores)
+            defined, reload = None, True
+        if defined is None:
+            buf = lw.param(name, "in")
+            dims = self.index_dims(index)
+            if self.pred is not None and not index.is_number:
+                # TritonKernel.indexing's need_dense: under a load mask an index
+                # whose own symbols (a gathered value's symbol is not one) do
+                # not span every active tree takes all their masks (a tree with
+                # no tail still counts: Inductor keys on its range trees, not
+                # on their masks), unless the address and the predicate are
+                # reduction-invariant, which sees the gathered values' dims as
+                # Inductor's block shapes do. The broadcast that goes with it
+                # is the Emitter's (TritonKernel.indexing's) spelling, not data.
+                # The trees in scope here are the grid / tile dims and the seq
+                # dims of the enclosing loops: a sibling loop nest's dim is no
+                # tree of this region, and its mask is not defined here
+                open_loops = OrderedSet(l.dim for l in self.region.loops)
+                active = [
+                    d
+                    for d in active_dims(lw.prog, self.in_reduction)
+                    if not lw.is_seq(d) or d in open_loops
+                ]
+                direct = lw.prog.index_dims(index, indirect=False)
+                if any(d not in direct for d in active) and not self.invariant(dims):
+                    dims = active
+            # the range-tree masks only: the predicate is the region's
+            mask = self.mask_for(dims)
+            span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
+            region, before = self.anchor(index, span)
+
+            fresh: dict[str, Any] = {}
+            # a zero `other` of a direct-path body spells as the default
+            # (TritonKernel.load: `if self._load_other:`)
+            other = default_other(buf.dtype)
+            if self.masked_other:
+                other = self.masked_other
+
+            def make() -> Any:
+                if reload:
+                    self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
+                lw.note_syms(index, spelled)
+                out = lw.prog.value()
+                ld = Load(
+                    buf,
+                    index,
+                    mask,
+                    other,
+                    out,
+                    self.in_reduction,
+                    spelled=spelled,
+                    line_key=line,
+                )
+                fresh["ld"] = ld
+                lw.load_stmt[out] = ld
+                self.place(region, ld)
+                return lw.define(out, span, buf.dtype, region)
+
+            # keyed on TritonKernel's load line: the spelled `other` (a
+            # where-path body's default-other load hits an earlier direct-path
+            # load of the same address only when the two spell the same), the
+            # address as the member prints it and the eviction clause's class
+            # (`line_key`): two spellings of one address are two loads (`x1`
+            # vs `x2 // 2048`), a split and a flat spelling that print alike
+            # are one, a per-row load hoisted out of the loop (`evict_last`)
+            # and the epilogue's reload outside the reduction (no clause) are
+            # two, as Inductor's text CSE has them
+            line = self.line_key(
+                index if spelled is None else spelled, self.in_reduction
+            )
+            key = ("load", buf, index, mask, type(other).__name__, other, line)
+            if index.is_number:
+                # a scalar load is kept per segment, as an op: TritonKernel
+                # keeps its broadcast across a loop close (outside_loop_vars),
+                # not the load line, so the next loop's body loads it again
+                seg = (region.scope, lw.segment(region, before), key, self.pred)
+                out = lw.op_cache.get(seg)
+                if out is None:
+                    out = lw.op_cache[seg] = make()
+            else:
+                out = self.cse(key, make, region)
+            if reload and "ld" not in fresh:
+                # a repeated read-back of a stored buffer: one value (the
+                # record-time CSE), one more fence, as every ops.load of it
+                # is TritonKernel's (the tl.load text its CSE then drops)
+                self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
+            return out
+        value, store_index, _ = defined
+        if V.graph.sizevars.statically_known_equals(store_index, index):
+            return self.cached(value)
+        key = (name, index)
+        if key in lw.recomputed:
+            return lw.recomputed[key]
+        producer, exprs, identity = lw.recompute_exprs(self.leaf, name, index)
+        if identity:  # same coordinates on every write atom: the stored value itself
+            lw.recomputed[key] = self.cached(value)
+            return lw.recomputed[key]
+        if producer.member.is_reduction:
+            raise NotImplementedError(
+                f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
+            )
+        self.recomputing += 1
+        saved, self.leaf = self.leaf, producer
+        lw.recompute_value = None
+        try:
+            producer.member.body(exprs, [])
+        finally:
+            self.leaf = saved
+            self.recomputing -= 1
+        value = lw.recompute_value
+        if value is None:
+            raise NotImplementedError(
+                f"schedule_tree: recompute of {producer.name} produced no value"
+            )
+        lw.recomputed[key] = value
+        return value
+
+    def cached(self, value: Any) -> Any:
+        """A stored value served to a later ops.load from the store cache, as
+        CSEProxy's store_cache serves it: the same variable, but the reader's
+        body sees a load (BoundVars: unbounded, dominating what it feeds), so
+        the ops computed on it from here have no value range. The Op spells
+        nothing (the Emitter binds it to the stored value's variable)."""
+        return self.lw.op(self.region, "load_cached", (value,))
+
+    def store(
+        self,
+        name: str,
+        index: sympy.Expr,
+        value: Any,
+        mode: Any = None,
+        reduction: bool = False,
+    ) -> None:
+        spelled, index = self.spelled(index)
+        if self.recomputing:
+            self.lw.recompute_value = value
+            return
+        lw = self.lw
+        if mode not in (None, "atomic_add"):
+            raise NotImplementedError(f"schedule_tree: store mode {mode}")
+        if mode != "atomic_add":
+            # CSEProxy.store: an atomic add never seeds the store cache (the
+            # memory holds the sum, not the value); a later load is a Load
+            lw.defs[name] = (value, index, self.region)
+        if (hi := self.leaf.partial_over) is not None:
+            ivars = self.leaf.vars[: self.leaf.member.n_iter]
+            numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
+            rtype = lw.rtype_of[value]
+            if not splittable(rtype):
+                raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
+            out = lw.renames.get(name, name)
+            dtype = V.graph.get_dtype(out)
+            ws_dtype = (
+                torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+            )
+            # one slice per program: the chunk slot of the chunked grid dim
+            chunk = lw.prog.chunk_of(hi.dim)
+            if chunk is None:
+                raise NotImplementedError(
+                    f"schedule_tree: partial over unchunked {hi.dim}"
+                )
+            parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
+            ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
+            lw.prog.params.append(ws)
+            lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
+            part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
+            buf, index, spelled = ws, index + numel * part, None
+        else:
+            buf = lw.param(name, "out")
+        lw.note_syms(index, spelled)
+        # lanes along a dim the value spans but the index does not all write
+        # one address: only the lanes inside that dim may
+        dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
+        if hi is not None:
+            # the chunk slot is the program's index: no tail
+            dims.discard(hi.dim)
+        mask = self.mask_for([d for d in lw.prog.dims if d in dims])
+        if mask is None:
+            # a value spanning a predicated dim its mask does not cover would
+            # store garbage lanes (the Emitter trusted this of the IR before)
+            for d in lw.span_of(value) - OrderedSet(self.index_dims(index)):
+                if lw.real.tails[d.name]:
+                    raise NotImplementedError(
+                        f"schedule_tree: unmasked store spans {d}"
+                    )
+        st = Store(
+            buf,
+            index,
+            value,
+            mask,
+            mode,
+            reduction,
+            self.in_reduction,
+            loc=lw.prog.tick(),
+            spelled=spelled,
+        )
+        self.region.stmts.append(st)
+
+    def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
+        self.store(name, index, value, reduction=True)
+
+    def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
+        # one reduction per (source dtype, type, value, reduced dims), as
+        # TritonKernel's reduction_cache across nodes (the output dtype is not
+        # part of its key: torch.max's values and indices nodes share one);
+        # counted per call, as CSEProxy.reduction counts num_reduction; a
+        # grid-reduced member's reduction is a partial accumulate there
+        # (the planner's converted node), not a reduction
+        if self.leaf.partial_over is None:
+            self.lw.prog.n_reductions += 1
+        key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
+        out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
+        # a result carried across a loop is defined after it: the member
+        # continues in the region that defines it (cache hit or miss alike)
+        first = out[0] if isinstance(out, tuple) else out
+        self.region = self.lw.region_of.get(first, self.region)
+        return out
+
+    def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
+        """Splat ; Loop { Fold } ; Reduce per reduced level (the tile axes
+        at once, then each loop, innermost first). Tuple rtypes carry one
+        Value per component; an argreduce carries (value, lane index) and
+        outputs the component(s) its kind names, so its inner levels use the
+        `_with_value` form."""
+        from ..codegen.triton import (
+            _argreduce_kind,
+            ARG_REDUCTION_TYPES,
+            PLAIN_REDUCTION_TYPES,
+        )
+
+        prog, reduced, rt = self.lw.prog, self.leaf.reduced, RTYPES[rtype]
+        tile = [d for d in reduced if d not in self.lw.looped]  # a chunk: a tile
+        seq = [lp for lp in reversed(self.region.loops) if lp.dim in reduced]
+        vals = value if isinstance(value, tuple) else (value,)
+        if not seq and rtype == "online_softmax_reduce" and len(vals) == 1:
+            # all rows are in registers: TritonKernel's two-pass fallback
+            vmax = self.reduction(dtype, src_dtype, "fmax", value)
+            exp = self._default("exp", (self._default("sub", (value, vmax), {}),), {})
+            return vmax, self.reduction(dtype, src_dtype, "sum", exp)
+        if not seq and rtype == "welford_reduce":
+            # all rows are in registers: TritonKernel's welford_reduce_fallback
+            total = self.reduction(dtype, dtype, "sum", value)
+            numel = sympy.Mul(*[d.extent for d in reduced])
+            rnumel = self._default("index_expr", (numel, dtype), {})
+            mean = self._default("truediv", (total, rnumel), {})
+            dx = self._default("sub", (value, mean), {})
+            m2 = self.reduction(dtype, dtype, "sum", self._default("mul", (dx, dx), {}))
+            return mean, m2, rnumel
+        arg = rtype in ARG_REDUCTION_TYPES
+        # TritonKernel.reduction's scalar_loop / scalar_online_softmax: under
+        # use_scalar_accumulators a plain reduction, or an online softmax of a
+        # row tile (not of split partials), carries per step. Its argreduce
+        # (scalar_argreduce) reduces the chunk with the two-pass first-index
+        # helper, which the chunk Reduce's rtype does not name: declined.
+        eligible = seq and (
+            rtype in PLAIN_REDUCTION_TYPES
+            or arg
+            or (rtype == "online_softmax_reduce" and len(vals) == 1)
+        )
+        prog.scalar_eligible |= bool(eligible)
+        # a chunked grid loop always carries per step (the planner's
+        # accum += tl.sum(v, 0)); a seq loop under use_scalar_accumulators
+        per_step = eligible and (
+            self.lw.real.inductor.scalar_accumulators
+            or any(prog.chunk_of(lp.dim) is not None for lp in seq)
+        )
+        if per_step and arg:
+            raise NotImplementedError("schedule_tree: per-step carry of an argreduce")
+        # a level is a list of dims (a whole-tile Reduce over them) or a Loop
+        # (a carry across it); per step, the loop's own dim is reduced as a
+        # chunk inside its body first, so the carry does not span it
+        levels: list[Any] = [tile] if tile else []
+        for lp in seq:
+            levels += [[lp.dim], lp] if per_step else [lp]
+        if rtype == "welford_reduce" and len(levels) > 1:
+            raise NotImplementedError(
+                "schedule_tree: welford across tile and loop levels"
+            )
+        if per_step and rtype == "online_softmax_reduce":
+            # each lane's partial is (x, 1): the step's (max, sum) is the
+            # pair's reduce, masked to the identity (-inf, 0)
+            vals = (value, 1.0)
+        if arg:
+            idx_dtype = self.lw.real.index_dtype
+            if len(vals) == 2:  # lowering.py's logical index (several reduced vars)
+                value, lane = vals
+                lane = self._default("to_dtype", (lane, idx_dtype), {})
+            else:
+                # the node's flattened reduction position: Inductor's physical
+                # `rindex` once its reduce vars are flattened in order
+                (value,) = vals
+                m = self.leaf.member
+                flat = sympy.S.Zero
+                for e, v in zip(self.leaf.exprs()[m.n_iter :], m.reduce_vars):
+                    flat = flat * m.ranges[v] + e
+                lane = self._default("index_expr", (flat, idx_dtype), {})
+            vals, acc = (value, lane), _acc_upcast(src_dtype)
+            kinds = {
+                "index": (idx_dtype,),
+                "value": (acc,),
+                "value_and_index": (acc, idx_dtype),
+            }
+            out_dtypes, mid_dtypes = kinds[_argreduce_kind(rtype)], (acc, idx_dtype)
+            mid_rtype = (
+                "argmax_with_value"
+                if rtype.startswith("argmax")
+                else "argmin_with_value"
+            )
+        elif rt.arity > 1:
+            out_dtypes = (
+                tuple(dtype)
+                if isinstance(dtype, (tuple, list))
+                else (dtype,) * rt.arity
+            )
+        else:
+            out_dtypes = (dtype,)
+        done: list[Dim] = []
+        for i, level in enumerate(levels):
+            last = i == len(levels) - 1
+            lrt = rtype if last or not arg else mid_rtype
+            ldt = out_dtypes if last or not arg else mid_dtypes
+            if isinstance(level, list):
+                # as TritonKernel.reduction: the mask of every dim the member
+                # iterates (the grid's too) and the load predicate keep the lanes
+                # outside its range at the identity; a lane index stays unmasked
+                mine = OrderedSet(
+                    ix.dim for _, _, slots in self.leaf.vars for ix in slots
+                )
+                if any(prog.chunk_of(d) is not None for d in level):
+                    # the chunk of a chunked grid loop: only its own lanes
+                    # take the identity (lanes of the other dims are never
+                    # stored); the planner's tl.where(xmask, v, identity)
+                    mine = OrderedSet(level)
+                mask = self.mask_for([d for d in prog.dims if d in mine], self.pred)
+                if mask is None and any(self.lw.is_seq(d) for d in level):
+                    # TritonKernel spells a scalar `1.0` lane weight into
+                    # online_softmax_reduce here; a Reduce input is a Value
+                    raise NotImplementedError(
+                        "schedule_tree: per-step carry without a step mask"
+                    )
+                idents = ir.Reduction.default_value(rtype, src_dtype)
+                idents = (
+                    tuple(idents) if isinstance(idents, (tuple, list)) else (idents,)
+                )
+                masked = []
+                for v, c in zip(vals, idents):
+                    if isinstance(v, Value):
+                        masked.append(self.identity_outside(mask, src_dtype, v, c))
+                        continue
+                    # a literal lane weight: a tile at the value's shape and
+                    # dtype (TritonKernel's where_cond("1.0", "0.0") claims
+                    # value.shape), its identity spelled as the same literal kind
+                    w = self.identity_outside(mask, src_dtype, v, type(v)(c))
+                    wspan = OrderedSet(self.lw.span_of(vals[0]))
+                    self.lw.define(
+                        w, wspan, _acc_upcast(src_dtype), self.lw.region_of[w]
+                    )
+                    masked.append(w)
+                vals = tuple(masked) + tuple(vals[len(idents) :])
+                outs = tuple(prog.value() for _ in ldt)
+                self.region.stmts.append(Reduce(lrt, _one(vals), level, _one(outs)))
+                left: OrderedSet[Dim] = OrderedSet()
+                for v in vals:
+                    left |= self.lw.span_of(v)
+                left -= OrderedSet(level)
+                for o, dt in zip(outs, ldt):
+                    self.lw.define(o, left, dt, self.region)
+                vals = outs
+                done.extend(level)
+            else:
+                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done)
+                done.append(level.dim)
+        for o in vals:
+            self.lw.rtype_of[o] = rtype
+        return _one(vals)
+
+    def along_axis(self, name: str) -> Dim:
+        """The one tile dim an ops.scan / ops.sort runs along: the member's
+        reduce dims must be a single persistent block (TritonKernel scans it
+        in one tl.associative_scan; across a loop it carries the running
+        total per step, the per-step carry the tree declines; sort is
+        persistent-only in Inductor) and no ops.masked predicate may be in
+        force (TritonKernel asserts)."""
+        reduced = self.leaf.reduced
+        if self.pred is not None:
+            raise NotImplementedError(f"schedule_tree: ops.{name} under ops.masked")
+        if any(self.lw.is_seq(d) for d in reduced):
+            if name != "scan":
+                raise NotImplementedError(
+                    f"schedule_tree: ops.{name} across {reduced} (Inductor: persistent only)"
+                )
+            if len(reduced) != 1:
+                # Inductor's 2-D reduction tiling flattens its trees into one
+                # scanned axis; no looped kernel of that shape to match yet
+                raise NotImplementedError(
+                    f"schedule_tree: ops.scan across {len(reduced)} loop dims {reduced}"
+                )
+            if not any(l.dim is reduced[0] for l in self.region.loops):
+                raise NotImplementedError(
+                    f"schedule_tree: ops.scan along {reduced[0]} outside its loop"
+                )
+            return reduced[0]
+        if len(reduced) != 1:
+            raise NotImplementedError(
+                f"schedule_tree: ops.{name} over {len(reduced)} tile dims {reduced}"
+            )
+        return reduced[0]
+
+    def along(self, stmt: Any, outs: tuple[Value, ...], dtypes: Any) -> Any:
+        """Record an along-axis statement: its results are the dense tile
+        (TritonKernel broadcasts the operands to dense_size and the results
+        carry every range-tree mask), typed by the op's dtypes."""
+        prog = self.lw.prog
+        self.region.stmts.append(stmt)
+        dense = OrderedSet(d for d in prog.dims if d in self.lw.vector)
+        for o, dt in zip(outs, dtypes):
+            self.lw.define(o, dense, dt, self.region)
+        return _one(outs)
+
+    def scan(self, dtypes: Any, combine_fn: Any, vals: Any) -> Any:
+        """ops.scan: an inclusive scan along the reduce dim with a named
+        combine (the rtype whose table combine traces as `combine_fn` does;
+        no callable reaches the IR). One Scan per (combine, operands) in the
+        region chain, as TritonKernel's cse_multiple keys the scan line."""
+        axis = self.along_axis("scan")
+        vals = tuple(vals)
+        rtype = scan_rtype(combine_fn, len(vals))
+        if rtype is None:
+            raise NotImplementedError(
+                f"schedule_tree: ops.scan combine {trace_combine(combine_fn, len(vals))[1]}"
+            )
+        # Inductor keys the scan line over the `.to(dtype)`'d operands
+        key = ("scan", axis, rtype, vals, tuple(dtypes))
+
+        def make() -> Any:
+            outs = tuple(self.lw.prog.value() for _ in vals)
+            stmt = Scan(rtype, _one(vals), axis, _one(outs))
+            partial = self.along(stmt, outs, dtypes)
+            if not self.lw.is_seq(axis):
+                return partial
+            return self.looped_scan(axis, rtype, outs, dtypes)
+
+        out = self.cse(key, make)
+        return out if isinstance(out, tuple) else (out,)
+
+    def looped_scan(
+        self, axis: Dim, rtype: str, partials: tuple[Value, ...], dtypes: Any
+    ) -> Any:
+        """TritonKernel.scan's running total across the loop over `axis`: a
+        carry per component (init nan / 0, not the identity), the block's
+        partial scan combined with it for the step's result and its last
+        lane for the next carry, both selected on Step (the first step takes
+        the partials as they are). The combine is the rtype's single op."""
+        from ..codegen.triton import upcast_compute_type
+
+        lw, prog = self.lw, self.lw.prog
+        if len(partials) != 1:
+            raise NotImplementedError("schedule_tree: looped scan of a tuple combine")
+        fn = ir.REDUCTION_COMBINE_FN[rtype]
+        ops_ = trace_combine(lambda a, b: tuple(fn(x, y) for x, y in zip(a, b)), 1)[1]
+        if len(ops_) != 1:
+            raise NotImplementedError(f"schedule_tree: looped scan combine {rtype}")
+        op = ops_[0][0]
+        lp = next(l for l in self.region.loops if l.dim is axis)
+        body = next(r for r in self.region.chain() if r.loop is lp)
+        acc_dtypes = tuple(upcast_compute_type(dt) for dt in dtypes)
+        idents = tuple(float("nan") if dt.is_floating_point else 0 for dt in acc_dtypes)
+        dims = [
+            d
+            for d in prog.dims
+            if d in lw.vector
+            and d is not axis
+            and (not lw.is_seq(d) or any(d is l.dim for l in body.loops))
+        ]
+        accs, finish = self.open_carry(lp, body, dims, idents, acc_dtypes, scan=True)
+        (partial,), (acc,) = partials, accs
+        dense = OrderedSet(d for d in prog.dims if d in lw.vector)
+        last = lw.define(
+            prog.value(), dense - OrderedSet([axis]), acc_dtypes[0], self.region
+        )
+        self.region.stmts.append(LastLane(partial, axis, last))
+        first = lw.define(prog.value(), OrderedSet(), torch.bool, self.region)
+        self.region.stmts.append(Step(axis, first))
+        acc_next = self._default(op, (acc, last), {})
+        full = self._default(op, (acc, partial), {})
+        result = self._default("where", (first, full, partial), {})
+        carry = self._default("where", (first, acc_next, last), {})
+        finish((carry,))
+        return result
+
+    def open_carry(
+        self,
+        lp: Loop,
+        body: Region,
+        dims: list[Dim],
+        idents: tuple[Any, ...],
+        dtypes: tuple[Any, ...],
+        scan: bool = False,
+    ) -> tuple[tuple[Value, ...], Any]:
+        """A carry slot of `lp` per component: the identity Splat over `dims`
+        ahead of the loop, the iter args typed in the body, the results typed
+        in the parent; returns the iter args and `finish(yields)`, which
+        extends the yields and types the results after the yields' span.
+        No region change: the caller records where it stands."""
+        prog = self.lw.prog
+        parent = body.parent
+        if parent is None:
+            raise AssertionError("a loop body has a parent region")
+        n = len(dtypes)
+        inits, accs, ress = (tuple(prog.value() for _ in range(n)) for _ in range(3))
+        parent.before(body, Splat(_one(idents), dims, _one(inits), scan=scan))
+        lp.iter_args.extend(accs)
+        lp.inits.extend(inits)
+        lp.results.extend(ress)
+        for init, acc, dt in zip(inits, accs, dtypes):
+            self.lw.define(init, OrderedSet(dims), dt, parent)
+            self.lw.define(acc, OrderedSet(dims), dt, body)
+
+        def finish(outs: tuple[Value, ...]) -> tuple[Value, ...]:
+            lp.yields.extend(outs)
+            for out, res, dt in zip(outs, ress, dtypes):
+                self.lw.define(res, self.lw.span_of(out), dt, parent)
+            return ress
+
+        return accs, finish
+
+    def sort(self, dtypes: Any, vals: Any, stable: bool, descending: bool) -> Any:
+        """ops.sort: (keys, indices) sorted along the reduce dim."""
+        axis = self.along_axis("sort")
+        vals = tuple(vals)
+        if len(vals) != 2:
+            raise NotImplementedError(f"schedule_tree: ops.sort of {len(vals)} values")
+        key = ("sort", axis, vals, stable, descending)
+
+        def make() -> Any:
+            outs = tuple(self.lw.prog.value() for _ in vals)
+            stmt = Sort(vals, axis, outs, stable, descending)
+            return self.along(stmt, outs, dtypes)
+
+        return self.cse(key, make)
+
+    def identity_outside(self, mask: Any, dtype: Any, value: Any, identity: Any) -> Any:
+        """where(mask, value, identity) as TritonKernel.reduction spells it;
+        the source dtype rides along for the identity's integer width."""
+        if mask is None:
+            return value
+        args = (mask, value, identity)
+        return self.lw.op(self.region, "where", args, {"identity_dtype": dtype})
+
+    def fold_across(
+        self,
+        lp: Loop,
+        rtype: str,
+        src_dtype: Any,
+        out_dtypes: tuple[Any, ...],
+        vals: tuple[Any, ...],
+        done: list[Dim],
+    ) -> tuple[Any, ...]:
+        """Accumulate `vals` across `lp` as explicit iter args, one per carried
+        component: identity splats before the loop over the dims the values
+        still span (not the `done` dims they were already reduced over) and a
+        Fold in the body yielded back. A carry spanning the loop dim is
+        tail-guarded (the Fold is masked) and reduced over the loop axis after
+        the loop; one that does not (the loop dim is `done`: a per-step
+        chunk was reduced in the body) is unmasked and final. Recording
+        continues in the loop's parent region."""
+        from ..codegen.triton import ARG_REDUCTION_TYPES
+
+        prog, rt = self.lw.prog, RTYPES[rtype]
+        if rtype in ARG_REDUCTION_TYPES:
+            accd = (_acc_upcast(src_dtype), self.lw.real.index_dtype)
+            ident = ir.Reduction.default_accumulator(rtype, src_dtype)
+            idents: tuple[Any, ...] = (ident, torch.iinfo(accd[1]).max)
+        elif rt.arity > 1:
+            accd = tuple(rt.acc_dtypes(src_dtype))
+            idents = tuple(ir.Reduction.default_accumulator(rtype, accd[0]))
+        else:
+            dtype = out_dtypes[0]
+            acc0 = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+            accd, idents = (acc0,), (ir.Reduction.default_accumulator(rtype, acc0),)
+        n = len(accd)
+        body = next(r for r in self.region.chain() if r.loop is lp)
+        inside = body.loops
+        dims = [
+            d
+            for d in prog.dims
+            if d in self.lw.vector
+            and not any(d is x for x in done)
+            and (not self.lw.is_seq(d) or any(d is l.dim for l in inside))
+        ]
+        carried = any(d is lp.dim for d in dims)
+        # lanes outside the mask keep the accumulator (TritonKernel's
+        # `acc = where(mask, acc + v, acc)`; bit-exact with it under fp fusion)
+        mask = self.mask_for(dims) if carried else None
+        parent = body.parent
+        if parent is None:
+            raise AssertionError("a loop body has a parent region")
+        accs, finish = self.open_carry(lp, body, dims, idents, accd)
+        outs = tuple(prog.value() for _ in range(n))
+        reds = tuple(prog.value() for _ in out_dtypes)
+        self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
+        span = self.lw.span
+        vspan = self.lw.span_of(mask)
+        for v in vals:
+            vspan |= self.lw.span_of(v)
+        for out, dt in zip(outs, accd):
+            self.lw.define(out, OrderedSet(dims) | vspan, dt, body)
+        ress = finish(outs)
+        self.region = parent
+        if not carried:
+            return ress
+        for red, dt in zip(reds, out_dtypes):
+            self.lw.define(red, span[ress[0]] - OrderedSet([lp.dim]), dt, parent)
+        parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
+        return reds
+
+
+def _one(t: tuple[Any, ...]) -> Any:
+    """A 1-tuple as the scalar statement field, a longer one as is."""
+    return t[0] if len(t) == 1 else t
+
+
+class _Trace(DefaultHandler):
+    def __init__(self) -> None:
+        self.ops: list[Any] = []
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        self.ops.append((name, args, tuple(sorted(kwargs.items()))))
+        return f"t{len(self.ops)}"
+
+
+def trace_combine(fn: Any, arity: int) -> tuple[Any, list[Any]]:
+    """The ops a scan combine calls over symbolic operands (what
+    TritonKernel._lift_helper spells into the helper), and its outputs."""
+    t = _Trace()
+    a = tuple(f"a{i}" for i in range(arity))
+    b = tuple(f"b{i}" for i in range(arity))
+    with V.set_ops_handler(t):
+        out = fn(a, b)
+    # unwrapped: an OpsValue's `==` is an ops.eq on the active handler
+    return tuple(getattr(o, "value", o) for o in out), t.ops
+
+
+def scan_rtype(combine_fn: Any, arity: int) -> str | None:
+    """The rtype whose combine `combine_fn` is: the first in RTYPES whose
+    REDUCTION_COMBINE_FN traces to the same ops (cumsum's `ops.add` is
+    `sum`'s, cumprod's `ops.mul` is `prod`'s); None names no rtype. RTYPES
+    order decides a tie: `sum` and `dot` both trace to `add`, `sum` first."""
+    want = trace_combine(combine_fn, arity)
+    for name, rt in RTYPES.items():
+        fn = ir.REDUCTION_COMBINE_FN.get(name)
+        if fn is None or rt.arity != arity:
+            continue
+        if (
+            trace_combine(lambda a, b: tuple(fn(x, y) for x, y in zip(a, b)), arity)
+            == want
+        ):
+            return name
+    return None
+
+
+class Lowering:
+    """One tree walk: seq atoms open Loops, tile atoms add tensor axes, every
+    member body runs once under _Recorder with its vars expressed in the dims."""
+
+    def __init__(
+        self,
+        name: str,
+        kernel: Kernel,
+        real: Realization,
+        renames: dict[str, str] | None = None,
+    ) -> None:
+        self.kernel = kernel
+        self.real = real
+        self.renames = dict(renames or {})
+        # buffer -> (value, store index, region it was stored in)
+        self.defs: dict[str, tuple[Any, sympy.Expr, Region]] = {}
+        self.region_of: dict[Any, Region] = {}  # Value -> region defining it
+        self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
+        self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
+        self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
+        self.recompute_value: Any = None
+        self.leaves: dict[str, Leaf] = {}
+        self.params: dict[str, Param] = {}
+        self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
+        self.dim_mask: dict[Dim, Any] = {}  # per dim: its tail predicate, or None
+        # a load's value -> its statement: the masked direct-path check reads it
+        # (the Load may sit outside the Masked body: hoisted, or a CSE hit)
+        self.load_stmt: dict[Any, Load] = {}
+        # loads and reductions: (region, key) -> Value, visible from the region
+        # and the regions nested in it (a load issued outside a loop stays
+        # valid after it, Inductor's outside_loop_vars)
+        self.cache: dict[tuple[Any, ...], Any] = {}
+        # ops: (region, segment, key) -> Value; a region is cut into segments
+        # at each Loop and an op made in segment k is visible in segment k and
+        # the loops nested in it only (Inductor invalidates every other CSE
+        # entry when a loop closes)
+        self.op_cache: dict[tuple[Any, ...], Any] = {}
+        # the dims that are tensor axes (not a scalar grid dim): what a
+        # Value's `dims` may name
+        self.vector = OrderedSet(
+            d for d in real.dims if tensor_axes(real)[d.name] is not None
+        )
+        self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
+        # a chunked grid dim's chunk and within-chunk slots are the program's
+        # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
+        chunked = [g.dim for g in real.grid if g.chunk is not None]
+        indices = [
+            ix
+            for ix in real.indices.values()
+            if ix.dim not in chunked or ix.length == ix.dim.extent
+        ]
+        # the launch and "d is looped" are the realizer's decisions, copied;
+        # the body says the same once it exists (Program.loop_dims, run)
+        self.prog = Program(name, real.dims, indices=indices, grid=real.grid)
+        self.looped = real.looped
+
+    def define(
+        self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
+    ) -> Value:
+        """Type a Value: the dims it varies along (`span`, scalar grid dims
+        included), its tile axes (`dims`), dtype and defining region."""
+        self.span[v] = span
+        v.dims, v.dtype = self.ordered(span), dtype
+        self.region_of[v] = region
+        return v
+
+    def is_seq(self, d: Dim) -> bool:
+        return self.prog.is_seq(d, self.looped)
+
+    def span_of(self, v: Any) -> OrderedSet[Dim]:
+        return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
+
+    def ordered(self, span: OrderedSet[Dim]) -> tuple[Dim, ...]:
+        """A span as a Value's dims: the tile axes it varies along, in program
+        dim order; a per-program scalar dim (no axis) is implicit."""
+        return tuple(d for d in self.prog.dims if d in span and d in self.vector)
+
+    @staticmethod
+    def segment(region: Region, before: Region | None = None) -> int:
+        """Index of the segment a statement appended to `region` sits in (the
+        number of its loops so far), or of one inserted ahead of the loop whose
+        body is `before`."""
+        n = 0
+        for s in region.stmts:
+            if before is not None and s is before.loop:
+                break
+            if isinstance(s, Loop):
+                n += 1
+        return n
+
+    def visible(self, region: Region) -> list[tuple[Region, int]]:
+        """(region, segment) pairs an op recorded in `region` may reuse: the
+        region's current segment and, per ancestor, the segment holding the
+        chain's loop."""
+        chain = region.chain()
+        return [(r, self.segment(r, c)) for r, c in zip(chain, chain[1:] + [None])]
+
+    def op(
+        self,
+        region: Region,
+        name: str,
+        args: tuple[Any, ...],
+        kwargs: Any = None,
+        before: Region | None = None,
+    ) -> Any:
+        """Record an op in `region` (ahead of the loop whose body is `before`,
+        for an op hoisted out of the region being recorded) with record-time
+        CSE over the region chain, segment-scoped."""
+        kwargs = kwargs or {}
+        # keyed on the predicate in force and kept per enclosing level
+        # (TritonCSE.augment_key: nothing outside a masked body is a hit
+        # inside it, two bodies under one predicate share)
+        key: Any = ("op", name, args, tuple(sorted(kwargs.items())), region.pred)
+        try:
+            hash(key)
+        except TypeError:
+            key = None
+        scope = (before or region).scope
+        if key is not None:
+            for r, seg in reversed(self.visible(scope)):
+                hit = self.op_cache.get((r, seg, key))
+                if hit is not None:
+                    return hit
+        out = self.prog.value()
+        self.note_syms(*args)
+        stmt = Op(name, args, kwargs, out)
+        if before is None:
+            region.stmts.append(stmt)
+        else:
+            region.before(before, stmt)
+        if key is not None:
+            self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
+        span: OrderedSet[Dim] = OrderedSet()
+        for a in args:
+            if isinstance(a, sympy.Expr):
+                span |= OrderedSet(self.prog.index_dims(a))
+            else:
+                span |= self.span_of(a)
+        return self.define(out, span, self.op_dtype(name, args, kwargs or {}), region)
+
+    def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
+        """The op's result dtype by Inductor's propagation rules; the IR's
+        own markers are not op arguments."""
+        if name == "load_cached":
+            return args[0].dtype
+        rule = getattr(DtypePropagationOpsHandler(), name, None)
+        if rule is None:
+            return None
+        kw = {k: v for k, v in kwargs.items() if k not in IR_KWARGS}
+        try:
+            return rule(*args, **kw)
+        except (TypeError, AttributeError, KeyError):
+            return None
+
+    def define_mask(self, d: Dim, region: Region) -> None:
+        """The dim's tail (the realization says whether lanes past the extent
+        exist)."""
+        m = None
+        if self.real.tails[d.name]:
+            m = self.define(self.prog.value(), OrderedSet([d]), torch.bool, region)
+            region.stmts.append(Mask(d, m))
+        self.dim_mask[d] = m
+
+    def param(self, name: str, role: str) -> Param:
+        p = self.params.get(name)
+        if p is None:
+            buf = V.graph.get_buffer(name)
+            real = (
+                getattr(V.graph.scheduler, "mutation_real_name", {})
+                if V.graph.scheduler
+                else {}
+            )
+            # a read renamed to a fallback mutator's output (a MutationOutput,
+            # NoneLayout) is described by the storage it stands for; the
+            # pointer is the real storage's either way (KernelArgs.input)
+            desc = buf
+            if not isinstance(buf.layout, ir.Layout):
+                desc = V.graph.get_buffer(real.get(name, name))
+            p = Param(
+                name,
+                role,
+                desc.get_dtype(),
+                list(desc.get_size()),
+                list(desc.get_stride()),
+                storage=storage_of(name, V.graph.scheduler),
+            )
+            self.params[name] = p
+            self.prog.params.append(p)
+        elif p.role != role:
+            p.role = "inout"  # codespell:ignore inout
+        return p
+
+    def note_syms(self, *exprs: Any) -> None:
+        for e in exprs:
+            if isinstance(e, sympy.Expr):
+                self.syms |= OrderedSet(
+                    x for x in e.free_symbols if not symbol_is_type(x, SymT.INDIRECT)
+                )
+
+    def entry(self, dim: Dim, divisor: sympy.Expr, length: sympy.Expr) -> sympy.Symbol:
+        """The program's slot `(dim // divisor) % length` (IterationRangesRoot
+        .lookup shares entries the same way), a member-only slot when no
+        program index is that one."""
+        sv = V.graph.sizevars
+        for ix in self.prog.indices:
+            if (
+                ix.dim is dim
+                and sv.statically_known_equals(ix.divisor, divisor)
+                and sv.statically_known_equals(ix.length, length)
+            ):
+                return ix.sym
+        n = sum(1 for ix in self.prog.indices if ix.name.startswith("e"))
+        ix = Index(f"e{n}", dim, divisor, length)
+        self.prog.indices.append(ix)
+        return ix.sym
+
+    def spellings(self, leaf: Leaf) -> dict[sympy.Symbol, sympy.Expr] | None:
+        """Each var's value in the member's own coordinates: Inductor's
+        split_and_set_ranges gives a var one entry per tree it spans (a var
+        spanning two trees is `size2 * outer + inner`), each entry at the
+        place of the var's innermost slot in that tree with the var's length
+        (IterationRangesRoot.construct_entries); the var's slots are that
+        entry's digits. None when some var's slots are not one contiguous
+        digit chain per tree (a tree-realized layout: no entry names it)."""
+        sv = V.graph.sizevars
+        out: dict[sympy.Symbol, sympy.Expr] = {}
+        for sym, (_, rng, ixs) in zip(leaf.syms, leaf.vars):
+            runs: list[list[Index]] = []  # per tree, the var's slots outer..inner
+            for ix in ixs:
+                if runs and runs[-1][-1].dim is ix.dim:
+                    runs[-1].append(ix)
+                else:
+                    runs.append([ix])
+            expr, stride = sympy.S.Zero, sympy.S.One
+            for run in reversed(runs):
+                for outer, inner in itertools.pairwise(run):
+                    if not sv.statically_known_equals(
+                        outer.divisor, inner.divisor * inner.length
+                    ):
+                        return None
+                length = sympy.Mul(*[ix.length for ix in run])
+                if len(runs) == 1 and sv.statically_known_equals(length, rng):
+                    length = rng
+                e = self.entry(run[0].dim, run[-1].divisor, length)
+                expr, stride = expr + e * stride, stride * length
+            out[sym] = expr  # a var of range 1 has no slot: 0
+        return out
+
+    def leaf(self, m: Member) -> Leaf:
+        if m.name not in self.leaves:
+            partial = m.grid_reduced[0] if m.grid_reduced else None
+            vars_ = []
+            own = self.real.member_indices
+            for v in m.vars:
+                ixs = self.chunked_slots(
+                    [own.get((m.name, a), self.real.indices[a]) for a in m.atoms_of(v)],
+                    m.ranges[v],
+                )
+                vars_.append((v, m.ranges[v], ixs))
+            leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
+            leaf.syms = [
+                sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
+                for i in range(len(m.vars))
+            ]
+            leaf.subs = dict(zip(leaf.syms, leaf.exprs()))
+            leaf.spell = self.spellings(leaf)
+            self.leaves[m.name] = leaf
+        return self.leaves[m.name]
+
+    def name_like_inductor(self) -> None:
+        """Order the program's indices as Inductor names its entries (the
+        Emitter looks them up in this order): per node in schedule order,
+        per range tree (x, then the reduce trees), the node's vars inner
+        first (`construct_entries` walks reversed lengths), so a chunked
+        kernel's raw text has Inductor's `x2 = xindex % 14, x3 = ...`."""
+        order: list[Index] = []
+        for m in self.kernel.members:
+            leaf = self.leaves[m.name]
+            for d in self.prog.dims:
+                for _, _, ixs in reversed(leaf.vars):
+                    for ix in reversed(ixs):
+                        if ix.dim is d and ix not in order:
+                            order.append(ix)
+        self.prog.indices = order + [ix for ix in self.prog.indices if ix not in order]
+
+    def chunked_slots(self, ixs: list[Index], rng: sympy.Expr) -> list[Index]:
+        """Consecutive slots (outer to inner) of one chunked grid dim collapse
+        to one slot of the dim: the chunk and within-chunk slots are the
+        program's and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not
+        index arithmetic; the dim's whole entry (x0 = xindex) when they
+        cover it, a div / mod of it otherwise."""
+        sv = V.graph.sizevars
+        out: list[Index] = []
+        i = 0
+        while i < len(ixs):
+            ix = ixs[i]
+            if self.prog.chunk_of(ix.dim) is None:
+                out.append(ix)
+                i += 1
+                continue
+            # consecutive slots merge only along the dim's divisor chain
+            # (outer.divisor == inner.divisor * inner.length): a permuted or
+            # transposed pair keeps its two entries, as Inductor's node keeps
+            # its two vars
+            j = i
+            while (
+                j + 1 < len(ixs)
+                and ixs[j + 1].dim is ix.dim
+                and sv.statically_known_equals(
+                    ixs[j].divisor, ixs[j + 1].divisor * ixs[j + 1].length
+                )
+            ):
+                j += 1
+            group = ixs[i : j + 1]
+            divisor = group[-1].divisor
+            length = sv.simplify(sympy.Mul(*[g.length for g in group]))
+            d = ix.dim
+            # the var spans the dim (a ragged chunk count is a ceil, so the
+            # slot lengths may exceed the extent): the dim's own entry
+            if sv.statically_known_equals(divisor, 1) and sv.statically_known_equals(
+                rng, d.extent
+            ):
+                out.append(self.real.indices[d.name])
+            else:
+                key = (d.name, divisor, length)
+                slot = self.merged.get(key)
+                if slot is None:
+                    slot = Index(f"{d.name}_{len(self.merged)}", d, divisor, length)
+                    self.merged[key] = slot
+                    self.prog.indices.append(slot)
+                out.append(slot)
+            i = j + 1
+        return out
+
+    def run(self) -> Program:
+        for m in self.kernel.members:
+            self.bound(self.leaf(m))
+        if any(g.chunk is not None for g in self.prog.grid):
+            self.name_like_inductor()
+        root = Region(self.prog.body, None, None)
+        for d in self.prog.dims:
+            if d not in self.looped:
+                self.define_mask(d, root)
+        self._walk(self.kernel.root, root, False)
+        for d in self.prog.dims:
+            self.note_syms(d.extent)
+        index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
+        for s in sorted(self.syms - index_syms, key=str):
+            self.prog.params.append(Param(str(s), "size", sym=s))
+        if self.prog.loop_dims() != self.looped:
+            raise AssertionError(
+                f"schedule_tree: loops {self.prog.loop_dims()} != {self.looped}"
+            )
+        return self.prog
+
+    def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:
+        for ch in children:
+            if isinstance(ch, TreeLoop):
+                dim, lp = self.real.indices[ch.atom].dim, region.loop
+                if dim in self.looped and lp is not None and lp.dim is dim:
+                    # another slot of the loop already open: no new loop
+                    self._walk(ch.children, region, True)
+                elif dim in self.looped:
+                    # a seq dim, or the within-chunk slot of a chunked grid
+                    # dim (the loop over the program's chunk)
+                    lp = Loop(dim, loc=self.prog.tick())
+                    region.stmts.append(lp)
+                    body = Region(lp.body, region, lp)
+                    self.define_mask(dim, body)
+                    self._walk(ch.children, body, True)
+                else:  # tile atoms add a tensor axis, not a loop
+                    self._walk(ch.children, region, True)
+            elif isinstance(ch, TreeLeaf):
+                self._leaf(self.leaf(ch.member), region, in_reduction)
+            else:
+                raise AssertionError(f"unexpected tree node {ch!r}")
+
+    def bound(self, leaf: Leaf) -> None:
+        """A var whose slots overrun its range would need a bound in a dim's
+        mask; none arises (the split move's ragged chunk is the dim's own
+        tail since Dim 6, measured over the census), so one declines."""
+        for var, rng, ixs in leaf.vars:
+            stride = sympy.Mul(*[ix.length for ix in ixs])
+            if not V.graph.sizevars.statically_known_equals(stride, rng):
+                raise NotImplementedError(f"{leaf.name}: {var} overruns its slots")
+
+    def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
+        n = leaf.member.n_iter
+        with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
+            leaf.member.body(leaf.syms[:n], leaf.syms[n:])
+
+    def recompute_exprs(
+        self, consumer: Leaf, buf: str, index: sympy.Expr
+    ) -> tuple[Leaf, list[sympy.Expr], bool]:
+        """Producer leaf, its var values at the consumer's read coordinates, and
+        whether those are exactly the producer's own coordinates."""
+        c = consumer.member
+        entry = self.kernel.read_maps.get((c.name, buf))
+        if entry is None:
+            raise NotImplementedError(
+                f"schedule_tree: {c.name} reads {buf} without a proven edge"
+            )
+        producer, maps = entry
+        subs = dict(zip(c.vars, consumer.exprs()))
+        read_map = None
+        for orig, d in maps.items():
+            if sympy_subs(orig, subs) == index:
+                read_map = d
+                break
+        if read_map is None:
+            raise NotImplementedError(
+                f"schedule_tree: no read map for {c.name} reading {buf}[{index}]"
+            )
+        indices = self.real.indices
+
+        def slot(atom: str) -> sympy.Expr:
+            off, parts, div, mod = read_map.get(atom, (0, [], 1, None))
+            flat = sympy.Integer(off) + sum(
+                (k * indices[a].sym for a, k in parts), sympy.S.Zero
+            )
+            return flat if mod is None else ModularIndexing(flat, div, mod)
+
+        identity = identity_map(read_map)
+        exprs = []
+        for v in producer.vars:
+            exprs.append(
+                sum(
+                    (
+                        p * slot(producer.digit_atom[(v, p)])
+                        for p, _ in producer.var_digits[v]
+                    ),
+                    sympy.S.Zero,
+                )
+            )
+        return self.leaf(producer), exprs, identity
+
+
+def lower(
+    name: str,
+    kernel: Kernel,
+    real: Realization,
+    renames: dict[str, str] | None = None,
+) -> Program:
+    return Lowering(name, kernel, real, renames).run()
+
+
+__all__ = ["Leaf", "Lowering", "lower"]
