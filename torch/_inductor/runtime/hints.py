@@ -320,6 +320,7 @@ class InductorMeta(typing.TypedDict, total=False):
     uses_device_tma: bool
     host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
     tiling_scores: typing.Any
+    min_blocks: dict[str, int]
     min_xblock: int
     min_rblock: int
     persistent_reduction: bool

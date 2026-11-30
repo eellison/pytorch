@@ -18,7 +18,16 @@ import traceback
 import typing
 from collections import Counter, defaultdict
 from concurrent.futures import as_completed, Future
-from typing import Any, Generic, Literal, overload, TYPE_CHECKING, TypeAlias, TypeVar
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    overload,
+    TYPE_CHECKING,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+)
 from typing_extensions import ParamSpec
 
 from torch.utils._ordered_set import OrderedSet
@@ -34,6 +43,7 @@ if TYPE_CHECKING:
 
     from .codegen.simd import MemoryCoalescing
     from .codegen.wrapper import PythonWrapperCodegen
+    from .schedule_tree.fusion import ScheduleTreeFusedNode
     from .tiling_utils import CoalesceVarAnalysis
 
 import sympy
@@ -5307,7 +5317,9 @@ class GroupedSchedulerNode(BaseSchedulerNode):
         return False
 
 
-def _is_schedule_tree_node(node: BaseSchedulerNode) -> bool:
+def _is_schedule_tree_node(
+    node: BaseSchedulerNode,
+) -> TypeGuard[ScheduleTreeFusedNode]:
     if not config.triton.schedule_tree_fusion:
         return False
     from .schedule_tree.fusion import ScheduleTreeFusedNode
@@ -12226,7 +12238,6 @@ class Scheduler:
                     raise AssertionError(f"{type(self)=}")
                 backend.codegen_combo_kernel(node)
             elif _is_schedule_tree_node(node):
-                # pyrefly: ignore [unbound-name]
                 node.codegen_schedule_tree(self.get_backend(device))
             elif isinstance(node, FusedStagedReduction):
                 # pyrefly: ignore [unbound-name]

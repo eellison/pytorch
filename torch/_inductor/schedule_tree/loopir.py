@@ -887,17 +887,18 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 pred_stack.append(s.pred)
                 walk(s.body, loops)
                 pred_stack.pop()
-                if s.result not in defined:
-                    problems.append(f"masked {s.pred}: result {s.result} undefined")
+                result = s.result
+                if result is None or result not in defined:
+                    problems.append(f"masked {s.pred}: result {result} undefined")
                 for v in made:
-                    if v not in before and v is not s.result:
+                    if v not in before and v is not result:
                         scoped[v] = s.pred
                 # the result escapes, a value of an earlier body under the
                 # same predicate included (TritonKernel.masked returns the
                 # CSE hit)
-                if scoped.get(s.result) is s.pred:
-                    del scoped[s.result]
-                ld = load_of.get(s.result)
+                if result is not None and scoped.get(result) is s.pred:
+                    del scoped[result]
+                ld = load_of.get(result) if result is not None else None
                 for b in s.body:
                     if isinstance(b, Load) and not s.direct:
                         if b.other != default_other(b.buf.dtype):

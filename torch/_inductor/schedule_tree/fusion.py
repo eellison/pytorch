@@ -450,7 +450,10 @@ def plan_kernel(
     if ws_start is not None:
         V.graph.workspace_id = itertools.count(ws_start)
     try:
-        with V.graph.set_current_device(snodes[0].get_device()):
+        device = snodes[0].get_device()
+        if device is None:
+            raise AssertionError(f"{snodes[0].get_name()}: no device")
+        with V.graph.set_current_device(device):
             real: Realization | None = None
             why = "no triton backend"
             if backend is not None:
@@ -492,6 +495,8 @@ def plan_kernel(
             # (RANGES_SNAPSHOT_REVIEW.md); idempotent on a prepared body
             if backend is not None:
                 for s in snodes:
+                    if not isinstance(s, SchedulerNode):
+                        raise AssertionError(f"{s.get_name()}: not a SchedulerNode")
                     backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen)
@@ -695,20 +700,16 @@ def _plan_with_split(
         )
         if cand is not None and cand.real.programs >= min_programs:
             return cand, why2
-        why = Decline(
-            f"{why}; chunked {chunked[1]}: {why2 or f'{cand.real.programs} programs'}",
-            kind_of(why),
-        )
+        programs = f"{cand.real.programs} programs" if cand is not None else ""
+        why = Decline(f"{why}; chunked {chunked[1]}: {why2 or programs}", kind_of(why))
     for split, levels in _split_candidates(members, min_programs):
         cand, why2 = plan_or_decline(
             scheduler, snodes, split, levels, min_programs, renames
         )
         if cand is not None and cand.real.programs >= min_programs:
             return cand, why2
-        why = Decline(
-            f"{why}; split {split}: {why2 or f'{cand.real.programs} programs'}",
-            kind_of(why),
-        )
+        programs = f"{cand.real.programs} programs" if cand is not None else ""
+        why = Decline(f"{why}; split {split}: {why2 or programs}", kind_of(why))
     if short is not None:
         text = f"{short.real.programs} programs after the split move (< {min_programs}); {why}"
         return None, Decline(text, kind_of(why))

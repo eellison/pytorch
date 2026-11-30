@@ -1820,9 +1820,10 @@ class TestScheduleTreeParity(TestCase):
         )
         w, b = torch.randn(768, device=GPU_TYPE), torch.randn(768, device=GPU_TYPE)
         ids = torch.randint(0, 1000, (4, 512), device=GPU_TYPE)
-        fn = lambda ids, wte, wpe, w, b: F.layer_norm(
-            wte[ids] + wpe[: ids.shape[1]][None], (768,), w, b
-        )
+
+        def fn(ids, wte, wpe, w, b):
+            return F.layer_norm(wte[ids] + wpe[: ids.shape[1]][None], (768,), w, b)
+
         self._parity(fn, (ids, wte, wpe, w, b))
 
     @parametrize(

@@ -324,6 +324,8 @@ def _view_layouts(buf: Any) -> tuple[Any, Any] | None:
     buffer whose layout is a view of another (NonOwningLayout over a
     ReinterpretView); None for anything else."""
     view = getattr(getattr(buf, "layout", None), "view", None)
+    if view is None:
+        return None
     try:
         vl, bl = view.get_layout(), view.data.get_layout()
     except (AttributeError, NotImplementedError):
@@ -526,7 +528,7 @@ class Member:
                 elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
                     writes.append((entry.buffer_name, index))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
-        real = getattr(snode.scheduler, "mutation_real_name", {})
+        real: dict[str, str] = getattr(snode.scheduler, "mutation_real_name", {})
         mutates = {
             b.get_name(): real.get(t, t)
             for b in snode.get_outputs()
@@ -575,6 +577,7 @@ class Member:
             for mtype, lst in body.memory_usage.items()
             if mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION)
             for entry in lst
+            if entry.buffer_name is not None
         }
         m = Member(
             snode.get_name(),
@@ -701,7 +704,7 @@ def _chains(m: Member) -> dict[str, list[Digit]]:
 
 def default_align(
     members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp, seeds: bool = True
-) -> list[str]:
+) -> tuple[list[tuple[str, str]], dict[tuple[str, int], int]]:
     """unify's post-pass: co-iterate by Inductor's grouping (REALIZER_SHAPES.md).
     Inductor's node schedule co-iterates nodes of one numel with no access
     linking them; here the members the parsed links left on their own loop
