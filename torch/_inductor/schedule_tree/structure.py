@@ -1,0 +1,1748 @@
+"""Kernel structure: dims, roles, split/merge unification, the tree, placement.
+
+Every member node's loop vars and every buffer coordinate are refined into
+mixed-radix digits until all accesses agree; digits linked by an access are
+unioned into atoms ("the same loop dim" across nodes). Splits such as
+D -> D/G x G or rows -> chunks x rows_per_chunk fall out of this. Extents are
+sympy expressions: a var whose range is not a multiple of its digit chain gets
+a bounded (ceil) top digit, which is the shape every dynamic split has.
+
+Per node an atom is parallel (the node's output varies along it) or reduced.
+A kernel is the set of grid atoms (parallel for every member) plus a tree of
+Loop(atom) / Leaf(member). One rule places each member: descend into the last
+loop that holds its producers while the loop atom is one the member iterates
+and every producer inside is parallel along it; then append the member's
+remaining loops. Atoms may reject a fusion but never approve one: legality is
+checked on the real indices afterwards (legality.py).
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import itertools
+from typing import Any
+
+import sympy
+
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.symbol import symbol_is_type, SymT
+
+from ..dependencies import StarDep
+from ..loop_body import LoopBody, MemoryUsageType
+from ..virtualized import V
+
+
+class Cmp:
+    """Symbolic comparisons on extents and strides; unknown is never True."""
+
+    def __init__(self) -> None:
+        self.sv = V.graph.sizevars
+
+    @staticmethod
+    def _relax(e: sympy.Expr, upper: bool) -> sympy.Expr:
+        # floor(n/d) <= n/d and floor(n/d) >= (n - d + 1)/d; sound for the
+        # non-negative sizes these expressions describe.
+        def rep(f: sympy.Expr) -> sympy.Expr:
+            n, d = f.args
+            return n / d if upper else (n - d + 1) / d
+
+        return e.replace(lambda f: isinstance(f, FloorDiv), rep)
+
+    def eq(self, a: Any, b: Any) -> bool:
+        return a == b or self.sv.statically_known_equals(a, b)
+
+    def _rel(self, a: Any, b: Any, strict: bool) -> bool:
+        a, b = sympy.sympify(a), sympy.sympify(b)
+        if a == b:
+            return not strict
+        if (self.sv.statically_known_lt if strict else self.sv.statically_known_leq)(
+            a, b
+        ):
+            return True
+        # relax FloorDivs, then bound the difference (ranges of a and b alone
+        # cannot show ceil(s/256) < s; their difference can)
+        diff = sympy.expand(self._relax(b, False) - self._relax(a, True))
+        if diff.free_symbols:
+            return (
+                self.sv.statically_known_gt if strict else self.sv.statically_known_geq
+            )(diff, 0)
+        return bool(diff > 0) if strict else bool(diff >= 0)
+
+    def leq(self, a: Any, b: Any) -> bool:
+        return self._rel(a, b, False)
+
+    def lt(self, a: Any, b: Any) -> bool:
+        return self._rel(a, b, True)
+
+    def divides(self, p: Any, q: Any) -> bool:
+        return self.sv.statically_known_multiple_of(q, p)
+
+    def div(self, q: Any, p: Any) -> sympy.Expr:
+        return self.sv.simplify(sympy.cancel(sympy.sympify(q) / sympy.sympify(p)))
+
+    def order(self, items: list[Any]) -> list[Any] | None:
+        """Sort expressions non-decreasingly (ties allowed: a digit may have
+        size 1); None if some pair is incomparable."""
+        out: list[Any] = []
+        for x in items:
+            for i, y in enumerate(out):
+                if self.leq(x, y):
+                    out.insert(i, x)
+                    break
+                if not self.leq(y, x):
+                    return None
+            else:
+                out.append(x)
+        return out
+
+
+def _size_expr(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol]) -> bool:
+    """True when e mentions no node var (sizes and constants only)."""
+    return not (sympy.sympify(e).free_symbols & vars_)
+
+
+def _norm_div(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol], cmp: Cmp) -> sympy.Expr:
+    """FloorDiv(a*v + b, c) == FloorDiv(v, c/a) exactly when a | c and 0 <= b < a;
+    a, b, c may be size expressions (proved through cmp, never a guard)."""
+    if not isinstance(e, (FloorDiv, ModularIndexing)):
+        return e
+    base, div = e.args[0], e.args[1]
+    lin = sympy.expand(base)
+    syms = list(lin.free_symbols & vars_)
+    if len(syms) != 1 or not _size_expr(div, vars_):
+        return e
+    v = syms[0]
+    try:
+        p = sympy.Poly(lin, v)
+    except sympy.PolynomialError:
+        return e
+    if p.degree() != 1:
+        return e
+    a, b = p.all_coeffs()
+    if (a, b) == (1, 0) or not cmp.lt(0, a) or not cmp.divides(a, div):
+        return e
+    if not (cmp.leq(0, b) and cmp.lt(b, a)):
+        return e
+    return type(e)(v, cmp.div(div, a), *e.args[2:])
+
+
+@dataclasses.dataclass(frozen=True)
+class Term:
+    var: sympy.Symbol
+    lo: sympy.Expr  # digit place of the term's lowest digit
+    hi: sympy.Expr | None  # exclusive upper place; None = the var's top
+    stride: sympy.Expr  # buffer stride of the lowest digit
+
+
+def _distribute_mod(
+    e: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> sympy.Expr:
+    """ModularIndexing(sum of var terms, 1, m) -> per-term form when the terms
+    form a mixed radix that never carries, e.g. with d1 < 128:
+    ModularIndexing(128*d0 + d1, 1, 4096) == 128*ModularIndexing(d0, 1, 32) + d1.
+    "No carry" is the sum of the spans below m, linear in the size symbols."""
+    if not isinstance(e, ModularIndexing) or e.args[1] != 1:
+        return e
+    m = e.args[2]
+    if not _size_expr(m, vars_):
+        return e
+    items = []
+    for t in sympy.Add.make_args(sympy.expand(e.args[0])):
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        if not (isinstance(rest, sympy.Symbol) and rest in ranges and cmp.lt(0, coef)):
+            return e
+        items.append((coef, rest, ranges[rest]))
+    coefs = cmp.order([c for c, _, _ in items])
+    if coefs is None:
+        return e
+    items.sort(key=lambda it: coefs.index(it[0]))
+    out, below = sympy.S.Zero, sympy.S.Zero  # below: max value of the lower terms
+    for i, (c, v, r) in enumerate(items):
+        if cmp.divides(m, c):
+            continue
+        span = sympy.expand(c * (r - 1))
+        if cmp.lt(below + span, m):
+            out += c * v
+        elif (
+            cmp.divides(c, m)
+            and cmp.lt(below, c)
+            and all(cmp.divides(m, cj) for cj, _, _ in items[i + 1 :])
+        ):
+            out += c * ModularIndexing(v, 1, cmp.div(m, c))
+        else:
+            return e
+        below += span
+    return out
+
+
+def terms(
+    index: sympy.Expr,
+    vars_: list[sympy.Symbol],
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    cmp: Cmp,
+) -> tuple[list[Term], sympy.Expr]:
+    """Split index into one Term per node var digit span plus a constant.
+    Divisors and moduli may be size expressions; a FloorDiv or ModularIndexing
+    of anything but a single node var is non-separable."""
+    vs = OrderedSet(vars_)
+    index = sympy.sympify(index)
+    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    index = index.replace(
+        lambda e: isinstance(e, ModularIndexing),
+        lambda e: _distribute_mod(e, ranges, vs, cmp),
+    )
+    index = index.replace(
+        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
+        lambda e: _norm_div(e, vs, cmp),
+    )
+    # one stride per var part: expand() spreads a symbolic stride such as
+    # (A + 1)*(B + 1) over several monomials of the same var
+    strides: dict[sympy.Expr, sympy.Expr] = {}
+    for t in sympy.Add.make_args(sympy.expand(index)):
+        if t == 0:
+            continue
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        strides[rest] = strides.get(rest, sympy.S.Zero) + coef
+    out, const = [], strides.pop(sympy.S.One, sympy.S.Zero)
+    for rest, coef in strides.items():
+        if coef.free_symbols:
+            coef = sympy.factor(coef)
+        if isinstance(rest, sympy.Symbol) and rest in vs:
+            out.append(Term(rest, sympy.S.One, None, coef))
+        elif (
+            isinstance(rest, (FloorDiv, ModularIndexing))
+            and rest.args[0] in vs
+            and all(_size_expr(a, vs) for a in rest.args[1:])
+        ):
+            v, div = rest.args[0], rest.args[1]
+            hi = div * rest.args[2] if isinstance(rest, ModularIndexing) else None
+            out.append(Term(v, div, hi, coef))
+        else:
+            raise NotImplementedError(f"non-separable index term {coef * rest}")
+    return out, const
+
+
+@dataclasses.dataclass
+class Access:
+    buf: str
+    index: sympy.Expr
+    terms: list[Term]  # all terms (legality works on `index` itself)
+    full: list[Term]  # terms that cover a whole digit span: these unify
+    const: sympy.Expr
+    is_write: bool
+    view: tuple[Any, ...]
+    # a read whose index does not separate into digit spans (a wrapped or
+    # clamped expression of several node vars): no terms, no breakpoints, not
+    # part of the buffer's views or the coalescing scores; emitted as written.
+    # It must not read a buffer produced in the same kernel (legality).
+    opaque: bool = False
+    indirect: bool = False  # a gather: the index carries a data-dependent symbol
+
+
+def _offset_outside(
+    const: sympy.Expr, stride: sympy.Expr, n: sympy.Expr, span: sympy.Expr, cmp: Cmp
+) -> bool:
+    """The constant offset does not land inside this digit span: it is a whole
+    number of spans, or lies below the span's stride."""
+    if const.is_Integer and stride.is_Integer and n.is_Integer:
+        return (int(const) // int(stride)) % int(n) == 0
+    return cmp.divides(span, const) or (cmp.leq(0, const) and cmp.lt(const, stride))
+
+
+def _full_terms(
+    ts: list[Term], const: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr], cmp: Cmp
+) -> list[Term]:
+    """Terms whose span is a whole digit of the buffer: the span divides the
+    next-outer stride and the constant offset does not land inside the span.
+    Anything else is an affine sub-range read (stride, offset, extent) and is
+    left to legality."""
+    out = []
+    for t in ts:
+        hi = t.hi if t.hi is not None else ranges[t.var]
+        n = cmp.div(hi, t.lo)
+        span = cmp.sv.simplify(t.stride * n)
+        outer = [u.stride for u in ts if cmp.lt(t.stride, u.stride)]
+        if outer and not all(cmp.divides(span, o) for o in outer):
+            continue
+        if const != 0 and not _offset_outside(const, t.stride, n, span, cmp):
+            continue
+        out.append(t)
+    return out
+
+
+_SUPPORTED_REDUCTIONS = (
+    "sum",
+    "max",
+    "min",
+    "prod",
+    "any",
+    "online_softmax_reduce",
+    "welford_reduce",
+    "welford_combine",
+    "argmax",
+    "argmin",
+    "argmax_value",
+    "argmin_value",
+    "argmax_with_value",
+    "argmin_with_value",
+    "custom",  # ir.Scan
+    "sort",  # ir.Sort
+)
+# Cross-program combine of a grid-reduced level, as the torch op the wrapper
+# finalize applies to the per-program partials. A reduction can be split across
+# programs iff RTYPES says its combine is commutative and this table spells
+# it; tuple rtypes (welford, online softmax) wait for their own finalize.
+FINALIZE_OPS = {"sum": "sum", "prod": "prod", "max": "amax", "min": "amin"}
+
+
+def splittable(rtype: str | None) -> bool:
+    from .loopir import RTYPES
+
+    return rtype in FINALIZE_OPS and RTYPES[rtype].commutative
+
+
+# the index of a buffer read whole, without coordinates (ops.bucketize's
+# boundaries and sorter: the scheduler's StarDep reads): an opaque read that
+# no rule parses, places by or scores; a write of its storage in the kernel
+# declines through legality (no same-program proof for an opaque read)
+WHOLE = sympy.Symbol("whole_read")
+
+
+def _gathered(index: sympy.Expr) -> bool:
+    return any(
+        symbol_is_type(x, SymT.INDIRECT) for x in sympy.sympify(index).free_symbols
+    )
+
+
+def _view_layouts(buf: Any) -> tuple[Any, Any] | None:
+    """((offset, size, stride) of the view, (size, stride) of the base) of a
+    buffer whose layout is a view of another (NonOwningLayout over a
+    ReinterpretView); None for anything else."""
+    view = getattr(getattr(buf, "layout", None), "view", None)
+    try:
+        vl, bl = view.get_layout(), view.data.get_layout()
+    except (AttributeError, NotImplementedError):
+        return None
+    return (vl.offset, list(vl.size), list(vl.stride)), (list(bl.size), list(bl.stride))
+
+
+def _aliases_of(buf: Any) -> list[str]:
+    try:
+        return list(buf.get_inputs_that_alias_output())
+    except NotImplementedError:
+        return []
+
+
+def alias_chain(name: str, scheduler: Any) -> list[str]:
+    """The names after `name` following the one input each buffer aliases,
+    through the scheduler's buffers; empty for a non-alias. Stops at a cycle
+    and at a buffer aliasing several inputs (SetSourceTensorKernel, a
+    FallbackKernel with several aliased args): the storage keys on that
+    buffer and `from_scheduler_node` declines a member reading through it."""
+    name_to_buf = getattr(scheduler, "name_to_buf", {})
+    chain: list[str] = []
+    seen = OrderedSet([name])
+    while name in name_to_buf:
+        aliases = _aliases_of(name_to_buf[name].node)
+        if len(aliases) != 1 or aliases[0] in seen:
+            break
+        name = aliases[0]
+        seen.add(name)
+        chain.append(name)
+    return chain
+
+
+def storage_of(name: str, scheduler: Any) -> str:
+    """The storage a buffer name stands for: the base of its alias chain, then
+    the mutated storage's real name. The one definition behind
+    `Member.storage` (`read_real`) and the lowering's `Param.storage`."""
+    real = getattr(scheduler, "mutation_real_name", {})
+    base = (alias_chain(name, scheduler) or [name])[-1]
+    return real.get(base, base)
+
+
+class Member:
+    """One scheduler node as the structure layer sees it."""
+
+    def __init__(
+        self,
+        name: str,
+        var_ranges: dict[sympy.Symbol, sympy.Expr],
+        n_iter: int,
+        reads: list[tuple[str, sympy.Expr]],
+        writes: list[tuple[str, sympy.Expr]],
+        reduction_type: str | None,
+        snode: Any = None,
+        body: LoopBody | None = None,
+        mutates: dict[str, str] | None = None,
+        alias_of: dict[str, str] | None = None,
+        store_modes: dict[str, Any] | None = None,
+        read_real: dict[str, str] | None = None,
+        read_alias: OrderedSet[str] | None = None,
+        alias_layout: dict[str, tuple[Any, list[Any], list[Any]]] | None = None,
+        base_layout: dict[str, tuple[list[Any], list[Any]]] | None = None,
+    ) -> None:
+        self.name = name
+        # read name -> the storage it stands for, where they differ: an
+        # earlier mutation's name of a mutated storage, or a view of a base
+        # buffer (`read_alias`: the names resolved through an alias; a read of
+        # a storage's old value through one has no same-index proof)
+        self.read_real: dict[str, str] = dict(read_real or {})
+        self.read_alias: OrderedSet[str] = OrderedSet(read_alias or ())
+        # alias (written or read) -> (offset, size, stride) of its view, and
+        # -> the base's (size, stride): two views of one base are disjoint by
+        # these (Kernel._verify_aliases)
+        self.alias_layout = dict(alias_layout or {})
+        self.base_layout = dict(base_layout or {})
+        # body load name -> the name the read stands for (the scheduler's
+        # mutation_renames of this node): the lowering maps ops.load through it
+        self.renamed_reads: dict[str, str] = {}
+        # written buffer -> the graph buffer whose storage it overwrites
+        # (Inductor's mutation_real_name); its old value is read under the
+        # real name, its new value under the written name
+        self.mutates: dict[str, str] = dict(mutates or {})
+        # written buffer -> the base buffer it is a view of (a cat input
+        # realized into the concatenated buffer: NonOwningLayout); the kernel
+        # writes it as a plain strided buffer, the offset is the wrapper's
+        self.alias_of: dict[str, str] = dict(alias_of or {})
+        # written buffer -> ops.store mode (None, or "atomic_add" for a
+        # scatter that accumulates); a scatter is a write through a gathered
+        # (data-dependent) address: an opaque write, `Member.scatters`
+        self.store_modes: dict[str, Any] = dict(store_modes or {})
+        self.scatters: dict[str, Any] = {}
+        self.snode = snode
+        self.body = body
+        self.vars = list(var_ranges)
+        self.ranges = dict(var_ranges)
+        self.n_iter = n_iter
+        self.rtype = reduction_type
+        self.bad: str | None = None
+        self.cmp = Cmp()
+        # writes are parsed now (the dense-write rule and every split are
+        # stated on them); reads wait for link(): only a read that can tie
+        # node vars to another member's is worth parsing
+        self._reads = list(reads)
+        self._writes: list[Access] = []
+        for buf, index in writes:
+            if _gathered(index):
+                # a scatter: the address is data, the write has no view and
+                # nothing in the kernel may read the storage (Kernel's
+                # scatter proofs); keyed on the indirect symbol alone
+                self._writes.append(
+                    Access(buf, index, [], [], sympy.S.Zero, True, (), True, True)
+                )
+                self.scatters[buf] = self.store_modes.get(buf)
+                continue
+            try:
+                self._writes.append(self._parse(buf, index, True))
+            except NotImplementedError as e:
+                self.bad = self.bad or str(e)
+        self.accesses: list[Access] = list(self._writes)
+        self.inconsistent: OrderedSet[str] = OrderedSet()
+        self.read_bufs = OrderedSet(b for b, _ in reads)
+        self.write_bufs = OrderedSet(b for b, _ in writes)
+        # filled by unify()
+        self.var_digits: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
+        self.digit_atom: dict[tuple[sympy.Symbol, sympy.Expr], str] = {}
+        self.bounded: OrderedSet[sympy.Symbol] = OrderedSet()
+        self.parallel: list[str] = []
+        self.reduced: list[str] = []  # reduced in the kernel (loops / tiles)
+        self.grid_reduced: list[str] = []  # reduce levels placed across programs
+        self.reads: dict[str, OrderedSet[str]] = {}
+        self.writes: dict[str, OrderedSet[str]] = {}
+
+    def _parse(self, buf: str, index: sympy.Expr, is_w: bool) -> Access:
+        ts, c = terms(index, self.vars, self.ranges, self.cmp)
+        wide = [
+            t
+            for t in ts
+            if not self.cmp.leq(t.hi if t.hi is not None else self.ranges[t.var], t.lo)
+        ]
+        if any(
+            self.cmp.eq(a.stride, b.stride) for a, b in itertools.combinations(wide, 2)
+        ):
+            # two terms at one stride (an unfold's i + j: overlapping windows)
+            # are not digits of the buffer: no structure, emitted as written;
+            # legality refuses any in-kernel reader of such a write
+            return Access(buf, index, [], [], sympy.S.Zero, is_w, (), True)
+        full = _full_terms(ts, c, self.ranges, self.cmp)
+        places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
+        return Access(
+            buf, index, ts, full, c, is_w, (buf, tuple(sorted(places, key=str)))
+        )
+
+    def link(self, linking: OrderedSet[str]) -> None:
+        """Parse the reads of linking buffers (written in the kernel, or read
+        by several members: the only reads that can tie this member's node
+        vars to another's); every other read is opaque by construction."""
+        reads: list[Access] = []
+        for buf, index in self._reads:
+            acc = None
+            if index is WHOLE:
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+            elif _gathered(index):
+                # a gather is opaque by construction: terms() would fold the
+                # data-dependent term into the constant and parse the rest
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True, True)
+            elif buf in linking:
+                try:
+                    acc = self._parse(buf, index, False)
+                except NotImplementedError:
+                    acc = None
+            if acc is None:
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+            reads.append(acc)
+        self.accesses = reads + self._writes
+        views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
+        for a in self.accesses:
+            if not a.opaque:
+                views.setdefault(a.buf, OrderedSet()).add(a.view)
+        self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
+
+    @staticmethod
+    def from_scheduler_node(snode: Any) -> Member:
+        """A Member from a SchedulerNode's LoopBody: its vars, reads and
+        writes by index, reduction type, mutations, aliases and store modes;
+        `bad` names what the tree has no spelling for."""
+        body: LoopBody = snode._body
+        # the body loads a mutated storage under the name it had when the
+        # IR was built; the scheduler renames the dep to the mutating buffer
+        # the node comes after (SchedulerNode.mutation_renames), i.e. the
+        # read is of the new value: the writer's output, under its name
+        renames = dict(snode.mutation_renames)
+        reads, writes = [], []
+        for mtype, lst in body.memory_usage.items():
+            for entry in lst:
+                index = body.indexing_exprs[entry.index_name]
+                if mtype == MemoryUsageType.LOAD:
+                    name = renames.get(entry.buffer_name, entry.buffer_name)
+                    if (name, index) not in reads:
+                        reads.append((name, index))
+                elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
+                    writes.append((entry.buffer_name, index))
+        rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
+        real = getattr(snode.scheduler, "mutation_real_name", {})
+        mutates = {
+            b.get_name(): real.get(t, t)
+            for b in snode.get_outputs()
+            for t in b.get_mutations()
+        }
+        alias_of = {
+            b.get_name(): b.get_aliases()[0]
+            for b in snode.get_outputs()
+            if b.get_aliases()
+        }
+        # a StarDep is the mutated storage's (it orders the write) or a read
+        # of the whole buffer; a WeakDep is an order between nodes (inside the
+        # kernel the mutation rule's, outside it the scheduler's)
+        mutated = OrderedSet(real.get(t, t) for t in mutates.values())
+        for d in snode.read_writes.reads:
+            if isinstance(d, StarDep) and real.get(d.name, d.name) not in mutated:
+                reads.append((d.name, WHOLE))
+        # every name a read stands for resolves to its storage (`storage_of`,
+        # the lowering's Param.storage); a read through a view keeps the
+        # view's layouts for the alias rules
+        name_to_buf = getattr(snode.scheduler, "name_to_buf", {})
+        alias_layout, base_layout = {}, {}
+        for b in snode.get_outputs():
+            if b.get_name() in alias_of:
+                layouts = _view_layouts(b.node)
+                if layouts is not None:
+                    alias_layout[b.get_name()], base_layout[b.get_name()] = layouts
+        read_real: dict[str, str] = {}
+        read_alias: OrderedSet[str] = OrderedSet()
+        ambiguous: str | None = None
+        for b, _ in reads:
+            chain = alias_chain(b, snode.scheduler)
+            if chain:
+                read_alias.add(b)
+                layouts = _view_layouts(name_to_buf[b].node)
+                if layouts is not None:
+                    alias_layout[b], base_layout[b] = layouts
+            last = (chain or [b])[-1]
+            if last in name_to_buf and len(_aliases_of(name_to_buf[last].node)) > 1:
+                ambiguous = ambiguous or last
+            n = storage_of(b, snode.scheduler)
+            if n != b:
+                read_real[b] = n
+        store_modes = {
+            entry.buffer_name: entry.mode
+            for mtype, lst in body.memory_usage.items()
+            if mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION)
+            for entry in lst
+        }
+        m = Member(
+            snode.get_name(),
+            dict(body.var_ranges),
+            len(body.iter_vars),
+            reads,
+            writes,
+            rtype,
+            snode=snode,
+            body=body,
+            mutates=mutates,
+            alias_of=alias_of,
+            store_modes=store_modes,
+            read_real=read_real,
+            read_alias=read_alias,
+            alias_layout=alias_layout,
+            base_layout=base_layout,
+        )
+        m.renamed_reads = renames
+        if ambiguous is not None:
+            m.bad = m.bad or f"ambiguous alias of {ambiguous}"
+        if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
+            m.bad = m.bad or f"reduction type {rtype}"
+        if snode.is_split_scan():
+            m.bad = m.bad or "kernel type TritonSplitScanKernel"
+        if body.has_op("partial_accumulate"):
+            m.bad = m.bad or "ops.partial_accumulate"
+        return m
+
+    def storage(self, name: str) -> str:
+        """The storage a buffer name the member accesses stands for."""
+        return (
+            self.mutates.get(name)
+            or self.alias_of.get(name)
+            or self.read_real.get(name, name)
+        )
+
+    @property
+    def is_reduction(self) -> bool:
+        return self.rtype is not None
+
+    @property
+    def loop_atoms(self) -> list[str]:
+        return self.parallel + self.reduced
+
+    @property
+    def iter_vars(self) -> list[sympy.Symbol]:
+        return self.vars[: self.n_iter]
+
+    @property
+    def reduce_vars(self) -> list[sympy.Symbol]:
+        return self.vars[self.n_iter :]
+
+    def atoms_of(self, v: sympy.Symbol) -> list[str]:
+        """Atoms of var v, outer to inner."""
+        return [self.digit_atom[(v, p)] for p, _ in reversed(self.var_digits[v])]
+
+
+class _UF:
+    def __init__(self) -> None:
+        self.p: dict[Any, Any] = {}
+
+    def find(self, x: Any) -> Any:
+        self.p.setdefault(x, x)
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+
+    def union(self, a: Any, b: Any) -> None:
+        self.p[self.find(a)] = self.find(b)
+
+
+class _Points:
+    """Breakpoints of one var or buffer: hard split places plus soft ends. A
+    var starts at its place 1; a buffer has no place of its own unless the
+    kernel writes it (the writer's stride-1 digit): an input's places are
+    only those its readers' terms and the split seeds put there, so a term
+    refines its var only where another access put a place inside its span
+    (INDEX_EXPR_DIGITS.md: the base point mapped through a term's `lo` was
+    splitting vars Inductor's range tree keeps whole)."""
+
+    def __init__(self, top: sympy.Expr | None) -> None:
+        self.splits: OrderedSet[sympy.Expr] = OrderedSet(
+            [sympy.S.One] if top is not None else []
+        )
+        self.ends: OrderedSet[sympy.Expr] = OrderedSet()
+        self.top = top  # the var's own range; None for buffers
+
+    def add(self, p: sympy.Expr, end: bool, cmp: Cmp) -> bool:
+        p = cmp.sv.simplify(p)
+        if p in self.splits or p in self.ends:
+            return False
+        if self.top is not None:
+            # at or beyond the var's range: an end, maybe a ceil top; inside
+            # it, or not comparable to a symbolic range: a split (the chain
+            # then gets a ceil top, which is also correct when the split
+            # turns out larger than the range: one chunk, masked)
+            end = cmp.leq(self.top, p)
+        (self.ends if end else self.splits).add(p)
+        return True
+
+
+Digit = tuple[sympy.Expr, sympy.Expr, str, sympy.Symbol, sympy.Expr]
+
+
+def _chains(m: Member) -> dict[str, list[Digit]]:
+    """The member's flat digit chains per role, innermost digit first: (flat
+    place, size, atom, var, place within the var), the flat place being the
+    digit's place within its var times the ranges of the inner vars of the
+    same role (the node's row-major index, as Inductor's is_compatible reads
+    the node's ranges)."""
+    out: dict[str, list[Digit]] = {}
+    for role, vs in (("iter", m.iter_vars), ("reduce", m.reduce_vars)):
+        chain: list[Digit] = []
+        inner: sympy.Expr = sympy.S.One
+        for v in reversed(vs):
+            for p, q in m.var_digits.get(v, []):
+                chain.append((p * inner, q / p, m.digit_atom[(v, p)], v, p))
+            inner = inner * m.ranges[v]
+        out[role] = chain
+    return out
+
+
+def default_align(
+    members: list[Member], sizes: dict[str, sympy.Expr], cmp: Cmp, seeds: bool = True
+) -> list[str]:
+    """unify's post-pass: co-iterate by Inductor's grouping (REALIZER_SHAPES.md).
+    Inductor's node schedule co-iterates nodes of one numel with no access
+    linking them; here the members the parsed links left on their own loop
+    vars take the reference's when their flat digit chains agree. The
+    reference is the first reduction member, else the first linked member,
+    else the first member; its atoms are the kernel's. Every other atom is a
+    candidate; the members holding candidates form components (connected
+    through candidate atoms), each matched through one anchor, its first
+    member in topological order: the anchor's iter chain against the
+    reference's iter chain and its reduce chain against the reference's,
+    digit by digit by flat place and size (`Cmp.eq`; a symbolic place it
+    cannot prove is no match), an atom the anchor already shares with the
+    reference having to sit where the reference has it. A pointwise anchor
+    whose chain does not match the reference's iter chain may match its
+    iter chain followed by its reduce chain (Inductor's `numel == numel *
+    rnumel` with is_compatible: the reduce digits innermost), taking the
+    reduce loop vars; its placement, inside the reduction's loop or in a
+    sibling loop after it, is `_insert`'s and Inductor's node schedule's
+    as before. A rename is per loop var, applied to every holder; a
+    component renames every candidate the match names or nothing.
+    When no arm matches because one candidate digit spans a run of
+    reference digits at its flat place (resnet's max-pool `p0[1024]` against
+    `l0[64] x l1[16]`), the third arm asks for a split of that digit at the
+    first reference boundary: a seed `{(member, var position): place}` the
+    caller feeds back through `Kernel`'s split refinement, after which the
+    pieces match by flat place and size. Only the candidate is ever split;
+    a reference digit spanning several candidate digits is no match.
+    Legality proves every in-kernel read on the real indices after.
+    Returns ((member, arm) pairs, the wanted split): the arm is "" or " (r)".
+    A component is renamed through its anchor's chain only: a member of it
+    whose own candidate atoms the anchor does not hold keeps them, and is
+    its own anchor on the caller's next pass (the fixed point); with
+    `seeds=False` the third arm is off (later passes)."""
+    aligned: list[tuple[str, str]] = []
+    wanted: dict[tuple[str, int], int] = {}
+    if len(members) < 2 or any(m.bad for m in members):
+        return aligned, wanted
+    holders: dict[str, OrderedSet[str]] = collections.defaultdict(OrderedSet)
+    for m in members:
+        for a in m.parallel + m.reduced:
+            holders[a].add(m.name)
+    by_name = {m.name: m for m in members}
+    ref = next((m for m in members if m.is_reduction), None)
+    if ref is None:
+        linked = [
+            m
+            for m in members
+            if any(len(holders[a]) > 1 for a in m.parallel + m.reduced)
+        ]
+        ref = linked[0] if linked else members[0]
+    ref_atoms = OrderedSet(ref.parallel + ref.reduced)
+    ref_chains = _chains(ref)
+    # candidate components: members connected through non-reference atoms
+    comp: dict[str, str] = {}  # candidate atom -> the component's anchor
+    order: dict[str, int] = {}
+    for m in _topo(members):
+        order[m.name] = len(order)
+        if m is ref:
+            continue
+        cands = [a for a in m.parallel + m.reduced if a not in ref_atoms]
+        if not cands:
+            continue
+        roots = OrderedSet(comp[a] for a in cands if a in comp)
+        root = min(roots, key=order.__getitem__) if roots else m.name
+        for a, r in list(comp.items()):
+            if r in roots:
+                comp[a] = root
+        for a in cands:
+            comp[a] = root
+
+    def match(
+        chain: list[Digit], ref_chain: list[Digit], rename: dict[str, str]
+    ) -> bool:
+        if len(chain) != len(ref_chain):
+            return False
+        for (fp, q, a, _, _), (rfp, rq, ra, _, _) in zip(chain, ref_chain):
+            if not (cmp.eq(fp, rfp) and cmp.eq(q, rq)):
+                return False
+            if a in ref_atoms:
+                if a != ra:
+                    return False
+            elif rename.setdefault(a, ra) != ra:
+                return False
+        return True
+
+    def seed(anchor: Member, chain: list[Digit], ref_chain: list[Digit]) -> bool:
+        # the first candidate digit that spans whole reference digits from
+        # its flat place: cut it at the first boundary
+        j = 0
+        for fp, q, a, v, p in chain:
+            while j < len(ref_chain) and cmp.lt(ref_chain[j][0], fp):
+                j += 1
+            if j >= len(ref_chain) or not cmp.eq(ref_chain[j][0], fp):
+                return False
+            rq = ref_chain[j][1]
+            if cmp.eq(q, rq):
+                j += 1
+                continue
+            if a not in ref_atoms and cmp.lt(rq, q) and cmp.divides(rq, q):
+                wanted[(anchor.name, anchor.vars.index(v))] = p * rq
+                return True
+            return False
+        return False
+
+    rnumel = sympy.Mul(*[ref.ranges[v] for v in ref.reduce_vars])
+    mixed = ref_chains["reduce"] + [
+        (fp * rnumel, q, a, v, p) for fp, q, a, v, p in ref_chains["iter"]
+    ]
+    for root in OrderedSet(comp.values()):
+        anchor = by_name[root]
+        rename: dict[str, str] = {}
+        chains = _chains(anchor)
+        arm = ""
+        ok = match(chains["iter"], ref_chains["iter"], rename) and (
+            not chains["reduce"]
+            or match(chains["reduce"], ref_chains["reduce"], rename)
+        )
+        if not ok and not chains["reduce"] and ref_chains["reduce"]:
+            rename, arm = {}, " (r)"
+            ok = match(chains["iter"], mixed, rename)
+        if not ok:
+            if not seeds:
+                continue
+            # the third arm: a split seed, applied by the caller's refinement.
+            # A pointwise anchor whose iter chain spans numel * rnumel is
+            # seeded against `iter ++ reduce` (the reduce digits innermost),
+            # not against the iter chain of a reference whose total it does
+            # not share (a dropout mask over a softmax row x its 8 columns
+            # splits 68248 at 8, not at 8531)
+            total = sympy.Mul(*[q for _, q, _, _, _ in chains["iter"]])
+            ref_total = sympy.Mul(*[q for _, q, _, _, _ in ref_chains["iter"]])
+            if (
+                not chains["reduce"]
+                and ref_chains["reduce"]
+                and not cmp.eq(total, ref_total)
+                and cmp.eq(total, ref_total * rnumel)
+            ):
+                seed(anchor, chains["iter"], mixed)
+                continue
+            for role in ("iter", "reduce"):
+                if chains[role] and seed(anchor, chains[role], ref_chains[role]):
+                    break
+            else:
+                if not chains["reduce"] and ref_chains["reduce"]:
+                    seed(anchor, chains["iter"], mixed)
+            continue
+        if not rename:
+            continue
+        for m in members:
+            if not any(a in rename for a in m.parallel + m.reduced):
+                continue
+            aligned.append((m.name, arm))
+            m.digit_atom = {k: rename.get(a, a) for k, a in m.digit_atom.items()}
+            m.parallel = [rename.get(a, a) for a in m.parallel]
+            m.reduced = [rename.get(a, a) for a in m.reduced]
+            m.reads = {
+                b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.reads.items()
+            }
+            m.writes = {
+                b: OrderedSet(rename.get(a, a) for a in s) for b, s in m.writes.items()
+            }
+        for old, new in rename.items():
+            holders[new] |= holders.pop(old)
+            sizes.pop(old, None)
+    return aligned, wanted
+
+
+def unify(
+    members: list[Member],
+    cmp: Cmp | None = None,
+    split: dict[tuple[str, int], int] | None = None,
+) -> dict[str, sympy.Expr]:
+    """Refine members' vars and buffers into digits until all accesses agree;
+    union digits linked by an access. An input has no place of its own (see
+    _Points). Fills each member's digits, atoms and
+    roles; returns atom -> size. Members whose structure cannot be expressed
+    (non-divisible chain, incomparable symbolic places, two digits of one var
+    on one atom) get `bad` set."""
+    cmp = cmp or Cmp()
+    written = OrderedSet(b for m in members for b in m.write_bufs)
+    pts: dict[Any, _Points] = {}
+    for m in members:
+        for v in m.vars:
+            pts[(m.name, v)] = _Points(m.ranges[v])
+    by_name = {m.name: m for m in members}
+    for (name, pos), chunk in (split or {}).items():
+        # the split move seeds a place; a split even when the var's range is
+        # symbolic (the chain then gets a ceil top and a bound). The var is
+        # named by its position in the member's own var order, which is the
+        # same across the planning and codegen bodies (their symbols are not)
+        pts[(name, by_name[name].vars[pos])].splits.add(sympy.Integer(chunk))
+    acc = [
+        (m, a)
+        for m in members
+        for a in m.accesses
+        if a.buf in written or a.buf not in m.inconsistent
+    ]
+    for _, a in acc:
+        pts.setdefault(a.buf, _Points(None))
+        if a.buf in written:
+            pts[a.buf].splits.add(sympy.S.One)
+
+    def hi_of(m: Member, t: Term) -> sympy.Expr:
+        return t.hi if t.hi is not None else m.ranges[t.var]
+
+    changed, rounds = True, 0
+    while changed:
+        changed, rounds = False, rounds + 1
+        if rounds > 64:
+            # symbolic places that never close under propagation (seen once,
+            # from a stride spread over several terms); a decline, not a hang
+            for m in members:
+                m.bad = m.bad or "breakpoint propagation did not converge"
+            return {}
+        for m, a in acc:
+            for t in a.full:
+                vp, bp = pts[(m.name, t.var)], pts[a.buf]
+                hi = hi_of(m, t)
+                for p in list(vp.splits):
+                    # a split not provably beyond the span propagates (symbolic
+                    # ranges: see _Points.add)
+                    if cmp.leq(t.lo, p) and not cmp.lt(hi, p) and cmp.divides(t.lo, p):
+                        changed |= bp.add(t.stride * cmp.div(p, t.lo), False, cmp)
+                # a var's own range is a soft end for the buffer; ends that
+                # landed on a var from elsewhere never propagate further
+                p = m.ranges[t.var]
+                if t.hi is None and cmp.divides(t.lo, p):
+                    changed |= bp.add(t.stride * cmp.div(p, t.lo), True, cmp)
+                s_hi = t.stride * cmp.div(hi, t.lo)
+                for q, end in [(q, False) for q in bp.splits] + [
+                    (q, True) for q in bp.ends
+                ]:
+                    if not cmp.divides(t.stride, q) or not cmp.leq(t.stride, q):
+                        continue
+                    if t.hi is not None and not cmp.leq(q, s_hi):
+                        continue
+                    changed |= vp.add(cmp.div(q, t.stride) * t.lo, end, cmp)
+
+    # digit chains: splits (all inside the span) plus a top. The top is the
+    # var's range when the chain divides it, else the smallest end at or
+    # beyond the range that it divides, else R * ceil(range / R) for the
+    # outermost split R (a masked split: the var is bounded and the lowering
+    # masks the iterations past its range).
+    chains: dict[Any, list[sympy.Expr] | None] = {}
+    bad: dict[str, str] = {}
+    for key, p in pts.items():
+        places = cmp.order(list(p.splits))
+        if places is None or not all(
+            cmp.divides(a, b) for a, b in itertools.pairwise(places)
+        ):
+            chains[key] = None
+            continue
+        if p.top is not None:
+            tops = [p.top] + [
+                e for e in p.ends if not cmp.eq(e, p.top) and cmp.leq(p.top, e)
+            ]
+            tops = [t for t in tops if cmp.divides(places[-1], t)]
+            if not tops:
+                r = places[-1]
+                tops = [cmp.sv.simplify(r * FloorDiv(p.top + r - 1, r))]
+            best = tops[0]
+            for t in tops[1:]:
+                if cmp.lt(t, best):
+                    best = t
+            places = places + [best]
+        chains[key] = places
+    for m in members:
+        for v in m.vars:
+            if chains[(m.name, v)] is None:
+                bad.setdefault(m.name, f"non-divisible or unordered split of {v}")
+    for m, a in acc:
+        if chains.get(a.buf) is None and a.full:
+            bad.setdefault(m.name, f"non-divisible split of buffer {a.buf}")
+
+    def digits(
+        chain: list[sympy.Expr], lo: sympy.Expr, hi: sympy.Expr
+    ) -> list[tuple[sympy.Expr, sympy.Expr]]:
+        ps = [p for p in chain if cmp.leq(lo, p) and cmp.leq(p, hi)]
+        return list(itertools.pairwise(ps))
+
+    def term_hi(ch: list[sympy.Expr], t: Term) -> sympy.Expr:
+        return (
+            t.hi if t.hi is not None else ch[-1]
+        )  # chain top, not the range: bounded vars
+
+    uf = _UF()
+    for m, a in acc:
+        for t in a.full:
+            ch = chains[(m.name, t.var)]
+            if ch is None:
+                continue
+            for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+                uf.union(
+                    ("v", m.name, t.var, p),
+                    ("b", a.buf, cmp.sv.simplify(t.stride * cmp.div(p, t.lo))),
+                )
+    atom_size: dict[Any, sympy.Expr] = {}
+    conflicts: OrderedSet[Any] = OrderedSet()
+    for m in members:
+        for v in m.vars:
+            ch = chains[(m.name, v)]
+            if ch is None:
+                continue
+            for p, q in itertools.pairwise(ch):
+                a_ = uf.find(("v", m.name, v, p))
+                size = cmp.div(q, p)
+                if a_ in atom_size and not cmp.eq(atom_size[a_], size):
+                    conflicts.add(a_)
+                atom_size.setdefault(a_, size)
+
+    names: dict[Any, str] = {}
+
+    def name(a: Any) -> str:
+        if a not in names:
+            names[a] = f"l{len(names)}"  # loop vars: the kernel's shared loop dims
+        return names[a]
+
+    for m in members:
+        m.var_digits, m.digit_atom, m.bounded = {}, {}, OrderedSet()
+        m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
+        seen: OrderedSet[str] = OrderedSet()
+        for i, v in enumerate(m.vars):
+            ch = chains[(m.name, v)]
+            if ch is None:
+                continue
+            if not cmp.eq(ch[-1], m.ranges[v]):
+                m.bounded.add(v)
+            ds = list(itertools.pairwise(ch))
+            m.var_digits[v] = ds
+            atoms = []
+            for p, _ in ds:
+                raw = uf.find(("v", m.name, v, p))
+                a_ = name(raw)
+                m.digit_atom[(v, p)] = a_
+                if raw in conflicts:
+                    bad.setdefault(m.name, f"conflicting sizes on atom {a_}")
+                if a_ in seen:
+                    bad.setdefault(m.name, f"two digits of {m.name} on atom {a_}")
+                seen.add(a_)
+                atoms.append(a_)
+            (m.parallel if i < m.n_iter else m.reduced).extend(reversed(atoms))
+        for a in m.accesses:
+            atoms_: OrderedSet[str] = OrderedSet()
+            for t in a.terms:
+                ch = chains[(m.name, t.var)]
+                if ch is None:
+                    continue
+                for p, _ in digits(ch, t.lo, term_hi(ch, t)):
+                    atoms_.add(name(uf.find(("v", m.name, t.var, p))))
+            (m.writes if a.is_write else m.reads).setdefault(
+                a.buf, OrderedSet()
+            ).update(atoms_)
+        m.bad = m.bad or bad.get(m.name)
+    return {names[a]: s for a, s in atom_size.items() if a in names}
+
+
+# ---------------------------------------------------------------- tree
+
+
+@dataclasses.dataclass
+class Loop:
+    atom: str
+    children: list[Any] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Leaf:
+    member: Member
+
+
+def leaves(t: Any) -> list[Member]:
+    if isinstance(t, Leaf):
+        return [t.member]
+    return [m for c in t.children for m in leaves(c)]
+
+
+def _after(members: list[Member]) -> dict[str, OrderedSet[str]]:
+    """Members a writer must follow: every reader of the old value of a
+    storage it overwrites (the scheduler's WeakDeps, derived from the
+    accesses)."""
+    out: dict[str, OrderedSet[str]] = {m.name: OrderedSet() for m in members}
+    for w in members:
+        for buf, real in w.mutates.items():
+            # a read of the writer's own output name is the new value (a
+            # producer edge), every other name of the storage the old one:
+            # rests on one writer per storage in a kernel (_verify_mutations
+            # declines two), so no name of the storage is newer than buf
+            out[w.name].update(
+                r.name
+                for r in members
+                if r is not w
+                and any(b != buf and r.storage(b) == real for b in r.read_bufs)
+            )
+    return out
+
+
+def _topo(members: list[Member]) -> list[Member]:
+    left, out, done = list(members), [], OrderedSet()
+    writer = {b: m.name for m in members for b in m.write_bufs}
+    after = _after(members)
+    while left:
+        for m in left:
+            if all(
+                writer.get(b) in (None, m.name) or writer[b] in done
+                for b in m.read_bufs
+            ) and all(r in done for r in after[m.name]):
+                out.append(m)
+                done.add(m.name)
+                left.remove(m)
+                break
+        else:
+            return members
+    return out
+
+
+class Kernel:
+    """A candidate kernel: unified members, grid atoms and the placement tree."""
+
+    def __init__(
+        self,
+        members: list[Member],
+        split: dict[tuple[str, int], int] | None = None,
+        grid_reduced: dict[str, sympy.Symbol] | None = None,
+        refined: OrderedSet[tuple[str, int]] | None = None,
+        chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
+    ) -> None:
+        """`split` seeds a place in a member var, keyed (member name, the
+        var's position in the member's own var order) so the key survives a
+        re-planned body (the split move: the var is cut into (chunks,
+        within-chunk) atoms); the keys in `refined` are the size default's
+        own seeds (its third arm) and print as that move; `grid_reduced` names, per
+        member, a reduce var whose outermost atom is a reduce level placed
+        across programs: the member writes one partial per program and the
+        level is finalized after the kernel (`finalize`, per atom; only the
+        wrapper finalize exists today). An atom is a grid atom iff every
+        member is parallel along it or grid-reduces it. `chunked` is the
+        kernel-level fact of CHUNKED_ROWS.md: ({column member: its reduce
+        vars}, chunk): the rows (the atoms of those vars, in flat order)
+        are partitioned across programs in chunks of `chunk` consecutive
+        flat rows and the column members' partials are finalized after the
+        kernel; the row atoms stay real atoms (and Loops), a column member
+        keeps them in `reduced` and lists them in `grid_reduced`, and they
+        are not grid atoms. Every member is parallel along all of them or
+        grid-reduces all of them, and holds them in flat order."""
+        self.cmp = Cmp()
+        self.error: str | None = None
+        self.split = dict(split or {})
+        self.refined: OrderedSet[tuple[str, int]] = OrderedSet(refined or ())
+        written = OrderedSet(b for m in members for b in m.write_bufs)
+        readers = collections.Counter(b for m in members for b in m.read_bufs)
+        linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
+        # a storage overwritten in the kernel links its old-value readers to
+        # the writer (the same-index rule needs their reads parsed)
+        mutated = OrderedSet(real for m in members for real in m.mutates.values())
+        linking |= OrderedSet(
+            b for m in members for b in m.read_bufs if m.storage(b) in mutated
+        )
+        for m in members:
+            m.link(linking)
+        self.sizes = unify(members, self.cmp, self.split)
+        # every move names itself: "Inductor + moves" is read off this list,
+        # and a kernel with no moves must be Inductor's text (census rule)
+        named = {m.name: m for m in members}
+        self.moves: list[str] = []
+        for n, i in self.split:
+            m, v = named[n], named[n].vars[i]
+            if (n, i) in self.refined:
+                pieces = "x".join(
+                    str(q / p) for p, q in reversed(m.var_digits.get(v, []))
+                )
+                self.moves.append(f"size_default:{n} (split {m.ranges[v]}={pieces})")
+            else:
+                self.moves.append(f"split:{n}.{v}")
+        aligned, self.wanted_split = default_align(members, self.sizes, self.cmp)
+        # to a fixed point: a member another anchor's component carried is
+        # renamed where that chain names its atoms only (PADDED_WRITE_DIGITS.md,
+        # pyhpc's where_77); each pass retires a candidate atom, so it ends
+        while aligned and not self.wanted_split:
+            more, _ = default_align(members, self.sizes, self.cmp, seeds=False)
+            if not more:
+                break
+            aligned += more
+        self.moves += [f"size_default:{n}{arm}" for n, arm in aligned]
+        self.moves += [
+            f"opaque:{m.name}.{a.buf}" for m in members for a in m.accesses if a.opaque
+        ]
+        self.members = _topo(members)
+        self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
+        # (row atoms in flat order, chunk) and the input it was keyed by
+        self.chunked: tuple[list[str], int] | None = None
+        self.chunked_vars = chunked
+        levels: dict[str, str] = {}  # member name -> grid-reduced atom
+        for name_, v in (grid_reduced or {}).items():
+            m = next(x for x in members if x.name == name_)
+            if v in m.var_digits:
+                levels[name_] = m.atoms_of(v)[0]
+        # (reader, writer, storage) -> the reader's maps onto the writer's write
+        # of the storage's old value: all identity (Inductor's fusable_weak_dep:
+        # same index, same size); filled by _verify
+        self.mutation_edges: dict[tuple[str, str, str], Any] = {}
+        self.scatter_proofs: dict[str, dict[str, Any]] = {}
+        # (alias, sibling alias) -> the base dim along which their views are
+        # disjoint (the cat dim); filled by _verify_aliases
+        self.alias_disjoint: dict[tuple[str, str], int] = {}
+        # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
+        self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
+        for m in self.members:
+            if m.bad:
+                self.error = self.error or f"{m.name}: {m.bad}"
+        writers: dict[str, str] = {}
+        for m in self.members:
+            for b in m.write_bufs:
+                if b in writers:
+                    self.error = (
+                        self.error or f"{b} written by {writers[b]} and {m.name}"
+                    )
+                writers[b] = m.name
+        if self.error:
+            self.grid: list[str] = []
+            self.root: list[Any] = []
+            return
+        for name_, atom in levels.items():
+            m = self.by_name[name_]
+            if atom not in m.reduced:
+                self.error = f"{name_} does not reduce {atom}"
+                return
+            m.reduced.remove(atom)
+            m.grid_reduced.append(atom)
+            self.finalize[atom] = "wrapper"
+            self.moves.append(f"grid_reduce:{name_}.{atom}")
+        # a grid level is shared: every member reducing that atom splits it
+        # the same way (its split is one atom), so it can join the grid
+        for name_, atom in levels.items():
+            for m in self.members:
+                if atom not in m.parallel and atom not in m.grid_reduced:
+                    self.error = (
+                        f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                    )
+                    return
+        rows: list[str] = []
+        if chunked is not None:
+            col_vars, chunk = chunked
+            for name_, vs in col_vars.items():
+                m = self.by_name[name_]
+                atoms = [a for v in vs if v in m.var_digits for a in m.atoms_of(v)]
+                if not atoms or any(a not in m.reduced for a in atoms):
+                    self.error = f"chunked rows: {name_} does not reduce {atoms}"
+                    return
+                if rows and atoms != rows:
+                    self.error = f"chunked rows differ: {rows} vs {atoms} ({name_})"
+                    return
+                rows = atoms
+
+            # the flat order of R is the row side's (the planner flattens
+            # node1 by its own var order); a column member holding the rows
+            # in another order keeps it (grid_reduced), as the planner's
+            # node2 keeps its own entries
+
+            def held_rows(m: Member) -> list[str]:
+                return [
+                    a
+                    for v in m.vars
+                    if v in m.var_digits
+                    for a in m.atoms_of(v)
+                    if a in rows
+                ]
+
+            for m in self.members:
+                if m.name not in col_vars and OrderedSet(held_rows(m)) == OrderedSet(
+                    rows
+                ):
+                    rows = held_rows(m)
+                    break
+            for m in self.members:
+                held = held_rows(m)
+                if m.name in col_vars:
+                    m.grid_reduced = held
+                    continue
+                if any(a not in m.parallel for a in rows):
+                    self.error = (
+                        f"{m.name} is not parallel along the chunked rows {rows}"
+                    )
+                    return
+                if held != [a for a in rows if a in held]:
+                    self.error = f"chunked rows out of flat order in {m.name}: {held}"
+                    return
+            self.chunked = (rows, chunk)
+            self.finalize["chunk"] = "wrapper"
+            for name_ in col_vars:
+                self.moves.append(f"chunk:{name_}.{{{', '.join(rows)}}}")
+        common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
+        for m in self.members[1:]:
+            common &= OrderedSet(m.parallel + m.grid_reduced)
+        first = self.members[0]
+        self.replan(
+            [
+                a
+                for a in first.parallel + first.grid_reduced
+                if a in common and a not in rows
+            ]
+        )
+        if self.chunked is not None:
+            # the natural placement only groups the members; the chunked
+            # placement is verified (sibling nests over the rows would be
+            # declined by the row-loop rule)
+            self.replan(self.grid, self._chunked_root())
+
+    def _chunked_root(self) -> list[Any]:
+        """The chunked kernel's placement (CHUNKED_ROWS.md): one nest over the
+        row atoms in flat order, the natural placement's leaf groups as
+        sibling sub-nests under it (their own atoms, the rows removed), the
+        column members last, under the last sub-nest of their own atoms
+        (the planner's node schedule: node1's side ahead of the partials)."""
+        rows = list(self.chunked_atoms())
+        cols = [m for m in self.members if m.grid_reduced]
+        groups: list[tuple[list[str], list[Member]]] = []
+
+        def collect(children: list[Any], path: list[str]) -> None:
+            # in placement order: a run of leaves is one group, a Loop recurses
+            run: list[Member] = []
+            for c in children:
+                if isinstance(c, Leaf):
+                    if c.member not in cols:
+                        run.append(c.member)
+                    continue
+                if run:
+                    groups.append(([a for a in path if a not in rows], run))
+                    run = []
+                collect(c.children, path + [c.atom])
+            if run:
+                groups.append(([a for a in path if a not in rows], run))
+
+        collect(self.root, [])
+        col_path = [a for a in cols[0].loop_atoms if a not in rows] if cols else []
+        if not groups or groups[-1][0] != col_path:
+            groups.append((col_path, []))
+        groups[-1][1].extend(cols)
+        outer = Loop(rows[0])
+        tail = outer
+        for a in rows[1:]:
+            tail.children.append(Loop(a))
+            tail = tail.children[-1]
+        for path, group in groups:
+            node = tail
+            for a in path:
+                node.children.append(Loop(a))
+                node = node.children[-1]
+            node.children += [Leaf(m) for m in group]
+        return [outer]
+
+    def replan(self, grid: list[str], root: list[Any] | None = None) -> None:
+        """Place every member under `grid` (or take the placement `root`) and
+        verify legality."""
+        self.grid = list(grid)
+        self.root = []
+        self.read_maps = {}
+        self.mutation_edges = {}
+        self.scatter_proofs = {}
+        self.alias_disjoint = {}
+        self.error = None
+        if root is not None:
+            self.root = root
+        else:
+            for m in self.members:
+                self.error = self._insert(m)
+                if self.error:
+                    return
+        self.error = self._verify()
+
+    @property
+    def by_name(self) -> dict[str, Member]:
+        return {m.name: m for m in self.members}
+
+    def producers(self, c: Member) -> dict[str, str]:
+        return {
+            m.name: b
+            for m in self.members
+            if m is not c
+            for b in m.write_bufs
+            if b in c.read_bufs
+        }
+
+    def _insert(self, c: Member) -> str | None:
+        prods = OrderedSet(self.producers(c))
+        children, enclosing = self.root, []
+        while True:
+            idx = [
+                i
+                for i, ch in enumerate(children)
+                if OrderedSet(n.name for n in leaves(ch)) & prods
+            ]
+            share = [
+                i
+                for i, ch in enumerate(children)
+                if any(n.read_bufs & c.read_bufs for n in leaves(ch))
+            ]
+            k = idx[-1] if idx else (share[-1] if share else None)
+            if k is None or (k != len(children) - 1 and not idx):
+                break
+            ch = children[k]
+            inside = [n for n in leaves(ch) if n.name in prods]
+            if (
+                isinstance(ch, Loop)
+                and ch.atom in c.loop_atoms
+                and all(ch.atom in n.parallel for n in inside)
+            ):
+                enclosing.append(ch.atom)
+                children = ch.children
+            else:
+                break
+        rest = [a for a in c.loop_atoms if a not in enclosing and a not in self.grid]
+        tail = children
+        for a in rest:
+            lp = Loop(a)
+            tail.append(lp)
+            tail = lp.children
+        tail.append(Leaf(c))
+        return None
+
+    def chunked_atoms(self) -> OrderedSet[str]:
+        """The row atoms of a chunked kernel: in grid's role for legality
+        (one program owns one flat row, so same row coordinates mean the
+        same program), while staying Loops in the tree."""
+        return OrderedSet(self.chunked[0]) if self.chunked else OrderedSet()
+
+    def paths(self) -> list[tuple[Member, list[str]]]:
+        out: list[tuple[Member, list[str]]] = []
+
+        def walk(t: Any, path: list[str]) -> None:
+            if isinstance(t, Leaf):
+                out.append((t.member, path))
+            else:
+                for ch in t.children:
+                    walk(ch, path + [t.atom])
+
+        for t in self.root:
+            walk(t, [])
+        return out
+
+    def _verify(self) -> str | None:
+        from .legality import check_edge, identity_map
+
+        pos: dict[str, int] = {}
+        path: dict[str, list[Any]] = {}
+
+        def walk(t: Any, loops: list[Any]) -> None:
+            if isinstance(t, Leaf):
+                pos[t.member.name] = len(pos)
+                path[t.member.name] = loops
+            else:
+                for ch in t.children:
+                    walk(ch, loops + [t])
+
+        for t in self.root:
+            walk(t, [])
+        rows = list(self.chunked_atoms())
+        if rows:
+            # one program owns one flat row: every member sits under the
+            # same row Loops, or a sibling would run another program's rows
+            heads = [path[m.name][: len(rows)] for m in self.members]
+            if [x.atom for x in heads[0]] != rows or any(
+                any(x is not y for x, y in zip(h, heads[0])) or len(h) != len(rows)
+                for h in heads
+            ):
+                return f"not every member is under the chunked row loops {rows}"
+        by = self.by_name
+        for c in self.members:
+            for pn, buf in self.producers(c).items():
+                if pos[pn] > pos[c.name]:
+                    return f"{c.name} placed before its producer {pn}"
+                if by[pn].grid_reduced:
+                    # the partials are combined after the kernel: there is no
+                    # finished value of buf for an in-kernel reader
+                    return f"{pn} is finalized after the kernel: {c.name} cannot read {buf} in it"
+                common = []
+                for x, y in zip(path[pn], path[c.name]):
+                    if x is not y:
+                        break
+                    common.append(x.atom)
+                shared = (
+                    OrderedSet(self.grid) | self.chunked_atoms() | OrderedSet(common)
+                )
+                err, maps = check_edge(c, by[pn], buf, shared, self.cmp)
+                if err:
+                    return err
+                self.read_maps[(c.name, buf)] = (by[pn], maps)
+                if any(not identity_map(rm) for rm in maps.values()):
+                    self.moves.append(f"recompute:{c.name}.{buf}")
+        return (
+            self._verify_aliases()
+            or self._verify_scatters()
+            or self._verify_mutations(pos)
+        )
+
+    def _verify_scatters(self) -> str | None:
+        """What replaces the dense-write rule for a scatter (a write through a
+        gathered address) or a store with a mode (an atomic add at any
+        address), recorded as `scatter_proofs[buf]`: no member reads the
+        storage under any of its names (Inductor: a synchronizing store mode
+        never satisfies a read, and fusable_weak_dep's `not indirect` clause;
+        the lowering has no stored value to hand a reader, the memory holds
+        the sum), exactly one writer of the storage, and a store mode
+        Inductor spells (None or atomic_add). Every lane of the member's
+        domain runs once by construction (its node vars are products of loop
+        vars), the device assert is Inductor's text, and the dense mask is
+        verify()'s."""
+        for w in self.members:
+            modes = {b: m for b, m in w.store_modes.items() if m is not None}
+            modes.update(w.scatters)
+            for buf, mode in modes.items():
+                if mode not in (None, "atomic_add"):
+                    return f"{w.name}: store mode {mode} of {buf}"
+                st = w.storage(buf)
+                for o in self.members:
+                    if any(o.storage(b) == st for b in o.read_bufs):
+                        return f"{o.name} reads {buf}, a scatter of {w.name}"
+                    if o is not w and any(o.storage(b) == st for b in o.write_bufs):
+                        return f"{buf}'s storage is written by {o.name} and scattered by {w.name}"
+                self.scatter_proofs[buf] = {
+                    "writer": w.name,
+                    "mode": mode,
+                    "names": sorted(OrderedSet([buf, st])),
+                    "storage": st,
+                }
+        return None
+
+    def _verify_aliases(self) -> str | None:
+        """An alias (a view of a base buffer) is written under its own name
+        with the base's strides and no offset, so nothing in the kernel can
+        relate it to the base: no member reads, writes or mutates the base
+        under its own name (Inductor never fuses a reader or a mutator of the
+        base with the alias writer: the concat Nop node sits between them).
+        Another view of the base in the kernel (a sibling cat input written
+        or read: two names of one storage) is allowed when the layouts prove
+        the two views disjoint (`_disjoint_views`: distinct storages for every
+        rule of the kernel), else a decline."""
+        for m in self.members:
+            for buf, base in m.alias_of.items():
+                for o in self.members:
+                    for b in o.read_bufs | o.write_bufs:
+                        if b == buf or o.storage(b) != base:
+                            continue
+                        d = (
+                            None
+                            if b == base
+                            else _disjoint_views(m, buf, o, b, self.cmp)
+                        )
+                        if d is None:
+                            return f"{m.name}: {buf} and {o.name}'s {b} share storage {base}"
+                        self.alias_disjoint[(buf, b)] = d
+        return None
+
+    def _verify_mutations(self, pos: dict[str, int]) -> str | None:
+        """Inductor's rule for fusing the readers of a storage's old value with
+        its writer (Scheduler.fusable_weak_dep): one writer, every read of the
+        old value at the writer's own index and size, and the reads placed
+        before the write. Several reading members are what Inductor admits
+        too: its "one reading node" is the fused node the readers already
+        form; each lane reads its own element before writing it, whoever
+        reads it."""
+        from .legality import check_edge, identity_map
+
+        writers: dict[str, Member] = {}
+        for w in self.members:
+            for buf, real in w.mutates.items():
+                if real in writers:
+                    return f"{real} is overwritten by {writers[real].name} and {w.name}"
+                writers[real] = w
+                # the old value is read under the storage's own name or an
+                # earlier mutation's (read_real): one storage, one rule; the
+                # writer's own output name is the new value (a producer edge),
+                # and with one writer per storage no other name is newer
+                readers = [
+                    (r, b)
+                    for r in self.members
+                    if r is not w
+                    for b in r.read_bufs
+                    if b != buf and r.storage(b) == real
+                ]
+                if readers and buf in w.scatters:
+                    # fusable_weak_dep's `not indirect` clause
+                    return f"{real} is overwritten through a gathered index: {readers[0][0].name} cannot read its old value in the kernel"
+                for r, read_buf in readers:
+                    if read_buf in r.read_alias:
+                        # the view's index carries no offset: no same-index
+                        # proof across the two layouts
+                        return f"{r.name} reads the old value of {real} through its view {read_buf}"
+                    if pos[r.name] > pos[w.name]:
+                        return f"{r.name} reads the old value of {real} after {w.name} overwrites it"
+                    shared = OrderedSet(self.grid) | self.chunked_atoms()
+                    err, maps = check_edge(
+                        r, w, buf, shared, self.cmp, read_buf=read_buf
+                    )
+                    if err:
+                        return err
+                    if not all(identity_map(rm) for rm in maps.values()):
+                        return f"{r.name} reads the old value of {real} at another coordinate than {w.name} writes"
+                    self.mutation_edges[(r.name, w.name, real)] = maps
+        return None
+
+    def show(self, real: Any = None) -> str:
+        """The placement tree over the kernel's loop vars (l0, l1, ...; a
+        node var is a product of loop vars); with a realization, each loop
+        var is marked tile or seq as realized."""
+        head = f"loop vars {dict(sorted(self.sizes.items()))} grid {self.grid}"
+        if self.chunked:
+            head += f" chunk {{{', '.join(self.chunked[0])}}} x {self.chunked[1]}"
+        if self.finalize:
+            head += f" finalize {self.finalize}"
+        lines = [head]
+        if self.moves:
+            lines.append(f"moves {self.moves}")
+        for name, pos in self.split:
+            m = self.by_name[name]
+            var = m.vars[pos]
+            lvs = ", ".join(f"{a}[{self.sizes.get(a)}]" for a in m.atoms_of(var))
+            lines.append(f"split node var {name}.{var} -> ({lvs})")
+
+        def walk(t: Any, d: int) -> None:
+            if isinstance(t, Leaf):
+                m = t.member
+                s = f"{m.name} ({m.rtype or 'pw'}; par={m.parallel} red={m.reduced}"
+                if m.grid_reduced:
+                    s += f" red@grid={m.grid_reduced}"
+                lines.append("  " * d + s + ")")
+            else:
+                kind = ""
+                if real is not None and t.atom in real.indices:
+                    dim = real.indices[t.atom].dim
+                    inner = "seq" if dim in real.looped else "tile"
+                    kind = f" ({'grid' if dim.name[0] in 'xyz' else inner})"
+                lines.append(
+                    "  " * d + f"loop {t.atom}[{self.sizes.get(t.atom)}]{kind}:"
+                )
+                for ch in t.children:
+                    walk(ch, d + 1)
+
+        for t in self.root:
+            walk(t, 1)
+        return "\n".join(lines)
+
+
+def _view_box(
+    off: Any,
+    size: list[Any],
+    stride: list[Any],
+    base: tuple[list[Any], list[Any]],
+    cmp: Cmp,
+) -> dict[int, tuple[sympy.Expr, sympy.Expr]] | None:
+    """The index box a view occupies inside its base, per base dim with a
+    size above 1: [c, c + n). Proven from the layouts alone: the base's
+    strides form a mixed radix (each at least the span of the dims below:
+    an address decodes to one multi-index), the view has the base's strides,
+    and its offset decomposes over them, largest stride first, with every
+    digit's range inside the base's. None when any step is unproven."""
+    bsize, bstride = base
+    if len(size) != len(bsize):
+        return None
+    dims = [i for i in range(len(bsize)) if not cmp.eq(bsize[i], 1)]
+    if any(not cmp.eq(stride[i], bstride[i]) for i in dims):
+        return None
+    order = cmp.order([bstride[i] for i in dims])
+    if order is None:
+        return None
+    dims.sort(key=lambda i: order.index(bstride[i]))
+    below: sympy.Expr = sympy.S.One
+    for i in dims:
+        if not cmp.leq(below, bstride[i]):
+            return None
+        below = cmp.sv.simplify(bstride[i] * bsize[i])
+    rem, box = sympy.sympify(off), {}
+    for i in reversed(dims):
+        s = bstride[i]
+        q = cmp.sv.simplify(FloorDiv(rem, s))
+        r = cmp.sv.simplify(rem - s * q)
+        if not (cmp.leq(0, r) and cmp.lt(r, s)):
+            return None
+        if not (cmp.leq(0, q) and cmp.leq(q + size[i], bsize[i])):
+            return None
+        box[i] = (q, cmp.sv.simplify(q + size[i]))
+        rem = r
+    if not cmp.eq(rem, 0):
+        return None
+    return box
+
+
+def _disjoint_views(m: Member, a: str, o: Member, b: str, cmp: Cmp) -> int | None:
+    """The base dim along which alias a of m and alias b of o occupy disjoint
+    index ranges of their common base (cat's slices along the cat dim), or
+    None when the layouts do not prove it. Disjoint ranges along one dim of
+    an injective base layout are disjoint address sets."""
+    if a not in m.alias_layout or b not in o.alias_layout:
+        return None
+    box_a = _view_box(*m.alias_layout[a], m.base_layout[a], cmp)
+    box_b = _view_box(*o.alias_layout[b], o.base_layout[b], cmp)
+    if box_a is None or box_b is None or box_a.keys() != box_b.keys():
+        return None
+    for i, (lo_a, hi_a) in box_a.items():
+        lo_b, hi_b = box_b[i]
+        if cmp.leq(hi_a, lo_b) or cmp.leq(hi_b, lo_a):
+            return i
+    return None
+
+
+def contiguous_atom(m: Member, a: Access) -> str | None:
+    """The atom of the stride-1 digit of an access, if any."""
+    for t in a.terms:
+        if t.stride == 1 and (t.var, t.lo) in m.digit_atom:
+            return m.digit_atom[(t.var, t.lo)]
+    return None
+
+
+def min_strides(members: list[Member]) -> dict[str, sympy.Expr]:
+    """atom -> smallest stride at which any member's access touches it."""
+    out: dict[str, sympy.Expr] = {}
+    cmp = Cmp()
+    for m in members:
+        for a in m.accesses:
+            for t in a.terms:
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                for p, _ in m.var_digits.get(t.var, []):
+                    if cmp.leq(t.lo, p) and cmp.leq(p, hi):
+                        atom = m.digit_atom[(t.var, p)]
+                        s = cmp.sv.simplify(t.stride * cmp.div(p, t.lo))
+                        if atom not in out or cmp.lt(s, out[atom]):
+                            out[atom] = s
+    return out
+
+
+__all__ = [
+    "WHOLE",
+    "Access",
+    "Cmp",
+    "Kernel",
+    "Leaf",
+    "Loop",
+    "Member",
+    "Term",
+    "contiguous_atom",
+    "leaves",
+    "min_strides",
+    "terms",
+    "unify",
+]
