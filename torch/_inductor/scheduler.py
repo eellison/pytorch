@@ -448,13 +448,13 @@ class MixOrderReduction:
             return False
 
         # Other reduction types like max/min is not supported yet.
-        # There are no real use case as well.
+        # There are no real use case as well. The partials are accumulated
+        # in an fp32 workspace, so only outputs fp32 accumulates exactly.
         out = all(
-            subnode.node.get_reduction_type()  # type: ignore[union-attr]
-            in {
-                "sum",
-                "prod",
-            }
+            isinstance(subnode.node, ir.ComputedBuffer)
+            and subnode.node.get_reduction_type() in {"sum", "prod"}
+            and subnode.node.get_dtype()
+            in (torch.float16, torch.bfloat16, torch.float32)
             for subnode in other_node.get_nodes()
             if subnode.is_reduction()
         )

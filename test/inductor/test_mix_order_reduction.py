@@ -279,6 +279,32 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
+    @parametrize("dtype", [torch.float64, torch.int64, torch.int32])
+    def test_no_fusion_for_non_fp32_accumulation(self, dtype):
+        """
+        The column partials are accumulated in an fp32 workspace: an fp64
+        column sum failed to compile (fp32 carry re-assigned as fp64) and
+        int64 / int32 column sums lost precision past 2**24.
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        M, N = 8192, 1024
+        if dtype.is_floating_point:
+            x = torch.rand(M, N, dtype=dtype, device=GPU_TYPE)
+        else:
+            x = torch.randint(0, 2**30, (M, N), dtype=dtype, device=GPU_TYPE)
+        ref = f(x)
+        act = torch.compile(f)(x)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 0)
+        if dtype.is_floating_point:
+            self.assertEqual(act, ref, atol=1e-8, rtol=1e-12)
+        else:
+            self.assertEqual(act, ref, atol=0, rtol=0)
+
     def test_avoid_non_coalesced_access(self):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
