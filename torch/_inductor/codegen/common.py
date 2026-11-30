@@ -2614,6 +2614,10 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
             if (
                 name not in self.must_keep_buffers
                 and name not in self.args.input_buffers
+                # the kernel context can be entered more than once (the
+                # mix-order reduction codegen does); count a removal once
+                and name not in self.removed_buffers
+                and name not in self.inplaced_to_remove
                 and scheduler.can_buffer_be_removed_through_fusion(
                     name, fused_node_names
                 )
