@@ -2464,6 +2464,25 @@ class triton:
         default=True,
     )
 
+    # Schedule-tree fusion: an additive post-pass after the regular fuser that
+    # merges adjacent kernels the fuser kept apart for structural reasons
+    # (numel/rnumel mismatch) into one kernel with an explicit loop tree.
+    schedule_tree_fusion: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_FUSION", "0") == "1"
+    )
+    # Shadow-evaluation modes. "additive": the post-pass only fuses pairs the
+    # regular fuser kept apart. "replace": no post-pass; the regular fuser's
+    # grouping is kept and every eligible Triton pointwise/reduction kernel is
+    # emitted through the tree (per-kernel fallback to the regular codegen).
+    # "take_all": the post-pass also considers same-group pairs; everything
+    # else is emitted as in "replace".
+    schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
+        "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
+    )
+    # Reject a tree kernel whose grid has fewer programs than this, unless one
+    # of the inputs already had fewer.
+    schedule_tree_min_programs: int = 64
+
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}

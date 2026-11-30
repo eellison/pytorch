@@ -23,6 +23,7 @@ _kernel_category_choices = [
     "persistent_reduction",
     "pointwise",
     "reduction",
+    "schedule_tree",
     "split_scan",
     "template",
 ]
