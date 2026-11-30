@@ -47,6 +47,7 @@ from ..codegen.triton import (
     upcast_compute_type,
     update_constant_dtype,
 )
+from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import next_power_of_2
@@ -1673,4 +1674,20 @@ class Emitter:
             self.val[r] = self.val[arg]
 
 
-__all__ = ["Adapter", "Emitter"]
+class TreeComboKernel(ComboKernel):
+    """Inductor's ComboKernel over the tree's Adapters: partition, dispatch,
+    heuristics, meta, static numels, block baking, the shared-body form and
+    the launch are its own code; each sub-kernel's body is the Emitter's
+    root buffer, spliced by `Adapter.codegen_body` when ComboKernel asks
+    for it (`Emitter.source(body_only=True)` leaves it on the Adapter).
+    `call_kernel` names the shadow record the hook appended."""
+
+    record: Any = None
+
+    def call_kernel(self, name: str) -> None:
+        if self.record is not None:
+            self.record.kernel_name = name
+        super().call_kernel(name)
+
+
+__all__ = ["Adapter", "Emitter", "TreeComboKernel"]

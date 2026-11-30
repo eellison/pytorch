@@ -5116,6 +5116,20 @@ class SIMDScheduling(BaseScheduling):
         """Build a ComboKernel and its sub-kernels from a list of partition nodes."""
         from .triton_combo_kernel import ComboKernel
 
+        if config.triton.schedule_tree_fusion:
+            from ..schedule_tree.fusion import combo_via_tree
+
+            tree_kernel = combo_via_tree(
+                self,
+                fusion_pns,
+                node_schedule_map,
+                enable_autotune,
+                mixed_sizes,
+                per_subkernel_blocks,
+                only_gen_src_code,
+            )
+            if tree_kernel is not None:
+                return tree_kernel
         kernel = ComboKernel(
             triton_kernel_cls=self.kernel_type,
             enable_autotune=enable_autotune,

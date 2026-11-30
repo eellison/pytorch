@@ -3903,6 +3903,27 @@ class TestLoopIR(TestCase):
         )
         self.assertEqual(lines[-1].strip(), f"store out[i_l0] = {v}")
 
+    def test_verify_combo(self):
+        # a combo kernel's cross-program rules: no storage written by two
+        # sub-kernels, none written by one and read by another
+        def prog(name, ins, outs):
+            x = loopir.Dim("x", 64)
+            p = loopir.Program(name, [x], grid=[loopir.GridDim(x)])
+            p.params = [loopir.Param(b, "in", torch.float32, [64], [1]) for b in ins]
+            p.params += [loopir.Param(b, "out", torch.float32, [64], [1]) for b in outs]
+            return p
+
+        ok = [prog("k0", ["a"], ["c"]), prog("k1", ["a", "b"], ["d"])]
+        self.assertEqual(loopir.verify_combo(ok), [])
+        twice = [prog("k0", ["a"], ["c"]), prog("k1", ["b"], ["c"])]
+        self.assertTrue(
+            any("written by k0 and k1" in p for p in loopir.verify_combo(twice))
+        )
+        raw = [prog("k0", ["a"], ["c"]), prog("k1", ["c"], ["d"])]
+        self.assertTrue(
+            any("written by k0, read by k1" in p for p in loopir.verify_combo(raw))
+        )
+
     def test_verify_scatter_storage_rules(self):
         # a scattered storage (gathered address or a store mode) is never
         # loaded and stored exactly once; the mode is None or atomic_add

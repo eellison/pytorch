@@ -2245,6 +2245,152 @@ class TestScheduleTreeParity(TestCase):
             fn, args, dynamic=(1,) if name == "dyn" else False, bitwise=bitwise
         )
 
+    def _combo_src(self, codes):
+        """The combo kernel's source (the one whose meta has a combo grid) in a
+        wrapper code list."""
+        for code in codes:
+            for m in re.finditer(
+                r"(triton_\w+) = async_compile\.triton\('\1', \'\'\'(.*?)\'\'\'",
+                code,
+                re.DOTALL,
+            ):
+                if "combo_grid_meta" in m.group(2):
+                    return m.group(2)
+        self.fail("no combo kernel in the generated code")
+
+    @parametrize(
+        "name",
+        [
+            "cat_1d",
+            "cat_2d_shared",
+            "cat_2d_four",
+            "cat_2d_mixed",
+            "foreach_add",
+            "foreach_add_2d",
+            "foreach_add_inplace",
+            "foreach_dyn",
+        ],
+    )
+    def test_combo(self, name):
+        # ComboKernel stage 1 (COMBO_KERNELS.md): Inductor's ComboKernel keeps
+        # the partition, dispatch, heuristics, meta and launch; the tree plans
+        # each sub-kernel on the combo's shared args and the assembler takes
+        # the bodies. The three captured forms: unaligned cat columns keep
+        # per-branch bodies (cat_1d), aligned 2-D slices with constant masks
+        # share one body (cat_2d_shared), and four aligned identical
+        # sub-kernels stay per-branch because the trace's name sort puts x10
+        # before x9 (cat_2d_four); plus mixed numels, _foreach ops (a y tree,
+        # a mutation, dynamic shapes).
+        dev = GPU_TYPE
+        v = lambda *shape: torch.randn(*shape, device=dev)  # noqa: E731
+        fns = {
+            "cat_1d": (
+                lambda a, b, c: torch.cat(
+                    [a.unsqueeze(1), b.unsqueeze(1), c.unsqueeze(1)], 1
+                ),
+                (v(2048), v(2048), v(2048)),
+            ),
+            "cat_2d_shared": (
+                lambda a, b, c: torch.cat([a, b, c], 1),
+                (v(64, 128), v(64, 128), v(64, 128)),
+            ),
+            "cat_2d_four": (
+                lambda a, b, c, d: torch.cat([a, b, c, d], 1),
+                (v(64, 128), v(64, 128), v(64, 128), v(64, 128)),
+            ),
+            "cat_2d_mixed": (
+                lambda a, b, c: torch.cat([a, b, c], 1),
+                (v(64, 128), v(64, 256), v(64, 128)),
+            ),
+            "foreach_add": (
+                lambda a, b, c, d: torch._foreach_add([a, b], [c, d]),
+                (v(2048), v(4096), v(2048), v(4096)),
+            ),
+            "foreach_add_2d": (
+                lambda a, b, c, d: torch._foreach_add([a, b], [c.t(), d.t()]),
+                (v(64, 96), v(64, 96), v(96, 64), v(96, 64)),
+            ),
+            "foreach_add_inplace": (
+                lambda a, b, c, d: torch._foreach_add_([a, b], [c, d]),
+                (v(2048), v(2048), v(2048), v(2048)),
+            ),
+            "foreach_dyn": (
+                lambda a, b, c, d: torch._foreach_add([a, b], [c, d]),
+                (v(2048), v(4096), v(2048), v(4096)),
+            ),
+        }
+        fn, args = fns[name]
+        if name == "foreach_dyn":
+            # both operands of the first add: one dynamic input alone would
+            # be specialized to the other's static size
+            torch._dynamo.mark_dynamic(args[0], 0)
+            torch._dynamo.mark_dynamic(args[2], 0)
+        # a cat of few inputs is Inductor's pointwise cat (one kernel); the
+        # internal shape is ConcatKernel's copy-ins of graph inputs, which it
+        # registers as a foreach list
+        patches = (
+            {"max_pointwise_cat_inputs": 0, "max_complex_pointwise_cat_inputs": 0}
+            if name.startswith("cat_")
+            else {}
+        )
+        with inductor_config.patch(patches):
+            codes0, codes1 = self._parity(fn, args, bitwise=True)
+        # _parity classified the texts; the form each side took is asserted
+        # on both, so a form the tree missed cannot pass as a rename
+        if name == "cat_2d_four":
+            # Inductor's entry lines come in name-sorted first-use order, x10
+            # ahead of x9 in sub-kernel 3 (the tree's come in slot order, a
+            # rename the classifier canonicalizes as for every 2-D kernel);
+            # the trace's name sort is what keeps the four bodies per-branch
+            src0 = self._combo_src(codes0)
+            self.assertLess(src0.index("x10 = "), src0.index("x9 = "))
+        for src in (self._combo_src(codes0), self._combo_src(codes1)):
+            self.assertIn("'grid_type': 'SequentialComboKernelGrid'", src)
+            if name in ("cat_2d_shared", "foreach_add_inplace"):
+                self.assertIn("foreach_arg0 = in_ptr0", src)
+                self.assertGreaterEqual(
+                    len(re.findall(r"foreach_arg0 = in_ptr\d", src)), 3
+                )
+            else:
+                self.assertNotIn("foreach_arg", src)  # per-branch bodies
+            if name == "cat_2d_mixed":
+                self.assertIn("tl.full([XBLOCK], True, tl.int1)", src)
+            elif name == "foreach_add_2d":
+                self.assertIn("YBLOCK: tl.constexpr", src)
+            elif name == "foreach_dyn":
+                self.assertIn("xnumel_0", src)
+
+    @parametrize("name", ["autotune", "mixed_sizes", "per_subkernel_blocks"])
+    def test_combo_kernels_config(self, name):
+        # the combo_kernels=True population: autotune (the pointwise
+        # decorator with block arguments) and a custom partition with mixed
+        # sizes are taken, the text being ComboKernel's; per-subkernel blocks
+        # change the body (pid_cache, XBLOCK_k, noinline) and are declined
+        patches = {"combo_kernels": True, "benchmark_combo_kernel": False}
+        if name == "autotune":
+            patches["combo_kernels_autotune"] = 2
+        elif name == "mixed_sizes":
+            patches["combo_kernel_allow_mixed_sizes"] = 2
+        else:
+            patches["combo_kernel_per_subkernel_blocks"] = True
+        a, b = torch.randn(2048, device=GPU_TYPE), torch.randn(4096, device=GPU_TYPE)
+        with inductor_config.patch(patches):
+            if name == "per_subkernel_blocks":
+                self._parity(
+                    lambda a, b: (a.sin(), b.cos()),
+                    (a, b),
+                    expect_fallback="per-subkernel blocks",
+                )
+                return
+            codes0, codes1 = self._parity(
+                lambda a, b: (a.sin(), b.cos()), (a, b), bitwise=True
+            )
+        for src in (self._combo_src(codes0), self._combo_src(codes1)):
+            # combo_kernels nodes autotune (combo_kernels_autotune > 0): the
+            # pointwise decorator with block arguments, not foreach
+            self.assertIn("@triton_heuristics.pointwise(", src)
+            self.assertIn("XBLOCK : tl.constexpr", src)
+
     def test_scan_declines_by_name(self):
         # a split scan is another kernel type; a combine that is no table
         # rtype (cummax's ties-right argmax, logcumsumexp's helper) is named
