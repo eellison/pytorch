@@ -158,12 +158,6 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # same as `index`. A pass that rewrites `index` drops it (verify checks
     # the two denote one element)
     spelled: sympy.Expr | None = None
-    # the lowering's prediction of TritonKernel's load line (address as the
-    # member prints it, eviction clause's class): the half of the record-time
-    # key that decides two Loads of one address. The Emitter's parity
-    # self-check compares it when its text CSE merges two Loads (a merge the
-    # lowering did not make is a wrong prediction, a decline)
-    line_key: Any = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:

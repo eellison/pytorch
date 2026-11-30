@@ -470,7 +470,8 @@ def bn_bwd_epilogue(x, mean, invstd, w, b, g):
     # densenet's BatchNorm backward: per-channel loads hoisted ahead of the
     # reduction loop (evict_last: broadcast over r); the epilogue outside the
     # reduction reads invstd at x0 again, a line with no eviction policy, so
-    # Inductor loads it again rather than reusing the hoisted value
+    # Inductor's text CSE loads it again; the tree keeps one Load per address
+    # and the epilogue reads the hoisted value (_MERGED_LOADS)
     xm = x - mean[:, None]
     y = torch.relu(xm * invstd[:, None] * w[:, None] + b[:, None])
     gy = torch.where(y <= 0, 0.0, g * 0.0625)
@@ -1039,6 +1040,12 @@ class TestParityClassifier(TestCase):
         self.assertFalse(classify(a, b)["semantic"])
 
 
+# fixtures whose kernel is Inductor's minus N loads: the lowering keeps one
+# Load per address per region chain (phase 3), Inductor's text CSE keys on
+# the printed line (spelling and eviction clause included)
+_MERGED_LOADS = {"bn_bwd_epilogue": 1}
+
+
 @unittest.skipUnless(HAS_GPU and IS_H100, "H100 parity fixtures")
 @instantiate_parametrized_tests
 class TestScheduleTreeParity(TestCase):
@@ -1087,7 +1094,14 @@ class TestScheduleTreeParity(TestCase):
         )
 
     def _parity(
-        self, fn, args, allowed=(), dynamic=False, expect_fallback=None, bitwise=False
+        self,
+        fn,
+        args,
+        allowed=(),
+        dynamic=False,
+        expect_fallback=None,
+        bitwise=False,
+        merged_loads=0,
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
@@ -1115,6 +1129,7 @@ class TestScheduleTreeParity(TestCase):
         else:
             self.assertTrue(all(s[1] == "inductor" for s in shadow), shadow)
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
+        merged = 0
         for nodes, (_, _, s0) in k0.items():
             res = classify(s0, k1[nodes][2])
             unexpected = set(res["rules"]) - set(allowed)
@@ -1126,11 +1141,36 @@ class TestScheduleTreeParity(TestCase):
                 + "\n  + ".join(p)
                 for m, p in res["semantic"]
             )
+            if merged_loads and res["semantic"]:
+                merged += self._merged_load_class(s0, k1[nodes][2], res, msg)
+                continue
             self.assertTrue(res["head"] and not res["semantic"], msg)
+        self.assertEqual(merged, merged_loads)
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
         self.assertEqual(w0, w1)
         return codes0, codes1
+
+    def _merged_load_class(self, s0, s1, res, msg):
+        """Phase 3 (one Load per address per region chain): the tree's kernel
+        is Inductor's minus N loads of an address it already holds. Returns
+        N after checking the diff is exactly that: the head equal up to the
+        load count, every hunk a dropped `tl.load` line (and the renamed use
+        of its value), no load on the tree's side Inductor lacks."""
+        n = s0.count("tl.load(") - s1.count("tl.load(")
+        self.assertGreater(n, 0, msg)
+        counts = r"'num_load': \d+|\('tl\.load', \d+\)"
+        h0, h1 = canonicalize_kernel(s0)[0], canonicalize_kernel(s1)[0]
+        self.assertEqual(re.sub(counts, "", h0), re.sub(counts, "", h1), msg)
+        hunks = [
+            (m, p)
+            for m, p in res["semantic"]
+            if not any("inductor_meta" in l or "# ops" in l for l in m + p)
+        ]
+        dropped = sum(sum("tl.load(" in l for l in m) for m, _ in hunks)
+        self.assertEqual(dropped, n, msg)
+        self.assertFalse(any("tl.load(" in l for _, p in hunks for l in p), msg)
+        return n
 
     def _close(self, a, b):
         for x, y in zip(
@@ -1145,7 +1185,7 @@ class TestScheduleTreeParity(TestCase):
         # never reads the first copy: a dead grid-mask where
         welford = ("welford_persistent", "welford_persistent_f16")
         allowed = ("grid_mask_where",) if name in welford else ()
-        self._parity(fn, args, allowed)
+        self._parity(fn, args, allowed, merged_loads=_MERGED_LOADS.get(name, 0))
 
     def test_basis_reuse_merges_the_flat_spelling(self):
         # the IR keeps the body's split load and the epilogue's flat one (two
