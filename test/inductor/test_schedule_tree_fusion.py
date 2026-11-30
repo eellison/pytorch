@@ -11,6 +11,7 @@ import sympy
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+from torch._inductor import metrics
 from torch._inductor.schedule_tree import fusion, loopir, structure
 from torch._inductor.schedule_tree.legality import (
     check_edge,
@@ -115,6 +116,153 @@ def blockwise_weight_quant(w):
     s = (448.0 / amax).to(torch.float32)
     q = (b * s).clamp(-448.0, 448.0).to(E4)
     return q.view(h // 128, wd // 128, 128, 128).permute(0, 2, 1, 3).reshape(h, wd), s
+
+
+def layer_norm_fwd_bwd(rows, cols, dtype, dynamic=False):
+    """LayerNorm forward + backward: the backward is Inductor's mix-order
+    kernel (two row sums + dx with the dw / db column sums)."""
+    x = torch.randn(rows, cols, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+    w = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    b = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    dy = torch.randn_like(x)
+    if dynamic:
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(dy, 0)
+
+    def fwd_bwd():
+        x.grad = w.grad = b.grad = None
+        F.layer_norm(x.float(), (cols,), w, b, 1e-5).to(x.dtype).backward(dy)
+        return x.grad, w.grad, b.grad
+
+    return fwd_bwd
+
+
+def layer_norm_rows_fwd_bwd(shape, cols, consumer, dynamic=()):
+    """LayerNorm forward + backward over rows `shape` (several row dims that
+    do not merge, CHUNKED_ROWS.md). `consumer="scale"`: the output is
+    scaled per row by a tensor stored transposed ((t, b) strides), so every
+    backward member indexes the rows as (b, t) (vit's shape).
+    `consumer="nchw"`: x is a channels-first tensor permuted to
+    channels-last, so the backward reads x and stores dx permuted
+    (convnextv2's shape). `dynamic` names the row dims marked dynamic."""
+    if consumer == "nchw":
+        # convnextv2's shape without autograd: row sums of a channels-last
+        # x next to column sums that also read a channels-first tensor, so
+        # the column member keeps (b, hw) apart while the row member's rows
+        # are one var
+        b, h, w = shape
+        x = torch.randn(b, h, w, cols, device=GPU_TYPE)
+        g = torch.randn(b, cols, h, w, device=GPU_TYPE)
+        for d in dynamic:
+            torch._dynamo.mark_dynamic(x, d)
+            torch._dynamo.mark_dynamic(g, d if d == 0 else d + 1)
+
+        def rows_cols():
+            return x.sum(-1), (x * g.permute(0, 2, 3, 1)).sum(dim=(0, 1, 2))
+
+        return rows_cols
+    else:
+        b, t = shape
+        leaf = torch.randn(b, t, cols, device=GPU_TYPE, requires_grad=True)
+        x = leaf
+        scale = torch.randn(t, b, device=GPU_TYPE).t()[:, :, None]
+    weight = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    bias = torch.randn(cols, device=GPU_TYPE, requires_grad=True)
+    dy = torch.randn(x.shape, device=GPU_TYPE)
+    for d in dynamic:
+        torch._dynamo.mark_dynamic(leaf, d)
+        torch._dynamo.mark_dynamic(dy, d)
+        torch._dynamo.mark_dynamic(scale, d)
+
+    def fwd_bwd():
+        leaf.grad = weight.grad = bias.grad = None
+        out = F.layer_norm(x, (cols,), weight, bias, 1e-5) * scale
+        out.backward(dy)
+        return leaf.grad, weight.grad, bias.grad
+
+    return fwd_bwd
+
+
+def mix_order_bf16_rows(rows=6461, cols=2048, epilogue=False):
+    """dpa_product_ctr's region sum_sum_sum_cb7600d659ff (the internal census):
+    a bf16 activation's LayerNorm-style backward, two row sums and two column
+    sums in the mix-order kernel, the result's bf16 column sum outside it (a
+    split reduction); the rows are ragged against the chunk. `epilogue`: the
+    column sums are stored in bf16 (node2's pointwise epilogue, the
+    planner's own kernel after the mix-order one)."""
+    x = torch.randn(rows, cols, device=GPU_TYPE, dtype=torch.bfloat16)
+    a1, a2, a4 = (torch.randn(rows, cols, device=GPU_TYPE) for _ in range(3))
+    w = torch.randn(cols, device=GPU_TYPE)
+    s = torch.randn(rows, 1, device=GPU_TYPE)
+
+    def f():
+        xf = x.float()
+        m3 = (xf * a1) * (a2 * (1 - a2))
+        m4 = m3 * w
+        s1 = m4.sum(1, keepdim=True)
+        s2 = (m4 * a4).sum(1, keepdim=True)
+        add = xf * a2 + (s / cols) * (m4 * cols - s1 - a4 * s2)
+        c1 = add.to(torch.bfloat16)
+        c2 = c1.sum(0, keepdim=True).view(cols).float()
+        s3, s4 = (m3 * a4).sum(0), m3.sum(0)
+        if epilogue == "cast":
+            s3, s4 = s3.to(torch.bfloat16), s4.to(torch.bfloat16)
+        elif epilogue == "add":
+            return s3, s4, (s3 + s4).to(torch.bfloat16), add, c1, c2
+        return s3, s4, add, c1, c2
+
+    return f
+
+
+def norms_sharing_weights(
+    kind="rms", n=3, shape=(32768, 768), dtype=torch.float32, bias=False
+):
+    """test_mix_order_reduction's sharing-weights backward: `n` norms over one
+    weight; the planner pairs each norm's row side with its own column sums,
+    the regular fuser alone fuses the row sides (and the column sums)
+    horizontally, so the policy pairs at member granularity."""
+    M, N = shape
+    xs = [
+        torch.randn(M, N, dtype=dtype, device=GPU_TYPE, requires_grad=True)
+        for _ in range(n)
+    ]
+    w = torch.randn(N, dtype=dtype, device=GPU_TYPE, requires_grad=True)
+    b = (
+        torch.randn(N, dtype=dtype, device=GPU_TYPE, requires_grad=True)
+        if bias
+        else None
+    )
+    dys = [torch.randn_like(xs[0]) for _ in range(n)]
+
+    def f(xs, w, b):
+        if kind == "rms":
+            return [F.rms_norm(x, x.shape[-1:], w, eps=1e-5) for x in xs]
+        return [F.layer_norm(x, x.shape[-1:], w, bias=b, eps=1e-5) for x in xs]
+
+    leaves = [*xs, w] + ([b] if bias else [])
+
+    def grads():
+        ys = torch.compile(f)(xs, w, b)
+        return torch.autograd.grad(ys, leaves, dys)
+
+    return grads
+
+
+def entry_lines(src):
+    """The range-tree entry lines of a kernel (`x2 = xindex % 14`), in text
+    order: Inductor numbers entries inner first per node."""
+    return re.findall(r"^\s+((?:x|y|z|r\d+_)\d+ = .*)$", src, re.MULTILINE)
+
+
+def mix_order_kernel(codes):
+    """The source of the kernel launched on MixOrderReductionGrid, if any."""
+    for code in codes:
+        i = code.find("'grid_type': 'MixOrderReductionGrid'")
+        if i < 0:
+            continue
+        start = code.rfind("@triton_heuristics", 0, i)
+        return code[start : code.find("''', device_str", start)]
+    return None
 
 
 def stacked_rmsnorm_bwd(x, r, w1, w2, g1, g2):
@@ -340,6 +488,289 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(codes[0].count(".sum(dim=1)"), 0)
         self.assertEqual(codes[0].count(".view(512, 96).sum(dim=0)"), 2)
         self._close(out, ref, dict(rtol=2e-2, atol=2e-2))
+
+    def _chunked_against_planner(
+        self, make, n_cols=2, mode="replace", n_chunked=1, n_store=1
+    ):
+        """Compile `make()` flag-off (the planner) and with the tree in
+        `mode` ("replace": the planner decides, the stage-1 hook emits;
+        "additive": the post-pass fuses and codegen_tree_node re-plans), and
+        pin the chunked kernel against the planner's: classify identical
+        (text, inductor_meta), Inductor's entry names and order in the raw
+        text, the moves, verify, the wrapper's workspace lines."""
+        import os
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_schedule_tree_parity import canonicalize_wrapper, classify
+
+        torch.manual_seed(0)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, codes0 = run_and_get_code(torch.compile(make()))
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+            out, codes1 = run_and_get_code(torch.compile(make()))
+        k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
+        self.assertIsNotNone(k0)
+        self.assertIsNotNone(k1)
+        res = classify(k0, k1)
+        self.assertTrue(res["head"], res["semantic"])
+        self.assertEqual(dict(res["rules"]), {})
+        self.assertEqual(res["semantic"], [])
+        self.assertIn(f"'num_store': {n_store},", k1)
+        self.assertEqual(entry_lines(k1), entry_lines(k0))
+        recs = [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
+        self.assertEqual(len(recs), n_chunked, [r.why for r in fusion.shadow_log])
+        rec = recs[0]
+        self.assertEqual(sum(m.startswith("chunk:") for m in rec.moves), n_cols)
+        self.assertFalse(
+            any(m.startswith(("split:", "grid_reduce:")) for m in rec.moves)
+        )
+        self.assertEqual(loopir.verify(rec.program, parity=True), [])
+        if rec.idempotent is not None:
+            self.assertTrue(rec.idempotent)
+        lines = [
+            [
+                re.sub(r"workspace_\d+", "W", l)
+                for l in canonicalize_wrapper(c)
+                if "workspace" in l
+            ]
+            for codes in (codes0, codes1)
+            for c in codes
+            if "MixOrderReductionGrid" in c
+        ]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], lines[1])
+        self.assertEqual(sum(".sum(dim=0)" in l for l in lines[1]), n_cols)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        return k0, k1, rec
+
+    @parametrize("mode", ["replace", "additive"])
+    @parametrize(
+        "rows, cols, dtype, dynamic",
+        [
+            (8192, 768, torch.float32, False),
+            (8191, 768, torch.float32, False),  # ragged: xmask in the loop
+            (8192, 768, torch.float32, True),  # xnumel symbolic
+            (4096, 4096, torch.bfloat16, False),  # Albert's shape: R0_BLOCK 4096
+        ],
+    )
+    def test_mix_order_chunked_grid(self, rows, cols, dtype, dynamic, mode):
+        # Inductor's mix-order kernel (FusedMixOrderReductions) from the
+        # tree: the chunked-rows fact (one row atom: CHUNKED_ROWS.md's
+        # one-atom instance) reproduces the planner's kernel text,
+        # inductor_meta and wrapper finalize, through the stage-1 hook
+        # (replace) and the post-pass with its codegen re-plan (additive)
+        self._chunked_against_planner(
+            lambda: layer_norm_fwd_bwd(rows, cols, dtype, dynamic), mode=mode
+        )
+
+    @parametrize(
+        "shape, consumer, dynamic",
+        [
+            ((64, 1370), "scale", ()),  # vit: the chunk (64) cuts inside 1370
+            ((127, 1370), "scale", ()),  # ragged and inner-cutting at once
+            ((64, 1370), "scale", (0,)),  # (s0, 1370)
+            ((64, 1370), "scale", (1,)),  # (64, s1): a symbolic slot divisor
+            ((128, 14, 14), "nchw", ()),  # convnextv2: NHWC rows, permuted x
+        ],
+    )
+    def test_mix_order_chunked_rows(self, shape, consumer, dynamic):
+        # several row atoms (CHUNKED_ROWS.md): every row atom a div / mod
+        # slot of the chunked x dim, Inductor's entries inner first per node
+        k0, k1, rec = self._chunked_against_planner(
+            lambda: layer_norm_rows_fwd_bwd(
+                shape, 768 if consumer == "scale" else 320, consumer, dynamic
+            ),
+            n_cols=2 if consumer == "scale" else 1,
+        )
+        self.assertGreaterEqual(len(entry_lines(k1)), 3)
+        self.assertIn("x", rec.tree)
+
+    def test_mix_order_chunked_bf16_region(self):
+        # the internal census's record (dpa_product_ctr): a bf16 input, rows
+        # ragged against the chunk, a consumer of the kernel's output outside
+        self._chunked_against_planner(mix_order_bf16_rows, n_cols=2, n_store=2)
+
+    def test_mix_order_chunked_epilogue(self):
+        # 13440 columns (an internal kernel's): the column sums are not
+        # lowering-split, so a bf16 cast of one sits in node2; the tree emits
+        # the pair and node2's epilogue goes through the planner's own
+        # _codegen_nodes, the same kernels as the planner's
+        self._policy_against_planner(
+            lambda: torch.compile(mix_order_bf16_rows(cols=13440, epilogue="cast")), 1
+        )
+
+    def _policy_against_planner(self, make, n_launch, n_defs=1, tol=None):
+        """Compile flag-off (the planner decides and emits) and flag-on in
+        replace mode (the policy decides at member granularity, the tree
+        emits): the planner's codegen count, kernel count, mix-order launches
+        and definitions, each mix-order kernel's text identical."""
+        import os
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_schedule_tree_parity import classify
+
+        def kernels(codes):
+            out = []
+            for c in codes:
+                i = 0
+                while (i := c.find("'grid_type': 'MixOrderReductionGrid'", i)) >= 0:
+                    start = c.rfind("@triton_heuristics", 0, i)
+                    out.append(c[start : c.find("'", c.find("device_str", start) - 4)])
+                    i += 1
+            return out
+
+        torch.manual_seed(0)
+        metrics.reset()
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, codes0 = run_and_get_code(make())
+        count0 = metrics.codegen_mix_order_reduction
+        total0 = metrics.generated_kernel_count
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        metrics.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
+            out, codes1 = run_and_get_code(make())
+        self.assertEqual(count0, n_launch)
+        self.assertEqual(metrics.codegen_mix_order_reduction, count0)
+        self.assertEqual(metrics.generated_kernel_count, total0)
+        k0, k1 = kernels(codes0), kernels(codes1)
+        self.assertEqual(len(k0), n_defs)
+        self.assertEqual(len(k1), n_defs)
+        for a, b in zip(k0, k1):
+            res = classify(a, b)
+            self.assertTrue(res["head"], res["semantic"])
+            self.assertEqual((dict(res["rules"]), res["semantic"]), ({}, []))
+        recs = [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
+        self.assertEqual(len(recs), n_launch, [r.why for r in fusion.shadow_log])
+        self._close(out, ref, tol or dict(rtol=1e-3, atol=1e-2))
+        return codes0, codes1
+
+    @parametrize("kind", ["rms", "ln", "ln_bias"])
+    def test_mix_order_policy_sharing_weights(self, kind):
+        # the suite's sharing-weights scenarios: three pairs, one kernel
+        # definition; the row sides come out of one container (member
+        # granularity), the column sums of one or two others
+        def make():
+            return norms_sharing_weights(kind.split("_")[0], bias=kind == "ln_bias")
+
+        self._policy_against_planner(make, 3)
+
+    def test_mix_order_policy_producer_consumer(self):
+        # test_dont_fuse_nodes_that_introduce_producer_consumer_rel: the
+        # pointwise consumer of the column sum stays out of the pair
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0, keepdim=True) + x
+
+        self._policy_against_planner(lambda: lambda: torch.compile(f)(x), 1)
+
+    def test_mix_order_policy_two_pairs(self):
+        # test_multi_workspace_allocation: two unrelated pairs, two kernels
+        x = torch.randn(4096 * 64, 32, device=GPU_TYPE)
+        y = torch.randn(4098 * 64, 34, device=GPU_TYPE)
+
+        def f(x, y):
+            return x.sum(dim=0), x.sum(dim=1), y.sum(dim=0), y.sum(dim=1)
+
+        with inductor_config.patch(split_reductions=False):
+            self._policy_against_planner(
+                lambda: lambda: torch.compile(f)(x, y), 2, n_defs=2
+            )
+
+    def test_mix_order_policy_internal_error(self):
+        # an error inside planning is a named decline, not a failed compile:
+        # the pair stays the planner's kernel
+        from torch._inductor.schedule_tree import realization
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("injected")
+
+        metrics.reset()
+        fusion.shadow_log.clear()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "replace"}),
+            unittest.mock.patch.object(realization, "_realize_chunked", boom),
+        ):
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self._close(out, f(x), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        recs = [
+            r
+            for r in fusion.shadow_log
+            if r.why.startswith("mix-order: internal error")
+        ]
+        self.assertEqual(len(recs), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("injected", recs[0].why)
+        self.assertFalse(
+            any(r.realizer == "inductor-chunked" for r in fusion.shadow_log)
+        )
+        self.assertTrue(any("MixOrderReductionGrid" in c for c in codes))
+
+    def test_mix_order_policy_dynamic_guards(self):
+        # the policy's size gates are the planner's evaluate_expr calls: the
+        # same guards on a dynamic-rows pair
+        from torch._inductor.graph import GraphLowering
+
+        captured = []
+        orig = GraphLowering.codegen
+
+        def codegen(self_, *args, **kwargs):
+            res = orig(self_, *args, **kwargs)
+            captured.append(
+                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
+            )
+            return res
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        def make():
+            x = torch.randn(32768, 768, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            return lambda: torch.compile(f)(x)
+
+        with unittest.mock.patch.object(GraphLowering, "codegen", codegen):
+            self._policy_against_planner(make, 1)
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0], captured[1])
+        self.assertTrue(any("s" in g for g in captured[1]), captured[1])
+
+    @unittest.skipUnless(IS_H100, "device TMA")
+    def test_mix_order_policy_tma_stays_planner(self):
+        # until the Emitter spells descriptors the planner decides TMA pairs
+        # under the flag: its kernel, no tree record
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        metrics.reset()
+        fusion.shadow_log.clear()
+        with inductor_config.patch(
+            {
+                "triton.schedule_tree_mode": "replace",
+                "triton.use_tensor_descriptor": True,
+            }
+        ):
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self._close(out, f(x), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertFalse(
+            any(r.realizer == "inductor-chunked" for r in fusion.shadow_log)
+        )
+        self.assertTrue(any("MixOrderReductionGrid" in c for c in codes))
 
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms

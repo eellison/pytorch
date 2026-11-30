@@ -5315,6 +5315,18 @@ def _is_schedule_tree_node(node: BaseSchedulerNode) -> bool:
     return isinstance(node, ScheduleTreeFusedNode)
 
 
+def _codegen_mix_order_via_tree(
+    scheduler: Scheduler, node: BaseSchedulerNode, backend: BaseScheduling
+) -> bool:
+    """The tree emits the fuser's mix-order pair under the flag; False leaves
+    it to the planner's codegen."""
+    if not config.triton.schedule_tree_fusion:
+        return False
+    from .schedule_tree.policy import codegen_mix_order
+
+    return codegen_mix_order(scheduler, node, backend)
+
+
 def _codegen_via_schedule_tree(
     scheduler: Scheduler, node: BaseSchedulerNode, backend: BaseScheduling
 ) -> bool:
@@ -12221,7 +12233,9 @@ class Scheduler:
                 self.get_backend(device).codegen_staged_reduction(node)
             elif isinstance(node, FusedMixOrderReductions):
                 # pyrefly: ignore [unbound-name]
-                self.get_backend(device).codegen_mix_order_reduction(node)
+                backend = self.get_backend(device)
+                if not _codegen_mix_order_via_tree(self, node, backend):
+                    backend.codegen_mix_order_reduction(node)
             elif isinstance(node, (FusedSchedulerNode, SchedulerNode)):
                 # pyrefly: ignore [unbound-name]
                 backend = self.get_backend(device)
