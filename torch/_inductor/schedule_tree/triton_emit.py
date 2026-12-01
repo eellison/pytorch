@@ -1337,6 +1337,12 @@ class Emitter:
                 mask_constant_index=s.mode == "atomic_add",
             )
             index_str = indexing.index_str
+            mask_str = indexing.mask_str
+            if mask is not None and is_sympy_integer_like(index):
+                # TritonKernel.indexing drops override_mask for a constant
+                # address (no tree is spanned); the IR's mask still applies
+                # (a replicated member's owner predicate)
+                mask_str = str(mask) if mask_str == "None" else f"{mask_str} & {mask}"
             if is_sympy_integer_like(index) and k.is_combo_kernel:
                 # TritonKernel.store in a combo kernel: the pointer takes the
                 # dense tile shape, whatever the value's
@@ -1349,9 +1355,9 @@ class Emitter:
                 # TritonKernel.store's atomic_add: bool accumulates with OR
                 k.atomic_add_found = True
                 op_name = "atomic_or" if s.buf.dtype == torch.bool else "atomic_add"
-                line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {indexing.mask_str}, sem='relaxed')"
+                line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {mask_str}, sem='relaxed')"
             else:
-                line = f"tl.store({ptr} + ({index_str}), {v}, {indexing.mask_str})"
+                line = f"tl.store({ptr} + ({index_str}), {v}, {mask_str})"
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:

@@ -781,9 +781,13 @@ def _realize_generalized_levels(
             extent = kernel.sizes[a]
             if a not in levels:
                 levels.append(a)
+            # a held kernel is looped throughout: its rows are loops by
+            # definition (a pointwise lane streams them) and a sibling tile
+            # would take the block budget from that stream
             tile = (
                 config.triton.persistent_reductions
                 and extent.is_Integer
+                and not kernel.held_atoms
                 and grid_floor * tiles * next_power_of_2(int(extent)) * nest_live
                 <= PERSISTENT_STATE_BUDGET
             )

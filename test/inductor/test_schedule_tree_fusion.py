@@ -1,9 +1,11 @@
 # Owner(s): ["module: inductor"]
 
 import ast
+import contextlib
 import dataclasses
 import importlib
 import inspect
+import logging
 import re
 import unittest
 from unittest import mock
@@ -347,6 +349,26 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, tol)
         return cfn
 
+    @contextlib.contextmanager
+    def _declines(self):
+        """The post-pass's decline reasons logged while the block runs."""
+        records: list[str] = []
+
+        class Cap(logging.Handler):
+            def emit(self, r):
+                if "rejected" in r.getMessage():
+                    records.append(r.getMessage())
+
+        cap, lg = Cap(logging.DEBUG), logging.getLogger("torch._inductor.schedule_tree")
+        level = lg.level
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(cap)
+        try:
+            yield records
+        finally:
+            lg.removeHandler(cap)
+            lg.setLevel(level)
+
     def _close(self, out, ref, tol):
         outs = out if isinstance(out, (tuple, list)) else [out]
         refs = ref if isinstance(ref, (tuple, list)) else [ref]
@@ -375,6 +397,96 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"tl\.full\(\[XBLOCK, R0_BLOCK, 1\], float\(\"-inf\"\)")
         self.assertNotIn("tl.full([XBLOCK, R0_BLOCK, R1_BLOCK]", src)
         self.assertNotIn("[XBLOCK, R0_BLOCK, R1_BLOCK])", src)
+    @parametrize("returned", [True, False])
+    def test_held_replicated_scalar_finalize(self, returned):
+        # tensorwise fp8: the global amax is a split reduction whose finalize
+        # (and the scale after it) iterate none of the cast's atoms; the held
+        # move cuts the cast's rows into (programs, rows), replicates the
+        # finalize per program and the cast streams its rows (no 1-program
+        # kernel, no re-read of x by a third kernel)
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x):
+            s = 448.0 / x.float().abs().amax().clamp(min=1e-12)
+            q = (x.float() * s).to(torch.float8_e4m3fn)
+            return (q, s) if returned else q
+
+        with (
+            self._declines() as declines,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            try:
+                # both kernels are the tree's: the partials kernel and the fused one
+                self._check(fn, (x,), 2, 2, dict(rtol=0, atol=0))
+            except AssertionError as e:
+                shadow = [(r.nodes, r.status, r.kernel_name) for r in fusion.shadow_log]
+                raise AssertionError(
+                    f"{e}; declines: {declines}; shadow: {shadow}"
+                ) from None
+        rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
+        self.assertIn("replicated=", rec.tree, rec.tree)
+        self.assertGreaterEqual(rec.programs, 64, rec.tree)
+
+    def test_held_replicated_declines_on_traffic(self):
+        # negative control for the held move: the member without the cast's
+        # atoms reads 4096 floats (16 KB); replicating it over ~4096 programs
+        # adds 64 MB against a saved launch and a 4-byte scalar, so the pair
+        # stays two kernels (Inductor's count)
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(4096, device=GPU_TYPE)
+
+        def fn(x, w):
+            return x.float() * w.sum()
+
+        with (
+            self._declines() as declines,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            self._check(fn, (x, w), 2, 2, dict(rtol=1e-3, atol=1e-2))
+        self.assertTrue(any("replicated reads add" in m for m in declines), declines)
+
+    @parametrize("pack", [1, 2])
+    def test_inline_asm_elementwise_through_tree(self, pack):
+        # ops.inline_asm_elementwise (the user-level HOP) in a tree kernel:
+        # a rowwise fp8 cast whose conversion is cvt.rn.satfinite.e4m3x2.f32
+        # on packed pairs (pack 2), or an fma (pack 1); the tree spells the op
+        # through TritonKernel as any op, bit-identical to Inductor
+        from torch._higher_order_ops import inline_asm_elementwise
+
+        x = torch.randn(512, 2048, device=GPU_TYPE, dtype=torch.bfloat16) * 100
+
+        def fn(x):
+            s = 448.0 / x.float().abs().amax(-1, keepdim=True).clamp(min=1e-12)
+            if pack == 2:
+                q = inline_asm_elementwise(
+                    (x.float() * s).contiguous(),
+                    asm_str="cvt.rn.satfinite.e4m3x2.f32 $0, $2, $1;",
+                    constraints="=h,r,r",
+                    dtype=torch.float8_e4m3fn,
+                    pack=2,
+                )
+            else:
+                q = inline_asm_elementwise(
+                    x.float(),
+                    s.expand_as(x),
+                    torch.zeros_like(x, dtype=torch.float32),
+                    asm_str="fma.rn.f32 $0, $1, $2, $3;",
+                    constraints="=f,f,f,f",
+                    dtype=torch.float32,
+                ).to(torch.float8_e4m3fn)
+            return q.view(torch.uint8), s
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(x)
+        s = 448.0 / x.float().abs().amax(-1, keepdim=True).clamp(min=1e-12)
+        hand = (
+            (x.float() * s).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
+            self._check(fn, (x,), 1, 1, dict(rtol=0, atol=0), ref=ref)
+        if pack == 2:
+            self.assertEqual(ref[0], hand)
 
     def test_three_nest_looped(self):
         # a looped kernel with three reduce trees (the lane c as a tile

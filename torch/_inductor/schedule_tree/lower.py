@@ -544,7 +544,7 @@ class _Recorder(DefaultHandler):
         key = (name, index)
         if key in lw.recomputed:
             return lw.recomputed[key]
-        producer, exprs, identity = lw.recompute_exprs(self.leaf, name, index)
+        producer, exprs, identity, coords = lw.recompute_exprs(self.leaf, name, index)
         if identity:  # same coordinates on every write atom: the stored value itself
             lw.recomputed[key] = value
             return value
@@ -557,12 +557,20 @@ class _Recorder(DefaultHandler):
             raise AssertionError(f"schedule_tree: {producer.name} has no body")
         self.recomputing += 1
         saved, self.leaf = self.leaf, producer
+        # the producer's atoms take the read's coordinates while its body
+        # runs: a read it makes of its own producer resolves at them
+        saved_coords = lw.coords.get(id(producer))
+        lw.coords[id(producer)] = coords
         lw.recompute_value = None
         try:
             body(exprs, [])
         finally:
             self.leaf = saved
             self.recomputing -= 1
+            if saved_coords is None:
+                del lw.coords[id(producer)]
+            else:
+                lw.coords[id(producer)] = saved_coords
         value = lw.recompute_value
         if value is None:
             raise NotImplementedError(
@@ -579,6 +587,10 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
+        """ops.store: the value is defined for later reads in this region
+        chain; a split partial goes to the kernel's workspace slice; a
+        replicated member's store is owned by the program at coordinate 0 of
+        its replicated atoms; under a recompute nothing is stored."""
         spelled, index = self.spelled(index)
         if self.recomputing:
             self.lw.recompute_value = value
@@ -622,7 +634,17 @@ class _Recorder(DefaultHandler):
         if hi is not None:
             # the chunk slot is the program's index: no tail
             dims.discard(hi.dim)
-        mask = self.mask_for([d for d in lw.prog.dims if d in dims])
+        owners = []
+        if hi is None and mode is None:
+            # a replicated member computes the same value in every program
+            # along its replicated atoms: the program at coordinate 0 writes it
+            for a in self.leaf.member.replicated:
+                idx = self._default(
+                    "index_expr", (lw.real.indices[a].sym, torch.int32), {}
+                )
+                zero = self._default("constant", (0, torch.int32), {})
+                owners.append(self._default("eq", (idx, zero), {}))
+        mask = self.mask_for([d for d in lw.prog.dims if d in dims], *owners)
         if mask is None:
             # a value spanning a predicated dim its mask does not cover would
             # store garbage lanes (the Emitter trusted this of the IR before)
@@ -1130,6 +1152,8 @@ class Lowering:
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
+        # a leaf under recompute (by id): its atoms' values at the read's coordinates
+        self.coords: dict[int, dict[str, sympy.Expr]] = {}
         self.leaves: dict[str, Leaf] = {}
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
@@ -1502,11 +1526,30 @@ class Lowering:
         with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
             body(leaf.syms[:n], leaf.syms[n:])
 
+    def atom_value(self, leaf: Leaf, atom: str) -> sympy.Expr:
+        """The leaf's coordinate on an atom: the program index, or under a
+        recompute the value the read gave it."""
+        return self.coords.get(id(leaf), {}).get(atom, self.real.indices[atom].sym)
+
+    def var_values(self, leaf: Leaf) -> list[sympy.Expr]:
+        m = leaf.member
+        return [
+            sum(
+                (
+                    p * self.atom_value(leaf, m.split_atom[(v, p)])
+                    for p, _ in m.var_splits[v]
+                ),
+                sympy.S.Zero,
+            )
+            for v in m.vars
+        ]
+
     def recompute_exprs(
         self, consumer: Leaf, buf: str, index: sympy.Expr
-    ) -> tuple[Leaf, list[sympy.Expr], bool]:
-        """Producer leaf, its var values at the consumer's read coordinates, and
-        whether those are exactly the producer's own coordinates."""
+    ) -> tuple[Leaf, list[sympy.Expr], bool, dict[str, sympy.Expr]]:
+        """Producer leaf, its var values at the consumer's read coordinates,
+        whether those are exactly the producer's own coordinates, and its
+        atoms' values there (a nested recompute reads at those)."""
         c = consumer.member
         entry = self.kernel.read_maps.get((c.name, buf))
         if entry is None:
@@ -1514,38 +1557,40 @@ class Lowering:
                 f"schedule_tree: {c.name} reads {buf} without a proven edge"
             )
         producer, maps = entry
-        subs = dict(zip(c.vars, consumer.exprs()))
+        subs = dict(zip(c.vars, self.var_values(consumer)))
         read_map = None
         for orig, d in maps.items():
-            if sympy_subs(orig, subs) == index:
+            # a split consumer var substitutes as a sum: equal after expansion
+            if sympy.expand(sympy_subs(orig, subs) - index) == 0:
                 read_map = d
                 break
         if read_map is None:
+            seen = [f"{orig} -> {sympy_subs(orig, subs)}" for orig in maps]
             raise NotImplementedError(
-                f"schedule_tree: no read map for {c.name} reading {buf}[{index}]"
+                f"schedule_tree: no read map for {c.name} reading {buf}[{index}] (proven reads: {seen})"
             )
-        indices = self.real.indices
 
         def slot(atom: str) -> sympy.Expr:
             off, parts, div, mod = read_map.get(atom, (0, [], 1, None))
             flat = sympy.Integer(off) + sum(
-                (k * indices[a].sym for a, k in parts), sympy.S.Zero
+                (k * self.atom_value(consumer, a) for a, k in parts), sympy.S.Zero
             )
             return flat if mod is None else ModularIndexing(flat, div, mod)
 
-        identity = identity_map(read_map)
+        identity = identity_map(read_map) and id(consumer) not in self.coords
+        coords = {a: slot(a) for a in OrderedSet(producer.split_atom.values())}
         exprs = []
         for v in producer.vars:
             exprs.append(
                 sum(
                     (
-                        p * slot(producer.split_atom[(v, p)])
+                        p * coords[producer.split_atom[(v, p)]]
                         for p, _ in producer.var_splits[v]
                     ),
                     sympy.S.Zero,
                 )
             )
-        return self.leaf(producer), exprs, identity
+        return self.leaf(producer), exprs, identity, coords
 
 
 def lower(
