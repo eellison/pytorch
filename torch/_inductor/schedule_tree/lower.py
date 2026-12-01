@@ -378,19 +378,24 @@ class _Recorder(DefaultHandler):
 
     def invariant(self, dims: list[Dim]) -> bool:
         """TritonKernel._reduction_invariant_indexing_shape: inside the
-        reduction, a masked load whose address and predicate do not depend on
-        the reduction coordinate keeps its [XBLOCK, 1] shape and no reduction
-        mask; a fixed-size (tile) reduction axis can be left out only when its
-        extent is provably positive, a loop runs no body when empty."""
+        reduction, a masked load whose address and predicate leave some
+        reduction axis out keeps that axis (and every pointwise axis it does
+        not span) singleton, with the masks of the axes it spans alone; a
+        fixed-size (tile) reduction axis can be left out only when its extent
+        is provably positive, a loop runs no body when empty; never in a
+        mix-order kernel."""
         if not self.in_reduction:
+            return False
+        if self.lw.real.inductor.kernel_kwargs.get("mix_order_reduction"):
             return False
         span = OrderedSet(dims) | self.lw.span_of(self.pred)
         reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
-        if any(d in span for d in reduced):
+        omitted = [d for d in reduced if d not in span]
+        if not omitted:
             return False
         sv = V.graph.sizevars
         return all(
-            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in reduced
+            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in omitted
         )
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
