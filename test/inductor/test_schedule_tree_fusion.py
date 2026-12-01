@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import ast
 import dataclasses
 import importlib
 import inspect
@@ -385,8 +386,6 @@ class TestScheduleTreeFusion(TestCase):
     def test_configs_superset_of_inductor(self):
         # a tree-planned kernel whose hints Inductor's generator accepts lists
         # every config that generator produces (enforced as the old path did)
-        import ast
-
         bf = torch.bfloat16
         args = tuple(
             torch.randn(*shape, device=GPU_TYPE, dtype=bf)
@@ -543,6 +542,29 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("R1_BLOCK: tl.constexpr = 2", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
+    def test_split_move_three_grid_trees_configure_zblock(self):
+        # Longformer: a permuted clone and its column sum over (S, B). The
+        # split move chunks S onto the grid; the clone's two column atoms (H,
+        # D) are two more grid trees. Inductor's reduction generator names x
+        # and y alone, which left ZBLOCK None in the signature; the
+        # realization's own list names every grid block
+        B, H, S, D = 8, 12, 1024, 64
+
+        def fn(x):
+            y = x.permute(2, 0, 1, 3).contiguous().view(S, B, H * D)
+            return y, y.sum((0, 1), dtype=torch.float32)
+
+        x = torch.randn(B, H, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
+        src = next(c for c in codes if "ws_ptr" in c)
+        if "ZBLOCK : tl.constexpr" in src:
+            self.assertIn("'ZBLOCK': 1", src)
+            self.assertEqual(fused[0].fingerprint["inductor_configs"], [])
+        self._close(out, fn(x), dict(rtol=1e-2, atol=1e-2))
+
     def test_split_move_pointwise_kernel_pins_the_chunk(self):
         # selu backward: a pointwise producer fused with the split partial of
         # its column sum. No loop dim, so the tree kernel takes Inductor's
@@ -563,7 +585,9 @@ class TestScheduleTreeFusion(TestCase):
         out, codes = run_and_get_code(torch.compile(fn), a, b)
         src = next(c for c in codes if "ws_ptr" in c)
         self.assertIn("@triton_heuristics.pointwise(", src)
-        self.assertIn("'min_blocks': {'YBLOCK': 16}", src)
+        # the chunk pin (and the lane floor on x) in the runtime's floors
+        floors = ast.literal_eval(re.search(r"'min_blocks': (\{[^}]*\})", src).group(1))
+        self.assertEqual(floors["YBLOCK"], 16, floors)
         # the kernel's autotuner, built here (compile workers keep theirs)
         pat = r"async_compile\.triton\('(\w+)', \'\'\'(.*?)\'\'\'"
         defs = re.findall(pat, src, re.DOTALL)
@@ -3832,6 +3856,13 @@ class TestLoopIR(TestCase):
         self.assertTrue(all("R0_BLOCK" not in c for c in cfgs))
         self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 1])
         self.assertEqual(cfgs[-1]["num_warps"], 1)
+        # three grid trees: every candidate names ZBLOCK (Inductor's reduction
+        # generator never does, which left it None in a 3-D split-move kernel)
+        three = dataclasses.replace(
+            inp, grid=[("x", 64, None), ("y", 16, 16), ("z", 8, None)], lane=("r0_", 64)
+        )
+        cfgs = candidates(three)
+        self.assertTrue(all(c["ZBLOCK"] == 1 and c["YBLOCK"] == 16 for c in cfgs))
         # a scalar grid keeps XBLOCK 1; no lane: the first loop takes the
         # ladder from 1 (1, 4, 16, 64), the primary its top
         scalar = dataclasses.replace(

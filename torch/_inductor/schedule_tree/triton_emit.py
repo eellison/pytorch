@@ -403,7 +403,11 @@ class Adapter(TritonKernel):
             for p in [p for p in hints if prefix_is_reduction(p)]:
                 hints.pop(p)
             hints["r0_"] = plan.persistent_hint
-        if any(prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints):
+        # Inductor's reduction generator names x and y blocks and r0_ / r1_
+        # (never ZBLOCK): with a z tree there is no list to be a superset of
+        if "z" in hints or any(
+            prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
+        ):
             return []
         meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
         if meta.get("no_x_dim"):
