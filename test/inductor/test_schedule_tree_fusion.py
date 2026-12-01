@@ -470,6 +470,9 @@ class TestScheduleTreeFusion(TestCase):
         src = next(c for c in codes if "ws_ptr" in c)
         self.assertIn("* xnumel + xindex, tmp", src)
         self.assertNotIn("r1_numel + r1_index", src)
+        # the looped column dim is the lane tree: its block floor keeps a
+        # full sector per lane (128 B / elem bytes) under the pinned tiles
+        self.assertRegex(src, r"'R1_BLOCK': (32|64)")
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     def test_stacked_rmsnorm_bwd(self):
@@ -505,13 +508,14 @@ class TestScheduleTreeFusion(TestCase):
         # Dim 6: the 16-row chunk is the x tile (XBLOCK pinned to 16, the
         # columns r0_); the ragged tail is xmask, not an index bound
         self.assertIn("for r0_offset in tl.range(0, r0_numel, R0_BLOCK)", src)
-        self.assertIn("'min_blocks': {'XBLOCK': 16}", codes[0])
+        # the looped 96 columns are the lane tree: a 128-byte floor per lane
+        self.assertIn("'min_blocks': {'XBLOCK': 16, 'R0_BLOCK': 32}", codes[0])
         self.assertIn("@triton_heuristics.reduction(", codes[0])
         self.assertEqual(src.count("tl.store(ws_ptr + ("), 2)
         self.assertIn("xmask = xindex < xnumel", src)
         rec = next(r for r in fusion.shadow_log if r.kernel_name == names[0])
         self.assertEqual(rec.realizer, "inductor-generalized")
-        self.assertEqual(rec.fingerprint["min_blocks"], {"XBLOCK": 16})
+        self.assertEqual(rec.fingerprint["min_blocks"], {"XBLOCK": 16, "R0_BLOCK": 32})
         # both dw finalizes (absorbed from the lowering's split), one reduce
         # each as the mix-order planner spells them (bitwise the same op)
         self.assertEqual(codes[0].count(".sum(dim=1)"), 0)

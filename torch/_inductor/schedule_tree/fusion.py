@@ -669,6 +669,25 @@ def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> boo
     return False
 
 
+def _lane_amp(plan: Plan) -> Decline | None:
+    """The post-pass's traffic term, block-aware: the realizer's lane block
+    fetches `elem_bytes * floor` bytes per lane per load instruction; below a
+    32-byte sector the loads are amplified by the ratio, and the plan is
+    declined. With the realizer's floor (realization._realize_generalized_levels)
+    this fires only when the lane extent itself is below a sector."""
+    lane = plan.real.inductor.lane_block
+    if lane is None:
+        return None
+    block, floor, elem_bytes = lane
+    amp = 32 / (elem_bytes * floor)
+    if amp <= 1:
+        return None
+    return Decline(
+        f"traffic: lane block {block} = {floor} x {elem_bytes} B amplifies loads {amp:g}x",
+        "unsupported",
+    )
+
+
 def _plan_with_split(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -684,9 +703,13 @@ def _plan_with_split(
     plan, why = plan_or_decline(
         scheduler, snodes, min_programs=min_programs, renames=renames
     )
-    if plan is not None and plan.real.programs >= min_programs:
-        return plan, why
-    short = plan
+    enough = plan is not None and plan.real.programs >= min_programs
+    if enough:
+        amp = _lane_amp(plan)
+        if amp is None:
+            return plan, why
+        why = amp
+    short = None if enough else plan
     members = [Member.from_scheduler_node(s) for s in snodes]
     Kernel(members)  # unify, so atoms are comparable across members
     chunked = _chunk_candidate(members, min_programs)
@@ -699,7 +722,9 @@ def _plan_with_split(
             chunked=chunked,
         )
         if cand is not None and cand.real.programs >= min_programs:
-            return cand, why2
+            why2 = _lane_amp(cand) or why2
+            if not isinstance(why2, Decline):
+                return cand, why2
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; chunked {chunked[1]}: {why2 or programs}", kind_of(why))
     for split, levels in _split_candidates(members, min_programs):
@@ -707,7 +732,9 @@ def _plan_with_split(
             scheduler, snodes, split, levels, min_programs, renames
         )
         if cand is not None and cand.real.programs >= min_programs:
-            return cand, why2
+            why2 = _lane_amp(cand) or why2
+            if not isinstance(why2, Decline):
+                return cand, why2
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; split {split}: {why2 or programs}", kind_of(why))
     if short is not None:

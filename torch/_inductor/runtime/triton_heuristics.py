@@ -3854,6 +3854,10 @@ def _enforce_reduction_config_block_minimums(
         for b in order:
             while product() > target and cfg.kwargs[b] > floors.get(b, 1):
                 cfg.kwargs[b] //= 2
+        if product() > target:
+            # the floors grew the tile past the budget: give it the warps
+            # triton_config_reduction gives a tile of that size
+            cfg.num_warps = max(cfg.num_warps, min(16, max(2, product() // 128)))
 
         check_max_block(cfg.kwargs)
         check_config(
