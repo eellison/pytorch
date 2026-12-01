@@ -27,7 +27,6 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
@@ -54,7 +53,6 @@ from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import next_power_of_2
 from ..utils import (
     DelayReplaceLine,
-    generate_assert,
     IndentedBuffer,
     prefix_is_reduction,
     ScopedDict,
@@ -165,17 +163,6 @@ class Env:
             b.clear()
 
 
-_SIZE_TYPES = (SymT.UNBACKED_INT, SymT.SIZE, SymT.PRECOMPUTED_SIZE, SymT.UNBACKED_FLOAT)
-_SPELLING_OPS = (
-    "index_expr",
-    "value_expr",
-    "check_bounds",
-    "indirect_indexing",
-    "load_seed",
-    "bucketize",
-)
-
-
 class Adapter(TritonKernel):
     """TritonKernel hosting the ops handler, CSE, args and indexing for a
     Program; its range trees are the Program's dims, and its prologue, body
@@ -213,10 +200,6 @@ class Adapter(TritonKernel):
             # the chunked grid dim's rows per program: TritonKernel's
             # RSPLIT_SIZE spellings (header, signature, inductor_meta, grid)
             self.rsplit_size = int(chunk)
-        # size arguments are named in record order (Emitter.name_sizes): the
-        # record key of the statement being emitted, and where each size
-        # argument was first spelled, the self-check of that prediction
-        self.stmt_key: int | None = None
         # the Emitter's root buffer, until codegen_body splices it
         self.tree_body: IndentedBuffer | None = None
         # a combo sub-kernel's op trace names a buffer by the argument its
@@ -225,28 +208,6 @@ class Adapter(TritonKernel):
         # also writes where Inductor's load, recorded before the store, got
         # an in_ptr
         self.trace_ptr: dict[str, str] = {}
-        self.spelled: dict[Any, tuple[int, int]] = {}
-        self.spell_n = 0
-        self.predicted: list[Any] = []
-
-    def rename_indexing(self, index):
-        out = super().rename_indexing(index)
-        if not isinstance(index, (list, tuple)):
-            self.note_spelled(V.graph.sizevars.simplify(index).free_symbols)
-        return out
-
-    def note_spelled(self, keys: Any) -> None:
-        """Under a statement, the size arguments it spells (a size symbol, or
-        a seed offset's constant); the prologue and the dry pass note nothing."""
-        if self.stmt_key is None:
-            return
-        for key in sorted(keys, key=str):
-            if isinstance(key, sympy.Symbol) and not symbol_is_type(key, _SIZE_TYPES):
-                continue
-            self.spell_n += 1
-            at = (self.stmt_key, self.spell_n)
-            if key not in self.spelled or at < self.spelled[key]:
-                self.spelled[key] = at
 
     def construct_range_trees(
         self, pid_cache, inside_reduction, is_reduction, numels, no_x_dim
@@ -383,8 +344,6 @@ class Adapter(TritonKernel):
             raise AssertionError("entries are emitted inside an Env")
         env = self.tree_env if entry.prefix in self.loop_prefixes else self.root
         if entry in env.emitted:
-            # Inductor names an entry's sizes at its first use, not up front
-            self.note_spelled(entry.expr.free_symbols)
             return
         env.emitted.add(entry)
         env.header.writeline(
@@ -434,7 +393,6 @@ class Emitter:
         self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}  # program slot -> range-tree entry
-        self.order: list[Index] = []  # entries in the dry pass's emission order
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -457,14 +415,6 @@ class Emitter:
 
     def block_name(self, d: Dim) -> str:
         return f"{d.name.upper()}BLOCK"
-
-    def define_entry(self, ix: Index) -> None:
-        """Define a slot's entry ahead of the body, in the dry pass's order
-        (Inductor's finalize_indexing: every index expression in record order,
-        symbols name-sorted). The dry pass's SIMDKernel.codegen_indexing already
-        replaced a host-side precomputed size (ps0 = 384*s0) on the entry; an
-        entry the dry pass never reached is never written."""
-        self.entry[ix].codegen()
 
     def address(self, s: Load | Store) -> sympy.Expr:
         """The address TritonKernel spells: in the recording member's own
@@ -503,14 +453,9 @@ class Emitter:
             # indirect_indexing / check_bounds / masked read off
             # TritonKernel's variables under the Emitter
             self.rs = ranges(self.p)
-            self.name_sizes()
             root = Env(None)
             k.root = k.tree_env = root
             self.prologue(root)
-            looped = p.loop_dims()
-            for ix in self.order:
-                if ix.dim not in looped:
-                    self.define_entry(ix)
             self.region(root, p.body)
             k.tree_env = None
             # the per-step carries the lowering built (the hint is read off
@@ -522,14 +467,6 @@ class Emitter:
                 raise AssertionError(
                     f"schedule_tree: per-step carries {hinted}, "
                     f"use_scalar_accumulators {k.use_scalar_accumulators}"
-                )
-            spelled = [
-                key for key, _ in sorted(k.spelled.items(), key=lambda kv: kv[1])
-            ]
-            if spelled != k.predicted:
-                raise NotImplementedError(
-                    f"schedule_tree: size argument order: named {k.predicted}, "
-                    f"spelled {spelled}"
                 )
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
@@ -591,70 +528,6 @@ class Emitter:
             pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
             raise NotImplementedError(f"schedule_tree: {prm.role} param {prm.name}")
-
-    def spelling(self, stmts: list[Any]) -> Any:
-        """The statements whose emission spells an address or a size."""
-        for s in walk(stmts):
-            if isinstance(s, (Load, Store)) or (
-                isinstance(s, Op) and s.name in _SPELLING_OPS
-            ):
-                yield s
-
-    def name_sizes(self) -> None:
-        """Size arguments (`ks`) are named in record order, as Inductor names
-        them while walking the bodies, whatever order the Emitter spells the
-        statements in (a hoisted statement is spelled ahead of statements
-        recorded before it; entries are defined up front). A dry pass over
-        the spelling statements in record order drives TritonKernel's own
-        renaming (prepare_indexing: precompute and the entries of the index
-        in sorted order; rename_indexing: the index's sizes in sorted order)
-        on each statement's expressions into a scratch Env; the only
-        predicted condition is CSEProxy.indirect_indexing's. `source` checks
-        the names emission then spells against this prediction."""
-        k = self.k
-        scratch = Env(None)
-        k.root = k.tree_env = scratch
-        for s in sorted(self.spelling(self.p.body), key=lambda s: s.loc):
-            if isinstance(s, (Load, Store)):
-                index = self.address(s)
-                if isinstance(s, Store) and s.buf.role == "workspace":
-                    if self.chunked is not None:
-                        continue  # spelled by program id and count (store)
-                    index = index + self.workspace[s.buf][2]
-                k.rename_indexing(k.prepare_indexing(index))
-            elif s.name in ("index_expr", "value_expr"):
-                k.rename_indexing(k.prepare_indexing(self.arg(s.args[0])))
-            elif s.name == "check_bounds":
-                k.rename_indexing(k.prepare_indexing(self.arg(s.kwargs["expr"])))
-                if s.kwargs["upper"]:
-                    k.rename_indexing(s.kwargs["size"])
-            elif s.name == "indirect_indexing":
-                # CSEProxy: the wrap-negative select spells the size through
-                # index_expr when the value may be negative, the bounds assert
-                # through check_bounds (a symbolic size always asserts upper)
-                size, b = s.kwargs["size"], self.rs.get(s.args[0])
-                if s.kwargs["wrap_neg"] and (b is None or b.lower < 0):
-                    k.rename_indexing(k.prepare_indexing(size))
-                if generate_assert(s.kwargs["check"]):
-                    k.rename_indexing(size)
-            elif s.name == "load_seed":
-                k.args.seed_offset("load_seed_offset", s.kwargs["offset"])
-            elif s.name == "bucketize":
-                # TritonKernel.bucketize: index_to_str of the boundaries'
-                # size, storage numel and stride, then the sorter's stride
-                sizes = list(s.args[1][1:])
-                if s.args[5] is not None:
-                    sizes.append(s.args[5][1])
-                for e in sizes:
-                    k.rename_indexing(sympy.sympify(e))
-        k.predicted = list(k.args.sizevars)
-        # the entries the dry pass emitted, in its order: Inductor's
-        # finalize_indexing codegens every index expression ahead of the
-        # body, in record order with each expression's symbols name-sorted
-        # (codegen_indexing), which is this pass over the recorded statements
-        ix_of = {e: ix for ix, e in self.entry.items()}
-        self.order = [ix_of[e] for e in scratch.emitted if e in ix_of]
-        k.root = k.tree_env = None
 
     def plan_loops(self, stmts: list[Any], n_uses: Any) -> None:
         # accumulators are named in program order (`_acc{n}`): walk is
@@ -890,13 +763,7 @@ class Emitter:
         return k.loads if pure and not gathered(index, self.p) else k.compute
 
     def _stmt(self, env: Env, s: Any) -> None:
-        k = self.k
-        saved = k.stmt_key
-        k.stmt_key = s.loc
-        try:
-            self._emit(env, s)
-        finally:
-            k.stmt_key = saved
+        self._emit(env, s)
 
     def _emit(self, env: Env, s: Any) -> None:
         k = self.k
@@ -978,7 +845,6 @@ class Emitter:
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
             # lifted to a kernel argument; not counted in num_load
             self.val[s.out] = V.ops.load_seed(s.args[0].name, s.kwargs["offset"])
-            self.k.note_spelled([sympy.Integer(s.kwargs["offset"])])
             return
         if s.name == "indirect_indexing":
             # through the kernel's CSEProxy: Inductor's wrap-negative where,
@@ -1606,9 +1472,6 @@ class Emitter:
         k.iteration_ranges_codegen_header(tree, child.header)
         if self.rflat and d is self.inner[-1]:
             k.codegen_reduction_indices(child.header)
-        for ix in self.order:
-            if ix.dim is d:
-                self.define_entry(ix)
         self.region(child, lp.body)
         self.close_loop_cse(env)
         for arg, y in zip(lp.iter_args, lp.yields):
