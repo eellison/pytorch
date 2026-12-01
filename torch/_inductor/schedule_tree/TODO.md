@@ -16,6 +16,11 @@ Principles every item below follows:
   hook predicts a win beyond its error margin.
 - The realization owns structure; the autotuner owns configs (block sizes,
   warps, stages).
+- Fusion (which nodes share a kernel) and codegen (how one kernel is
+  realized: structure, tiling, blocks, persistent vs looped, peel) are
+  evaluated separately. Codegen is measured with Inductor's grouping held
+  fixed; fusion by kernel set and bytes saved. A fusion is priced with the
+  codegen it will actually get.
 
 Branches below are on github.com/eellison/pytorch; side branches start from
 `2b36b7a9106f`.
@@ -24,8 +29,9 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 
 1. Phase 3: delete parity-forced code (branch `eellison/schedule-tree`).
    Done: G0, G1a, G4, G1c, G2b, G2a (eviction hint from the IR, Inductor's
-   rule). Next: re-apply G1b (address spelling), G2c (emitter body from
-   LoopIR), G3 (delete lowering emulation), then a full milestone run.
+   rule), G1b (addresses print in the program's slots). Next: G2c (emitter
+   body from LoopIR), G3 (delete lowering emulation), then a full milestone
+   run.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to
@@ -36,7 +42,9 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    slice-backward), any number of pieces, any combine (sum, max, argmax,
    Welford, online softmax), forward and backward (`eellison/st-gptoss-sink`).
    Motivating case: GPT-OSS attention sinks, a 1025-wide softmax row at 212 us
-   against a 59.6 us hand-written kernel.
+   against a 59.6 us hand-written kernel. The primitive: an atom partitioned
+   into pieces (`Kernel.pieces`; a piece is a Dim with `Index.offset`, or a
+   constant; combined by Fold); chunk, peel, split and combo are one notion.
 4. Mix-order from first principles (`eellison/st-mixorder-fp`). Replace
    `MixOrderReduction` / `FusedMixOrderReductions` and the tree's
    `_plan_pair` / `_chunk_candidate` / `_mix_order_declined` with one move
@@ -48,7 +56,9 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 5. Compile time (`eellison/st-compiletime`). `fuse_post_pass` re-plans too
    much: 145 s vs 16 s on a 90-kernel graph. Worklist re-planning, plan memo
    by member set, cheap legality and zero-benefit checks before realization.
-   Target: <= 1.2x Inductor's compile time.
+   Target: <= 1.2x Inductor's compile time. Parked (2026-12-01): the
+   post-pass re-plans every window pair after each fusion with no memo; the
+   plan is in `eellison/st-compiletime`'s agent_space notes.
 6. Correctness fixes from the BetterBenchmark sweep (`eellison/st-bbfix`):
    split-reduction workspace store indexing, 3D pointwise grid without ZBLOCK,
    a column-sum finalize producing wrong values, an illegal memory access,
@@ -79,5 +89,10 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 12. Testing: keep the BB corpus as a standing gate (kernel set, numerics
     against eager/fp64, time, compile time). Add model-shaped cases forward
     and backward, e.g. GPT-OSS sinks, interleaved SwiGLU, MoE routing.
-13. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
+13. Quant suite: block-local amax / nvfp4 scales (uniform partition), nvfp4
+    packing (read map for a stride-2 read under a split), global amax ->
+    scale -> cast (grid reduction + finalize, then a dependent pass), fp8
+    row+column scaling (Q2b: store-aware block shapes), row and column quant
+    together (T4b: re-partitioning via the partition primitive).
+14. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
     Inductor bug fixes in that stack (commits 2-5) need review on their own.
