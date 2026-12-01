@@ -488,6 +488,68 @@ class TestScheduleTreeFusion(TestCase):
         if pack == 2:
             self.assertEqual(ref[0], hand)
 
+    def test_inline_asm_e4m3x2_edges(self):
+        # cvt.rn.satfinite.e4m3x2.f32 through a tree kernel against torchao's
+        # to_fp8_saturated (clamp to +-448, then cast): saturation, +-inf (clamp
+        # makes them +-448, satfinite too), NaN, +-0, e4m3 subnormals (2^-9 is the
+        # smallest, 2^-10 rounds to even), the max and the first value past it,
+        # and rounding ties at every exponent
+        from torch._higher_order_ops import inline_asm_elementwise
+
+        E4 = torch.float8_e4m3fn
+        special = [
+            0.0,
+            -0.0,
+            2.0**-9,
+            -(2.0**-9),
+            2.0**-10,
+            3 * 2.0**-10,
+            2.0**-6,
+            448.0,
+            -448.0,
+            464.0,
+            480.0,
+            1e30,
+            -1e30,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            1.0625,
+            1.1875,
+            2.125,
+            2.375,
+            255.0,
+            256.0,
+            1e-45,
+            -1e-40,
+        ]
+        ties = [(1 + (2 * k + 1) / 16) * 2.0**e for e in range(-6, 9) for k in range(8)]
+        vals = torch.tensor(special + ties, device=GPU_TYPE, dtype=torch.float32)
+        rows = 64
+        x = torch.cat(
+            [vals, torch.randn(4096 - vals.numel(), device=GPU_TYPE) * 500]
+        ).repeat(rows, 1)
+
+        def fn(x):
+            # a row reduction that stays finite with inf / nan in the row, scale one
+            s = (
+                x.nan_to_num(0.0, 0.0, 0.0).abs().clamp(max=1.0).amax(-1, keepdim=True)
+                * 0
+                + 1
+            )
+            q = inline_asm_elementwise(
+                (x * s).contiguous(),
+                asm_str="cvt.rn.satfinite.e4m3x2.f32 $0, $2, $1;",
+                constraints="=h,r,r",
+                dtype=E4,
+                pack=2,
+            )
+            return q.view(torch.uint8)
+
+        ref = x.clamp(-448.0, 448.0).to(E4).view(torch.uint8)
+        with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
+            self._check(fn, (x,), 1, 1, dict(rtol=0, atol=0), ref=ref)
+
     def test_three_nest_looped(self):
         # a looped kernel with three reduce trees (the lane c as a tile
         # constant, h and w as loops): Inductor names two, the realization

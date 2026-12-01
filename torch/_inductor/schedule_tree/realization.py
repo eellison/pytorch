@@ -882,8 +882,19 @@ def _realize_generalized_levels(
             pw_trees = [("x", sympy.S.One)]
     if sum(r == "tile" for r in roles.values()) > 1 and len(pw_trees) > 1:
         # sibling tiles multiply into every dense tile (masks, broadcasts)
-        # with the blocked grid's; Inductor has no such kernel
-        return None, "sibling tile levels under a blocked grid"
+        # with the blocked grid's; Inductor has no such kernel. The same
+        # kernel over one flat grid tree is Inductor's 1-D tiling of it (the
+        # dual cast at 4096 gets x alone from the scores, at 16384 y and x).
+        flat_slots, _ = (
+            _slots(kernel, grid, [("x", numel)]) if not pinned else (None, None)
+        )
+        if flat_slots is None:
+            return None, "sibling tile levels under a blocked grid"
+        for a in grid:
+            slots.pop(a, None)
+        slots.update(flat_slots)
+        pw_trees = [("x", numel)]
+        scores = None
     numels = {**dict(pw_trees), **numels}
     layout = _layout(numels, scalar)
     dims: dict[str, Dim] = {}
