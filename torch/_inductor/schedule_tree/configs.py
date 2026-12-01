@@ -17,6 +17,7 @@ from typing import Any
 
 from torch.utils._ordered_set import OrderedSet
 
+from ..runtime.hints import DeviceProperties
 from ..runtime.runtime_utils import next_power_of_2
 from ..runtime.triton_heuristics import _num_warps
 
@@ -45,7 +46,6 @@ def persistent_programs(device: Any) -> int:
     """The fewest programs that keep the device's bandwidth saturated for a
     streaming program: PERSISTENT_WAVES blocks per SM (the autotuner may widen
     it, as a candidate like RSPLIT_SIZE)."""
-    from ..runtime.hints import DeviceProperties
 
     return PERSISTENT_WAVES * DeviceProperties.create(device).multi_processor_count
 

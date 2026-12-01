@@ -413,18 +413,20 @@ class TestScheduleTreeFusion(TestCase):
             q = (x.float() * s).to(torch.float8_e4m3fn)
             return (q, s) if returned else q
 
+        # Both kernels are the tree's: the partials kernel and the fused
+        # finalize + cast. The fused kernel is bit-identical to Inductor's and
+        # today slower than its two kernels: the realization's candidate
+        # configs give the 1024-partial finalize loop a block of 1 beside the
+        # stream (notes_for_configs.md); the liveness-based per-nest budgets
+        # pending in st-configs are what give both nests their block.
         with (
             self._declines() as declines,
             inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
         ):
             try:
-                # both kernels are the tree's: the partials kernel and the fused one
                 self._check(fn, (x,), 2, 2, dict(rtol=0, atol=0))
             except AssertionError as e:
-                shadow = [(r.nodes, r.status, r.kernel_name) for r in fusion.shadow_log]
-                raise AssertionError(
-                    f"{e}; declines: {declines}; shadow: {shadow}"
-                ) from None
+                raise AssertionError(f"{e}; declines: {declines}") from None
         rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
         self.assertIn("replicated=", rec.tree, rec.tree)
         self.assertGreaterEqual(rec.programs, 64, rec.tree)

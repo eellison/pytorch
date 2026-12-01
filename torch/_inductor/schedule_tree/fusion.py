@@ -34,6 +34,7 @@ from ..scheduler import (
 )
 from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
+from .configs import persistent_programs
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
@@ -824,6 +825,23 @@ def _held_candidates(
                 held = {(m.name, j): chunk}
             if held not in out:
                 out.append(held)
+            # the persistent grid: the outermost grid var cut so that about a
+            # wave of programs remains, each looping its rows; the replicated
+            # members then run once per program (PERSISTENT_GRID.md)
+            wave = persistent_programs(m.snode.get_device())
+            outer = programs // r  # the grid vars before var j
+            if programs > 2 * wave and (m.name, j) not in held:
+                rows = 1
+                while (
+                    rows * 2 <= r
+                    and outer * (r // (rows * 2)) >= wave
+                    and r % (rows * 2) == 0
+                ):
+                    rows *= 2
+                if rows > 1:
+                    persistent = {**held, (m.name, j): rows}
+                    if persistent not in out:
+                        out.append(persistent)
             break
         log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
     return out
@@ -966,16 +984,22 @@ def _plan_with_split(
                 return cand, why2
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; split {split}: {why2 or programs}", kind_of(why))
+    # every admissible held candidate is priced; the one adding the fewest
+    # bytes wins (the persistent grid over the plain hold when both pass)
+    admissible: list[tuple[int, Plan]] = []
     for held in _held_candidates(members, min_programs):
         cand, why2 = plan_or_decline(
             scheduler, snodes, min_programs=min_programs, renames=renames, held=held
         )
         if cand is not None and cand.real.programs >= min_programs:
-            why2 = _held_declined(cand, scheduler) or why2
+            why2 = _held_declined(cand, scheduler) or _lane_amp(cand) or why2
             if not isinstance(why2, Decline):
-                return cand, why2
+                admissible.append((held_traffic(cand, scheduler).added, cand))
+                continue
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; held {held}: {why2 or programs}", kind_of(why))
+    if admissible:
+        return min(admissible, key=lambda t: t[0])[1], ""
     if short is not None:
         text = f"{short.real.programs} programs after the split move (< {min_programs}); {why}"
         return None, Decline(text, kind_of(why))
