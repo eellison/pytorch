@@ -3843,13 +3843,13 @@ class TestLoopIR(TestCase):
 
         # the GPT-OSS sink backward: grid x = H, y = the 16-row chunk, the
         # B tile a body constant, the 1025-column lane loop r0_ (floor 64 at
-        # bf16); live 2 (dP, P tiles)
+        # bf16); step live 3 (two sum carries and the step's loads)
         inp = ConfigInputs(
             grid=[("x", 16, None), ("y", 16, 16)],
             nest_tile=2,
             loops={"r0_": 2048},
             lane=("r0_", 64),
-            live=2,
+            live=3,
             persistent=False,
             no_x_dim=False,
             programs=1024,
@@ -3859,7 +3859,8 @@ class TestLoopIR(TestCase):
         self.assertTrue(all(c["YBLOCK"] == 16 for c in cfgs))
         self.assertTrue(all(c["R0_BLOCK"] >= 64 for c in cfgs))
         # the primary pick: XBLOCK 1 with the widest lane under the budget
-        # (16 * 2 * L * 2 <= 16384 -> L <= 256), then its num_stages 2 twin
+        # (16 * 2 * L * 3 <= 32768 -> L <= 341: 256, the measured best; 512
+        # spills), then its num_stages 2 twin
         self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
         self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
         self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs

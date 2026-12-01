@@ -40,7 +40,13 @@ from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
-from .configs import ConfigInputs, lane_floor, live_estimate, PERSISTENT_STATE_BUDGET
+from .configs import (
+    ConfigInputs,
+    lane_floor,
+    live_estimate,
+    PERSISTENT_STATE_BUDGET,
+    step_live,
+)
 from .loopir import Dim, GridDim, Index
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling
@@ -736,7 +742,8 @@ def _realize_generalized_levels(
         grid_floor = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
     levels: list[str] = []  # the reduce level atoms, in path order
     roles_atom: dict[str, str] = {}
-    live = 2
+    live = 2  # of a persistent nest: its carries and the tiles it keeps
+    loop_live = 2  # of a looped step: its carries and the step's loads
     nest_tile = 1
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
@@ -748,11 +755,10 @@ def _realize_generalized_levels(
         # others what is left), then outer to inner
         under = [m for m, p in placed if p == path[: len(p)]]
         reads = collections.Counter(b for m in under for b in m.read_bufs)
-        nest_live = live_estimate(
-            [m.rtype for m in under if m.is_reduction],
-            sum(n >= 2 for n in reads.values()),
-        )
+        rtypes = [m.rtype for m in under if m.is_reduction]
+        nest_live = live_estimate(rtypes, sum(n >= 2 for n in reads.values()))
         live = max(live, nest_live)
+        loop_live = max(loop_live, step_live(rtypes))
         # the chunk is the program's tile before any level is decided
         tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         rest = [a for a in path if a not in lo_atoms]
@@ -949,7 +955,7 @@ def _realize_generalized_levels(
                 if r == "seq"
             },
             lane=lane_cfg,
-            live=live,
+            live=live if persistent else loop_live,
             persistent=persistent,
             no_x_dim=scalar,
             programs=programs,

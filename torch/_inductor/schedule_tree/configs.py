@@ -23,8 +23,10 @@ from ..runtime.triton_heuristics import _num_warps
 # fp32 values per program: 32 KB of registers, eight resident programs in an
 # H100's 256 KB register file (four at A100's 64 K regs per SM)
 PERSISTENT_STATE_BUDGET = 8192
-# a looped step pipelines against the previous one: twice the persistent budget
-LOOP_STATE_BUDGET = 16384
+# a looped step streams its tile: the carries persist, the step's loads die
+# with it; 64 regs per thread at 512 threads (the sink backward's lane 256 at
+# 16 warps fits, 512 spills: agent_space/sink/run_cfgs.log)
+LOOP_STATE_BUDGET = 32768
 MAX_LANE_BLOCK = 2048
 ACC_WIDTH = {
     "welford_reduce": 3,
@@ -169,11 +171,17 @@ def _unique(configs: list[dict[str, int]]) -> list[dict[str, int]]:
 
 
 def live_estimate(reductions: list[str | None], shared_reads: int) -> int:
-    """Live fp32 values per tile element of one loop nest: its reductions'
-    accumulators plus the loaded buffers two or more of its members read (one
-    CSE'd tile each); at least two (a load and a result)."""
+    """Live fp32 values per tile element of one persistent loop nest: its
+    reductions' accumulators plus the loaded buffers two or more of its
+    members read (one CSE'd tile each); at least two (a load and a result)."""
     acc = sum(ACC_WIDTH.get(r, 1) for r in reductions if r is not None)
     return max(2, acc + shared_reads)
+
+
+def step_live(reductions: list[str | None]) -> int:
+    """Live fp32 values per element of one looped step: the carries plus the
+    step's own input tile (its loads die with the step)."""
+    return 1 + sum(ACC_WIDTH.get(r, 1) for r in reductions if r is not None)
 
 
 __all__ = [
@@ -183,4 +191,5 @@ __all__ = [
     "candidates",
     "lane_floor",
     "live_estimate",
+    "step_live",
 ]
