@@ -44,6 +44,7 @@ from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling
 
 
+
 if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
 
@@ -76,6 +77,9 @@ class InductorPlan:
     # the chunked-grid plan (Inductor's mix-order kernel): rows per program
     # of the chunked x dim (RSPLIT_SIZE); None otherwise
     chunk: int | None = None
+    # a looped generalized kernel's lane tree: (block name, its floor in
+    # elements, element bytes of the accesses that made it the lane)
+    lane_block: tuple[str, int, int] | None = None
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
     # kwargs are in kernel_kwargs and the Adapter keeps the unit r tree
     combo: bool = False
@@ -878,6 +882,22 @@ def _realize_generalized_levels(
                 )
     for p, chunk in pinned.items():
         min_blocks[f"{p.upper()}BLOCK"] = chunk  # with the Adapter's hint: pinned
+    lane_block = None
+    if not persistent and (lane := _lane_atom(members)) is not None:
+        # a looped kernel's lane tree (the tree of the stride-1 atom of the
+        # largest accesses) keeps a block that fetches a full sector per
+        # lane: Inductor's config budget would otherwise halve the one
+        # unpinned reduction block first, down to 1; a chunked prefix is
+        # the program's rows and stays its chunk
+        atom, elem_bytes = lane
+        prefix = r_prefix.get(atom) or (slots[atom][0] if atom in slots else None)
+        if prefix is not None and prefix not in pinned and numels[prefix].is_Integer:
+            floor = min(
+                next_power_of_2(int(numels[prefix])), max(32, 128 // elem_bytes)
+            )
+            block = f"{prefix.upper()}BLOCK"
+            min_blocks[block] = max(min_blocks.get(block, 1), floor)
+            lane_block = (block, min_blocks[block], elem_bytes)
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -892,6 +912,7 @@ def _realize_generalized_levels(
         no_x_dim=scalar,
         min_blocks=min_blocks,
         persistent_hint=persistent_hint,
+        lane_block=lane_block,
     )
     programs = math.prod(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
@@ -903,6 +924,35 @@ def _realize_generalized_levels(
     args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
     real = Realization(*args, index_dtype)
     return real, ""
+
+
+def _lane_atom(members: list[Member]) -> tuple[str, int] | None:
+    """The stride-1 atom of the kernel's largest accesses (bytes, over every
+    member's reads and writes) and the element size of the largest access on
+    it; None when no access is contiguous along an atom."""
+    weight: dict[str, int] = {}
+    widest: dict[str, tuple[int, int]] = {}  # atom -> (bytes, elem bytes)
+    for m in members:
+        for acc in m.accesses:
+            atom = contiguous_atom(m, acc)
+            if atom is None:
+                continue
+            try:
+                elem = V.graph.get_dtype(acc.buf).itemsize
+            except KeyError:
+                continue
+            # the access's own footprint: the span of each of its terms
+            spans = [
+                (t.hi if t.hi is not None else m.ranges[t.var]) / t.lo
+                for t in acc.terms
+            ]
+            size = _hint(sympy_product(spans)) * elem
+            weight[atom] = weight.get(atom, 0) + size
+            widest[atom] = max(widest.get(atom, (0, 0)), (size, elem))
+    if not weight:
+        return None
+    atom = max(weight, key=lambda a: weight[a])
+    return atom, widest[atom][1]
 
 
 def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
