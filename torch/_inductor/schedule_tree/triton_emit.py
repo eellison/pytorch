@@ -1044,13 +1044,14 @@ class Emitter:
         if dtype == torch.bool and torch.version.hip is None and not unspec:
             line += ".to(tl.int1)"
         k._handle_pdl_before_access(code, name)
-        v = k.cse.generate(code, make_line(line), dtype=dtype, shape=shape)
+        # one Load, one line: the IR's identity decides loads, not the text
+        # (the line is still registered so an identical line hits it)
+        v = k.cse.newvar(dtype=dtype, shape=shape)
+        if k.current_node:
+            k.current_node.codegen_originating_info(code, only_once=True)
+        code.writeline(make_line(f"{v} = {line}"))
+        k.cse.put(line, v)
         k._handle_pdl_after_load(code, v)
-        if v.use_count > 1:
-            # a CSE hit is not another load (CSEProxy.load counts fresh vars only)
-            counts[name] -= 1
-            if not is_gathered:
-                k.num_load -= 1
         # TritonKernel names a range-tree mask by its string; the program's
         # bound mask var (the override) would ride along as an object and
         # meet its own name again through a gathered index (`xmask & xmask`)

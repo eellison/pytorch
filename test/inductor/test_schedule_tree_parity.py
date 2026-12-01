@@ -1310,17 +1310,20 @@ class TestScheduleTreeParity(TestCase):
         self._parity(fn, args, allowed, merged_loads=_MERGED_LOADS.get(name, 0))
 
     def test_basis_reuse_merges_the_flat_spelling(self):
-        # the IR keeps the body's split load and the epilogue's flat one (two
-        # spellings that print apart); the Emitter applies Inductor's
-        # split-basis reuse (#188180) and the text has one tl.load of them,
-        # with Inductor's count. Negative control: without the reuse the tree
-        # spells the flat load too
+        # the body's split load and the epilogue's flat one of the same
+        # address are one Load (the lowering's canonical address: what
+        # Inductor's split-basis reuse, #188180, merges in text), so the text
+        # has one tl.load of them with Inductor's count. Control: with the
+        # Emitter's basis rewrite off the count holds; the merge is the IR's
         args = (torch.randn(1024, 24576, device=GPU_TYPE),)
         _, codes = self._parity(gated_basis, args)
         prog = self._programs[0]
         loads = [s for s in loopir.walk(prog.body) if isinstance(s, loopir.Load)]
-        self.assertEqual(len(loads), 3)  # a split, a flat, b flat
-        self.assertEqual(len({str(s.spelled) for s in loads}), 3)
+        # a's split and flat reads are one address, so one Load (the flat
+        # member's `24576*(l0 + l1 // 96) + ...` canonicalizes over the slot
+        # ranges to the split member's); b's flat read is another
+        self.assertEqual(len(loads), 2)
+        self.assertEqual(len({str(s.spelled) for s in loads}), 2)
         self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes[0])), 2)
         # the same graph and config as the run above: the FX graph cache
         # would hand back its code
@@ -1334,7 +1337,7 @@ class TestScheduleTreeParity(TestCase):
             ),
         ):
             _, _, codes1, _ = self._run(gated_basis, args, True)
-        self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes1[0])), 3)
+        self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes1[0])), 2)
 
     def test_dead_entry_is_not_written(self):
         a = torch.randn(280, 512, device=GPU_TYPE, dtype=torch.float16)
