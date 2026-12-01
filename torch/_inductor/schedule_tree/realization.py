@@ -44,6 +44,7 @@ from .configs import (
     ConfigInputs,
     lane_floor,
     live_estimate,
+    Nest,
     PERSISTENT_STATE_BUDGET,
     step_live,
 )
@@ -100,6 +101,8 @@ class InductorPlan:
     # of the chunked x dim (RSPLIT_SIZE); None otherwise
     chunk: int | None = None
     lane: LaneInfo | None = None  # a looped generalized kernel's lane tree
+    # the lane tree's prefix (looped or tile): the last tensor axis (_layout)
+    lane_prefix: str | None = None
     # a looped generalized kernel's tile trees: prefix -> the block, a body
     # constant the Adapter writes (a tile is reduced in one tl.sum)
     tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -511,17 +514,21 @@ def tensor_axes(real: Realization) -> dict[str, int | None]:
     plan = real.inductor
     numels = {d.name: d.extent for d in real.dims}
     no_x_dim = plan.generalized and plan.no_x_dim
-    return {p: t for p, t, _ in _layout(numels, no_x_dim)}
+    return {p: t for p, t, _ in _layout(numels, no_x_dim, plan.lane_prefix)}
 
 
 def _layout(
-    numels: dict[str, sympy.Expr], no_x_dim: bool
+    numels: dict[str, sympy.Expr], no_x_dim: bool, lane: str | None = None
 ) -> list[tuple[str, int | None, int | None]]:
     """range_tree_layout for any number of reduce prefixes: (prefix,
     tensor_dim, grid_dim) in range-tree order, pointwise tensor dims z, y, x
-    (none when the grid is scalar) then the reduce trees in order."""
+    (none when the grid is scalar) then the reduce trees, the lane tree last:
+    Triton's blocked layout runs fastest along the last axis, so the
+    contiguous tree sits there, as Inductor keeps its contiguous r last."""
     grid = [p for p in ("x", "y", "z") if p in numels]
-    reds = [p for p in numels if prefix_is_reduction(p)]
+    reds = [p for p in numels if prefix_is_reduction(p) and p != lane]
+    if lane in numels and prefix_is_reduction(lane):
+        reds.append(lane)
     tensor = ([] if no_x_dim else list(reversed(grid))) + reds
     return [
         (
@@ -754,10 +761,9 @@ def _realize_generalized_levels(
         grid_floor = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
     levels: list[str] = []  # the reduce level atoms, in path order
     roles_atom: dict[str, str] = {}
-    live = 2  # of a persistent nest: its carries and the tiles it keeps
-    loop_live = 2  # of a looped step: its carries and the step's loads
-    nest_tile = 1
-    lane_tile: int | None = None  # the tiles on the lane's own path
+    nest_specs: list[
+        tuple[list[str], int, int, int]
+    ] = []  # (seq atoms, tiles, step live, nest live)
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
         # member may reduce one level and be parallel along another, which a
@@ -770,8 +776,6 @@ def _realize_generalized_levels(
         reads = collections.Counter(b for m in under for b in m.read_bufs)
         rtypes = [m.rtype for m in under if m.is_reduction]
         nest_live = live_estimate(rtypes, sum(n >= 2 for n in reads.values()))
-        live = max(live, nest_live)
-        loop_live = max(loop_live, step_live(rtypes))
         # the chunk is the program's tile before any level is decided
         tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         rest = [a for a in path if a not in lo_atoms]
@@ -781,13 +785,9 @@ def _realize_generalized_levels(
             extent = kernel.sizes[a]
             if a not in levels:
                 levels.append(a)
-            # a held kernel is looped throughout: its rows are loops by
-            # definition (a pointwise lane streams them) and a sibling tile
-            # would take the block budget from that stream
             tile = (
                 config.triton.persistent_reductions
                 and extent.is_Integer
-                and not kernel.held_atoms
                 and grid_floor * tiles * next_power_of_2(int(extent)) * nest_live
                 <= PERSISTENT_STATE_BUDGET
             )
@@ -797,9 +797,8 @@ def _realize_generalized_levels(
             roles_atom[a] = role if roles_atom.get(a, role) == role else "seq"
             if roles_atom[a] == "tile":
                 tiles *= next_power_of_2(int(extent))
-        nest_tile = max(nest_tile, tiles)
-        if lane_atom in path or (lane_tile is None and any(roles_atom[a] == "seq" for a in rest)):
-            lane_tile = tiles
+        seq = [a for a in rest if roles_atom[a] == "seq"]
+        nest_specs.append((seq, tiles, step_live(rtypes), nest_live))
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
@@ -896,7 +895,9 @@ def _realize_generalized_levels(
         pw_trees = [("x", numel)]
         scores = None
     numels = {**dict(pw_trees), **numels}
-    layout = _layout(numels, scalar)
+    layout = _layout(
+        numels, scalar, r_prefix.get(lane_atom) if lane_atom is not None else None
+    )
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
     for prefix, tensor_dim, grid_dim in layout:
@@ -965,22 +966,34 @@ def _realize_generalized_levels(
     )
     configs = None
     if n_r:
+        lane_grid = None
+        if lane_cfg is not None and not prefix_is_reduction(lane_cfg[0]):
+            lane_grid = lane_cfg
         configs = ConfigInputs(
             grid=[(p, next_power_of_2(_hint(n)), pinned.get(p)) for p, n in pw_trees],
-            nest_tile=nest_tile,
-            lane_tile=lane_tile if lane_tile is not None else nest_tile,
-            loops={
+            nests=[
+                Nest(
+                    tile=tiles,
+                    loops=tuple(r_prefix[a] for a in seq),
+                    live=nest_live if persistent else loop_live,
+                    floor=lane_cfg[1]
+                    if lane_cfg is not None and seq and r_prefix[seq[-1]] == lane_cfg[0]
+                    else 1,
+                )
+                for seq, tiles, loop_live, nest_live in nest_specs
+            ],
+            hints={
                 p: next_power_of_2(_hint(numels[p]))
                 for p, r in roles.items()
                 if r == "seq"
             },
-            lane=lane_cfg,
-            live=live if persistent else loop_live,
+            lane=lane_grid,
             persistent=persistent,
             no_x_dim=scalar,
             programs=programs,
             sms=DeviceProperties.create(device).multi_processor_count,
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
+            elem_bytes=lane_elem or 4,
         )
     plan = InductorPlan(
         dict(numels),
@@ -991,6 +1004,7 @@ def _realize_generalized_levels(
         min_blocks=min_blocks,
         persistent_hint=persistent_hint,
         lane=lane_info,
+        lane_prefix=r_prefix.get(lane_atom) if lane_atom is not None else None,
         tile_blocks=tile_blocks,
         configs=configs,
     )

@@ -719,14 +719,18 @@ def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
                 added += size * SECTOR / segment
     reads: dict[str, dict[str, int]] = {}  # buffer -> side -> its largest read
     for m in members:
-        container = m.snode.scheduler.name_to_fused_node.get(m.name) if m.snode else None
+        container = (
+            m.snode.scheduler.name_to_fused_node.get(m.name) if m.snode else None
+        )
         side = container.get_name() if container is not None else m.name
         for acc in m.accesses:
             if acc.is_write:
                 continue
             by_side = reads.setdefault(acc.buf, {})
             by_side[side] = max(by_side.get(side, 0), access_bytes(m, acc))
-    saved = sum(sum(fp.values()) - max(fp.values()) for fp in reads.values() if len(fp) > 1)
+    saved = sum(
+        sum(fp.values()) - max(fp.values()) for fp in reads.values() if len(fp) > 1
+    )
     return int(added), saved
 
 

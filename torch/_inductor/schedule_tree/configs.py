@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from typing import Any
 
 from torch.utils._ordered_set import OrderedSet
 
@@ -28,6 +29,9 @@ PERSISTENT_STATE_BUDGET = 8192
 # 16 warps fits, 512 spills: agent_space/sink/run_cfgs.log)
 LOOP_STATE_BUDGET = 32768
 MAX_LANE_BLOCK = 2048
+# programs per SM that keep a streaming program's bandwidth saturated: the
+# held move's persistent-grid candidate cuts its rows to this many programs
+PERSISTENT_WAVES = 8
 ACC_WIDTH = {
     "welford_reduce": 3,
     "welford_combine": 3,
@@ -37,10 +41,34 @@ ACC_WIDTH = {
 }
 
 
+def persistent_programs(device: Any) -> int:
+    """The fewest programs that keep the device's bandwidth saturated for a
+    streaming program: PERSISTENT_WAVES blocks per SM (the autotuner may widen
+    it, as a candidate like RSPLIT_SIZE)."""
+    from ..runtime.hints import DeviceProperties
+
+    return PERSISTENT_WAVES * DeviceProperties.create(device).multi_processor_count
+
+
 def lane_floor(extent_hint: int, elem_bytes: int) -> int:
     """Elements per lane that fetch a full 128-byte line (a 32-lane warp at
     least), capped at the extent."""
     return min(next_power_of_2(extent_hint), max(32, 128 // elem_bytes))
+
+
+@dataclasses.dataclass(frozen=True)
+class Nest:
+    """One loop nest of the kernel: the product of its tile trees (body
+    constants), its seq trees outer to inner, the fp32 values per element
+    live in one of its steps (its carries and the step's loads), and the
+    full-line floor of its innermost seq tree (the kernel's lane floor when
+    that tree is the lane, else 1). Sequential nests do not add state: the
+    kernel's per-program state is the largest nest's."""
+
+    tile: int
+    loops: tuple[str, ...]
+    live: int
+    floor: int = 1
 
 
 @dataclasses.dataclass
@@ -48,18 +76,18 @@ class ConfigInputs:
     """What the candidate set is a function of; size hints only."""
 
     grid: list[tuple[str, int, int | None]]  # (prefix, pow2 hint, pinned block)
-    nest_tile: int  # the largest tile product of one loop nest (tile trees)
-    loops: dict[str, int]  # seq reduce tree -> pow2 hint
-    lane: tuple[str, int] | None  # (prefix, floor): a grid or seq tree
-    live: int  # live fp32 values per tile element
+    nests: list[Nest]
+    hints: dict[str, int]  # seq tree -> pow2 hint
+    lane: tuple[str, int] | None  # (prefix, floor) of the lane when it is a grid dim
     persistent: bool
     no_x_dim: bool
     programs: int
     sms: int
     max_autotune: bool = False
-    # the tile product on the lane's own nest: a looped step's tensors span
-    # the grid and that nest alone (a sibling nest's tile is a size-1 axis)
-    lane_tile: int | None = None
+    elem_bytes: int = 4  # of the lane's accesses: bytes in flight per step
+
+
+BYTES_IN_FLIGHT = 16384  # per program and step: Little's law against ~1 us of latency
 
 
 def _ladder(start: int, limit: int, n: int = 4) -> list[int]:
@@ -98,66 +126,121 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     return [{**fixed, varying: v} for v in values]
 
 
-def _state(blocks: dict[str, int], inp: ConfigInputs) -> int:
-    tile = inp.nest_tile if inp.persistent or inp.lane_tile is None else inp.lane_tile
-    return math.prod(blocks.values()) * tile * inp.live
+def _nest_state(g: int, nest: Nest, blocks: dict[str, int], inp: ConfigInputs) -> int:
+    return g * nest.tile * math.prod(blocks.get(p, 1) for p in nest.loops) * nest.live
+
+
+def _widest(g: int, nest: Nest, inp: ConfigInputs, budget: int) -> int:
+    """The widest block of the nest's innermost seq tree under the budget,
+    from its floor up by powers of two, capped at the extent and MAX_LANE_BLOCK."""
+    inner = nest.loops[-1]
+    cap = min(inp.hints.get(inner, 1), MAX_LANE_BLOCK)
+    block = min(nest.floor, cap) or 1
+    while block * 2 <= cap and _nest_state(g, nest, {inner: block * 2}, inp) <= budget:
+        block *= 2
+    return block
 
 
 def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     """The structural candidate list: block kwargs with num_warps and
-    num_stages; the first entry is the primary pick."""
+    num_stages; the first entry is the primary pick (every nest at its widest
+    block under the budget, the grid block by bytes in flight), then per-nest
+    and per-grid alternates, not their cross product."""
     grids = _grid_blocks(inp)
     budget = PERSISTENT_STATE_BUDGET if inp.persistent else LOOP_STATE_BUDGET
     out: list[dict[str, int]] = []
     if inp.persistent:
         for g in grids:
-            if out and _state(g, inp) > budget:
+            ge = math.prod(g.values())
+            state = max((_nest_state(ge, n, {}, inp) for n in inp.nests), default=ge)
+            if out and state > budget:
                 continue
-            elems = math.prod(g.values()) * inp.nest_tile
+            elems = ge * max((n.tile for n in inp.nests), default=1)
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
-        if inp.nest_tile <= 1024:
+        if max((n.tile for n in inp.nests), default=1) <= 1024:
             # one warp reduces its tile in registers (no shared memory), as
             # Inductor's persistent INNER pick
             out.append({**out[0], "num_warps": 1})
         cap = 6 if inp.max_autotune else 4
         return _unique(out)[:cap]
-    lane = inp.lane[0] if inp.lane is not None else None
-    loops = dict.fromkeys(inp.loops, 1)
-    if lane in inp.loops:
-        ladder = _ladder(inp.lane[1], min(inp.loops[lane], MAX_LANE_BLOCK))  # type: ignore[index]
-    elif inp.loops and lane is None:
-        # no contiguous access: the first seq tree takes the ladder from 1
-        lane = next(iter(inp.loops))
-        ladder = _ladder(1, min(inp.loops[lane], MAX_LANE_BLOCK))
-    else:
-        ladder = [1]
-    lane_is_reduce = lane in inp.loops
+    looped = [n for n in inp.nests if n.loops]
+    lane_nest = max(looped, key=lambda n: n.floor * n.tile, default=None)
+
+    # a grid block every nest can hold at its floor (a tile-only nest's
+    # state is G x tile x live; a looped nest's at its floor block)
+    def fits(g: dict[str, int]) -> bool:
+        ge = math.prod(g.values())
+        return all(
+            _nest_state(ge, n, {n.loops[-1]: n.floor} if n.loops else {}, inp) <= budget
+            for n in inp.nests
+        )
+
+    grids = [g for g in grids if fits(g)] or grids[:1]
+
+    def blocks_for(
+        g: dict[str, int], widen: dict[str, int] | None = None
+    ) -> dict[str, int]:
+        ge = math.prod(g.values())
+        blocks = {p: 1 for n in looped for p in n.loops}
+        for n in looped:
+            blocks[n.loops[-1]] = _widest(ge, n, inp, budget)
+        if widen:
+            blocks.update(widen)
+        return blocks
+
+    def config(
+        g: dict[str, int], blocks: dict[str, int], stages: int = 1
+    ) -> dict[str, int]:
+        ge = math.prod(g.values())
+        step = max(
+            (ge * n.tile * math.prod(blocks[p] for p in n.loops) for n in looped),
+            default=ge,
+        )
+        warps = _num_warps(step // 128, max_num_warps=16, min_num_warps=2)
+        return {**_kw({**g, **blocks}), "num_warps": warps, "num_stages": stages}
+
+    # the primary grid block: the smallest whose lane step keeps BYTES_IN_FLIGHT
+    # per program (Little's law), within the wave rule; else the largest
+    primary_g = grids[0]
     for g in grids:
-        for block in ladder:
-            blocks = {**g, **loops}
-            if lane_is_reduce:
-                blocks[lane] = block  # type: ignore[index]
-            if _state(blocks, inp) > budget and (out or block != ladder[0]):
-                continue
-            tile = inp.lane_tile if inp.lane_tile is not None else inp.nest_tile
-            elems = math.prod(blocks.values()) * tile
-            warps = _num_warps(elems // 128, max_num_warps=16, min_num_warps=2)
-            out.append({**_kw(blocks), "num_warps": warps, "num_stages": 1})
-    out = _unique(out)
-    # the primary pick: the smallest grid block with the widest lane under budget
-    first_grid = _kw(grids[0])
-    primary = max(
-        (c for c in out if all(c[k] == v for k, v in first_grid.items())),
-        key=lambda c: c.get(f"{lane.upper()}BLOCK", 0) if lane else 0,
-        default=out[0],
+        ge = math.prod(g.values())
+        b = blocks_for(g)
+        if lane_nest is None:
+            break
+        step = ge * lane_nest.tile * math.prod(b[p] for p in lane_nest.loops)
+        primary_g = g
+        if step * inp.elem_bytes >= BYTES_IN_FLIGHT:
+            break
+    primary_blocks = blocks_for(primary_g)
+    out.append(config(primary_g, primary_blocks))
+    out.append(config(primary_g, primary_blocks, stages=2))
+    # per-nest alternates: the innermost block of one nest at a quarter and a
+    # sixteenth of its widest (the others at the primary)
+    for n in looped:
+        inner = n.loops[-1]
+        for div in (4, 16):
+            narrower = max(n.floor, primary_blocks[inner] // div)
+            if narrower < primary_blocks[inner]:
+                out.append(config(primary_g, {**primary_blocks, inner: narrower}))
+    # grid alternates with every nest at its widest for that grid block
+    for g in grids:
+        if g != primary_g:
+            out.append(config(g, blocks_for(g)))
+    # num_warps as an axis for a small-work step (<= 4096 elements per
+    # program): 1 / 2 / 4 warps, what torchao autotunes for its dim1 kernel
+    ge = math.prod(primary_g.values())
+    step = max(
+        (ge * n.tile * math.prod(primary_blocks[p] for p in n.loops) for n in looped),
+        default=ge,
     )
-    out.remove(primary)
-    out.insert(0, primary)
-    cap = 16 if inp.max_autotune else 6
-    out = out[:cap]
-    out.insert(1, {**primary, "num_stages": 2})
-    return out
+    if step <= 4096:
+        for w in (1, 2, 4):
+            if w != out[0]["num_warps"]:
+                out.append({**out[0], "num_warps": w})
+    out = _unique(out)
+    cap = 16 if inp.max_autotune else 8
+    return out[:cap]
 
 
 def _kw(blocks: dict[str, int]) -> dict[str, int]:
@@ -190,11 +273,14 @@ def step_live(reductions: list[str | None]) -> int:
 
 
 __all__ = [
+    "BYTES_IN_FLIGHT",
     "ConfigInputs",
+    "Nest",
     "LOOP_STATE_BUDGET",
     "PERSISTENT_STATE_BUDGET",
     "candidates",
     "lane_floor",
     "live_estimate",
+    "persistent_programs",
     "step_live",
 ]

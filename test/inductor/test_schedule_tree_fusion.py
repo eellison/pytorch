@@ -393,10 +393,12 @@ class TestScheduleTreeFusion(TestCase):
         cfn = self._check(fn, (scores, sinks), 1, 1, dict(rtol=1e-2, atol=1e-2))
         _, codes = run_and_get_code(cfn, scores, sinks)
         src = codes[0]
+        # the lane tree r0_ is the last tensor axis; the epilogue's tile r1_
+        # is a size-1 axis of the loop's carries
         self.assertIn("R1_BLOCK: tl.constexpr = 2048", src)
-        self.assertRegex(src, r"tl\.full\(\[XBLOCK, R0_BLOCK, 1\], float\(\"-inf\"\)")
-        self.assertNotIn("tl.full([XBLOCK, R0_BLOCK, R1_BLOCK]", src)
-        self.assertNotIn("[XBLOCK, R0_BLOCK, R1_BLOCK])", src)
+        self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
+        self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
+
     @parametrize("returned", [True, False])
     def test_held_replicated_scalar_finalize(self, returned):
         # tensorwise fp8: the global amax is a split reduction whose finalize
@@ -741,7 +743,13 @@ class TestScheduleTreeFusion(TestCase):
             any("traffic: lane R0_BLOCK segments add" in m for m in cm.output),
             [m[:300] for m in cm.output if "traffic" in m or "fused" in m][:4],
         )
-        self.assertEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
+        # the split plan is the one declined; the held move may offer another
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertFalse(
+            [r for r in fused if any(m.startswith("grid_reduce:") for m in r.moves)],
+            [(r.kernel_name, r.moves) for r in fused],
+        )
+        self.assertLessEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     def test_split_move_three_grid_trees_configure_zblock(self):
@@ -4120,40 +4128,59 @@ class TestLoopIR(TestCase):
         self.assertEqual(out.kwargs, {"XBLOCK": 1024, "YBLOCK": 1})
 
     def test_config_candidates(self):
-        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs
+        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs, Nest
 
-        # the GPT-OSS sink backward: grid x = H, y = the 16-row chunk, the
-        # B tile a body constant, the 1025-column lane loop r0_ (floor 64 at
-        # bf16); step live 3 (two sum carries and the step's loads)
+        # the GPT-OSS sink backward: grid x = H, y = the 16-row chunk, one
+        # nest with the B = 2 tile and the 1025-column lane loop r0_ (floor
+        # 64 at bf16), step live 3 (two sum carries and the step's loads)
         inp = ConfigInputs(
             grid=[("x", 16, None), ("y", 16, 16)],
-            nest_tile=2,
-            loops={"r0_": 2048},
-            lane=("r0_", 64),
-            live=3,
+            nests=[Nest(tile=2, loops=("r0_",), live=3, floor=64)],
+            hints={"r0_": 2048},
+            lane=None,
             persistent=False,
             no_x_dim=False,
             programs=1024,
             sms=132,
+            elem_bytes=2,
         )
         cfgs = candidates(inp)
         self.assertTrue(all(c["YBLOCK"] == 16 for c in cfgs))
         self.assertTrue(all(c["R0_BLOCK"] >= 64 for c in cfgs))
-        # the primary pick: XBLOCK 1 with the widest lane under the budget
-        # (16 * 2 * L * 3 <= 32768 -> L <= 341: 256, the measured best; 512
-        # spills), then its num_stages 2 twin
+        # the primary pick: the widest lane under the budget (16 * 2 * L * 3
+        # <= 32768 -> L <= 341: 256, the measured best; 512 spills) at the
+        # smallest grid block that keeps 16 KB in flight, then its
+        # num_stages 2 twin, then the per-nest and per-grid alternates
         self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
         self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
         self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs
-        self.assertLessEqual(len(cfgs), 7)
+        self.assertLessEqual(len(cfgs), 8)
         self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
+        # sibling nests do not add: the held move's replicated 1024-partial
+        # finalize beside its 4096-column stream, each at its own widest
+        # block (one shot for the finalize), the stream's budget untouched
+        held = ConfigInputs(
+            grid=[("x", 2048, None)],
+            nests=[
+                Nest(tile=1, loops=("r0_",), live=2, floor=32),
+                Nest(tile=1, loops=("r1_",), live=2),
+            ],
+            hints={"r0_": 4096, "r1_": 1024},
+            lane=None,
+            persistent=False,
+            no_x_dim=True,
+            programs=2048,
+            sms=132,
+        )
+        cfgs = candidates(held)
+        self.assertEqual((cfgs[0]["R0_BLOCK"], cfgs[0]["R1_BLOCK"]), (2048, 1024))
+        self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs))
         # a persistent kernel varies the grid block under the state budget
         per = ConfigInputs(
             grid=[("x", 4096, None)],
-            nest_tile=1024,
-            loops={},
+            nests=[Nest(tile=1024, loops=(), live=3)],
+            hints={},
             lane=None,
-            live=3,
             persistent=True,
             no_x_dim=False,
             programs=4096,
@@ -4166,18 +4193,27 @@ class TestLoopIR(TestCase):
         # three grid trees: every candidate names ZBLOCK (Inductor's reduction
         # generator never does, which left it None in a 3-D split-move kernel)
         three = dataclasses.replace(
-            inp, grid=[("x", 64, None), ("y", 16, 16), ("z", 8, None)], lane=("r0_", 64)
+            inp, grid=[("x", 64, None), ("y", 16, 16), ("z", 8, None)]
         )
         cfgs = candidates(three)
         self.assertTrue(all(c["ZBLOCK"] == 1 and c["YBLOCK"] == 16 for c in cfgs))
-        # a scalar grid keeps XBLOCK 1; no lane: the first loop takes the
-        # ladder from 1 (1, 4, 16, 64), the primary its top
-        scalar = dataclasses.replace(
-            inp, grid=[("x", 64, None)], no_x_dim=True, lane=None
+        # a scalar grid keeps XBLOCK 1; a nest without a lane floor takes its
+        # innermost loop from 1 up: 2048 under the budget
+        scalar = ConfigInputs(
+            grid=[("x", 64, None)],
+            nests=[Nest(tile=2, loops=("r0_",), live=3)],
+            hints={"r0_": 2048},
+            lane=None,
+            persistent=False,
+            no_x_dim=True,
+            programs=64,
+            sms=132,
         )
         cfgs = candidates(scalar)
         self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs))
-        self.assertEqual([c["R0_BLOCK"] for c in cfgs[:2]], [64, 64])
+        self.assertEqual(cfgs[0]["R0_BLOCK"], 2048)
+        # a small-work step (2 x 2048 = 4096 elements) offers 1 / 2 / 4 warps
+        self.assertTrue({1, 2, 4} <= {c["num_warps"] for c in cfgs}, cfgs)
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator

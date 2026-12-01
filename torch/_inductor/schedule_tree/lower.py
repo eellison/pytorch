@@ -787,6 +787,9 @@ class _Recorder(DefaultHandler):
             out_dtypes = (dtype,)
             mid_rtype, mid_dtypes = rtype, ()
         done: list[Dim] = []
+        axes: OrderedSet[Dim] = OrderedSet()
+        for level in levels:
+            axes.update(level if isinstance(level, list) else [level.dim])
         for i, level in enumerate(levels):
             last = i == len(levels) - 1
             lrt = rtype if last or not arg else mid_rtype
@@ -840,7 +843,7 @@ class _Recorder(DefaultHandler):
                 vals = outs
                 done.extend(level)
             else:
-                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done)
+                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done, axes)
                 done.append(level.dim)
         for o in vals:
             self.lw.rtype_of[o] = rtype
@@ -1027,11 +1030,15 @@ class _Recorder(DefaultHandler):
         out_dtypes: tuple[Any, ...],
         vals: tuple[Any, ...],
         done: list[Dim],
+        axes: OrderedSet[Dim],
     ) -> tuple[Any, ...]:
         """Accumulate `vals` across `lp` as explicit iter args, one per carried
         component: identity splats before the loop over the dims the values
         still span (not the `done` dims they were already reduced over) and a
-        Fold in the body yielded back. A carry spanning the loop dim is
+        Fold in the body yielded back. The carry spans the grid dims, the
+        values' dims, the reduction's own `axes` and the loops it sits in: a
+        sibling nest's tile is a size-1 axis of it, not a factor of every
+        step's work. A carry spanning the loop dim is
         tail-guarded (the Fold is masked) and reduced over the loop axis after
         the loop; one that does not (the loop dim is `done`: a per-step
         chunk was reduced in the body) is unmasked and final. Recording
@@ -1053,12 +1060,20 @@ class _Recorder(DefaultHandler):
         n = len(accd)
         body = next(r for r in self.region.chain() if r.loop is lp)
         inside = body.loops
+        vspan: OrderedSet[Dim] = OrderedSet()
+        for v in vals:
+            vspan |= self.lw.span_of(v)
+        grid = prog.grid_dims
         dims = [
             d
             for d in prog.dims
             if d in self.lw.vector
             and not any(d is x for x in done)
-            and (not self.lw.is_loop(d) or any(d is l.dim for l in inside))
+            and (
+                d in grid
+                or (not self.lw.is_loop(d) and (d in vspan or d in axes))
+                or any(d is l.dim for l in inside)
+            )
         ]
         carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
@@ -1072,9 +1087,7 @@ class _Recorder(DefaultHandler):
         reds = tuple(prog.value() for _ in out_dtypes)
         self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
         span = self.lw.span
-        vspan = self.lw.span_of(mask)
-        for v in vals:
-            vspan |= self.lw.span_of(v)
+        vspan = vspan | self.lw.span_of(mask)
         for out, dt in zip(outs, accd):
             self.lw.define(out, OrderedSet(dims) | vspan, dt, body)
         ress = finish(outs)
