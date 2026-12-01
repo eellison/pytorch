@@ -807,6 +807,19 @@ def try_fuse(
     absorbed = _absorbed(a) + _absorbed(b)
     finalizes = finalizes or {}
     member_names = OrderedSet(s.get_name() for s in members)
+    # the wrapper writes an absorbed finalize's output after the kernel: a
+    # member downstream of one would read it inside the kernel
+    taken = OrderedSet(f.get_name() for f in absorbed)
+    for m in members:
+        if reads := taken & m.ancestors:
+            log.debug(
+                "schedule_tree: %s + %s rejected: %s reads absorbed finalize %s",
+                a.get_name(),
+                b.get_name(),
+                m.get_name(),
+                ", ".join(sorted(reads)),
+            )
+            return None
     pending: list[tuple[BaseSchedulerNode, SchedulerNode]] = []
     for s in members:
         f = finalizes.get(s)
