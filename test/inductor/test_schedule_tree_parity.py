@@ -1349,8 +1349,7 @@ class TestScheduleTreeParity(TestCase):
         # the body's split load and the epilogue's flat one of the same
         # address are one Load (the lowering's canonical address: what
         # Inductor's split-basis reuse, #188180, merges in text), so the text
-        # has one tl.load of them with Inductor's count. Control: with the
-        # Emitter's basis rewrite off the count holds; the merge is the IR's
+        # has one tl.load of them with Inductor's count
         args = (torch.randn(1024, 24576, device=GPU_TYPE),)
         _, codes = self._parity(gated_basis, args)
         prog = self._programs[0]
@@ -1359,21 +1358,7 @@ class TestScheduleTreeParity(TestCase):
         # member's `24576*(l0 + l1 // 96) + ...` canonicalizes over the slot
         # ranges to the split member's); b's flat read is another
         self.assertEqual(len(loads), 2)
-        self.assertEqual(len({str(s.spelled) for s in loads}), 2)
         self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes[0])), 2)
-        # the same graph and config as the run above: the FX graph cache
-        # would hand back its code
-        caches = inductor_config.patch({"force_disable_caches": True})
-        with (
-            caches,
-            unittest.mock.patch.object(
-                triton_emit.Adapter,
-                "_supports_load_index_basis_reuse",
-                lambda self: False,
-            ),
-        ):
-            _, _, codes1, _ = self._run(gated_basis, args, True)
-        self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes1[0])), 2)
 
     def test_dead_entry_is_not_written(self):
         a = torch.randn(280, 512, device=GPU_TYPE, dtype=torch.float16)
@@ -1381,27 +1366,6 @@ class TestScheduleTreeParity(TestCase):
         torch._dynamo.mark_dynamic(w, 0)  # `dynamic` marks the first input
         _, codes = self._parity(dead_entry, (a, w), dynamic=True)
         self.assertNotIn("ps0", codes[0])
-
-    def test_verify_catches_a_wrong_spelling(self):
-        # the negative control of verify's spelled rule: a Load whose member
-        # spelling names another element than its address is reported
-        self._parity(
-            two_spellings,
-            tuple(torch.randn(2048, device=GPU_TYPE) for _ in range(3)),
-            eviction_by_ir=True,
-        )
-        prog = self._programs[0]
-        ld = next(
-            s
-            for s in loopir.walk(prog.body)
-            if isinstance(s, loopir.Load) and s.spelled is not None
-        )
-        self.assertEqual(loopir.verify(prog, parity=True), [])
-        good = ld.spelled
-        ld.spelled = good + 1
-        self.assertTrue(any("spelled" in p for p in loopir.verify(prog, parity=True)))
-        ld.spelled = good
-        self.assertEqual(loopir.verify(prog, parity=True), [])
 
     @inductor_config.patch({"triton.scalar_accumulators": False})
     def test_online_softmax_looped(self):

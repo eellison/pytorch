@@ -32,15 +32,9 @@ from torch.utils._triton import get_triton_version
 
 from .. import config, ir
 from ..codegen.common import CSEVariable, DeferredLine
-from ..codegen.simd import (
-    CantSplit,
-    constant_repr,
-    DerivedIterationRangesRoot,
-    IterationRangesRoot,
-)
+from ..codegen.simd import CantSplit, constant_repr, IterationRangesRoot
 from ..codegen.triton import (
     is_sympy_integer_like,
-    TritonCSE,
     TritonKernel,
     TritonOverrides,
     TritonSymbols,
@@ -247,20 +241,6 @@ class Adapter(TritonKernel):
             )
         return trees
 
-    def _supports_load_index_basis_reuse(self) -> bool:
-        """TritonKernel's rule minus its own-class check: a reduction kernel's
-        flat load of a buffer already loaded through a complete split basis
-        in the live CSE scope is spelled on that basis (#188180); the Emitter
-        clears the bases where TritonKernel invalidates, at a loop close."""
-        return (
-            self.features.is_reduction()
-            and not self.cooperative_reduction
-            and not any(
-                isinstance(tree, DerivedIterationRangesRoot)
-                for tree in self.range_trees
-            )
-        )
-
     @property
     def loop_prefixes(self) -> OrderedSet[str]:
         """Not cached: a LoopIR pass may run between construction and emission
@@ -427,11 +407,7 @@ class Emitter:
                 yield from Emitter.loads_in_scope(st.body, (scope[0], st.pred))
 
     def address(self, s: Load | Store) -> sympy.Expr:
-        """The address TritonKernel spells: in the recording member's own
-        coordinates when the statement carries them (`spelled`), else the
-        program's indices."""
-        if s.spelled is not None:
-            return s.spelled.xreplace(self.sub)
+        """The address in the program's indices, indirect symbols bound."""
         return s.index.xreplace(self.sub)
 
     def source(self, body_only: bool = False) -> str:
@@ -998,7 +974,6 @@ class Emitter:
 
     def _load(self, code, s, ptr, name, dtype, index, mask) -> None:
         k = self.k
-        index = k._reuse_load_index_basis(name, index)
         is_gathered = gathered(s.index, self.p)
         scalar = is_sympy_integer_like(index)
         unspec = should_unwrap_unspec_arg(name)
@@ -1476,10 +1451,6 @@ class Emitter:
             for key in [key for key, v in d.items() if v not in self.outside]:
                 del d[key]
             e = e.parent
-        cse = self.k.cse
-        if not isinstance(cse, TritonCSE):
-            raise AssertionError(f"expected TritonCSE, got {type(cse).__name__}")
-        cse._load_index_states.clear()  # TritonCSE.invalidate's half
 
     def loop(self, env: Env, lp: Loop) -> None:
         """The loop body is built in a child env and spliced after the parent
