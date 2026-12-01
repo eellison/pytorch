@@ -1053,6 +1053,14 @@ class _Recorder(DefaultHandler):
         vspan = self.lw.span_of(mask)
         for v in vals:
             vspan |= self.lw.span_of(v)
+        # a carry lives across every step of a loop nested inside lp, so it
+        # cannot vary along that loop's dim (the nest order is the tree's;
+        # the member would need the inner loop outside)
+        for d in vspan:
+            if self.lw.is_loop(d) and not any(d is x for x in dims):
+                raise NotImplementedError(
+                    f"schedule_tree: carry across {lp.dim} varies along inner loop {d}"
+                )
         for out, dt in zip(outs, accd):
             self.lw.define(out, OrderedSet(dims) | vspan, dt, body)
         ress = finish(outs)

@@ -645,6 +645,34 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(value_spans(dims, axis, ("1", "R1_BLOCK")), [r1])
         self.assertEqual(value_spans(dims, axis, ("R0_BLOCK", "R1_BLOCK")), [r0, r1])
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_carry_across_an_inner_loop_declines(self):
+        # layernorm-backward pieces (sum_sum_7ce96d2e23ba): a column sum over
+        # (batch, rows) and a per-row sum over the columns. The pair's nest
+        # puts the columns loop outside the batch loop, where the row sum's
+        # carry would vary along the inner loop: the lowering declines, and
+        # the kernels stay as mode off has them
+        B, S, D = 8, 1024, 512
+
+        def fn(x, m, w, g, r):
+            a = x.float().view(B, S, D) * 0.0442 * (m.float() * 1.1111)
+            s1 = (a * (g * r)).sum((0, 1))
+            s2 = (a * w * g).sum(2, keepdim=True)
+            return s1, a * w * r + s2 * g * 2.0
+
+        args = (
+            torch.randn(B * S, D, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.rand(B, S, D, device=GPU_TYPE) < 0.9,
+            torch.randn(D, device=GPU_TYPE),
+            torch.randn(B, S, D, device=GPU_TYPE),
+            torch.randn(B, S, 1, device=GPU_TYPE),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
