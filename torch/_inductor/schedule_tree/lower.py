@@ -226,7 +226,10 @@ class _Recorder(DefaultHandler):
         num_reduction over-counts)."""
         if not isinstance(expr, sympy.Expr):
             return expr
-        expr = sympy_subs(expr, (self.leaf.spell or {}) if spell else self.leaf.subs)
+        if spell:
+            expr = sympy_subs(expr, self.leaf.spell or {})
+        else:
+            expr = self.lw.canon_index(sympy_subs(expr, self.leaf.subs))
         ind = self.lw.prog.indirect
         subs = {}
         for sym in expr.free_symbols:
@@ -1147,6 +1150,7 @@ class Lowering:
             d for d in real.dims if tensor_axes(real)[d.name] is not None
         )
         self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
+        self.slot_subs: dict[sympy.Symbol, sympy.Expr] = {}  # whole-dim slot -> chain
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
         chunked = [g.dim for g in real.grid if g.chunk is not None]
@@ -1438,9 +1442,50 @@ class Lowering:
             i = j + 1
         return out
 
+    def split_chain(self, d: Dim) -> list[Index] | None:
+        """The dim's finest contiguous split chain among the program's slots,
+        inner to outer, divisor 1 up to the extent; None when there is none."""
+        sv = V.graph.sizevars
+        slots = [
+            ix for ix in self.prog.indices if ix.dim is d and ix.length != d.extent
+        ]
+        chain: list[Index] = []
+        at = sympy.S.One
+        while not sv.statically_known_equals(at, d.extent):
+            nxt = [ix for ix in slots if sv.statically_known_equals(ix.divisor, at)]
+            if not nxt:
+                return None
+            ix = min(nxt, key=lambda ix: sv.optimization_hint(ix.length))
+            slots.remove(ix)
+            chain.append(ix)
+            at = sv.simplify(at * ix.length)
+        return chain
+
+    def canon_index(self, expr: sympy.Expr) -> sympy.Expr:
+        """One spelling per address: a whole-dim slot written in its dim's
+        split chain (`slot_subs`) and the slots' ranges applied, the two steps
+        of Inductor's _reuse_load_index_basis that make two members' loads
+        of one address print alike (`(96*l0 + l1) // 96` is `l0`)."""
+        expr = expr.xreplace(self.slot_subs)
+        ranges = {ix.sym: ix.length for ix in self.prog.indices}
+        if expr.free_symbols & OrderedSet(ranges):
+            expr = V.graph.sizevars.simplify_with_ranges(expr, ranges)
+        return expr
+
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
+        # one address, one spelling: a whole-dim slot is written in the dim's
+        # split chain where the program has one (Inductor's
+        # _reuse_load_index_basis rewrites the flat coordinate the same way
+        # so the two loads CSE); canon() applies it to every body index
+        for ix in self.prog.indices:
+            if ix.divisor == 1 and ix.length == ix.dim.extent:
+                chain = self.split_chain(ix.dim)
+                if chain:
+                    self.slot_subs[ix.sym] = sum(
+                        (c.sym * c.divisor for c in chain), sympy.S.Zero
+                    )
         if any(g.chunk is not None for g in self.prog.grid):
             self.name_like_inductor()
         root = Region(self.prog.body, None, None)
@@ -1512,7 +1557,7 @@ class Lowering:
         subs = dict(zip(c.vars, consumer.exprs()))
         read_map = None
         for orig, d in maps.items():
-            if sympy_subs(orig, subs) == index:
+            if self.canon_index(sympy_subs(orig, subs)) == index:
                 read_map = d
                 break
         if read_map is None:
