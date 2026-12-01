@@ -631,6 +631,20 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
         self._close(out, fn(*args), dict(rtol=2e-2, atol=0.1))  # eager: bf16 ops
 
+    def test_store_spans_of_a_per_program_scalar(self):
+        # the dims a stored value varies along, by its tile shape: a
+        # per-program scalar (an index of a scalar grid dim, as the position
+        # table's iota in mean_mean_d52678a47406) has rank 0 and spans none
+        from torch._inductor.schedule_tree.triton_emit import value_spans
+
+        x, r0, r1 = loopir.Dim("x", 1000), loopir.Dim("r0_", 256), loopir.Dim("r1_", 8)
+        dims = [x, r0, r1]
+        axis = {x: None, r0: 0, r1: 1}
+        self.assertEqual(value_spans(dims, axis, ()), [])
+        self.assertEqual(value_spans(dims, axis, ("R0_BLOCK", "1")), [r0])
+        self.assertEqual(value_spans(dims, axis, ("1", "R1_BLOCK")), [r1])
+        self.assertEqual(value_spans(dims, axis, ("R0_BLOCK", "R1_BLOCK")), [r0, r1])
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over

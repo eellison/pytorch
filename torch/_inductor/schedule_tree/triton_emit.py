@@ -363,6 +363,18 @@ class Adapter(TritonKernel):
         return not self.real.tails.get(tree.prefix, True)
 
 
+def value_spans(dims: list[Dim], axis: dict[Dim, int | None], shape: Any) -> list[Dim]:
+    """The dims a value's tile shape varies along: the ones with a tensor axis
+    the shape has a non-unit size at. A per-program scalar (an index of a
+    scalar grid dim) has rank 0 and spans none."""
+    shape = tuple(shape or ())
+    return [
+        d
+        for d in dims
+        if (a := axis[d]) is not None and a < len(shape) and str(shape[a]) != "1"
+    ]
+
+
 class Emitter:
     """Walks a Program and drives the Adapter: writes the prologue per dim,
     binds index entries and masks, emits loops with carried accumulators,
@@ -1099,11 +1111,7 @@ class Emitter:
             self.outside.add(v)  # TritonKernel.store's outside value (5528-5529)
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
-        spans = OrderedSet(
-            d
-            for d in self.p.dims
-            if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
-        )
+        spans = OrderedSet(value_spans(self.p.dims, k.axis, v.shape))
         saved = k.active
         if k.parity:
             # as TritonKernel: a store inside the reduction sees every tree (an
@@ -1590,4 +1598,4 @@ class TreeComboKernel(ComboKernel):
         super().call_kernel(name)
 
 
-__all__ = ["Adapter", "Emitter", "TreeComboKernel"]
+__all__ = ["Adapter", "Emitter", "TreeComboKernel", "value_spans"]
