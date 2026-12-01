@@ -472,6 +472,26 @@ class TestScheduleTreeFusion(TestCase):
         self.assertNotIn("r1_numel + r1_index", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
+    def test_split_move_grid_atoms_collapse_in_a_reduction(self):
+        # Longformer: a permuted clone and its column sum over (S, B). The
+        # split move chunks S onto the grid; the clone's two column atoms (H,
+        # D) would be two more grid trees, but Inductor's reduction heuristics
+        # name x and y alone (never a ZBLOCK), so they collapse into one
+        B, H, S, D = 8, 12, 1024, 64
+
+        def fn(x):
+            y = x.permute(2, 0, 1, 3).contiguous().view(S, B, H * D)
+            return y, y.sum((0, 1), dtype=torch.float32)
+
+        x = torch.randn(B, H, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
+        src = next(c for c in codes if "ws_ptr" in c)
+        self.assertNotIn("ZBLOCK", src)
+        self._close(out, fn(x), dict(rtol=1e-2, atol=1e-2))
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over

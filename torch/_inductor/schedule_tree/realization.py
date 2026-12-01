@@ -821,21 +821,30 @@ def _realize_generalized_levels(
     pinned: dict[str, int] = {}  # a chunked grid prefix -> its chunk
     if pw_trees is None:
         scores = None
-        pw_trees = [(p, kernel.sizes[a]) for p, a in zip(("x", "y", "z"), grid)]
-        slots.update(
-            {
-                a: (p, sympy.S.One, kernel.sizes[a])
-                for p, a in zip(("x", "y", "z"), grid)
-            }
-        )
-        for i, (p, a) in enumerate(zip(("x", "y", "z"), grid)):
-            if a in chunked:
-                lo, rows, pinned[p] = chunked[a]
-                pw_trees[i], slots[a] = (
-                    (p, rows),
-                    (p, sympy.Integer(pinned[p]), kernel.sizes[a]),
-                )
-                slots[lo] = (p, sympy.S.One, sympy.Integer(pinned[p]))
+        # Inductor's heuristics name the pointwise blocks of a reduction
+        # kernel x and y, of a pointwise kernel x, y and z: the outer plain
+        # atoms beyond that collapse into one tree (Inductor's collapse_dims,
+        # its leading dims merged); a chunked atom keeps its own tree
+        plain = [a for a in grid if a not in chunked]
+        keep = max((2 if n_r else 3) - (len(grid) - len(plain)), 1)
+        merged = plain[keep - 1 :] if len(plain) > keep else []
+        groups = [
+            merged if a in merged else [a]
+            for a in grid
+            if a not in merged or a == merged[0]
+        ]
+        pw_trees = []
+        for p, atoms in zip(("x", "y", "z"), groups):
+            extent = sympy.S.One
+            for a in atoms:
+                if a in chunked:
+                    lo, extent, pinned[p] = chunked[a]
+                    slots[lo] = (p, sympy.S.One, sympy.Integer(pinned[p]))
+                    slots[a] = (p, sympy.Integer(pinned[p]), kernel.sizes[a])
+                else:
+                    slots[a] = (p, extent, kernel.sizes[a])
+                    extent = sv.simplify(extent * kernel.sizes[a])
+            pw_trees.append((p, extent))
         if not grid:
             pw_trees = [("x", sympy.S.One)]
     if sum(r == "tile" for r in roles.values()) > 1 and len(pw_trees) > 1:
