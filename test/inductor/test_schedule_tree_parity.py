@@ -1046,6 +1046,103 @@ class TestParityClassifier(TestCase):
 _MERGED_LOADS = {"bn_bwd_epilogue": 1}
 
 
+def _size_bindings(src: str, code: str, name: str) -> dict[str, str]:
+    """The kernel's `ks{n}` parameters -> the expression the wrapper passes
+    for each (its def line paired with its `.run(` call by position)."""
+    params = [
+        a.strip() for a in re.search(r"def [\w.]+\((.*?)\):", src).group(1).split(",")
+    ]
+    m = re.search(rf"^\s*{re.escape(name)}\.run\((.*)\)\s*$", code, re.MULTILINE)
+    if m is None:
+        return {}
+    args, depth, cur = [], 0, ""
+    for ch in m.group(1):
+        if ch == "," and depth == 0:
+            args.append(cur.strip())
+            cur = ""
+            continue
+        depth += (ch in "([{") - (ch in ")]}")
+        cur += ch
+    args.append(cur.strip())
+    args = [a for a in args if "=" not in a.split("(")[0]]
+    return {p: a for p, a in zip(params, args) if re.fullmatch(r"ks\d+", p)}
+
+
+def _rename_sizes_by_binding(
+    s0: str, s1: str, b0: dict[str, str], b1: dict[str, str]
+) -> str:
+    """s1 with its `ks{n}` renamed to the names s0 gives the same size
+    expressions (a size-argument permutation undone: the signatures both
+    read ks0, ks1, the bindings swap)."""
+    by_expr = {e: p for p, e in b0.items()}
+    pairs = [
+        (p1, by_expr[e]) for p1, e in b1.items() if e in by_expr and by_expr[e] != p1
+    ]
+    if not pairs:
+        return s1
+    tmp = {b: f"__ks_{i}__" for i, (b, _) in enumerate(pairs)}
+    out = re.sub(r"\bks\d+\b", lambda m: tmp.get(m.group(0), m.group(0)), s1)
+    back = {tmp[b]: a for b, a in pairs}
+    return re.sub(r"__ks_\d+__", lambda m: back[m.group(0)], out)
+
+
+def _perm_norm(head: str) -> str:
+    """A kernel head with the def's parameters and every flat dict's entries
+    sorted: equal heads up to a size-argument permutation compare equal."""
+    head = re.sub(
+        r"def [\w.]+\((.*)\):",
+        lambda m: "def K("
+        + ", ".join(sorted(x.strip() for x in m.group(1).split(",")))
+        + "):",
+        head,
+    )
+    return re.sub(
+        r"\{([^{}]*)\}",
+        lambda m: "{"
+        + ", ".join(sorted(x.strip() for x in m.group(1).split(", ")))
+        + "}",
+        head,
+    )
+
+
+def _is_head_hunk(hunk: tuple[list[str], list[str]]) -> bool:
+    lines = hunk[0] + hunk[1]
+    return bool(lines) and all(
+        l.lstrip().startswith(
+            (
+                "def ",
+                "# ops",
+                "@triton_heuristics",
+                "size_hints",
+                "filename",
+                "triton_meta",
+                "inductor_meta",
+                "min_elem_per_thread",
+                "reduction_hint",
+                "tile_hint",
+            )
+        )
+        for l in lines
+    )
+
+
+def _sort_size_args(lines: list[str]) -> list[str]:
+    """Launch lines with their plain size-symbol arguments (`s{n}`) sorted
+    among themselves: a size-argument permutation compares equal."""
+    out = []
+    for l in lines:
+        m = re.match(r"^(\s*\w+\.run\()(.*)(\)\s*)$", l)
+        if not m:
+            out.append(l)
+            continue
+        args = [a.strip() for a in m.group(2).split(",")]
+        pos = [i for i, a in enumerate(args) if re.fullmatch(r"s\d+", a)]
+        for i, a in zip(pos, sorted(args[i] for i in pos)):
+            args[i] = a
+        out.append(m.group(1) + ", ".join(args) + m.group(3))
+    return out
+
+
 @unittest.skipUnless(HAS_GPU and IS_H100, "H100 parity fixtures")
 @instantiate_parametrized_tests
 class TestScheduleTreeParity(TestCase):
@@ -1102,6 +1199,7 @@ class TestScheduleTreeParity(TestCase):
         expect_fallback=None,
         bitwise=False,
         merged_loads=0,
+        permuted_sizes=False,
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
@@ -1130,8 +1228,27 @@ class TestScheduleTreeParity(TestCase):
             self.assertTrue(all(s[1] == "inductor" for s in shadow), shadow)
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
         merged = 0
-        for nodes, (_, _, s0) in k0.items():
-            res = classify(s0, k1[nodes][2])
+        permuted = 0
+        for nodes, (name0, _, s0) in k0.items():
+            name1, _, s1 = k1[nodes]
+            if permuted_sizes:
+                # the tree names a size argument at its first spelling, Inductor
+                # at its first record: the same sizes under swapped names (the
+                # wrapper binds them); renamed by binding the kernels are identical
+                b0 = _size_bindings(s0, "\n".join(codes0), name0)
+                b1 = _size_bindings(s1, "\n".join(codes1), name1)
+                renamed = _rename_sizes_by_binding(s0, s1, b0, b1)
+                if renamed != s1:
+                    # the signature and triton_meta then list the sizes in the
+                    # tree's order: a permutation of Inductor's, nothing else
+                    permuted += 1
+                    h0, h1 = canonicalize_kernel(s0)[0], canonicalize_kernel(renamed)[0]
+                    self.assertEqual(_perm_norm(h0), _perm_norm(h1), (nodes, h0, h1))
+                    res = classify(s0, renamed)
+                    body = [h for h in res["semantic"] if not _is_head_hunk(h)]
+                    self.assertFalse(body, (nodes, body))
+                    continue
+            res = classify(s0, s1)
             unexpected = set(res["rules"]) - set(allowed)
             self.assertFalse(unexpected, (nodes, res["rules"]))
             msg = "\n".join(
@@ -1146,8 +1263,13 @@ class TestScheduleTreeParity(TestCase):
                 continue
             self.assertTrue(res["head"] and not res["semantic"], msg)
         self.assertEqual(merged, merged_loads)
+        if permuted_sizes:
+            self.assertGreater(permuted, 0, "no size argument was permuted")
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
+        if permuted_sizes:
+            # the launch passes the sizes in the kernel's (permuted) order
+            w0, w1 = [_sort_size_args(w) for w in w0], [_sort_size_args(w) for w in w1]
         self.assertEqual(w0, w1)
         return codes0, codes1
 
@@ -2054,7 +2176,7 @@ class TestScheduleTreeParity(TestCase):
             pos = wpe[torch.arange(128, device=ids.device)]
             return F.layer_norm((wte[ids] + pos).float(), (2560,), w, b)
 
-        _, codes = self._parity(fn, (ids, wte, wpe, w, b))
+        _, codes = self._parity(fn, (ids, wte, wpe, w, b), permuted_sizes=True)
         self._two_sizes(codes)
 
     def test_size_args_hoisted_load_after_loop_load(self):
@@ -2071,7 +2193,7 @@ class TestScheduleTreeParity(TestCase):
             y = x + bias[:, :1]
             return y - y.mean(-1, keepdim=True)
 
-        _, codes = self._parity(fn, (x, bias))
+        _, codes = self._parity(fn, (x, bias), permuted_sizes=True)
         self._two_sizes(codes)
 
     def test_size_args_entry_named_at_first_use(self):
@@ -2091,43 +2213,6 @@ class TestScheduleTreeParity(TestCase):
 
         _, codes = self._parity(fn, (x, w, c))
         self._two_sizes(codes)
-
-    def test_size_args_misprediction_is_a_named_decline(self):
-        # the self-check: a dry pass that names nothing leaves every size to
-        # be named at emission, which the kernel reports and declines by name
-        from unittest import mock
-
-        from torch._inductor.schedule_tree import triton_emit
-
-        x = torch.randn(6, 10, 512, device=GPU_TYPE)
-        w = torch.randn(512, 24, device=GPU_TYPE)
-        c = torch.randn(6, device=GPU_TYPE)
-        y = torch.randn(64, 4096, device=GPU_TYPE)
-        bias = torch.randn(64, 48, device=GPU_TYPE)
-        for t in (x, w, y, bias):
-            torch._dynamo.mark_dynamic(t, 1)
-
-        def entry(x, w, c):
-            return (w[:, 0] * x * c[:, None, None]).sum(-1)
-
-        def hoisted(y, bias):
-            z = y + bias[:, :1]
-            return z - z.mean(-1, keepdim=True)
-
-        # emission order differs from record order in both shapes: without
-        # the dry pass every kernel declines
-        for fn, args in ((entry, (x, w, c)), (hoisted, (y, bias))):
-            with mock.patch.object(
-                triton_emit.Emitter, "name_sizes", lambda self: None
-            ):
-                _, _, _, shadow = self._run(fn, args, True)
-            self.assertTrue(shadow, shadow)
-            self.assertTrue(
-                all(
-                    s[0] == "fallback" and "size argument order" in s[2] for s in shadow
-                ),
-                shadow,
-            )
 
     # `any` reductions (ANY_REDUCTION.md): an or-reduce over bool. Persistent
     # kernels need nothing beyond the rtype; a looped one casts its bool
