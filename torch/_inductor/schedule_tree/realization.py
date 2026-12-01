@@ -56,6 +56,20 @@ if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
 
 
+@dataclasses.dataclass(frozen=True)
+class LaneInfo:
+    """A looped generalized kernel's lane: the stride-1 atom of its largest
+    accesses, the block that spans it, the block's full-line floor, the
+    element size of the access that made it the lane, and whether that
+    access's row stride is a whole number of 32-byte sectors."""
+
+    atom: str
+    block: str
+    floor: int
+    elem_bytes: int
+    aligned: bool
+
+
 @dataclasses.dataclass
 class InductorPlan:
     """What the emitter hands TritonKernel to be the kernel Inductor builds."""
@@ -85,9 +99,7 @@ class InductorPlan:
     # the chunked-grid plan (Inductor's mix-order kernel): rows per program
     # of the chunked x dim (RSPLIT_SIZE); None otherwise
     chunk: int | None = None
-    # a looped generalized kernel's lane tree: (block name, its floor in
-    # elements, element bytes of the accesses that made it the lane)
-    lane_block: tuple[str, int, int] | None = None
+    lane: LaneInfo | None = None  # a looped generalized kernel's lane tree
     # a looped generalized kernel's tile trees: prefix -> the block, a body
     # constant the Adapter writes (a tile is reduced in one tl.sum)
     tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -734,7 +746,7 @@ def _realize_generalized_levels(
     nodes = [m.snode for m in members]
     device = V.graph.get_current_device_or_throw()
     lane = _lane_atom(members)
-    lane_atom, lane_elem = lane if lane is not None else (None, 0)
+    lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
     # the lane in the grid: the program holds that many rows for its loads
     # to fill a line, and every nest's state multiplies by them
     grid_floor = 1
@@ -745,6 +757,7 @@ def _realize_generalized_levels(
     live = 2  # of a persistent nest: its carries and the tiles it keeps
     loop_live = 2  # of a looped step: its carries and the step's loads
     nest_tile = 1
+    lane_tile: int | None = None  # the tiles on the lane's own path
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
         # member may reduce one level and be parallel along another, which a
@@ -781,22 +794,11 @@ def _realize_generalized_levels(
             if roles_atom[a] == "tile":
                 tiles *= next_power_of_2(int(extent))
         nest_tile = max(nest_tile, tiles)
+        if lane_atom in path or (lane_tile is None and any(roles_atom[a] == "seq" for a in rest)):
+            lane_tile = tiles
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
-    # a loop body's tensors (its carries, the values it combines) span every
-    # reduce tree of the kernel: a tile level of another nest multiplies that
-    # nest's work by the tile; declined until carries are scoped per nest
-    tile_levels = [a for a, r in roles_atom.items() if r == "tile"]
-    for path in paths:
-        if not any(roles_atom.get(a) == "seq" for a in path):
-            continue
-        foreign = [a for a in tile_levels if a not in path]
-        if foreign:
-            return (
-                None,
-                f"tile level {foreign[0]} of another nest spans the loop of {path} (per-nest carries)",
-            )
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
     if lane_atom is not None and lane_atom in levels:
@@ -913,7 +915,7 @@ def _realize_generalized_levels(
         if r == "tile" and not persistent
     }
     min_blocks = {f"{p.upper()}BLOCK": chunk for p, chunk in pinned.items()}
-    lane_block = None
+    lane_info = None
     lane_prefix = None
     if lane_atom is not None:
         lane_prefix = r_prefix.get(lane_atom)
@@ -932,8 +934,10 @@ def _realize_generalized_levels(
         block = f"{lane_prefix.upper()}BLOCK"
         min_blocks[block] = max(min_blocks.get(block, 1), floor)
         lane_cfg = (lane_prefix, min_blocks[block])
-        if not persistent:
-            lane_block = (block, min_blocks[block], lane_elem)
+        if not persistent and lane_atom is not None:
+            lane_info = LaneInfo(
+                lane_atom, block, min_blocks[block], lane_elem, lane_aligned
+            )
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -949,6 +953,7 @@ def _realize_generalized_levels(
         configs = ConfigInputs(
             grid=[(p, next_power_of_2(_hint(n)), pinned.get(p)) for p, n in pw_trees],
             nest_tile=nest_tile,
+            lane_tile=lane_tile if lane_tile is not None else nest_tile,
             loops={
                 p: next_power_of_2(_hint(numels[p]))
                 for p, r in roles.items()
@@ -970,7 +975,7 @@ def _realize_generalized_levels(
         no_x_dim=scalar,
         min_blocks=min_blocks,
         persistent_hint=persistent_hint,
-        lane_block=lane_block,
+        lane=lane_info,
         tile_blocks=tile_blocks,
         configs=configs,
     )
@@ -982,33 +987,46 @@ def _realize_generalized_levels(
     return real, ""
 
 
-def _lane_atom(members: list[Member]) -> tuple[str, int] | None:
+def access_bytes(m: Member, acc: Any) -> int:
+    """The access's own footprint in bytes: the span of each of its terms."""
+    try:
+        elem = V.graph.get_dtype(acc.buf).itemsize
+    except KeyError:
+        return 0
+    spans = [(t.hi if t.hi is not None else m.ranges[t.var]) / t.lo for t in acc.terms]
+    return _hint(sympy_product(spans)) * elem
+
+
+def access_row_aligned(acc: Any, elem_bytes: int) -> bool:
+    """Whether the access's row (its smallest stride above 1) is a whole
+    number of 32-byte sectors; a one-dimensional access is."""
+    outer = [_hint(t.stride) for t in acc.terms if _hint(t.stride) > 1]
+    return not outer or (min(outer) * elem_bytes) % 32 == 0
+
+
+def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     """The stride-1 atom of the kernel's largest accesses (bytes, over every
-    member's reads and writes) and the element size of the largest access on
-    it; None when no access is contiguous along an atom."""
+    member's reads and writes), the element size of the largest access on it
+    and whether that access's row (its next stride) is a whole number of
+    32-byte sectors; None when no access is contiguous along an atom."""
     weight: dict[str, int] = {}
-    widest: dict[str, tuple[int, int]] = {}  # atom -> (bytes, elem bytes)
+    widest: dict[str, tuple[int, int, bool]] = {}  # atom -> (bytes, elem, aligned)
     for m in members:
         for acc in m.accesses:
             atom = contiguous_atom(m, acc)
             if atom is None:
                 continue
-            try:
-                elem = V.graph.get_dtype(acc.buf).itemsize
-            except KeyError:
+            size = access_bytes(m, acc)
+            if not size:
                 continue
-            # the access's own footprint: the span of each of its terms
-            spans = [
-                (t.hi if t.hi is not None else m.ranges[t.var]) / t.lo
-                for t in acc.terms
-            ]
-            size = _hint(sympy_product(spans)) * elem
+            elem = V.graph.get_dtype(acc.buf).itemsize
+            aligned = access_row_aligned(acc, elem)
             weight[atom] = weight.get(atom, 0) + size
-            widest[atom] = max(widest.get(atom, (0, 0)), (size, elem))
+            widest[atom] = max(widest.get(atom, (0, 0, True)), (size, elem, aligned))
     if not weight:
         return None
     atom = max(weight, key=lambda a: weight[a])
-    return atom, widest[atom][1]
+    return atom, widest[atom][1], widest[atom][2]
 
 
 def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
@@ -1023,7 +1041,10 @@ def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
 
 __all__ = [
     "InductorPlan",
+    "LaneInfo",
     "Realization",
+    "access_bytes",
+    "access_row_aligned",
     "realize_inductor",
     "split_chunk",
 ]

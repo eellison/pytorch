@@ -959,7 +959,24 @@ class Emitter:
     def op(self, s: Op) -> None:
         """One ops-handler call through TritonKernel; the IR's own forms
         (barrier, load_seed, indirect_indexing, a reduction identity or
-        ops.masked `where`, a tree-mask conjunction) are spelled here."""
+        ops.masked `where`, a tree-mask conjunction) are spelled here. The
+        dense tile TritonKernel spells a constant, a splat or an index over
+        is the statement's own: the grid dims, the loops it sits in and the
+        dims its value spans (a sibling nest's tile or loop is a size-1
+        axis), so a nest's carries and broadcasts never take another nest's
+        block."""
+        k = self.k
+        scope = OrderedSet(d.name for d in self.p.grid_dims)
+        scope |= OrderedSet(p for p in k.active if p in self.loop_prefixes_now)
+        scope |= OrderedSet(d.name for v in values(s.out) for d in v.dims)
+        with self.active(scope):
+            self._op(s)
+
+    @property
+    def loop_prefixes_now(self) -> OrderedSet[str]:
+        return OrderedSet(d.name for d in self.p.loop_dims())
+
+    def _op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index

@@ -48,7 +48,7 @@ class ConfigInputs:
     """What the candidate set is a function of; size hints only."""
 
     grid: list[tuple[str, int, int | None]]  # (prefix, pow2 hint, pinned block)
-    nest_tile: int  # the largest per-step tile of one loop nest (tile trees)
+    nest_tile: int  # the largest tile product of one loop nest (tile trees)
     loops: dict[str, int]  # seq reduce tree -> pow2 hint
     lane: tuple[str, int] | None  # (prefix, floor): a grid or seq tree
     live: int  # live fp32 values per tile element
@@ -57,6 +57,9 @@ class ConfigInputs:
     programs: int
     sms: int
     max_autotune: bool = False
+    # the tile product on the lane's own nest: a looped step's tensors span
+    # the grid and that nest alone (a sibling nest's tile is a size-1 axis)
+    lane_tile: int | None = None
 
 
 def _ladder(start: int, limit: int, n: int = 4) -> list[int]:
@@ -96,7 +99,8 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
 
 
 def _state(blocks: dict[str, int], inp: ConfigInputs) -> int:
-    return math.prod(blocks.values()) * inp.nest_tile * inp.live
+    tile = inp.nest_tile if inp.persistent or inp.lane_tile is None else inp.lane_tile
+    return math.prod(blocks.values()) * tile * inp.live
 
 
 def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
@@ -136,7 +140,8 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
                 blocks[lane] = block  # type: ignore[index]
             if _state(blocks, inp) > budget and (out or block != ladder[0]):
                 continue
-            elems = math.prod(blocks.values()) * inp.nest_tile
+            tile = inp.lane_tile if inp.lane_tile is not None else inp.nest_tile
+            elems = math.prod(blocks.values()) * tile
             warps = _num_warps(elems // 128, max_num_warps=16, min_num_warps=2)
             out.append({**_kw(blocks), "num_warps": warps, "num_stages": 1})
     out = _unique(out)

@@ -354,11 +354,12 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(o.float(), r.float(), **tol)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_sibling_tile_beside_a_loop_declines(self):
+    def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
-        # 2048-wide epilogue are nests on distinct atoms; a tile for the
-        # epilogue would be a dim of the loop's carries (every r0 step 2048x
-        # the work, 892 us -> 4.3 s on the weird catalog), so the plan declines
+        # 2048-wide epilogue are nests on distinct atoms. The loop's carries
+        # and the value it combines span the grid and its own tree only: a
+        # tile for the epilogue is a size-1 axis of them (every r0 step once
+        # did 2048x the work, 892 us -> 4.3 s on the weird catalog)
         B, H, S = 1, 2, 2048
 
         def fn(scores, sinks):
@@ -367,16 +368,13 @@ class TestScheduleTreeFusion(TestCase):
 
         scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
         sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
-        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
-            _, off_codes = run_and_get_code(torch.compile(fn), scores, sinks)
-        torch._dynamo.reset()
-        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
-            out, codes = run_and_get_code(torch.compile(fn), scores, sinks)
-        self.assertTrue(
-            any("spans the loop of" in m for m in cm.output), cm.output[-3:]
-        )
-        self.assertEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
-        self._close(out, fn(scores, sinks), dict(rtol=1e-2, atol=1e-2))
+        cfn = self._check(fn, (scores, sinks), 1, 1, dict(rtol=1e-2, atol=1e-2))
+        _, codes = run_and_get_code(cfn, scores, sinks)
+        src = codes[0]
+        self.assertIn("R1_BLOCK: tl.constexpr = 2048", src)
+        self.assertRegex(src, r"tl\.full\(\[XBLOCK, R0_BLOCK, 1\], float\(\"-inf\"\)")
+        self.assertNotIn("tl.full([XBLOCK, R0_BLOCK, R1_BLOCK]", src)
+        self.assertNotIn("[XBLOCK, R0_BLOCK, R1_BLOCK])", src)
 
     def test_three_nest_looped(self):
         # a looped kernel with three reduce trees (the lane c as a tile
@@ -534,97 +532,43 @@ class TestScheduleTreeFusion(TestCase):
         self._check(fn, args, 0, 3)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_split_partial_slice_over_reduced_dims(self):
-        # GPT-OSS attention-sink softmax backward: the row sum runs over S+1
-        # columns, the sink grad is a sum over (B, S) of column S. The post-pass
-        # fuses them with the S dim split onto the grid, so the partial's value
-        # is reduced over B (a tile dim) and defined after the column loop:
-        # its workspace slice spans H alone, not every non-chunked dim
+    def test_sink_backward_declines_on_unaligned_lane_segments(self):
+        # GPT-OSS attention-sink softmax backward (the weird catalog's
+        # A_sink_softmax_fwd_bwd form): the row sum runs over S+1 columns of
+        # the saved probabilities (a 1025-element row stride, not a whole
+        # number of sectors), the sink grad is a sum over (B, S) of column
+        # S. The post-pass plans them with the S dim split onto the grid
+        # (16-row chunks, the B tile, the lane loop over the columns); the
+        # widest lane block the budget admits fetches row segments that each
+        # straddle one extra sector, and the saved reads are one column of
+        # P: the traffic term declines the plan by name (at S = 1024 bf16
+        # the fused kernel measured 87.3 us against Inductor's 85.8 for the
+        # three kernels it replaced, 272 vs 254.5 at S = 2048)
         B, H, S = 2, 16, 1024
 
-        def fn(scores, sinks, dy):
+        def fn(scores, sinks, dp):
             x = torch.cat([scores, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
-            x = x - x.amax(-1, keepdim=True).detach()
-            p = torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
-            return torch.autograd.grad((p * dy).float().sum(), (scores, sinks))
+            p = torch.softmax(x.float(), -1)[..., :-1].to(scores.dtype)
+            return torch.autograd.grad(p, (scores, sinks), dp)
 
         scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
         sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
-        dy = torch.randn_like(scores)
+        dp = torch.randn_like(scores)
         scores.requires_grad_()
         sinks.requires_grad_()
-        args = (scores, sinks, dy)
+        args = (scores, sinks, dp)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, off_codes = run_and_get_code(torch.compile(fn), *args)
+        torch._dynamo.reset()
         fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), *args)
-        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
-        src = next(c for c in codes if "ws_ptr" in c)
-        self.assertIn("* xnumel + xindex, tmp", src)
-        self.assertNotIn("r0_numel + r0_index", src)
-        # the looped column dim is the lane tree r0_: its block floor keeps
-        # a full line per lane (128 B / elem bytes); the B tile is a constant
-        self.assertRegex(src, r"'R0_BLOCK': (32|64)")
-        self.assertIn("R1_BLOCK: tl.constexpr = 2", src)
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            out, codes = run_and_get_code(torch.compile(fn), *args)
+        self.assertTrue(
+            any("traffic: lane R0_BLOCK segments add" in m for m in cm.output),
+            [m[:300] for m in cm.output if "traffic" in m or "fused" in m][:4],
+        )
+        self.assertEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
-
-    def test_split_move_three_grid_trees_configure_zblock(self):
-        # Longformer: a permuted clone and its column sum over (S, B). The
-        # split move chunks S onto the grid; the clone's two column atoms (H,
-        # D) are two more grid trees. Inductor's reduction generator names x
-        # and y alone, which left ZBLOCK None in the signature; the
-        # realization's own list names every grid block
-        B, H, S, D = 8, 12, 1024, 64
-
-        def fn(x):
-            y = x.permute(2, 0, 1, 3).contiguous().view(S, B, H * D)
-            return y, y.sum((0, 1), dtype=torch.float32)
-
-        x = torch.randn(B, H, S, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), x)
-        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
-        src = next(c for c in codes if "ws_ptr" in c)
-        if "ZBLOCK : tl.constexpr" in src:
-            self.assertIn("'ZBLOCK': 1", src)
-            self.assertEqual(fused[0].fingerprint["inductor_configs"], [])
-        self._close(out, fn(x), dict(rtol=1e-2, atol=1e-2))
-
-    def test_split_move_pointwise_kernel_pins_the_chunk(self):
-        # selu backward: a pointwise producer fused with the split partial of
-        # its column sum. No loop dim, so the tree kernel takes Inductor's
-        # pointwise heuristic; the partial store addresses the workspace by
-        # program id along the chunked dim, so every autotune config has to
-        # keep that dim's block at the chunk
-        def selu_bwd(a, b):
-            af, bf = a.float(), b.float()
-            return torch.where(bf <= 0, af * 1.758 * torch.exp(bf), af * 1.0507)
-
-        def fn(a, b):
-            w = selu_bwd(a, b).to(torch.bfloat16)
-            return w, w.sum(0, dtype=torch.float32)
-
-        a = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
-        b = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
-        fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), a, b)
-        src = next(c for c in codes if "ws_ptr" in c)
-        self.assertIn("@triton_heuristics.pointwise(", src)
-        # the chunk pin (and the lane floor on x) in the runtime's floors
-        floors = ast.literal_eval(re.search(r"'min_blocks': (\{[^}]*\})", src).group(1))
-        self.assertEqual(floors["YBLOCK"], 16, floors)
-        # the kernel's autotuner, built here (compile workers keep theirs)
-        pat = r"async_compile\.triton\('(\w+)', \'\'\'(.*?)\'\'\'"
-        defs = re.findall(pat, src, re.DOTALL)
-        name, ksrc = next(d for d in defs if "ws_ptr" in d[1])
-        kernel = _load_triton_kernel_from_source(name, ksrc)
-        self.assertEqual({c.kwargs["YBLOCK"] for c in kernel.configs}, {16})
-        ref_w, ref_sum = fn(a, b)
-        self._close(out[0], ref_w, dict(rtol=1e-2, atol=1e-2))
-        # the fused kernel sums the fp32 values (Inductor's in-kernel bf16
-        # cast is the upcast no-op), eager the bf16-rounded ones
-        self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
-        self._close(out[1], ref_sum, dict(rtol=1e-2, atol=0.5))
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over

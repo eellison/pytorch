@@ -36,6 +36,8 @@ from ..virtualized import V
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
+    access_bytes,
+    access_row_aligned,
     inductor_shape_reason,
     Realization,
     realize_inductor,
@@ -672,21 +674,65 @@ def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> boo
     return False
 
 
-def _lane_amp(plan: Plan) -> Decline | None:
-    """The post-pass's traffic term, block-aware: the realizer's lane block
-    fetches `elem_bytes * floor` bytes per lane per load instruction; below a
-    32-byte sector the loads are amplified by the ratio, and the plan is
-    declined. With the realizer's floor (realization._realize_generalized_levels)
-    this fires only when the lane extent itself is below a sector."""
-    lane = plan.real.inductor.lane_block
+SECTOR = 32  # bytes
+
+
+def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
+    """The post-pass's traffic term for a looped tree kernel, in bytes: what
+    the lane block the realization's generator picks (configs.candidates'
+    primary) adds against what the fusion saves.
+
+    Added: the accesses contiguous along the lane are fetched in row
+    segments of `elem_bytes * block`; below one sector a segment still costs
+    a sector, and on a row stride that is not a whole number of sectors every
+    segment straddles one extra sector (the sink backward's 1025-column rows
+    at lane 256: +1/16 at bf16, measured 7% behind Inductor's whole-row
+    kernel, whose segments are whole rows). Saved: for a buffer that members
+    on two or more of the pair's Inductor-side nodes read, every side's read
+    but the largest (a side reading one column of a buffer another side
+    streams saves that column, not the buffer). Provisional: the mix-order
+    plan's C1 `select` owns the selection terms and absorbs this one."""
+    lane = plan.real.inductor.lane
     if lane is None:
+        return 0, 0
+    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
+    width = cfgs[0].get(lane.block, lane.floor) if cfgs else lane.floor
+    members = plan.kernel.members
+    added = 0.0
+    for m in members:
+        for acc in m.accesses:
+            if contiguous_atom(m, acc) != lane.atom:
+                continue
+            size = access_bytes(m, acc)
+            if not size:
+                continue
+            segment = V.graph.get_dtype(acc.buf).itemsize * width
+            if segment < SECTOR:
+                added += size * (SECTOR / segment - 1)
+            elif not access_row_aligned(acc, segment // width):
+                added += size * SECTOR / segment
+    reads: dict[str, dict[str, int]] = {}  # buffer -> side -> its largest read
+    for m in members:
+        container = m.snode.scheduler.name_to_fused_node.get(m.name) if m.snode else None
+        side = container.get_name() if container is not None else m.name
+        for acc in m.accesses:
+            if acc.is_write:
+                continue
+            by_side = reads.setdefault(acc.buf, {})
+            by_side[side] = max(by_side.get(side, 0), access_bytes(m, acc))
+    saved = sum(sum(fp.values()) - max(fp.values()) for fp in reads.values() if len(fp) > 1)
+    return int(added), saved
+
+
+def _lane_amp(plan: Plan) -> Decline | None:
+    added, saved = lane_segment_traffic(plan)
+    if added <= saved:
         return None
-    block, floor, elem_bytes = lane
-    amp = 32 / (elem_bytes * floor)
-    if amp <= 1:
-        return None
+    lane = plan.real.inductor.lane
+    if lane is None:
+        raise AssertionError("lane traffic without a lane")
     return Decline(
-        f"traffic: lane block {block} = {floor} x {elem_bytes} B amplifies loads {amp:g}x",
+        f"traffic: lane {lane.block} segments add {added / 1e6:.1f} MB of sectors (unaligned rows or sub-sector blocks), the fusion saves {saved / 1e6:.1f} MB",
         "unsupported",
     )
 
