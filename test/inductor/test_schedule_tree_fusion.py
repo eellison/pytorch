@@ -527,6 +527,51 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
         self._close(out[1], ref_sum, dict(rtol=1e-2, atol=0.5))
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_consumer_of_absorbed_finalize_declines(self):
+        # a channels-last batchnorm-like backward (sum_sum_c0554ca7f4d6): two
+        # column sums whose lowering-split finalizes the tree absorbs (the
+        # wrapper sums the partials after the kernel), then a pointwise
+        # consumer of both sums. Fusing the consumer in would read, inside
+        # the kernel, what the wrapper writes after it
+        def fn(a0, a1, a2, a3, a4, a5):
+            col = (1, 160, 1, 1)
+            h = (a1 - a2) * a3 * a4.view(160, 1, 1) + a5.view(160, 1, 1)
+            h = h.to(torch.bfloat16).float()
+            sg = torch.sigmoid(h)
+            y = (a0[:, 160:].float() * sg * (h * (1 - sg) + 1)).to(torch.bfloat16)
+            y = y.float()
+            s1 = y.sum((0, 2, 3))
+            d = a1.float() - a2
+            s2 = (y * d).sum((0, 2, 3))
+            w3 = a3.view(160)
+            c = d * (s2 * 2**-13 * w3 * w3).view(col) + (s1 * 2**-13).view(col)
+            return s1, s2 * w3, ((y - c) * (w3 * a4).view(col)).to(torch.bfloat16)
+
+        nhwc = dict(device=GPU_TYPE, dtype=torch.bfloat16)
+        args = (
+            torch.randn(128, 320, 8, 8, **nhwc).to(memory_format=torch.channels_last),
+            torch.randn(128, 160, 8, 8, **nhwc).to(memory_format=torch.channels_last),
+            torch.randn(1, 160, 1, 1, device=GPU_TYPE),
+            torch.randn(1, 160, 1, 1, device=GPU_TYPE),
+            torch.randn(160, device=GPU_TYPE),
+            torch.randn(160, device=GPU_TYPE),
+        )
+        # mode off recomputes y from the bf16 h buffer inside the sum kernel
+        # with the same elided bf16 cast as the tree kernel: the sums agree
+        # with off to summation order, with eager to the rounding of y
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        src = next((c for c in codes if "ws_ptr" in c), None)
+        why = [(r.nodes, str(r.why)) for r in fusion.shadow_log]
+        self.assertIsNotNone(src, (kernel_names(codes), why))
+        self.assertIn(".sum(dim=0)", src)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        self._close(out, fn(*args), dict(rtol=1e-2, atol=1.0))
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
