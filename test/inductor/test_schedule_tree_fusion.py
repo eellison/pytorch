@@ -527,6 +527,24 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
         self._close(out[1], ref_sum, dict(rtol=1e-2, atol=0.5))
 
+    def test_split_partial_slice_of_one_element(self):
+        # rmsnorm rows with the total sum of the normalized output: the sum is
+        # grid-reduced over the rows, and the partial of a program is one
+        # element (every dim reduced), a [1, 1] tile stored at one address
+        def fn(x, w):
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (xf * r * w).to(torch.bfloat16).sum()
+
+        x = torch.randn(32768, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(512, device=GPU_TYPE)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), x, w)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
+        self.assertTrue(any("ws_ptr" in c for c in codes))
+        self._close(out, fn(x, w), dict(rtol=1e-2, atol=1e-2))
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_consumer_of_absorbed_finalize_declines(self):
         # a channels-last batchnorm-like backward (sum_sum_c0554ca7f4d6): two

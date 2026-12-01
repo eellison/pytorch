@@ -1170,6 +1170,11 @@ class Emitter:
                     if e.expr == self.tree_of[ix.dim].index_sym()
                 }
                 inner_s = k.index_to_str(inner.xreplace(whole))
+                if not dims:
+                    # one element per program: the value is a tile of ones,
+                    # and Triton stores a tile through a tile of pointers
+                    ones = ", ".join(["1"] * k.triton_tensor_ndim())
+                    inner_s = f"tl.full([{ones}], {inner_s}, tl.int32)"
                 extent = sympy.Mul(*[d.extent for d in dims])
                 if V.graph.sizevars.statically_known_equals(extent, numel):
                     numel_s = " * ".join(f"{d.name}numel" for d in dims) or "1"
