@@ -51,13 +51,7 @@ from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import next_power_of_2
-from ..utils import (
-    DelayReplaceLine,
-    IndentedBuffer,
-    prefix_is_reduction,
-    ScopedDict,
-    triton_type,
-)
+from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
 from .loopir import (
     active_dims,
@@ -393,6 +387,8 @@ class Emitter:
         self.rflat = self.k.parity and bool(self.inner)
         self.val: dict[Any, Any] = {}
         self.entry: dict[Index, Any] = {}  # program slot -> range-tree entry
+        # Loads of a buffer the program loads again later (the eviction rule)
+        self.loaded_later: OrderedSet[int] = OrderedSet()
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -415,6 +411,20 @@ class Emitter:
 
     def block_name(self, d: Dim) -> str:
         return f"{d.name.upper()}BLOCK"
+
+    @staticmethod
+    def loads_in_scope(
+        stmts: list[Any], scope: tuple[Any, Any]
+    ) -> Iterator[tuple[Load, tuple[Any, Any]]]:
+        """Every Load under `stmts` with its (enclosing Loop, enclosing Masked
+        predicate), program order."""
+        for st in stmts:
+            if isinstance(st, Load):
+                yield st, scope
+            elif isinstance(st, Loop):
+                yield from Emitter.loads_in_scope(st.body, (st, scope[1]))
+            elif isinstance(st, Masked):
+                yield from Emitter.loads_in_scope(st.body, (scope[0], st.pred))
 
     def address(self, s: Load | Store) -> sympy.Expr:
         """The address TritonKernel spells: in the recording member's own
@@ -453,6 +463,28 @@ class Emitter:
             # indirect_indexing / check_bounds / masked read off
             # TritonKernel's variables under the Emitter
             self.rs = ranges(self.p)
+            # a Load counts as "again" only when it is another load: the same
+            # buffer at the same address, mask and other in the same CSE
+            # scope (the enclosing loop and ops.masked predicate) is the line
+            # Inductor's CSE merges (its count is net of hits); past a loop
+            # close or under another predicate Inductor loads anew
+            loads = list(self.loads_in_scope(p.body, (None, None)))
+            self.loaded_later = OrderedSet(
+                [
+                    id(st)
+                    for i, (st, scope) in enumerate(loads)
+                    if any(
+                        o.buf is st.buf
+                        and not (
+                            o.index == st.index
+                            and o.mask is st.mask
+                            and o.other == st.other
+                            and o_scope == scope
+                        )
+                        for o, o_scope in loads[i + 1 :]
+                    )
+                ]
+            )
             root = Env(None)
             k.root = k.tree_env = root
             self.prologue(root)
@@ -962,9 +994,9 @@ class Emitter:
         # as TritonKernel: outside nodes see only the grid trees; loads of the
         # reduction (hoisted ones included) see every tree
         with self.active(d.name for d in active_dims(self.p, s.in_reduction)):
-            self._load(code, s, ptr, name, dtype, index, mask, counts)
+            self._load(code, s, ptr, name, dtype, index, mask)
 
-    def _load(self, code, s, ptr, name, dtype, index, mask, counts) -> None:
+    def _load(self, code, s, ptr, name, dtype, index, mask) -> None:
         k = self.k
         index = k._reuse_load_index_basis(name, index)
         is_gathered = gathered(s.index, self.p)
@@ -994,8 +1026,13 @@ class Emitter:
         other = ""
         if indexing.has_mask() and (rindex or not tree_mask or pred is not None):
             other = f", other={constant_repr(s.other)}"
-        coalesced = any(st == 1 for st in k.get_strides_of_load(index).values())
-        make_line: Any = lambda line: line  # noqa: E731
+        # the hint is the IR's: one per address (the program's, whatever a
+        # member's spelling of it), Inductor's rule: a broadcast or
+        # uncoalesced address is kept (evict_last); inside a reduction's
+        # iteration space a buffer loaded again later in the program is kept,
+        # the last load of it is not (evict_first); outside, no hint
+        address = s.index.xreplace(self.sub)
+        coalesced = any(st == 1 for st in k.get_strides_of_load(address).values())
         if unspec:
             # as TritonKernel.load: an unspec 0-d tensor is the scalar argument
             # itself (passed as float32 when half: triton_utils.signature_of)
@@ -1009,7 +1046,7 @@ class Emitter:
             # as TritonKernel.load: a constant index loads a scalar, broadcast below
             line, shape = f"tl.load({ptr} + ({index}))", ()
         else:
-            if k.is_broadcasted(index) or not coalesced:
+            if k.is_broadcasted(address) or not coalesced:
                 ep = ", eviction_policy='evict_last'"
             elif (
                 s.in_reduction
@@ -1020,15 +1057,8 @@ class Emitter:
                     or k.loop_prefixes
                 )
             ):
-                expected = counts[name]
-
-                def decide_later() -> str:
-                    if counts[name] > expected and (rindex or is_gathered):
-                        return "evict_last"
-                    return "evict_first"
-
-                ep = ", eviction_policy='<EP>'"
-                make_line = lambda line: DelayReplaceLine("<EP>", decide_later, line)  # noqa: E731
+                again = id(s) in self.loaded_later and (rindex or is_gathered)
+                ep = f", eviction_policy='{'evict_last' if again else 'evict_first'}'"
             else:
                 ep = ""
             line = f"tl.load({ptr} + ({indexing.index_str}), {indexing.mask_str}{ep}{other})"
@@ -1049,7 +1079,7 @@ class Emitter:
         v = k.cse.newvar(dtype=dtype, shape=shape)
         if k.current_node:
             k.current_node.codegen_originating_info(code, only_once=True)
-        code.writeline(make_line(f"{v} = {line}"))
+        code.writeline(f"{v} = {line}")
         k.cse.put(line, v)
         k._handle_pdl_after_load(code, v)
         # TritonKernel names a range-tree mask by its string; the program's

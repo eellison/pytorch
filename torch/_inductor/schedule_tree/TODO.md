@@ -23,8 +23,8 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 ## In progress
 
 1. Phase 3: delete parity-forced code (branch `eellison/schedule-tree`).
-   Done: G0, G1a, G4, G1c, G2b. Next: G2a (eviction hint from the IR,
-   Inductor's rule), re-apply G1b (address spelling), G2c (emitter body from
+   Done: G0, G1a, G4, G1c, G2b, G2a (eviction hint from the IR, Inductor's
+   rule). Next: re-apply G1b (address spelling), G2c (emitter body from
    LoopIR), G3 (delete lowering emulation), then a full milestone run.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one

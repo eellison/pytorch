@@ -1044,6 +1044,13 @@ class TestParityClassifier(TestCase):
 # Load per address per region chain (phase 3), Inductor's text CSE keys on
 # the printed line (spelling and eviction clause included)
 _MERGED_LOADS = {"bn_bwd_epilogue": 1}
+# fixtures where a member's spelling and the program address disagree under
+# Inductor's text rule; the tree's hint is the IR's, one per address
+# (two_spellings: the flat member's reads gain evict_last; tiling_overwrite:
+# a read spelled with a dead `x // 128` term is broadcast over x, evict_last;
+# softmax_bwd_tiled_grid: `(x + 512*y) % 8` spelled over a composite is unit
+# stride in y on the program address, evict_first)
+_EVICTION_BY_IR = {"two_spellings", "tiling_overwrite", "softmax_bwd_tiled_grid"}
 
 
 def _size_bindings(src: str, code: str, name: str) -> dict[str, str]:
@@ -1200,6 +1207,7 @@ class TestScheduleTreeParity(TestCase):
         bitwise=False,
         merged_loads=0,
         permuted_sizes=False,
+        eviction_by_ir=False,
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
@@ -1229,6 +1237,7 @@ class TestScheduleTreeParity(TestCase):
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
         merged = 0
         permuted = 0
+        hinted = 0
         for nodes, (name0, _, s0) in k0.items():
             name1, _, s1 = k1[nodes]
             if permuted_sizes:
@@ -1261,10 +1270,17 @@ class TestScheduleTreeParity(TestCase):
             if merged_loads and res["semantic"]:
                 merged += self._merged_load_class(s0, k1[nodes][2], res, msg)
                 continue
+            if eviction_by_ir and res["semantic"]:
+                # the hint is the IR's, one per address: Inductor's text rule
+                # gave the member spellings of one address different hints
+                hinted += self._eviction_only_class(res, msg)
+                continue
             self.assertTrue(res["head"] and not res["semantic"], msg)
         self.assertEqual(merged, merged_loads)
         if permuted_sizes:
             self.assertGreater(permuted, 0, "no size argument was permuted")
+        if eviction_by_ir:
+            self.assertGreater(hinted, 0, "no eviction hint differed")
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
         if permuted_sizes:
@@ -1272,6 +1288,20 @@ class TestScheduleTreeParity(TestCase):
             w0, w1 = [_sort_size_args(w) for w in w0], [_sort_size_args(w) for w in w1]
         self.assertEqual(w0, w1)
         return codes0, codes1
+
+    def _eviction_only_class(self, res, msg):
+        """Every hunk is a line pair equal up to its eviction_policy clause;
+        returns the number of such lines."""
+        strip = lambda l: re.sub(r", eviction_policy='\w+'", "", l)  # noqa: E731
+        self.assertTrue(res["head"], msg)
+        n = 0
+        for minus, plus in res["semantic"]:
+            self.assertEqual(len(minus), len(plus), msg)
+            for a, b in zip(minus, plus):
+                self.assertNotEqual(a, b, msg)
+                self.assertEqual(strip(a), strip(b), msg)
+                n += 1
+        return n
 
     def _merged_load_class(self, s0, s1, res, msg):
         """Phase 3 (one Load per address per region chain): the tree's kernel
@@ -1307,7 +1337,13 @@ class TestScheduleTreeParity(TestCase):
         # never reads the first copy: a dead grid-mask where
         welford = ("welford_persistent", "welford_persistent_f16")
         allowed = ("grid_mask_where",) if name in welford else ()
-        self._parity(fn, args, allowed, merged_loads=_MERGED_LOADS.get(name, 0))
+        self._parity(
+            fn,
+            args,
+            allowed,
+            merged_loads=_MERGED_LOADS.get(name, 0),
+            eviction_by_ir=name in _EVICTION_BY_IR,
+        )
 
     def test_basis_reuse_merges_the_flat_spelling(self):
         # the body's split load and the epilogue's flat one of the same
@@ -1350,7 +1386,9 @@ class TestScheduleTreeParity(TestCase):
         # the negative control of verify's spelled rule: a Load whose member
         # spelling names another element than its address is reported
         self._parity(
-            two_spellings, tuple(torch.randn(2048, device=GPU_TYPE) for _ in range(3))
+            two_spellings,
+            tuple(torch.randn(2048, device=GPU_TYPE) for _ in range(3)),
+            eviction_by_ir=True,
         )
         prog = self._programs[0]
         ld = next(
