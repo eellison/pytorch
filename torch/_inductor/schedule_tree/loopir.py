@@ -65,25 +65,30 @@ class Index:
     """A loop index carved out of a dim: (dim // divisor) % length. Indices
     are the symbols the program's index expressions are written in; several
     indices can share one dim (Inductor's x0 = xindex % 128,
-    x1 = xindex // 128). A per-slot sub-range offset comes with the peeling
-    pass, not before."""
+    x1 = xindex // 128). `offset`: the slot is a piece of a partitioned var
+    (structure.Partition) starting there; the var's value is offset + the
+    slot, which the lowering writes into the addresses (the symbol itself
+    stays in [0, length))."""
 
     name: str
     dim: Dim
     divisor: sympy.Expr = sympy.S.One
     length: sympy.Expr | None = None  # None: the whole dim
+    offset: sympy.Expr = sympy.S.Zero
 
     def __post_init__(self) -> None:
         self.divisor = sympy.sympify(self.divisor)
         self.length = (
             self.dim.extent if self.length is None else sympy.sympify(self.length)
         )
+        self.offset = sympy.sympify(self.offset)
         self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
+        off = f"+{self.offset}" if self.offset != 0 else ""
         if self.divisor == 1 and self.length == self.dim.extent:
-            return f"{self.name}={self.dim.name}"
-        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
+            return f"{self.name}={self.dim.name}{off}"
+        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}{off}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -369,9 +374,10 @@ class Loop:
     dim's whole extent, or over the program's chunk of a chunked grid dim
     (scf.for over a blocked dim: the one departure from scf.for, which is
     what lets Value.dims type the carries; the sub-range is the dim's, so
-    no bounds land on the Loop). A sub-range
-    (peeling) and a visiting order (reversal) are passes that add their
-    fields with their legality checks; nothing here anticipates them. The
+    no bounds land on the Loop). A piece of a partitioned var is a Dim of
+    the piece's extent whose slot carries the start (Index.offset), never a
+    bounded Loop; a visiting order (reversal) is a pass that adds its field
+    with its legality checks; nothing here anticipates it. The
     loop dim has a tail iff a `Mask` of it is in the body (the lowering
     writes one exactly when the realization says lanes past the extent
     exist); then every yield spanning the dim is a masked fold (verify). A

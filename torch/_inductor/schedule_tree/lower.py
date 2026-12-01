@@ -26,6 +26,7 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
+from torch.utils._sympy.value_ranges import ValueRanges
 
 from .. import ir
 from ..dtype_propagation import DtypePropagationOpsHandler
@@ -108,6 +109,8 @@ class Leaf:
             expr, stride = sympy.S.Zero, sympy.S.One
             for ix in reversed(ixs):
                 expr, stride = expr + ix.sym * stride, stride * ix.length
+            for ix in ixs:
+                expr = expr + ix.offset  # a partitioned var's main piece start
             out.append(expr)
         return out
 
@@ -168,6 +171,35 @@ class _Recorder(DefaultHandler):
         self.lw, self.leaf, self.region = lw, leaf, region
         self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
+        # a partitioned var (structure.Partition): the body replays once per
+        # side piece with the var a constant (`piece`); the n-th reduction of a
+        # replay folds onto the main replay's n-th result (`folds`); a
+        # reduction member's own store waits for the last replay (`deferred`)
+        self.piece: tuple[sympy.Symbol, sympy.Expr] | None = None
+        self.calls = 0
+        self.folds: list[Any] = []
+        self.deferred: dict[str, tuple[sympy.Expr, Any, Any]] = {}
+        self.flushing = False
+        self.nested = 0  # inside _reduction: its own reductions are not pieces
+
+    @property
+    def partitioned(self) -> bool:
+        return bool(self.leaf.member.partition) and not self.recomputing
+
+    def begin_piece(self, sym: sympy.Symbol, c: sympy.Expr) -> None:
+        c = sympy.sympify(c)
+        self.piece, self.calls = (sym, c), 0
+        self.leaf.subs[sym] = c
+        if self.leaf.spell is not None:
+            self.leaf.spell[sym] = c
+
+    def flush(self) -> None:
+        """After the last replay: the reduction members' stores, of the
+        folded results."""
+        self.piece, self.flushing = None, True
+        for name, (index, value, mode) in self.deferred.items():
+            self.store(name, index, value, mode, reduction=True)
+        self.deferred.clear()
 
     @property
     def pred(self) -> Any:
@@ -324,6 +356,10 @@ class _Recorder(DefaultHandler):
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         args = tuple(self.canon(a) for a in args)
+        if self.partitioned:
+            folded = self._fold_predicate(name, args)
+            if folded is not None:
+                return folded
         if name in RANDOM_OPS:
             return self._rand(name, args, kwargs)
         if name == "bucketize":
@@ -336,6 +372,105 @@ class _Recorder(DefaultHandler):
                 if whole is not None:
                     self.lw.param(whole[0], "in")
         return self.lw.op(self.region, name, args, kwargs)
+
+    def _bounds(self, v: Any) -> Any:
+        """The value range of an index expression or constant Value under a
+        partitioned member's replays (the piece's constant, the main piece's
+        slot range); None for anything else."""
+        from torch.utils._sympy.value_ranges import bound_sympy
+
+        expr = self.lw.expr_of.get(v) if isinstance(v, Value) else v
+        if expr is None or isinstance(expr, bool):
+            return None
+        if isinstance(expr, (int, float)):
+            return ValueRanges(expr, expr)
+        if not isinstance(expr, sympy.Expr):
+            return None
+        ranges = {
+            ix.sym: ValueRanges(0, ix.length - 1)
+            for ix in self.lw.prog.indices
+            if ix.length is not None and ix.length.is_number
+        }
+        if expr.free_symbols - OrderedSet(ranges):
+            return None
+        return bound_sympy(expr, ranges)
+
+    def _fold_predicate(self, name: str, args: tuple[Any, ...]) -> Any:
+        """Under a partition's replays: a comparison of an index expression
+        with a constant decided by the piece's range, and the logic and
+        selects on it, record as constants (the piece's loads lose their
+        predicate; a dead arm is never emitted). Undecided ones stay."""
+        lw = self.lw
+        if name in ("index_expr", "value_expr"):
+            out = lw.op(self.region, name, args, {})
+            lw.expr_of[out] = args[0]
+            return out
+        if name == "constant":
+            out = lw.op(self.region, name, args, {})
+            lw.expr_of[out] = args[0]
+            return out
+        const = {v: lw.expr_of.get(v) for v in args if isinstance(v, Value)}
+
+        def truth(v: Any) -> bool | None:
+            e = const.get(v, v) if isinstance(v, Value) else v
+            return e if isinstance(e, bool) else None
+
+        if name in ("lt", "le", "gt", "ge", "eq", "ne") and len(args) == 2:
+            x, y = self._bounds(args[0]), self._bounds(args[1])
+            if x is None or y is None:
+                return None
+            decided = {
+                "lt": (x.upper < y.lower, x.lower >= y.upper),
+                "le": (x.upper <= y.lower, x.lower > y.upper),
+                "gt": (x.lower > y.upper, x.upper <= y.lower),
+                "ge": (x.lower >= y.upper, x.upper < y.lower),
+                "eq": (
+                    x.is_singleton() and y.is_singleton() and x.lower == y.lower,
+                    x.upper < y.lower or x.lower > y.upper,
+                ),
+                "ne": (
+                    x.upper < y.lower or x.lower > y.upper,
+                    x.is_singleton() and y.is_singleton() and x.lower == y.lower,
+                ),
+            }[name]
+            if decided[0] or decided[1]:
+                return self._constant_bool(bool(decided[0]))
+            return None
+        if name in ("and_", "logical_and") and len(args) == 2:
+            t = [truth(a) for a in args]
+            if False in t:
+                return self._constant_bool(False)
+            if t == [True, True]:
+                return self._constant_bool(True)
+            if True in t:
+                return args[1 - t.index(True)]
+            return None
+        if name in ("or_", "logical_or") and len(args) == 2:
+            t = [truth(a) for a in args]
+            if True in t:
+                return self._constant_bool(True)
+            if t == [False, False]:
+                return self._constant_bool(False)
+            if False in t:
+                return args[1 - t.index(False)]
+            return None
+        if name in ("logical_not", "not_") and len(args) == 1:
+            t = truth(args[0])
+            return None if t is None else self._constant_bool(not t)
+        if name == "where" and len(args) == 3:
+            t = truth(args[0])
+            if t is None:
+                return None
+            pick = args[1] if t else args[2]
+            if isinstance(pick, Value):
+                return pick
+            return self._default("constant", (pick, torch.float32), {})
+        return None
+
+    def _constant_bool(self, b: bool) -> Any:
+        out = self.lw.op(self.region, "constant", (b, torch.bool), {})
+        self.lw.expr_of[out] = b
+        return out
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
 
@@ -418,6 +553,14 @@ class _Recorder(DefaultHandler):
                     or should_unwrap_unspec_arg(arg.args[1])
                 ):
                     direct = False
+        if self.partitioned and isinstance(self.lw.expr_of.get(mask), bool):
+            if self.lw.expr_of[mask]:
+                return body()  # the piece is inside the mask: no predicate
+            if direct:
+                # outside it: the body's load never happens, the value is `other`
+                (node,) = outs
+                dtype = V.graph.get_dtype(node.args[0].args[1])
+                return self._default("constant", (other, dtype), {})
         pred = self.conj([mask, self.pred])
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
@@ -578,6 +721,10 @@ class _Recorder(DefaultHandler):
         if self.recomputing:
             self.lw.recompute_value = value
             return
+        if self.partitioned and reduction and not self.flushing:
+            # a partitioned reduction's result is final after the last replay
+            self.deferred[name] = (index, value, mode)
+            return
         lw = self.lw
         if mode not in (None, "atomic_add"):
             raise NotImplementedError(f"schedule_tree: store mode {mode}")
@@ -649,6 +796,8 @@ class _Recorder(DefaultHandler):
         # counted per call, as CSEProxy.reduction counts num_reduction; a
         # grid-reduced member's reduction is a partial accumulate there
         # (the planner's converted node), not a reduction
+        if self.partitioned and not self.nested:
+            return self._partitioned_reduction(dtype, src_dtype, rtype, value)
         if self.leaf.partial_over is None:
             self.lw.prog.n_reductions += 1
         key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
@@ -658,6 +807,92 @@ class _Recorder(DefaultHandler):
         first = out[0] if isinstance(out, tuple) else out
         self.region = self.lw.region_of.get(first, self.region)
         return out
+
+    def _partitioned_reduction(
+        self, dtype: Any, src_dtype: Any, rtype: str, value: Any
+    ) -> Any:
+        """A partitioned member's reduction: the main replay reduces its piece
+        (an argreduce keeps its (value, index) pair), each side replay folds
+        the piece's value onto the running result with the rtype's combine;
+        the body sees the kind's components either way."""
+        from ..codegen.triton import _argreduce_kind, ARG_REDUCTION_TYPES
+
+        arg = rtype in ARG_REDUCTION_TYPES
+        kind = _argreduce_kind(rtype) if arg else None
+        pair_rtype = (
+            ("argmax_with_value" if rtype.startswith("argmax") else "argmin_with_value")
+            if arg
+            else rtype
+        )
+
+        def select(res: Any) -> Any:
+            if not arg:
+                return res
+            val, idx = res
+            return {"index": idx, "value": val, "value_and_index": (val, idx)}[kind]
+
+        if self.piece is None:
+            if self.leaf.partial_over is None:
+                self.lw.prog.n_reductions += 1
+            acc_dtype = (
+                (_acc_upcast(src_dtype), self.lw.real.index_dtype) if arg else dtype
+            )
+            key = ("reduction", tuple(self.leaf.reduced), pair_rtype, src_dtype, value)
+            # _reduction's two-pass fallbacks (a persistent online softmax or
+            # welford) reduce through self.reduction: those are its own
+            self.nested += 1
+            try:
+                res = self.cse(
+                    key,
+                    lambda: self._reduction(acc_dtype, src_dtype, pair_rtype, value),
+                )
+            finally:
+                self.nested -= 1
+            first = res[0] if isinstance(res, tuple) else res
+            self.region = self.lw.region_of.get(first, self.region)
+            self.folds.append(res)
+            return select(res)
+        n, self.calls = self.calls, self.calls + 1
+        if n >= len(self.folds):
+            raise AssertionError(f"partition: replay reduction {n} has no main result")
+        acc = self.folds[n]
+        vals: tuple[Any, ...] = (value,) if not isinstance(value, tuple) else value
+        fold_rtype = pair_rtype
+        if arg:
+            lane_dtype = self.lw.real.index_dtype
+            m = self.leaf.member
+            flat = sympy.S.Zero
+            for sym, v in zip(self.leaf.syms[m.n_iter :], m.reduce_vars):
+                flat = flat * m.ranges[v] + self.leaf.subs[sym]
+            lane = self._default("index_expr", (flat, lane_dtype), {})
+            vals = (value, lane)
+        elif rtype == "welford_reduce":
+            # one sample folds as the triple (mean, m2, weight) = (v, 0, 1)
+            fold_rtype = "welford_combine"
+            zero = self._default("constant", (0.0, torch.float32), {})
+            one = self._default("constant", (1.0, torch.float32), {})
+            vals = (self._default("to_dtype", (value, torch.float32), {}), zero, one)
+        accs = acc if isinstance(acc, tuple) else (acc,)
+
+        def make() -> Any:
+            outs = tuple(self.lw.prog.value() for _ in accs)
+            span: OrderedSet[Dim] = OrderedSet()
+            for x in accs + vals:
+                span |= self.lw.span_of(x)
+            for o, a in zip(outs, accs):
+                self.lw.define(o, span, a.dtype, self.region)
+            self.region.stmts.append(
+                Fold(fold_rtype, _one(accs), _one(vals), _one(outs), None)
+            )
+            return outs if isinstance(acc, tuple) else outs[0]
+
+        res = self.cse(("fold", fold_rtype, accs, vals), make)
+        if isinstance(acc, tuple) != isinstance(res, tuple):
+            raise AssertionError(
+                f"partition fold of {self.leaf.name}: acc {acc!r} res {res!r}"
+            )
+        self.folds[n] = res
+        return select(res)
 
     def _reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
         """Splat ; Loop { Fold } ; Reduce per reduced level (the tile axes
@@ -1123,6 +1358,9 @@ class Lowering:
         self.region_of: dict[Any, Region] = {}  # Value -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
+        # index expressions and constants by Value, for a partition's
+        # predicate folding (only a partitioned member's replays read it)
+        self.expr_of: dict[Any, Any] = {}
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
         self.leaves: dict[str, Leaf] = {}
@@ -1349,6 +1587,8 @@ class Lowering:
                     length = rng
                 e = self.entry(run[0].dim, run[-1].divisor, length)
                 expr, stride = expr + e * stride, stride * length
+            for ix in ixs:
+                expr = expr + ix.offset
             out[sym] = expr  # a var of range 1 has no slot: 0
         return out
 
@@ -1494,8 +1734,27 @@ class Lowering:
         n, body = leaf.member.n_iter, leaf.member.body
         if body is None:
             raise AssertionError(f"schedule_tree: {leaf.name} has no body")
-        with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
+        rec = _Recorder(self, leaf, region, in_reduction)
+        with V.set_ops_handler(rec):
             body(leaf.syms[:n], leaf.syms[n:])
+            # a partitioned var: the main piece above, then the body once
+            # per side piece with the var a constant, in piece order
+            for var, spec in leaf.member.partition.items():
+                sym = leaf.syms[leaf.member.vars.index(var)]
+                saved = leaf.subs[sym], None if leaf.spell is None else leaf.spell[sym]
+                for i in spec.sides():
+                    rec.begin_piece(sym, spec.pieces[i][0])
+                    try:
+                        body(leaf.syms[:n], leaf.syms[n:])
+                    except Exception as e:
+                        raise AssertionError(
+                            f"partition replay of {leaf.name} piece {spec.pieces[i]}: "
+                            f"{type(e).__name__}: {e}; folds {[type(f).__name__ for f in rec.folds]}"
+                        ) from e
+                leaf.subs[sym] = saved[0]
+                if leaf.spell is not None:
+                    leaf.spell[sym] = saved[1]
+            rec.flush()
 
     def recompute_exprs(
         self, consumer: Leaf, buf: str, index: sympy.Expr

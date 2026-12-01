@@ -194,6 +194,11 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
     maps: dict[sympy.Expr, ReadMap] = {}
     wdeps = [a for a in p.accesses if a.is_write and a.buf == buf]
     rdeps = [a for a in c.accesses if not a.is_write and a.buf == read_buf]
+    if len(wdeps) > 1 and all(a.piece is not None for a in wdeps):
+        # a partitioned var's piece writes are disjoint along it; a read is
+        # proven against the main piece's (a side piece is one constant)
+        mains = OrderedSet(sp.main for sp in p.partition.values())
+        wdeps = [a for a in wdeps if a.piece in mains]
     if len(wdeps) != 1:
         return f"{p.name} writes {buf} {len(wdeps)} times", maps
     if wdeps[0].indirect:

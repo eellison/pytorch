@@ -41,6 +41,8 @@ from ..codegen.simd import (
     IterationRangesRoot,
 )
 from ..codegen.triton import (
+    _ARG_ROOT_OPS,
+    ARG_REDUCTION_TYPES,
     is_sympy_integer_like,
     TritonCSE,
     TritonKernel,
@@ -1514,9 +1516,26 @@ class Emitter:
                 self.val[o] = r
             return
         if len(accs) != 1:
-            raise NotImplementedError(
-                "schedule_tree: a tuple fold read outside its loop"
-            )
+            # a partition's fold of a side piece onto a reduction result: the
+            # carry's helper, into fresh values
+            acc_args, val_args = ", ".join(map(str, accs)), ", ".join(map(str, vals))
+            if s.rtype in ARG_REDUCTION_TYPES:
+                fn, args = (
+                    f"{_ARG_ROOT_OPS[s.rtype]}imum_with_index",
+                    f"{acc_args}, {val_args}",
+                )
+            elif s.rtype == "welford_combine":
+                fn, args = "welford_combine", f"{acc_args}, {val_args}"
+            elif s.rtype == "online_softmax_reduce":
+                fn = "online_softmax_combine" + ("_with_sum" if len(vals) == 2 else "")
+                args = f"{acc_args}, {val_args}, {config.use_fast_math}, {config.strict_signed_zero}"
+            else:
+                raise NotImplementedError(f"schedule_tree: plain fold of {s.rtype}")
+            news = [k.cse.newvar(dtype=a.dtype, shape=tuple(a.shape)) for a in accs]
+            code.writeline(f"{', '.join(map(str, news))} = triton_helpers.{fn}({args})")
+            for o, nv in zip(outs, news):
+                self.val[o] = nv
+            return
         (acc,), (v,) = accs, vals
         # a string, or the ops handler's variable (then generate returns it)
         expr: Any = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)

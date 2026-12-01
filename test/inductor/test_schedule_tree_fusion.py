@@ -26,6 +26,7 @@ from torch._inductor.schedule_tree.structure import (
     Cmp,
     Kernel,
     Member,
+    Partition,
     terms,
     WHOLE,
 )
@@ -3601,6 +3602,90 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ln for ln in inspect.getsource(mod).splitlines() if banned.search(ln)
             ]
             self.assertEqual(hits, [], name)
+
+    def test_partition_piece_shares_the_atom(self):
+        # a 1025-wide row cut at 1024: the main piece is the member's var and
+        # unifies with another member's 1024 var through the shared read
+        P, main, side = "P", 1088 * d0 + d1, 1088 * d0 + 1024
+        op0 = Member(
+            "op0",
+            {d0: 32768, d1: 1024},
+            1,
+            [(P, main), (P, side)],
+            [("s", d0)],
+            "sum",
+            partition={d1: Partition([0, 1024, 1025], 0)},
+            pieces_of={(P, main): 0, (P, side): 1},
+        )
+        op1 = _node(
+            "op1",
+            [(d0, 32768), (d2, 1024)],
+            [],
+            [(P, 1088 * d0 + d2), ("s", d0)],
+            [("y", 1024 * d0 + d2)],
+        )
+        k = Kernel([op0, op1])
+        self.assertIsNone(k.error)
+        self.assertEqual(op0.atoms_of(d1), op1.atoms_of(d2))
+        atom = op0.atoms_of(d1)[-1]
+        self.assertEqual(k.pieces[atom].cuts, [0, 1024, 1025])
+        self.assertEqual(k.pieces[atom].offset, 0)
+        self.assertIn("piece:op0.d1@[0:1024, 1024:1025]", k.moves)
+
+    def test_partition_offset_and_index(self):
+        # the small piece first: the main piece starts at 1 (Index.offset);
+        # the lowering's var value is offset + slot
+        from torch._inductor.schedule_tree.loopir import Dim, Index
+        from torch._inductor.schedule_tree.lower import Leaf as LowerLeaf
+
+        op0 = Member(
+            "op0",
+            {d0: 32768, d1: 1024},
+            1,
+            [("P", 1088 * d0 + d1 + 1), ("P", 1088 * d0)],
+            [("s", d0)],
+            "sum",
+            partition={d1: Partition([0, 1, 1025], 1)},
+            pieces_of={("P", 1088 * d0 + d1 + 1): 1, ("P", 1088 * d0): 0},
+        )
+        k = Kernel([op0])
+        self.assertIsNone(k.error)
+        atom = op0.atoms_of(d1)[-1]
+        self.assertEqual(k.pieces[atom].offset, 1)
+        self.assertEqual(k.pieces[atom].sides(), [0])
+        ix = Index("l1", Dim("r0_", 1024), offset=1)
+        self.assertEqual(repr(ix), "l1=r0_+1")
+        leaf = LowerLeaf(op0, [(d0, 32768, []), (d1, 1024, [ix])])
+        self.assertEqual(leaf.exprs()[1], ix.sym + 1)
+
+    def test_partition_piece_writes_are_disjoint(self):
+        # one member writes a buffer in two pieces (the tile and the constant
+        # column); an in-kernel reader of the main piece proves against that
+        # write alone. Without the piece tags the two writes decline.
+        def writer(tagged):
+            main, side = 1088 * d0 + d1, 1088 * d0 + 1024
+            return Member(
+                "op0",
+                {d0: 32768, d1: 1024},
+                2,
+                [("x", 1024 * d0 + d1)],
+                [("P", main), ("P", side)],
+                None,
+                partition={d1: Partition([0, 1024, 1025], 0)},
+                pieces_of={("P", main): 0, ("P", side): 1} if tagged else {},
+            )
+
+        reader = _node(
+            "op1",
+            [(d0, 32768), (d2, 1024)],
+            [],
+            [("P", 1088 * d0 + d2)],
+            [("y", 1024 * d0 + d2)],
+        )
+        self.assertIsNone(Kernel([writer(True), reader]).error)
+        err = Kernel([writer(False), reader]).error
+        self.assertIsNotNone(err)
+        self.assertIn("writes P 2 times", err)
 
 
 class TestLoopIR(TestCase):

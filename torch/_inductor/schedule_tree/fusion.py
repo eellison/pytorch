@@ -42,7 +42,7 @@ from .realization import (
     split_chunk,
     tensor_axes,
 )
-from .structure import contiguous_atom, Kernel, Member, splittable
+from .structure import contiguous_atom, Kernel, Member, Partition, splittable
 from .triton_emit import Emitter, TreeComboKernel
 
 
@@ -413,6 +413,7 @@ def plan_kernel(
     chunked_only: bool = False,
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     combo: ComboSeam | None = None,
+    partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -425,7 +426,13 @@ def plan_kernel(
     `combo` (a ComboKernel sub-kernel, stage 1) realizes with Inductor's
     combo kwargs and emits the body alone onto the combo's shared args."""
     backend = _triton_backend(scheduler, snodes[0])
-    members = [Member.from_scheduler_node(s) for s in snodes]
+    partition = partition or {}
+    members = [
+        Member.from_scheduler_node(s, partition[s.get_name()])
+        if s.get_name() in partition
+        else Member.from_scheduler_node(s)
+        for s in snodes
+    ]
     for m in members:
         if m.bad:
             return None, Decline(f"{m.name}: {m.bad}")
@@ -670,6 +677,11 @@ def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> boo
             if contiguous_atom(m, acc) != k:
                 return True
     return False
+
+
+# a move's partition proposal for a node's members: snodes -> {member name:
+# {var: Partition}}; a move registers itself here (none in this commit)
+PARTITION_PROPOSER: Callable[[list[Any]], dict[str, dict[Any, Partition]]] | None = None
 
 
 def _lane_amp(plan: Plan) -> Decline | None:
@@ -985,7 +997,19 @@ def codegen_node_via_tree(
     names = [s.get_name() for s in snodes]
     why = _ineligible(scheduler, node)
     plan = None
-    if why is None:
+    if why is None and config.triton.schedule_tree_mode == "take_all":
+        # a move that partitions a var (structure.Partition) plans the node
+        # as a generalized kernel of the tree's own; none is registered yet
+        proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
+        if proposed:
+            plan, why_part = plan_or_decline(
+                scheduler, snodes, codegen=True, inductor_only=False, partition=proposed
+            )
+            if plan is None:
+                log.debug(
+                    "schedule_tree: partition of %s declined: %s", names, why_part
+                )
+    if why is None and plan is None:
         plan, why = plan_or_decline(scheduler, snodes, codegen=True, inductor_only=True)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
