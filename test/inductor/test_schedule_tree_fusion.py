@@ -13,6 +13,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor import metrics
+from torch._inductor.codecache import _load_triton_kernel_from_source
 from torch._inductor.schedule_tree import fusion, loopir, structure
 from torch._inductor.schedule_tree.legality import (
     check_edge,
@@ -541,6 +542,40 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"'R0_BLOCK': (32|64)")
         self.assertIn("R1_BLOCK: tl.constexpr = 2", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+
+    def test_split_move_pointwise_kernel_pins_the_chunk(self):
+        # selu backward: a pointwise producer fused with the split partial of
+        # its column sum. No loop dim, so the tree kernel takes Inductor's
+        # pointwise heuristic; the partial store addresses the workspace by
+        # program id along the chunked dim, so every autotune config has to
+        # keep that dim's block at the chunk
+        def selu_bwd(a, b):
+            af, bf = a.float(), b.float()
+            return torch.where(bf <= 0, af * 1.758 * torch.exp(bf), af * 1.0507)
+
+        def fn(a, b):
+            w = selu_bwd(a, b).to(torch.bfloat16)
+            return w, w.sum(0, dtype=torch.float32)
+
+        a = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), a, b)
+        src = next(c for c in codes if "ws_ptr" in c)
+        self.assertIn("@triton_heuristics.pointwise(", src)
+        self.assertIn("'min_blocks': {'YBLOCK': 16}", src)
+        # the kernel's autotuner, built here (compile workers keep theirs)
+        pat = r"async_compile\.triton\('(\w+)', \'\'\'(.*?)\'\'\'"
+        defs = re.findall(pat, src, re.DOTALL)
+        name, ksrc = next(d for d in defs if "ws_ptr" in d[1])
+        kernel = _load_triton_kernel_from_source(name, ksrc)
+        self.assertEqual({c.kwargs["YBLOCK"] for c in kernel.configs}, {16})
+        ref_w, ref_sum = fn(a, b)
+        self._close(out[0], ref_w, dict(rtol=1e-2, atol=1e-2))
+        # the fused kernel sums the fp32 values (Inductor's in-kernel bf16
+        # cast is the upcast no-op), eager the bf16-rounded ones
+        self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
+        self._close(out[1], ref_sum, dict(rtol=1e-2, atol=0.5))
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
@@ -3744,6 +3779,15 @@ class TestLoopIR(TestCase):
         cfg = Config({"XBLOCK": 2, "R0_BLOCK": 128}, num_warps=4)
         (out,) = enforce([cfg], hints, {})
         self.assertEqual(out.kwargs, {"XBLOCK": 2, "R0_BLOCK": 128})
+        # a pointwise config: floored the same way, and untouched without a
+        # floor (Inductor's own pointwise kernels carry none)
+        hints = {"x": 512, "y": 16}
+        cfg = Config({"XBLOCK": 1024, "YBLOCK": 1}, num_warps=4)
+        (out,) = enforce([cfg], hints, {"min_blocks": {"YBLOCK": 16}})
+        self.assertEqual(out.kwargs, {"XBLOCK": 64, "YBLOCK": 16})
+        cfg = Config({"XBLOCK": 1024, "YBLOCK": 1}, num_warps=4)
+        (out,) = enforce([cfg], hints, {})
+        self.assertEqual(out.kwargs, {"XBLOCK": 1024, "YBLOCK": 1})
 
     def test_config_candidates(self):
         from torch._inductor.schedule_tree.configs import candidates, ConfigInputs
