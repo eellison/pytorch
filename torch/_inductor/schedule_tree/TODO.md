@@ -1,0 +1,83 @@
+# Schedule-tree fusion: open work
+
+Status as of 2026-12-01. The pipeline is scheduler IR -> schedule tree ->
+realization -> LoopIR -> Triton emission (flag
+`torch._inductor.config.triton.schedule_tree_fusion`). Modes: `replace`
+(Inductor's grouping, every kernel emitted by the tree) and `take_all` (plus a
+post-pass that fuses pairs Inductor kept apart).
+
+Principles every item below follows:
+
+- Moves generate candidates, legality comes from IR dependencies, and one small
+  selection hook picks. No per-pattern gates, no planner thresholds kept as
+  rules, no FX rewrites for a single case.
+- Decisions read size hints only, never guards (no recompiles).
+- No slowdowns versus Inductor. A non-Inductor choice is taken only when the
+  hook predicts a win beyond its error margin.
+- The realization owns structure; the autotuner owns configs (block sizes,
+  warps, stages).
+
+Branches below are on github.com/eellison/pytorch; side branches start from
+`2b36b7a9106f`.
+
+## In progress
+
+1. Phase 3: delete parity-forced code (branch `eellison/schedule-tree`).
+   Done: G0, G1a, G4, G1c, G2b. Next: G2a (eviction hint from the IR,
+   Inductor's rule), re-apply G1b (address spelling), G2c (emitter body from
+   LoopIR), G3 (delete lowering emulation), then a full milestone run.
+2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
+   generate their own config candidates (per-nest blocks, lane block >= one
+   128-byte line, occupancy and register budget) and pass an explicit list to
+   the runtime autotuner. This removes the two-reduce-tree limit of looped
+   kernels and the copied 1024 persistent cutoff. The candidate set must be a
+   superset of Inductor's on Inductor-shaped kernels.
+3. Peel: split a reduction range at piecewise-read boundaries (cat, pad,
+   slice-backward), any number of pieces, any combine (sum, max, argmax,
+   Welford, online softmax), forward and backward (`eellison/st-gptoss-sink`).
+   Motivating case: GPT-OSS attention sinks, a 1025-wide softmax row at 212 us
+   against a 59.6 us hand-written kernel.
+4. Mix-order from first principles (`eellison/st-mixorder-fp`). Replace
+   `MixOrderReduction` / `FusedMixOrderReductions` and the tree's
+   `_plan_pair` / `_chunk_candidate` / `_mix_order_declined` with one move
+   (blocked grid dim + loop carry + partial + finalize), one legality rule (no
+   in-kernel reader of a grid-reduced output) and the selection hook. Steps:
+   C1 hook in the post-pass, C2 RMS-bwd reduction hint, C3 the move at the
+   fuser position, C4 delete the planner, MO2 the finalize as an ordinary
+   reduction kernel.
+5. Compile time (`eellison/st-compiletime`). `fuse_post_pass` re-plans too
+   much: 145 s vs 16 s on a 90-kernel graph. Worklist re-planning, plan memo
+   by member set, cheap legality and zero-benefit checks before realization.
+   Target: <= 1.2x Inductor's compile time.
+6. Correctness fixes from the BetterBenchmark sweep (`eellison/st-bbfix`):
+   split-reduction workspace store indexing, 3D pointwise grid without ZBLOCK,
+   a column-sum finalize producing wrong values, an illegal memory access,
+   load-mask mismatches.
+
+## Not started
+
+7. Delete the other planners the same way: combo kernels, split/sub-parent
+   reductions, nested reductions. `FusedNestedReductions` currently bypasses
+   the tree entirely.
+8. The selection hook as one estimated time per candidate (bytes with
+   coalescing amplification, L2 reuse, occupancy from grid and per-program
+   state, launch cost), with constants from device properties only. Do this
+   after item 2 lands, so the model is not fitted to borrowed configs.
+   Validate rankings on the BB corpus; when one is wrong, name the missing
+   physical effect.
+9. Fusion classes still declined on the BB corpus (counts from 500 repros):
+   independent kernels with no shared data, e.g. a constant fill (16); reads
+   past an atom's extent (7); more grid atoms than Inductor's tiling names
+   (7); reads at a negative offset (6); gathered or opaque indices (7).
+10. In-kernel code quality. On most BB repros the reference kernel wins with
+    the same kernel count: padding of non-power-of-two rows, persistent vs
+    looped, block shape. This is realization work, not fusion work.
+11. Known gaps: read maps for strided reads under a split (nvfp4); global
+    amax; split scans; re-partitioning (T4b); cooperative reductions are
+    fenced; the tree declines under `cpp_wrapper`; TMA mix-order stays on the
+    planner; an emitter bug with `r1_mask` in reduce-then-cumsum (S5).
+12. Testing: keep the BB corpus as a standing gate (kernel set, numerics
+    against eager/fp64, time, compile time). Add model-shaped cases forward
+    and backward, e.g. GPT-OSS sinks, interleaved SwiGLU, MoE routing.
+13. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
+    Inductor bug fixes in that stack (commits 2-5) need review on their own.
