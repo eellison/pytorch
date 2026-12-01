@@ -353,6 +353,31 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_sibling_tile_beside_a_loop_declines(self):
+        # the sink softmax forward: the 2049-wide online softmax loop and the
+        # 2048-wide epilogue are nests on distinct atoms; a tile for the
+        # epilogue would be a dim of the loop's carries (every r0 step 2048x
+        # the work, 892 us -> 4.3 s on the weird catalog), so the plan declines
+        B, H, S = 1, 2, 2048
+
+        def fn(scores, sinks):
+            x = torch.cat([scores, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            return torch.softmax(x.float(), -1)[..., :-1].to(scores.dtype)
+
+        scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, off_codes = run_and_get_code(torch.compile(fn), scores, sinks)
+        torch._dynamo.reset()
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            out, codes = run_and_get_code(torch.compile(fn), scores, sinks)
+        self.assertTrue(
+            any("spans the loop of" in m for m in cm.output), cm.output[-3:]
+        )
+        self.assertEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
+        self._close(out, fn(scores, sinks), dict(rtol=1e-2, atol=1e-2))
+
     def test_three_nest_looped(self):
         # a looped kernel with three reduce trees (the lane c as a tile
         # constant, h and w as loops): Inductor names two, the realization

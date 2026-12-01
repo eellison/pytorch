@@ -778,6 +778,19 @@ def _realize_generalized_levels(
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
+    # a loop body's tensors (its carries, the values it combines) span every
+    # reduce tree of the kernel: a tile level of another nest multiplies that
+    # nest's work by the tile; declined until carries are scoped per nest
+    tile_levels = [a for a, r in roles_atom.items() if r == "tile"]
+    for path in paths:
+        if not any(roles_atom.get(a) == "seq" for a in path):
+            continue
+        foreign = [a for a in tile_levels if a not in path]
+        if foreign:
+            return (
+                None,
+                f"tile level {foreign[0]} of another nest spans the loop of {path} (per-nest carries)",
+            )
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
     if lane_atom is not None and lane_atom in levels:
