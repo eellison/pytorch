@@ -4850,6 +4850,16 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+def _explicit_configs(configs: list[dict[str, Any]]) -> list[Config]:
+    """A caller's own candidate list (the schedule tree's realization): block
+    kwargs plus num_warps / num_stages per entry."""
+    out = []
+    for c in configs:
+        c = {**c}
+        out.append(InductorConfig(c, **_pop_config_kwargs(c)))
+    return out
+
+
 def reduction(
     size_hints,
     reduction_hint=False,
@@ -4857,8 +4867,11 @@ def reduction(
     filename=None,
     inductor_meta: InductorMeta | None = None,
     return_configs=False,
+    configs: list[dict[str, Any]] | None = None,
 ):
-    """args to @triton.heuristics()"""
+    """args to @triton.heuristics(); `configs`: an explicit candidate list in
+    place of the generator's (the schedule tree's realization owns it), the
+    filters, floors, cache and dynamic rblock scaling unchanged"""
     inductor_meta = {} if inductor_meta is None else inductor_meta
     inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
@@ -4867,17 +4880,17 @@ def reduction(
     if triton_meta is None:
         raise AssertionError("triton_meta must not be None")
 
-    configs = _handle_combo_kernel_per_subkernel_blocks(
+    combo_configs = _handle_combo_kernel_per_subkernel_blocks(
         size_hints,
         inductor_meta,
         triton_meta,
         filename=filename,
         reduction_hint=reduction_hint,
     )
-    if configs is not None:
+    if combo_configs is not None:
         return cached_autotune(
             None,
-            configs,
+            combo_configs,
             triton_meta=triton_meta,
             inductor_meta=inductor_meta,
             heuristic_type=HeuristicType.REDUCTION,
@@ -4887,17 +4900,20 @@ def reduction(
     if triton_meta is None:
         raise AssertionError("triton_meta must not be None")
 
-    num_dynamic = 0
-    for k in triton_meta["signature"]:
-        if "ks" in k:
-            num_dynamic += 1
+    if configs is not None:
+        configs = _explicit_configs(configs)
+    else:
+        num_dynamic = 0
+        for k in triton_meta["signature"]:
+            if "ks" in k:
+                num_dynamic += 1
 
-    configs = _reduction_configs(
-        size_hints=size_hints,
-        inductor_meta=inductor_meta,
-        triton_meta=triton_meta,
-        num_dynamic=num_dynamic,
-    )
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
+        )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
@@ -4980,8 +4996,10 @@ def persistent_reduction(
     filename=None,
     inductor_meta: InductorMeta | None = None,
     return_configs=False,
+    configs: list[dict[str, Any]] | None = None,
 ):
-    """Generate persistent reductions + mix-order if available"""
+    """Generate persistent reductions + mix-order if available; `configs`: an
+    explicit candidate list in place of the generator's (see `reduction`)"""
     inductor_meta = {} if inductor_meta is None else inductor_meta
     inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
@@ -4990,26 +5008,29 @@ def persistent_reduction(
     if triton_meta is None:
         raise AssertionError("triton_meta must not be None")
 
-    configs = _handle_combo_kernel_per_subkernel_blocks(
+    combo_configs = _handle_combo_kernel_per_subkernel_blocks(
         size_hints,
         inductor_meta,
         triton_meta,
         filename=filename,
         reduction_hint=reduction_hint,
     )
-    if configs is not None:
+    if combo_configs is not None:
         return cached_autotune(
             None,
-            configs,
+            combo_configs,
             triton_meta=triton_meta,
             inductor_meta=inductor_meta,
             heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
             filename=filename,
         )
 
-    configs = _persistent_reduction_configs(
-        size_hints, reduction_hint, inductor_meta, triton_meta
-    )
+    if configs is not None:
+        configs = _explicit_configs(configs)
+    else:
+        configs = _persistent_reduction_configs(
+            size_hints, reduction_hint, inductor_meta, triton_meta
+        )
 
     # This key is not added to the inductor meta as its clear from the heuristic
     # choice that it is persistent. Add it and remove it below so that persistent

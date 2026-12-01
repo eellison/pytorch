@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import dataclasses
 import importlib
 import inspect
 import re
@@ -350,17 +351,82 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    def test_three_nest_looped(self):
+        # a looped kernel with three reduce trees (the lane c as a tile
+        # constant, h and w as loops): Inductor names two, the realization
+        # owns the configs (agent_space/CONFIG_DESIGN.md)
+        N, C = 64, 640
+        x = torch.randn(N, C, 9, 9, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(C, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (C,), w, b, 1e-6).to(torch.bfloat16)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            cfn = self._check(fn, (x, w, b), 1, 1, dict(rtol=2e-2, atol=2e-2))
+        _, codes = run_and_get_code(cfn, x, w, b)
+        src = codes[0]
+        self.assertIn("R0_BLOCK: tl.constexpr = 1024", src)
+        self.assertIn("for r1_offset in tl.range(0, r1_numel, R1_BLOCK)", src)
+        self.assertIn("for r2_offset in tl.range(0, r2_numel, R2_BLOCK)", src)
+        self.assertNotIn("R0_BLOCK : tl.constexpr", src)
+        rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
+        fp = rec.fingerprint
+        self.assertEqual(fp["tile_blocks"], {"r0_": 1024})
+        self.assertEqual(fp["inductor_configs"], [])  # r2_: not Inductor's shape
+        self.assertEqual(fp["configs"][0]["XBLOCK"], 1)
+        self.assertEqual(fp["configs"][1]["num_stages"], 2)
+        self.assertNotIn("R0_BLOCK", fp["configs"][0])
+        self.assertIn(f"configs={fp['configs']!r}", src)
+
+    def test_configs_superset_of_inductor(self):
+        # a tree-planned kernel whose hints Inductor's generator accepts lists
+        # every config that generator produces (enforced as the old path did)
+        import ast
+
+        bf = torch.bfloat16
+        args = tuple(
+            torch.randn(*shape, device=GPU_TYPE, dtype=bf)
+            for shape in ((8191, 96), (8191, 96), (96,), (96,), (8191, 96), (8191, 96))
+        )
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            cfn = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)
+            fusion.shadow_log.clear()
+            _, codes = run_and_get_code(cfn, *args)
+        recs = [
+            r
+            for r in fusion.shadow_log
+            if r.fingerprint and r.fingerprint.get("configs")
+        ]
+        self.assertTrue(recs)
+        for rec in recs:
+            fp = rec.fingerprint
+            self.assertTrue(fp["inductor_configs"], rec.kernel_name)
+            src = codes[0][codes[0].index(f"def {rec.kernel_name}") - 4000 :]
+            start = src.index("configs=[")
+            listed = ast.literal_eval(
+                src[start + len("configs=") : src.index("],", start) + 1]
+            )
+            for c in fp["inductor_configs"]:
+                self.assertIn(c, listed, rec.kernel_name)
+            for c in listed:
+                for k, v in fp["min_blocks"].items():
+                    self.assertGreaterEqual(c.get(k, v), v, (rec.kernel_name, c))
+
     def test_t2_chunk(self):
         args = (
             torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
             torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
             torch.randn(8192, device=GPU_TYPE, dtype=torch.bfloat16),
         )
-        # bf16 output: compare with today's compiled kernels (same fp32 math)
+        # bf16 output: compare with today's compiled kernels (same fp32 math;
+        # the autotuned lane block sets the fp32 summation order, one bf16 ulp)
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             ref = torch.compile(t2_chunk)(*args)
         torch._dynamo.reset()
-        self._check(t2_chunk, args, 1, 1, ref=ref)
+        self._check(t2_chunk, args, 1, 1, ref=ref, tol=dict(rtol=1e-2, atol=2e-2))
 
     @parametrize("dynamic", [False, True])
     @parametrize("rows", [32768, 30001])  # 30001: ragged last row chunk
@@ -469,10 +535,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
         src = next(c for c in codes if "ws_ptr" in c)
         self.assertIn("* xnumel + xindex, tmp", src)
-        self.assertNotIn("r1_numel + r1_index", src)
-        # the looped column dim is the lane tree: its block floor keeps a
-        # full sector per lane (128 B / elem bytes) under the pinned tiles
-        self.assertRegex(src, r"'R1_BLOCK': (32|64)")
+        self.assertNotIn("r0_numel + r0_index", src)
+        # the looped column dim is the lane tree r0_: its block floor keeps
+        # a full line per lane (128 B / elem bytes); the B tile is a constant
+        self.assertRegex(src, r"'R0_BLOCK': (32|64)")
+        self.assertIn("R1_BLOCK: tl.constexpr = 2", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     def test_stacked_rmsnorm_bwd(self):
@@ -1328,9 +1395,11 @@ class TestScheduleTreeFusion(TestCase):
             c.index_put_([idx], v, accumulate=True)
             return c, d
 
+        # 8192 elements: past the per-program state budget, so each sibling
+        # level is a loop, not a tile
         args = (
-            torch.randn(2048, device=GPU_TYPE),
-            torch.randint(0, 4096, (64,), device=GPU_TYPE),
+            torch.randn(8192, device=GPU_TYPE),
+            torch.randint(0, 16384, (64,), device=GPU_TYPE),
             torch.randn(64, device=GPU_TYPE),
         )
         # the post-pass plans the pair (the planning crashed) and then its
@@ -3675,6 +3744,133 @@ class TestLoopIR(TestCase):
         cfg = Config({"XBLOCK": 2, "R0_BLOCK": 128}, num_warps=4)
         (out,) = enforce([cfg], hints, {})
         self.assertEqual(out.kwargs, {"XBLOCK": 2, "R0_BLOCK": 128})
+
+    def test_config_candidates(self):
+        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs
+
+        # the GPT-OSS sink backward: grid x = H, y = the 16-row chunk, the
+        # B tile a body constant, the 1025-column lane loop r0_ (floor 64 at
+        # bf16); live 2 (dP, P tiles)
+        inp = ConfigInputs(
+            grid=[("x", 16, None), ("y", 16, 16)],
+            nest_tile=2,
+            loops={"r0_": 2048},
+            lane=("r0_", 64),
+            live=2,
+            persistent=False,
+            no_x_dim=False,
+            programs=1024,
+            sms=132,
+        )
+        cfgs = candidates(inp)
+        self.assertTrue(all(c["YBLOCK"] == 16 for c in cfgs))
+        self.assertTrue(all(c["R0_BLOCK"] >= 64 for c in cfgs))
+        # the primary pick: XBLOCK 1 with the widest lane under the budget
+        # (16 * 2 * L * 2 <= 16384 -> L <= 256), then its num_stages 2 twin
+        self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
+        self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
+        self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs
+        self.assertLessEqual(len(cfgs), 7)
+        self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
+        # a persistent kernel varies the grid block under the state budget
+        per = ConfigInputs(
+            grid=[("x", 4096, None)],
+            nest_tile=1024,
+            loops={},
+            lane=None,
+            live=3,
+            persistent=True,
+            no_x_dim=False,
+            programs=4096,
+            sms=132,
+        )
+        cfgs = candidates(per)
+        self.assertTrue(all("R0_BLOCK" not in c for c in cfgs))
+        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 1])
+        self.assertEqual(cfgs[-1]["num_warps"], 1)
+        # a scalar grid keeps XBLOCK 1; no lane: the first loop takes the
+        # ladder from 1 (1, 4, 16, 64), the primary its top
+        scalar = dataclasses.replace(
+            inp, grid=[("x", 64, None)], no_x_dim=True, lane=None
+        )
+        cfgs = candidates(scalar)
+        self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs))
+        self.assertEqual([c["R0_BLOCK"] for c in cfgs[:2]], [64, 64])
+
+    def test_explicit_configs_entry(self):
+        # the runtime takes the realization's list in place of its generator
+        from torch._inductor.runtime.hints import DeviceProperties, ReductionHint
+        from torch._inductor.runtime.triton_heuristics import (
+            persistent_reduction,
+            reduction,
+        )
+
+        dev = DeviceProperties("cuda", 0, 132, 90, 9, 65536, 2048, 1024, 32)
+        meta = {"signature": {"xnumel": "i32"}, "device": dev}
+        given = [
+            {"XBLOCK": 1, "R0_BLOCK": 256, "num_warps": 4, "num_stages": 1},
+            {"XBLOCK": 2, "R0_BLOCK": 64, "num_warps": 2, "num_stages": 2},
+        ]
+        for entry in (reduction, persistent_reduction):
+            out = entry(
+                {"x": 64, "r0_": 2048},
+                ReductionHint.INNER,
+                meta,
+                "f.py",
+                {},
+                return_configs=True,
+                configs=given,
+            )
+            got = [
+                {**c.kwargs, "num_warps": c.num_warps, "num_stages": c.num_stages}
+                for c in out
+            ]
+            self.assertEqual(got, given, entry.__name__)
+
+    def test_runtime_default_path_unchanged(self):
+        # without a `configs` list the entry points are Inductor's generator,
+        # config for config; only the tree's Adapter writes `configs=`
+        from torch._inductor.runtime.hints import DeviceProperties, ReductionHint
+        from torch._inductor.runtime.triton_heuristics import (
+            _persistent_reduction_configs,
+            _reduction_configs,
+            persistent_reduction,
+            reduction,
+            unique_configs,
+        )
+
+        dev = DeviceProperties("cuda", 0, 132, 90, 9, 65536, 2048, 1024, 32)
+        meta = {"signature": {"xnumel": "i32"}, "device": dev}
+        for hints in ({"x": 4096, "r0_": 1024}, {"x": 64, "r0_": 128, "r1_": 32}):
+            for hint in (ReductionHint.INNER, ReductionHint.DEFAULT):
+                imeta = {"num_load": 2, "num_reduction": 1, "reduction_hint": hint}
+                want = _reduction_configs(
+                    size_hints=dict(hints), inductor_meta=dict(imeta), triton_meta=meta
+                )
+                got = reduction(
+                    dict(hints), hint, meta, "f.py", dict(imeta), return_configs=True
+                )
+                self.assertEqual(
+                    [str(c) for c in got], [str(c) for c in unique_configs(want)]
+                )
+                want = _persistent_reduction_configs(
+                    dict(hints), hint, dict(imeta), meta
+                )
+                got = persistent_reduction(
+                    dict(hints), hint, meta, "f.py", dict(imeta), return_configs=True
+                )
+                self.assertEqual(
+                    [str(c) for c in got], [str(c) for c in unique_configs(want)]
+                )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch._dynamo.reset()
+            x = torch.randn(512, 1024, device=GPU_TYPE)
+            _, codes = run_and_get_code(
+                torch.compile(lambda x: (x.sum(1), x.softmax(1))), x
+            )
+        self.assertIn("@triton_heuristics.", codes[0])
+        self.assertNotIn("configs=[", codes[0])
+        self.assertNotIn("R2_", codes[0])
 
     def test_decline_kinds(self):
         # the kind is decided where the decline is made, not read off its text

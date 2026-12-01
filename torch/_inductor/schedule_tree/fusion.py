@@ -175,6 +175,9 @@ def _shadow_tree_record(
             min_blocks=dict(ip.min_blocks),
             persistent_hint=ip.persistent_hint,
             generalized=ip.generalized,
+            tile_blocks=dict(ip.tile_blocks),
+            configs=plan.emitter.k.tree_configs,
+            inductor_configs=plan.emitter.k.inductor_configs,
         )
     return ShadowRecord(
         [s.get_name() for s in snodes],

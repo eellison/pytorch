@@ -18,6 +18,7 @@ seed the planner refines the atom with.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import math
 from typing import Any, TYPE_CHECKING
@@ -34,15 +35,15 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import get_warp_size, TRITON_MAX_BLOCK
+from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
+from .configs import ConfigInputs, lane_floor, live_estimate, PERSISTENT_STATE_BUDGET
 from .loopir import Dim, GridDim, Index
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling
-
 
 
 if TYPE_CHECKING:
@@ -60,15 +61,16 @@ class InductorPlan:
     # realized by Inductor's rules per level, see _realize_generalized)
     generalized: bool = False
     no_x_dim: bool = False  # scalar grid: Inductor's XBLOCK = 1 idiom
-    # a tile level's block pinned to its extent in a looped kernel
-    # (inductor_meta["min_blocks"]); empty for Inductor-shaped kernels
+    # a generalized kernel's block floors (inductor_meta["min_blocks"]): the
+    # chunked grid dim's chunk, the lane tree's full-line floor; empty for
+    # Inductor-shaped kernels
     min_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
     # the kernel-level decisions the realization fingerprint records
     strict_rblock: int | None = None
     cooperative: bool = False
     # a persistent generalized kernel: the largest tile one loop nest keeps
     # live (sibling nests are sequential), the one reduction hint Inductor's
-    # persistent heuristics are given
+    # persistent heuristics are given for the configs unioned into the list
     persistent_hint: int | None = None
     # TritonKernel.use_scalar_accumulators: every plain / online softmax
     # reduction of this looped kernel carries per step (reduced in the body,
@@ -80,6 +82,11 @@ class InductorPlan:
     # a looped generalized kernel's lane tree: (block name, its floor in
     # elements, element bytes of the accesses that made it the lane)
     lane_block: tuple[str, int, int] | None = None
+    # a looped generalized kernel's tile trees: prefix -> the block, a body
+    # constant the Adapter writes (a tile is reduced in one tl.sum)
+    tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
+    # a generalized reduction kernel's config inputs (configs.candidates)
+    configs: ConfigInputs | None = None
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
     # kwargs are in kernel_kwargs and the Adapter keeps the unit r tree
     combo: bool = False
@@ -656,7 +663,8 @@ def _realize_generalized_levels(
 ) -> tuple[Realization | Split | None, str]:
     """A kernel Inductor has no node schedule for (sibling loops, a
     grid-reduced level, a member reducing part of a loop path, no grid
-    atom), realized by Inductor's rules (ONE_REALIZER.md, stages A and B):
+    atom), realized by the tree's own rules (ONE_REALIZER.md, stages A and B;
+    agent_space/CONFIG_DESIGN.md):
 
     - the grid tiling once, from the union of every path's accesses
       (`select_tiling` on pointwise = the grid atoms, reduce = the union of
@@ -666,22 +674,22 @@ def _realize_generalized_levels(
       at the atoms, one tree per grid atom, x the stride-1 one;
     - one reduce tree per level of a path (the tree's loops are the
       structure: a member may reduce one level and be parallel along another,
-      which a merged tree could not express); prefixes r0_, r1_, ... in path
-      order, the outer level of a path first (Inductor's own order: the
-      last is the inner, contiguous one); a looped kernel has at most two
-      (Inductor's reduction configs name two), a persistent one up to four
-      (its blocks are body constants);
+      which a merged tree could not express); the lane tree (the stride-1
+      atom of the largest accesses) is r0_, the others follow in path order,
+      the outer level of a path first; at most four (TritonSymbols names
+      four reduction prefixes);
     - tile or seq per reduce tree, outer to inner along its path: a tree is
-      a tile iff the product of the trees tiled so far on the path times its
-      extent passes should_use_persistent_reduction's threshold for its
-      access pattern (1024 when the tree holds a contiguous atom of the
-      loads, ReductionHint.INNER; else 64) and the extent is static; a seq
-      tree adds nothing to the product;
+      a tile iff its extent is static and the nest's per-program state (the
+      lane rows a grid program holds, the tiles so far, the extent, the live
+      values per element) fits PERSISTENT_STATE_BUDGET; a seq tree adds
+      nothing to the state;
     - a single grid dim is scalar (Inductor's XBLOCK = 1 idiom) when some
-      tree is a tile; no grid atom is x with numel 1 and one program;
+      tree is a tile and the grid atom is not the lane; no grid atom is x
+      with numel 1 and one program;
     - dims and tails from range_tree_layout and TritonKernel's constant-mask
-      rule; Inductor's decorator; a looped kernel pins each tile tree's
-      block to its extent (inductor_meta["min_blocks"])."""
+      rule; a looped kernel's tile blocks are body constants, its lane tree
+      keeps a full-line floor (inductor_meta["min_blocks"]), and the configs
+      are the realization's (`configs.candidates`, InductorPlan.configs)."""
     sv = V.graph.sizevars
     members = kernel.members
     placed = kernel.paths()
@@ -718,62 +726,69 @@ def _realize_generalized_levels(
     )
     runion = sympy_product(kernel.sizes[a] for a in union if a not in lo_atoms)
     nodes = [m.snode for m in members]
-    # the levels the loads are contiguous along (ReductionHint.INNER is about
-    # the reduced variable's stride in the loads; a stride-1 store along a
-    # level says nothing about reducing it)
-    contiguous = OrderedSet(
-        a
-        for m in members
-        for acc in m.accesses
-        if not acc.is_write and (a := contiguous_atom(m, acc))
-    )
-    slots: Slots = {}
-    numels: dict[str, sympy.Expr] = {}
-    roles: dict[str, str] = {}
-    r_prefix: dict[str, str] = {}  # level atom -> its reduce tree
+    device = V.graph.get_current_device_or_throw()
+    lane = _lane_atom(members)
+    lane_atom, lane_elem = lane if lane is not None else (None, 0)
+    # the lane in the grid: the program holds that many rows for its loads
+    # to fill a line, and every nest's state multiplies by them
+    grid_floor = 1
+    if lane_atom is not None and lane_atom in grid and lane_atom not in chunked:
+        grid_floor = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
+    levels: list[str] = []  # the reduce level atoms, in path order
+    roles_atom: dict[str, str] = {}
+    live = 2
+    nest_tile = 1
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
         # member may reduce one level and be parallel along another, which a
         # merged tree could not express); a level shared by two nests is one
-        # tree, named at its first appearance
-        prod = 1
-        for a in path:
-            if a in lo_atoms:
-                prod *= int(kernel.sizes[a])  # the chunk is the program's tile
-                continue
+        # tree; a level is a tile while the nest's per-program state (its
+        # tiles times the live values per element) fits the register budget,
+        # the lane level first (the contiguous dim gets the budget, the
+        # others what is left), then outer to inner
+        under = [m for m, p in placed if p == path[: len(p)]]
+        reads = collections.Counter(b for m in under for b in m.read_bufs)
+        nest_live = live_estimate(
+            [m.rtype for m in under if m.is_reduction],
+            sum(n >= 2 for n in reads.values()),
+        )
+        live = max(live, nest_live)
+        # the chunk is the program's tile before any level is decided
+        tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
+        rest = [a for a in path if a not in lo_atoms]
+        for a in [a for a in rest if a == lane_atom] + [
+            a for a in rest if a != lane_atom
+        ]:
             extent = kernel.sizes[a]
-            prefix = r_prefix.get(a)
-            if prefix is None:
-                prefix = r_prefix[a] = f"r{len(r_prefix)}_"
-                slots[a] = (prefix, sympy.S.One, extent)
-                numels[prefix] = extent
-            threshold = 1024 if a in contiguous else 64
+            if a not in levels:
+                levels.append(a)
             tile = (
                 config.triton.persistent_reductions
                 and extent.is_Integer
-                and prod * int(extent) <= threshold
+                and grid_floor * tiles * next_power_of_2(int(extent)) * nest_live
+                <= PERSISTENT_STATE_BUDGET
             )
             role = "tile" if tile else "seq"
             # a level two nests decide differently loops (a seq level is
-            # always valid; a tile pins its block)
-            roles[prefix] = role if roles.get(prefix, role) == role else "seq"
-            if roles[prefix] == "tile":
-                prod *= int(extent)
-    n_r = len(r_prefix)
+            # always valid; a tile's block is its extent)
+            roles_atom[a] = role if roles_atom.get(a, role) == role else "seq"
+            if roles_atom[a] == "tile":
+                tiles *= next_power_of_2(int(extent))
+        nest_tile = max(nest_tile, tiles)
+    n_r = len(levels)
+    if n_r > 4:
+        return None, f"{n_r} loop nests on distinct atoms"
+    # the lane tree is r0_ (the block the runtime's features index as the
+    # reduction block); the others keep path order
+    if lane_atom is not None and lane_atom in levels:
+        levels.remove(lane_atom)
+        levels.insert(0, lane_atom)
+    r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
+    slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
+    numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}
+    roles = {r_prefix[a]: r for a, r in roles_atom.items()}
     persistent = n_r > 0 and all(r == "tile" for r in roles.values())
     any_tile = any(r == "tile" for r in roles.values())
-    if n_r > 2 and not persistent:
-        # a looped kernel's blocks are Inductor's reduction configs, which
-        # name two reduce dims; a persistent kernel's are body constants
-        flag = (
-            ""
-            if config.triton.persistent_reductions
-            else " (persistent_reductions=False)"
-        )
-        return (
-            None,
-            f"{n_r} loop nests on distinct atoms in a looped kernel{flag} (Inductor names two reduce trees)",
-        )
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
     # is a split seed the caller refines with (as a grid boundary is); a
     # boundary between levels changes nothing, the levels are the trees
@@ -796,15 +811,13 @@ def _realize_generalized_levels(
         r_slots, split = _slots(kernel, rpath, r_trees)
         if r_slots is None and split is not None:
             return split, f"reduce tiling {path_tiling} cuts inside a level of {path}"
-    if n_r > 4:
-        return None, f"{n_r} loop nests on distinct atoms"
     # the grid: a single grid atom under a tile level is Inductor's scalar
-    # XBLOCK = 1 idiom (the tile is the program's work); otherwise the grid
-    # tiling once, from every path's accesses, falling back to one tree per
-    # grid atom (x the stride-1 one) when Inductor's split does not cut at
-    # the atoms
+    # XBLOCK = 1 idiom (the tile is the program's work) unless it is the lane
+    # (the program must hold a line of rows); otherwise the grid tiling once,
+    # from every path's accesses, falling back to one tree per grid atom (x
+    # the stride-1 one) when Inductor's split does not cut at the atoms
     scores: dict[str, sympy.Expr] | None = None
-    scalar = any_tile and len(grid) <= 1 and not chunked
+    scalar = any_tile and len(grid) <= 1 and not chunked and lane_atom not in grid
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
     if not scalar and not chunked:
         selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
@@ -873,36 +886,62 @@ def _realize_generalized_levels(
         "override_persistent_reduction": persistent,
         "override_cooperative_reduction": False,
     }
-    min_blocks = {}
-    if not persistent:
-        for prefix, role in roles.items():
-            if role == "tile":
-                min_blocks[f"{prefix.upper()}BLOCK"] = next_power_of_2(
-                    int(numels[prefix])
-                )
-    for p, chunk in pinned.items():
-        min_blocks[f"{p.upper()}BLOCK"] = chunk  # with the Adapter's hint: pinned
+    # a looped kernel's tile trees are body constants (the Adapter writes
+    # them); a persistent kernel's are TritonKernel's own static blocks
+    tile_blocks = {
+        p: next_power_of_2(int(numels[p]))
+        for p, r in roles.items()
+        if r == "tile" and not persistent
+    }
+    min_blocks = {f"{p.upper()}BLOCK": chunk for p, chunk in pinned.items()}
     lane_block = None
-    if not persistent and (lane := _lane_atom(members)) is not None:
-        # a looped kernel's lane tree (the tree of the stride-1 atom of the
-        # largest accesses) keeps a block that fetches a full sector per
-        # lane: Inductor's config budget would otherwise halve the one
-        # unpinned reduction block first, down to 1; a chunked prefix is
-        # the program's rows and stays its chunk
-        atom, elem_bytes = lane
-        prefix = r_prefix.get(atom) or (slots[atom][0] if atom in slots else None)
-        if prefix is not None and prefix not in pinned and numels[prefix].is_Integer:
-            floor = min(
-                next_power_of_2(int(numels[prefix])), max(32, 128 // elem_bytes)
-            )
-            block = f"{prefix.upper()}BLOCK"
-            min_blocks[block] = max(min_blocks.get(block, 1), floor)
-            lane_block = (block, min_blocks[block], elem_bytes)
+    lane_prefix = None
+    if lane_atom is not None:
+        lane_prefix = r_prefix.get(lane_atom)
+        if lane_prefix is None and lane_atom in slots:
+            lane_prefix = slots[lane_atom][0]
+    lane_cfg = None
+    if (
+        lane_prefix is not None
+        and lane_prefix not in pinned
+        and roles.get(lane_prefix) != "tile"
+    ):
+        # the lane tree keeps a block that fetches a full line per lane
+        # (inductor_meta["min_blocks"]: the runtime's floor); the hook reads
+        # the floor of a looped kernel's lane
+        floor = lane_floor(_hint(numels[lane_prefix]), lane_elem)
+        block = f"{lane_prefix.upper()}BLOCK"
+        min_blocks[block] = max(min_blocks.get(block, 1), floor)
+        lane_cfg = (lane_prefix, min_blocks[block])
+        if not persistent:
+            lane_block = (block, min_blocks[block], lane_elem)
     persistent_hint = None
     if persistent:
         persistent_hint = max(
             math.prod(next_power_of_2(int(kernel.sizes[a])) for a in path)
             for path in paths
+        )
+    programs = math.prod(
+        _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
+        for p, n in pw_trees
+    )
+    configs = None
+    if n_r:
+        configs = ConfigInputs(
+            grid=[(p, next_power_of_2(_hint(n)), pinned.get(p)) for p, n in pw_trees],
+            nest_tile=nest_tile,
+            loops={
+                p: next_power_of_2(_hint(numels[p]))
+                for p, r in roles.items()
+                if r == "seq"
+            },
+            lane=lane_cfg,
+            live=live,
+            persistent=persistent,
+            no_x_dim=scalar,
+            programs=programs,
+            sms=DeviceProperties.create(device).multi_processor_count,
+            max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
         )
     plan = InductorPlan(
         dict(numels),
@@ -913,10 +952,8 @@ def _realize_generalized_levels(
         min_blocks=min_blocks,
         persistent_hint=persistent_hint,
         lane_block=lane_block,
-    )
-    programs = math.prod(
-        _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
-        for p, n in pw_trees
+        tile_blocks=tile_blocks,
+        configs=configs,
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
     grid = [GridDim(dims[p], pinned.get(p)) for _, p in sorted(_launch_axes(layout))]
