@@ -442,6 +442,36 @@ class TestScheduleTreeFusion(TestCase):
         args = (torch.rand(32768, 768, device=GPU_TYPE) + 0.5,)
         self._check(fn, args, 0, 3)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_split_partial_slice_over_reduced_dims(self):
+        # GPT-OSS attention-sink softmax backward: the row sum runs over S+1
+        # columns, the sink grad is a sum over (B, S) of column S. The post-pass
+        # fuses them with the S dim split onto the grid, so the partial's value
+        # is reduced over B (a tile dim) and defined after the column loop:
+        # its workspace slice spans H alone, not every non-chunked dim
+        B, H, S = 2, 16, 1024
+
+        def fn(scores, sinks, dy):
+            x = torch.cat([scores, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            x = x - x.amax(-1, keepdim=True).detach()
+            p = torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
+            return torch.autograd.grad((p * dy).float().sum(), (scores, sinks))
+
+        scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        dy = torch.randn_like(scores)
+        scores.requires_grad_()
+        sinks.requires_grad_()
+        args = (scores, sinks, dy)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
+        src = next(c for c in codes if "ws_ptr" in c)
+        self.assertIn("* xnumel + xindex, tmp", src)
+        self.assertNotIn("r1_numel + r1_index", src)
+        self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over

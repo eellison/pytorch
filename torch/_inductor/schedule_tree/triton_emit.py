@@ -27,6 +27,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
@@ -1124,8 +1125,10 @@ class Emitter:
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
             if s.buf.role == "workspace" and self.chunked is not None:
-                # codegen_body's mix-order partial store: the program's
-                # slice of the pooled workspace, by program id and count
+                # codegen_body's mix-order partial store. The IR addresses
+                # slot (i_chunked // chunk) of the partial's own [parts, numel]
+                # layout; that slot is the program id along the chunked dim's
+                # launch axis, the pooled workspace's slice `nth` an offset
                 ptr, _, off = self.workspace[s.buf]
                 parts, numel = s.buf.shape
                 nth = V.graph.sizevars.simplify(off / (parts * numel))
@@ -1133,23 +1136,49 @@ class Emitter:
                     raise NotImplementedError(
                         f"schedule_tree: partial {s.buf.name} not at a slice boundary"
                     )
-                # the program id by the chunked dim's launch axis; the slice
-                # in row-major over the inner dims (numel is their product)
                 axis = self.p.grid_dims.index(self.chunked)
-                pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
-                inner = [d for d in self.p.dims if d is not self.chunked]
-                strides = [
-                    [f"{e.name}numel" for e in inner[i + 1 :]]
-                    for i in range(len(inner))
-                ]
-                off = " + ".join(
-                    " * ".join([self.tree_of[d].name] + st)
-                    for d, st in zip(inner, strides)
+                chunk = self.p.chunk_of(self.chunked)
+                syms = OrderedSet(
+                    self.sub[ix.sym] for ix in self.p.indices if ix.dim is self.chunked
                 )
-                mask = " & ".join(self.tree_of[d].mask_name() for d in inner)
-                numel_s = " * ".join(f"{d.name}numel" for d in inner)
+                slots = [
+                    f
+                    for f in index.atoms(FloorDiv)
+                    if f.args[0] in syms and f.args[1] == chunk
+                ]
+                inner = index.xreplace(dict.fromkeys(slots, sympy.S.Zero))
+                if (
+                    len(slots) != 1
+                    or sympy.expand(index - inner - numel * slots[0]) != 0
+                ):
+                    raise AssertionError(
+                        f"schedule_tree: partial {s.buf.name} index {index} is not "
+                        f"slot {chunk} of [{parts}, {numel}]"
+                    )
+                # Inductor spells the slice by the dims the address spans: a
+                # whole-dim entry as the dim's index, its extent as the numel
+                # argument, the mask as the dim's mask
+                spanned = OrderedSet(self.p.index_dims(s.index)) | OrderedSet(
+                    s.value.dims
+                )
+                dims = [
+                    d for d in self.p.dims if d in spanned and d is not self.chunked
+                ]
+                whole = {
+                    e.symbol(): self.tree_of[ix.dim].index_sym()
+                    for ix, e in self.entry.items()
+                    if e.expr == self.tree_of[ix.dim].index_sym()
+                }
+                inner_s = k.index_to_str(inner.xreplace(whole))
+                extent = sympy.Mul(*[d.extent for d in dims])
+                if V.graph.sizevars.statically_known_equals(extent, numel):
+                    numel_s = " * ".join(f"{d.name}numel" for d in dims) or "1"
+                else:
+                    numel_s = k.index_to_str(numel)
+                mask = " & ".join(self.tree_of[d].mask_name() for d in dims) or "None"
+                pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
                 code.writeline(
-                    f"tl.store({ptr} + ({pid}) * {numel_s} + {off}, {v}, {mask})"
+                    f"tl.store({ptr} + ({pid}) * {numel_s} + {inner_s}, {v}, {mask})"
                 )
                 return
             if s.buf.role == "workspace":
