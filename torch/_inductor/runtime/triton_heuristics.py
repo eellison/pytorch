@@ -3632,6 +3632,7 @@ def cached_autotune(
     """
     inductor_meta = {} if inductor_meta is None else inductor_meta
     if size_hints is not None and heuristic_type in (
+        HeuristicType.POINTWISE,
         HeuristicType.REDUCTION,
         HeuristicType.PERSISTENT_REDUCTION,
     ):
