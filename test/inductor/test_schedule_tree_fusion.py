@@ -692,6 +692,47 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1.0))
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_masked_load_invariant_along_a_loop_axis(self):
+        # GQA rope on rmsnormed q / k (mean_mean_37961b6339c1): the k path is
+        # repeated over 2 query heads, a loop axis the fused kernel keeps
+        # beside the 128-wide tile. The rotary half's predicated weight load
+        # spans the tile alone, so TritonKernel keeps it [1, R0_BLOCK, 1] with
+        # no x mask (invariant along the loop axis); the program's lanes agree
+        S = 1000
+
+        def rope(x, w, cos, sin, heads):
+            xf = x.view(1, S, heads, 128).float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            y = (w * (xf * r).to(torch.bfloat16)).permute(0, 2, 1, 3)
+            rot = torch.cat([-y[..., 64:], y[..., :64]], -1)
+            return y * cos.unsqueeze(1) + rot * sin.unsqueeze(1)
+
+        def fn(q, wq, cos, sin, k, wk):
+            yq = rope(q, wq, cos, sin, 16)
+            yk = rope(k, wk, cos, sin, 8)
+            rep = yk.unsqueeze(2).expand(1, 8, 2, S, 128)
+            return yq, yk, rep.reshape(1, 16, S, 128)
+
+        bf = dict(device=GPU_TYPE, dtype=torch.bfloat16)
+        args = (
+            torch.randn(S, 2048, **bf),
+            torch.randn(128, **bf),
+            torch.randn(1, S, 128, **bf),
+            torch.randn(1, S, 128, **bf),
+            torch.randn(S, 1024, **bf),
+            torch.randn(128, **bf),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.nodes, str(r.why)) for r in fusion.shadow_log])
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        self._close(out, fn(*args), dict(rtol=2e-2, atol=0.1))  # eager: bf16 ops
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
