@@ -734,7 +734,34 @@ def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
     return int(added), saved
 
 
+SERIAL_STEPS_MAX = 1024  # loop iterations per program: ~1 ms of serial latency
+
+
+def serial_steps(plan: Plan) -> int:
+    """The loop iterations one program of a looped tree kernel runs with the
+    generator's primary configs: the product over its loops of ceil(hint /
+    block). Each is a dependent memory round trip (Little's law), so a plan
+    past SERIAL_STEPS_MAX is latency-bound whatever its bytes
+    (BB_hardswish_bn_bwd: 256 programs x 8192 steps, 1.4 -> 6.5 ms).
+    Provisional until the mix-order plan's C1 time estimate."""
+    inputs = plan.real.inductor.configs
+    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
+    if inputs is None or not cfgs or inputs.persistent:
+        return 1
+    steps = 1
+    for prefix, hint in inputs.hints.items():
+        block = cfgs[0].get(f"{prefix.upper()}BLOCK", 1)
+        steps *= -(-hint // block)
+    return steps
+
+
 def _lane_amp(plan: Plan) -> Decline | None:
+    steps = serial_steps(plan)
+    if steps > SERIAL_STEPS_MAX:
+        return Decline(
+            f"latency: {steps} serial loop steps per program (SERIAL_STEPS_MAX {SERIAL_STEPS_MAX})",
+            "unsupported",
+        )
     added, saved = lane_segment_traffic(plan)
     if added <= saved:
         return None

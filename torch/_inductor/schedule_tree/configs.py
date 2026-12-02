@@ -85,6 +85,24 @@ class ConfigInputs:
     sms: int
     max_autotune: bool = False
     elem_bytes: int = 4  # of the lane's accesses: bytes in flight per step
+    # the output lane floor: (prefix, floor) of the block that extends a
+    # store's short contiguous run to a full 128-byte line (DIM1_TARGET.md)
+    store_floor: tuple[str, int] | None = None
+
+
+SECTOR_LINE = 128  # bytes: a store's run per program should fill a line
+
+
+def store_floor_of(store_lane: tuple[str, int, int] | None) -> tuple[str, int] | None:
+    """The realizer's InductorPlan.store_lane (block name, run bytes per
+    program, element bytes) as the generator's floor on that block:
+    ceil(128 / run_bytes), 1 when the run already fills a line."""
+    if store_lane is None:
+        return None
+    block, run_bytes, _ = store_lane
+    floor = -(-SECTOR_LINE // max(1, run_bytes))
+    prefix = block[: -len("BLOCK")].lower()
+    return (prefix, floor) if floor > 1 else None
 
 
 BYTES_IN_FLIGHT = 16384  # per program and step: Little's law against ~1 us of latency
@@ -114,14 +132,20 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
             fixed[prefix] = 1
         else:
             free.append((prefix, hint))
+    store = inp.store_floor
     if not free:
         return [fixed]
     varying, hint = next(((p, h) for p, h in free if p == lane), free[0])
+    if store is not None and store[0] in dict(free) and varying != store[0]:
+        varying, hint = store[0], dict(free)[store[0]]
     fixed.update({p: 1 for p, _ in free if p != varying})
     if inp.lane is not None and varying == lane:
         values = [inp.lane[1] * m for m in (1, 2, 4)]
     else:
         values = [1, 2, 4, 8, 16]
+    if store is not None and store[0] == varying:
+        # the output lane floor: the store's run per program fills a line
+        values = [v for v in values if v >= store[1]] or [store[1]]
     values = [v for v in values if v <= hint and (v <= waves or v == values[0])]
     return [{**fixed, varying: v} for v in values]
 
@@ -135,7 +159,10 @@ def _widest(g: int, nest: Nest, inp: ConfigInputs, budget: int) -> int:
     from its floor up by powers of two, capped at the extent and MAX_LANE_BLOCK."""
     inner = nest.loops[-1]
     cap = min(inp.hints.get(inner, 1), MAX_LANE_BLOCK)
-    block = min(nest.floor, cap) or 1
+    floor = nest.floor
+    if inp.store_floor is not None and inp.store_floor[0] == inner:
+        floor = max(floor, inp.store_floor[1])
+    block = min(floor, cap) or 1
     while block * 2 <= cap and _nest_state(g, nest, {inner: block * 2}, inp) <= budget:
         block *= 2
     return block
@@ -282,5 +309,6 @@ __all__ = [
     "lane_floor",
     "live_estimate",
     "persistent_programs",
+    "store_floor_of",
     "step_live",
 ]

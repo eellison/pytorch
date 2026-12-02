@@ -4214,6 +4214,30 @@ class TestLoopIR(TestCase):
         self.assertEqual(cfgs[0]["R0_BLOCK"], 2048)
         # a small-work step (2 x 2048 = 4096 elements) offers 1 / 2 / 4 warps
         self.assertTrue({1, 2, 4} <= {c["num_warps"] for c in cfgs}, cfgs)
+        # the output lane floor: the mxfp8 dim1 cast's transposed fp8 store
+        # writes 32 B per program along x; XBLOCK >= 4 fills a 128 B line
+        from torch._inductor.schedule_tree.configs import store_floor_of
+
+        self.assertEqual(store_floor_of(("XBLOCK", 32, 1)), ("x", 4))
+        self.assertEqual(store_floor_of(("XBLOCK", 64, 2)), ("x", 2))
+        self.assertIsNone(store_floor_of(("XBLOCK", 256, 2)))
+        dim1 = ConfigInputs(
+            grid=[("x", 512, None)],
+            nests=[Nest(tile=32, loops=(), live=3)],
+            hints={},
+            lane=None,
+            persistent=True,
+            no_x_dim=False,
+            programs=512,
+            sms=132,
+            store_floor=("x", 4),
+        )
+        cfgs = candidates(dim1)
+        self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        # the serial-steps guard reads the primary config against the hints
+        from torch._inductor.schedule_tree.fusion import SERIAL_STEPS_MAX
+
+        self.assertEqual(SERIAL_STEPS_MAX, 1024)
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator

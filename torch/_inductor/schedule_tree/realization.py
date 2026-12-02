@@ -47,6 +47,7 @@ from .configs import (
     Nest,
     PERSISTENT_STATE_BUDGET,
     step_live,
+    store_floor_of,
 )
 from .loopir import Dim, GridDim, Index
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
@@ -103,6 +104,10 @@ class InductorPlan:
     lane: LaneInfo | None = None  # a looped generalized kernel's lane tree
     # the lane tree's prefix (looped or tile): the last tensor axis (_layout)
     lane_prefix: str | None = None
+    # the output lane (DIM1_TARGET.md): (block name, the store's contiguous
+    # run in bytes per program, element bytes) of the block that extends a
+    # store's run; the generator floors that block to a 128-byte line
+    store_lane: tuple[str, int, int] | None = None
     # a looped generalized kernel's tile trees: prefix -> the block, a body
     # constant the Adapter writes (a tile is reduced in one tl.sum)
     tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -802,6 +807,11 @@ def _realize_generalized_levels(
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
+    if n_r > 2 and not any(m.is_reduction for m in members):
+        # pointwise members on three or more sibling levels: no reduction
+        # to scope, and no cost model for the levels' tiles and loops yet
+        # (A_rope_packed_qkv: 106 us -> 4 ms on the weird catalog)
+        return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
     if lane_atom is not None and lane_atom in levels:
@@ -964,6 +974,9 @@ def _realize_generalized_levels(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
     )
+    # the output lane: set by the realizer's store-run rule when a store's
+    # contiguous run is shorter than a line (None until that rule lands)
+    store_lane: tuple[str, int, int] | None = None
     configs = None
     if n_r:
         lane_grid = None
@@ -994,6 +1007,7 @@ def _realize_generalized_levels(
             sms=DeviceProperties.create(device).multi_processor_count,
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
             elem_bytes=lane_elem or 4,
+            store_floor=store_floor_of(store_lane),
         )
     plan = InductorPlan(
         dict(numels),
@@ -1005,6 +1019,7 @@ def _realize_generalized_levels(
         persistent_hint=persistent_hint,
         lane=lane_info,
         lane_prefix=r_prefix.get(lane_atom) if lane_atom is not None else None,
+        store_lane=store_lane,
         tile_blocks=tile_blocks,
         configs=configs,
     )
