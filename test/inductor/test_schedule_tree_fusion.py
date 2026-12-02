@@ -552,6 +552,35 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
             self._check(fn, (x,), 1, 1, dict(rtol=0, atol=0), ref=ref)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_constant_store_under_lane_mask(self):
+        # BB pointwise_9a63444680ea / pointwise_0e23e54703ef: a `full([1, 1])`
+        # output fused with a gathered, padded clone. The constant's store runs
+        # on the lanes x == 0 of the fused kernel; the pointer must take the
+        # mask's shape, the scoped constant alone is [1, 1, 1] (Triton:
+        # "Expected pointer argument to have shape [2, 1, 1] but got [1, 1, 1]")
+        def fn(x):
+            v = x.view(4, 64, 48).permute(0, 2, 1).contiguous()
+            full = torch.full([1, 1], 0, dtype=torch.int64, device=x.device)
+            idx = (
+                torch.arange(64, device=x.device)[None, :]
+                + torch.arange(9, device=x.device)[:, None]
+            )
+            padded = F.pad(v.unsqueeze(-1), (0, 0, 4, 4))
+            g = padded[:, :, idx.unsqueeze(-1).unsqueeze(-1), full]
+            return full, g.permute(0, 1, 2, 4, 3, 5).reshape(4, 48 * 9, 64).permute(
+                0, 2, 1
+            ).contiguous()
+
+        x = torch.randn(256, 48, device=GPU_TYPE, dtype=torch.bfloat16)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(x)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out[0], ref[0])
+        self.assertEqual(out[1], ref[1])
+
     def test_three_nest_looped(self):
         # a looped kernel with three reduce trees (the lane c as a tile
         # constant, h and w as loops): Inductor names two, the realization

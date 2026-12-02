@@ -1348,9 +1348,16 @@ class Emitter:
                 # dense tile shape, whatever the value's
                 index_str += f".broadcast_to({k.dense_size_str()})"
             elif is_sympy_integer_like(index) and v.shape is not None:
-                # as TritonKernel.store: a constant pointer takes the value's shape
-                if not all(str(x) == "1" for x in v.shape):
-                    index_str += f".broadcast_to({', '.join(map(str, v.shape))})"
+                # as TritonKernel.store: a constant pointer takes the value's
+                # shape, joined with the mask's (Triton broadcasts the value and
+                # the mask to the pointer; a scoped constant stored under the
+                # lanes `x == 0` is [1, 1, 1] while its mask spans x)
+                shape = list(v.shape)
+                mshape = getattr(mask, "shape", None) if mask is not None else None
+                if mshape is not None and len(mshape) == len(shape):
+                    shape = [m if str(x) == "1" else x for x, m in zip(shape, mshape)]
+                if not all(str(x) == "1" for x in shape):
+                    index_str += f".broadcast_to({', '.join(map(str, shape))})"
             if s.mode == "atomic_add":
                 # TritonKernel.store's atomic_add: bool accumulates with OR
                 k.atomic_add_found = True
