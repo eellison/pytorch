@@ -185,11 +185,19 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             elems = ge * max((n.tile for n in inp.nests), default=1)
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
-        if max((n.tile for n in inp.nests), default=1) <= 1024:
+        tile = max((n.tile for n in inp.nests), default=1)
+        if tile <= 1024:
             # one warp reduces its tile in registers (no shared memory), as
             # Inductor's persistent INNER pick
             out.append({**out[0], "num_warps": 1})
-        cap = 6 if inp.max_autotune else 4
+        if tile >= 2048:
+            # a wide persistent tile with per-element work (the held move's
+            # stochastic-rounding cast: tl.rand per element at 8 warps was the
+            # only candidate) also offers half and double the warps
+            for w in (out[0]["num_warps"] // 2, out[0]["num_warps"] * 2):
+                if 1 <= w <= 16:
+                    out.append({**out[0], "num_warps": w})
+        cap = 8 if inp.max_autotune else 6
         return _unique(out)[:cap]
     looped = [n for n in inp.nests if n.loops]
     lane_nest = max(looped, key=lambda n: n.floor * n.tile, default=None)
