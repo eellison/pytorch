@@ -30,20 +30,19 @@ from ..scheduler import (
     Scheduler,
     SchedulerNode,
 )
-from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
+from ..utils import Placeholder
 from ..virtualized import V
 from . import cost
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
-    access_bytes,
-    access_row_aligned,
     inductor_shape_reason,
     Realization,
     realize_inductor,
     tensor_axes,
+    unconfigured,
 )
-from .structure import contiguous_atom, Kernel, Member, splittable
+from .structure import Kernel, Member, splittable
 from .triton_emit import Emitter, TreeComboKernel
 
 
@@ -681,7 +680,7 @@ def propose(members: list[Member]) -> list[Candidate]:
                 break
             col_vars[m.name] = vs
         else:
-            k = cost.CHUNKS[0]
+            k = CHUNKS[0]
             for construction in ("chunked", "split"):
                 if construction == "chunked":
                     cand = Candidate(
@@ -704,100 +703,6 @@ def propose(members: list[Member]) -> list[Candidate]:
                 out.append(cand)
     out += [Candidate("held", held=h) for h in _held_candidates(members)]
     return out
-
-
-SECTOR = 32  # bytes
-
-
-def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
-    """The post-pass's traffic term for a looped tree kernel, in bytes: what
-    the lane block the realization's generator picks (configs.candidates'
-    primary) adds against what the fusion saves.
-
-    Added: the accesses contiguous along the lane are fetched in row
-    segments of `elem_bytes * block`; below one sector a segment still costs
-    a sector, and on a row stride that is not a whole number of sectors every
-    segment straddles one extra sector (the sink backward's 1025-column rows
-    at lane 256: +1/16 at bf16, measured 7% behind Inductor's whole-row
-    kernel, whose segments are whole rows). Saved: for a buffer that members
-    on two or more of the pair's Inductor-side nodes read, every side's read
-    but the largest (a side reading one column of a buffer another side
-    streams saves that column, not the buffer). Provisional: the mix-order
-    plan's C1 `select` owns the selection terms and absorbs this one."""
-    lane = plan.real.inductor.lane
-    if lane is None:
-        return 0, 0
-    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
-    width = cfgs[0].get(lane.block, lane.floor) if cfgs else lane.floor
-    members = plan.kernel.members
-    added = 0.0
-    for m in members:
-        for acc in m.accesses:
-            if contiguous_atom(m, acc) != lane.atom:
-                continue
-            size = access_bytes(m, acc)
-            if not size:
-                continue
-            segment = V.graph.get_dtype(acc.buf).itemsize * width
-            if segment < SECTOR:
-                added += size * (SECTOR / segment - 1)
-            elif not access_row_aligned(acc, segment // width):
-                added += size * SECTOR / segment
-    reads: dict[str, dict[str, int]] = {}  # buffer -> side -> its largest read
-    for m in members:
-        container = (
-            m.snode.scheduler.name_to_fused_node.get(m.name) if m.snode else None
-        )
-        side = container.get_name() if container is not None else m.name
-        for acc in m.accesses:
-            if acc.is_write:
-                continue
-            by_side = reads.setdefault(acc.buf, {})
-            by_side[side] = max(by_side.get(side, 0), access_bytes(m, acc))
-    saved = sum(
-        sum(fp.values()) - max(fp.values()) for fp in reads.values() if len(fp) > 1
-    )
-    return int(added), saved
-
-
-SERIAL_STEPS_MAX = 1024  # loop iterations per program: ~1 ms of serial latency
-
-
-def serial_steps(plan: Plan) -> int:
-    """The loop iterations one program of a looped tree kernel runs with the
-    generator's primary configs: the product over its loops of ceil(hint /
-    block). Each is a dependent memory round trip (Little's law), so a plan
-    past SERIAL_STEPS_MAX is latency-bound whatever its bytes
-    (BB_hardswish_bn_bwd: 256 programs x 8192 steps, 1.4 -> 6.5 ms).
-    Provisional until the mix-order plan's C1 time estimate."""
-    inputs = plan.real.inductor.configs
-    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
-    if inputs is None or not cfgs or inputs.persistent:
-        return 1
-    steps = 1
-    for prefix, hint in inputs.hints.items():
-        block = cfgs[0].get(f"{prefix.upper()}BLOCK", 1)
-        steps *= -(-hint // block)
-    return steps
-
-
-def _lane_amp(plan: Plan) -> Decline | None:
-    steps = serial_steps(plan)
-    if steps > SERIAL_STEPS_MAX:
-        return Decline(
-            f"latency: {steps} serial loop steps per program (SERIAL_STEPS_MAX {SERIAL_STEPS_MAX})",
-            "unsupported",
-        )
-    added, saved = lane_segment_traffic(plan)
-    if added <= saved:
-        return None
-    lane = plan.real.inductor.lane
-    if lane is None:
-        raise AssertionError("lane traffic without a lane")
-    return Decline(
-        f"traffic: lane {lane.block} segments add {added / 1e6:.1f} MB of sectors (unaligned rows or sub-sector blocks), the fusion saves {saved / 1e6:.1f} MB",
-        "unsupported",
-    )
 
 
 def _held_candidates(
@@ -863,78 +768,6 @@ def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | 
     return chunk
 
 
-# A kernel launch's cost in bytes of DRAM time: the gap between two
-# back-to-back Inductor kernels on the device (wrapper call, launch, fill and
-# drain), ~3 us, at the device's DRAM bandwidth. A provisional local term
-# until the post-pass selection hook (st-mixorder-fp `select`) owns it.
-LAUNCH_GAP_S = 3e-6
-
-
-@dataclasses.dataclass
-class Traffic:
-    added: int  # bytes the fused kernel moves that the pair did not
-    saved: int  # bytes the pair moved that the fused kernel does not, plus a launch
-    text: str
-
-
-def held_traffic(plan: Plan, scheduler: Scheduler) -> Traffic:
-    """The held move's traffic, in bytes: every program repeats the
-    replicated members' reads (added); the pair's intermediates are no
-    longer read back, their writes are dropped when nothing outside the
-    kernel reads them, and one launch goes (saved). Pure in the plan, so a
-    selection hook can take it as one term."""
-    sv = V.graph.sizevars
-    members = plan.kernel.members
-    names = OrderedSet(m.name for m in members)
-
-    def access_bytes(m: Member, acc: Any) -> int:
-        free = acc.index.free_symbols
-        numel = sympy_product(m.ranges[v] for v in m.vars if v in free)
-        return sv.optimization_hint(numel) * V.graph.get_dtype(acc.buf).itemsize
-
-    added = (
-        sum(
-            access_bytes(m, acc)
-            for m in members
-            if m.replicated
-            for acc in m.accesses
-            if not acc.is_write
-        )
-        * plan.real.programs
-    )
-    saved = 0
-    written = {b: m for m in members for b in m.write_bufs}
-    for c in members:
-        for acc in c.accesses:
-            if not acc.is_write and acc.buf in written:
-                saved += access_bytes(c, acc)
-    for b, p in written.items():
-        buf = scheduler.name_to_buf.get(b)
-        inside = buf is not None and all(
-            isinstance(u.node, BaseSchedulerNode)
-            and OrderedSet(u.node.get_operation_names()) <= names
-            for u in buf.users
-        )
-        if inside:  # the write goes with the buffer
-            saved += sum(
-                access_bytes(p, a) for a in p.accesses if a.is_write and a.buf == b
-            )
-    device = members[0].snode.get_device() if members[0].snode is not None else None
-    gbps = get_gpu_dram_gbps() if device is not None else 0.0
-    saved += int(LAUNCH_GAP_S * gbps * 2**30)
-    grid = [
-        (d.name, str(d.extent), "loop" if d in plan.real.looped else "tile")
-        for d in plan.real.dims
-    ]
-    text = f"traffic: replicated reads add {added >> 20} MB over {plan.real.programs} programs {grid}, the fusion saves {saved >> 20} MB (one launch included)"
-    return Traffic(added, saved, text)
-
-
-def _held_declined(plan: Plan, scheduler: Scheduler) -> Decline | None:
-    t = held_traffic(plan, scheduler)
-    return None if t.added <= t.saved else Decline(t.text, "unsupported")
-
-
 def realize_or_decline(
     scheduler: Scheduler, snodes: list[BaseSchedulerNode], cand: Candidate | None = None
 ) -> tuple[Realized | None, str]:
@@ -966,6 +799,9 @@ def _internal_text(e: Exception) -> str:
     return f"internal error: {type(e).__name__}: {e}{site}"
 
 
+CHUNKS = (16, 32, 64, 128, 256)  # rows per program the move tries, smallest first
+
+
 def select(
     scheduler: Scheduler,
     base: list[KernelCost],
@@ -973,54 +809,43 @@ def select(
     device: torch.device,
 ) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
     """The hook (MIXORDER_FP_PLAN.md section 3): each realized candidate
-    against Inductor's choice (`base`, the sides as Inductor emits them, in
-    schedule order) through the named terms of `cost.Terms`; a grid-reduce
-    candidate takes the smallest chunk (the most programs) that passes. The
-    passing candidates, least traffic first, each with the candidate it was
-    realized as, and the decision text."""
+    against the kernels it replaces (`base`: the sides as Inductor emits
+    them and the split finalizes it absorbs) through `cost.decide`; a
+    grid-reduce candidate takes the smallest chunk (the most programs) whose
+    partials the saving carries. The taken candidates, largest net saving
+    first, each with the candidate it was realized as, and the decision
+    text."""
     dev = cost.device_constants(device)
-    bytes_base, base_lines = cost.traffic(base, dev)
-    alone = max((k.programs for k in base), default=1)
+    bytes_base, base_lines = cost.base_bytes(base, dev)
     scored: list[tuple[Candidate, Candidate, Realized, float]] = []
     notes = []
-    chunks: tuple[int, ...] = cost.CHUNKS
+    chunks: tuple[int, ...] = CHUNKS
     if config.triton.mix_order_reduction_split_size is not None:
         chunks = (config.triton.mix_order_reduction_split_size,)
+    bypass = os.environ.get("ST_HOOK_BYPASS") == "1"  # the gate's forced mode
     for cand, rz in realized:
-        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
-        options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
-        if cand.kind != "grid_reduce" or not kc.rows:
-            options = [kc]
-        # chunks ascending: a larger chunk (fewer programs, fewer partials)
-        # is taken only while every term holds and it moves PARTIAL_STEP less
-        # (a difference below the model's resolution goes to parallelism)
-        failed: list[str] = []
-        taken = None
-        for option in options:
-            nbytes, lines = cost.traffic([option], dev)
-            terms = cost.Terms(
-                option.programs, alone, nbytes, bytes_base, option.partial_bytes
-            )
-            failed = terms.failing(dev)
-            if failed:
-                if taken is not None:
-                    break
-                continue
-            if taken is not None and nbytes > (1 - cost.PARTIAL_STEP) * taken[1]:
-                break
-            taken = (
-                cand.with_chunk(option.chunk) if option.chunk else cand,
-                nbytes,
-                lines,
-            )
-        if taken is None:
-            notes.append(f"{cand}: {', '.join(failed)} [{'; '.join(lines)}]")
+        if (gap := unconfigured(rz.real)) is not None:
+            notes.append(f"{cand}: {gap}")
             continue
-        chosen, nbytes, lines = taken
-        notes.append(f"{chosen}: ok [{'; '.join(lines)}]")
-        scored.append((chosen, cand, rz, nbytes))
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        options = [kc]
+        if cand.kind == "grid_reduce" and kc.rows:
+            options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
+        # chunks ascending: the first whose partials the saving carries
+        decisions = [(o, cost.decide(base, o, dev)) for o in options]
+        option, decision = next(
+            ((o, d) for o, d in decisions if d.taken or bypass), decisions[0]
+        )
+        if not (decision.taken or bypass):
+            notes.append(f"{cand}: {decision.text}")
+            continue
+        chosen = cand.with_chunk(option.chunk) if option.chunk else cand
+        notes.append(
+            f"{chosen}: {'forced' if bypass and not decision.taken else 'ok'} {decision.text}"
+        )
+        scored.append((chosen, cand, rz, -decision.net))
     scored.sort(key=lambda x: x[3])
-    text = f"unfused {bytes_base / 2**20:.1f} MB [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
+    text = f"sides {bytes_base / 2**20:.1f} MB in {len(base)} kernels [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
     return scored, text
 
 
@@ -1056,9 +881,16 @@ def fuse_candidates(
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
     for cand, realized_as, rz, _ in scored:
         if cand.chunk != realized_as.chunk:
+            # the chunk was decided on another chunk's realization: realized
+            # itself, it must still pass (its blocks, tile and amplification)
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 whys.append(f"{cand}: {why}")
+                continue
+            kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+            d = cost.decide(base, kc, cost.device_constants(device))
+            if not d.taken and os.environ.get("ST_HOOK_BYPASS") != "1":
+                whys.append(f"{cand} realized: {d.text}")
                 continue
         plan, why = plan_or_decline(
             scheduler,
@@ -1070,13 +902,8 @@ def fuse_candidates(
             realized=rz,
         )
         if plan is not None:
-            gate = _lane_amp(plan)
-            if gate is None and cand.kind == "held":
-                gate = _held_declined(plan, scheduler)
-            if gate is None:
-                plan.estimate = text
-                return plan, ""
-            why = gate
+            plan.estimate = text
+            return plan, ""
         whys.append(f"{cand}: {why}")
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
@@ -1155,7 +982,19 @@ def try_fuse(
     # Inductor's choice, costed before any body changes: the two sides as
     # they are, then the finalizes the unsplit attempt would absorb
     base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
-    base += [_cost_alone(scheduler, f, cache) for _, f in pending]
+    for _, f in pending:
+        c, why = _cost_alone(scheduler, f, cache)
+        if c is not None:
+            # a consumer Inductor fuses into the finalize (a bf16 dw's cast)
+            # outlives the eager finalize as a kernel of its own
+            out = f.get_outputs()[0].get_name()
+            buf = scheduler.name_to_buf.get(out)
+            users = [] if buf is None else [u for u in buf.users if not u.is_weak]
+            consumed = any(
+                isinstance(u.node, (SchedulerNode, FusedSchedulerNode)) for u in users
+            )
+            c = dataclasses.replace(c, epilogue=consumed)
+        base.append((c, why))
     costs = [c for c, _ in base if c is not None]
     if len(costs) < len(base):
         why = "; ".join(w for c, w in base if c is None)
