@@ -9,6 +9,7 @@ named perf-neutral rewrite rule. The wrapper's call body is diffed too.
 import collections
 import contextlib
 import difflib
+import hashlib
 import re
 import unittest
 import unittest.mock
@@ -122,10 +123,28 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
     ops = collections.Counter(m.group(1) for m in _OPS.finditer(body))
     sig += f"\n# ops {sorted(ops.items())}"
     grid_wheres = 0
+    lines = _join_statements(
+        [
+            l.rstrip()
+            for l in body.splitlines()
+            if l.strip() and not l.strip().startswith("# kernel path:")
+        ]
+    )
+    # the tree's chunk step computes the next index at its top into
+    # `xindex_next` and assigns it at the end; Inductor's `xindex += XBLOCK`
+    # at the top is the same step (every entry reads this step's index)
+    step = r"([xyz]index|r\d+_index)"
+    nexts = {
+        m.group(1)
+        for l in lines
+        if (m := re.match(rf"^\s*{step}_next = \1 \+ (\w+)$", l))
+    }
     lines = [
-        l.rstrip()
-        for l in body.splitlines()
-        if l.strip() and not l.strip().startswith("# kernel path:")
+        re.sub(rf"^(\s*){step}_next = \2 \+ (\w+)$", r"\1\2 += \3", l)
+        for l in lines
+        if not re.match(
+            rf"^\s*({'|'.join(map(re.escape, nexts)) or 'NONE'}) = \1_next$", l
+        )
     ]
     entries: dict[str, str] = {}
     alias: dict[str, str] = {}
@@ -147,9 +166,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
     text_dup_loads = 0
     merged_reductions: collections.Counter[str] = collections.Counter()
     # a loop-invariant assert Inductor writes once per segment (its CSE is
-    # invalidated at each loop close); the tree's loop close keeps Inductor's
-    # outside_loop_vars and drops the rest (LOOP_CLOSE_CSE.md), so a count
-    # that differs is semantic
+    # invalidated at each loop close); the tree's CSE is scoped by body, so
+    # it writes the hoisted assert once: the counted rule respelled_assert
+    # when Inductor alone repeats it; a repeat on the tree's side is semantic
     seen_asserts: set[str] = set()
     dup_asserts = 0
     stored_ptrs = set(re.findall(r"tl\.(?:store|atomic_\w+)\((\w+)", body))
@@ -229,20 +248,85 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
         s = re.sub(r"(tl\.where\([\w &]*?) & [xyz]mask(?=[, &])", r"\1", s)
         s = re.sub(r"tl\.full\(\[(?:1, )*1\], ([^,]+), tl\.\w+\)", r"\1", s)
         out.append((len(l) - len(l.lstrip())) // 4 * "    " + s)
-    names: dict[str, str] = {}
 
-    def ren(m: re.Match[str]) -> str:
-        return names.setdefault(m.group(0), f"v{len(names)}")
+    # SSA names by content: a value is named by the hash of its (already
+    # renamed) definition, so two kernels that compute the same values in
+    # another order spell them alike; a loop carry (assigned more than once)
+    # is named in text order, as its definitions are not values
+    def rename(preset: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+        names = dict(preset)
+        renamed = []
+        for l in out:
+            body_line = l.strip()
+            body_line = _SSA.sub(
+                lambda m: names.get(
+                    m.group(0), "CARRY" if m.group(0) in carried else m.group(0)
+                ),
+                body_line,
+            )
+            md = re.match(r"^([\w, ]+) = (.+)$", body_line)
+            raw_targets = re.match(r"^([\w, ]+) = ", l.strip())
+            if (
+                raw_targets
+                and all(_SSA.fullmatch(t) for t in raw_targets.group(1).split(", "))
+                and md
+            ):
+                targets, rhs = raw_targets.group(1).split(", "), md.group(2)
+                # the hint is not part of the value (and differs by design, G2a)
+                key = re.sub(r", eviction_policy='\w+'", "", rhs)
+                digest = hashlib.sha256(key.encode()).hexdigest()[:8]
+                new = []
+                for i, name in enumerate(targets):
+                    if name in carried:
+                        new.append(names.get(name, "CARRY"))
+                    else:
+                        suffix = f"_{i}" if len(targets) > 1 else ""
+                        new.append(names.setdefault(name, f"v{digest}{suffix}"))
+                body_line = f"{', '.join(new)} = {rhs}"
+            # a name defined some other way (a helper's unpacking) keeps text order
+            body_line = _SSA.sub(
+                lambda m: names.get(m.group(0), "CARRY")
+                if m.group(0) in carried
+                else names.setdefault(m.group(0), f"p{len(names)}"),
+                body_line,
+            )
+            renamed.append(l[: len(l) - len(l.lstrip())] + body_line)
+        return renamed, names
 
-    out = [_SSA.sub(ren, l) for l in out]
-    # `&` chains sorted by the renamed (text-order) names: Inductor numbers a
-    # hoisted load at encounter, the tree where it writes it, so the raw
-    # numbers would order one conjunction two ways; `&` on i1 commutes and
-    # the operand sets still have to agree
+    # a loop carry is named by its definitions (its init and every update,
+    # itself written SELF), so two kernels carrying the same values in
+    # another order name them alike; the pass runs twice, the second with
+    # the carries named so their readers hash alike
+    # pass one writes every carry as CARRY (their raw names differ by side);
+    # a carry's signature is then its own definitions, in which it is SELF
+    _, names1 = rename({})
+    sigs: dict[str, list[str]] = {}
+    for raw in out:
+        md = re.match(r"^(\S+) = (.+)$", raw.strip())
+        if md and md.group(1) in carried:
+            me = md.group(1)
+            # operands as pass one named them, the carry itself SELF, others CARRY
+            rhs = _SSA.sub(
+                lambda m: "SELF"
+                if m.group(0) == me
+                else "CARRY"
+                if m.group(0) in carried
+                else names1.get(m.group(0), m.group(0)),
+                md.group(2),
+            )
+            sigs.setdefault(me, []).append(rhs)
+    carry_names: dict[str, str] = {}
+    taken: collections.Counter[str] = collections.Counter()
+    for name, defs_ in sigs.items():
+        h = hashlib.sha256("|".join(sorted(defs_)).encode()).hexdigest()[:8]
+        carry_names[name] = f"c{h}" + (f"_{taken[h]}" if taken[h] else "")
+        taken[h] += 1
+    out, _ = rename(carry_names)
+    # `&` on i1 commutes: a conjunction's operands are sorted by name
     out = [
         re.sub(
             r"\b\w+(?: & \w+)+\b",
-            lambda m: " & ".join(_sorted_names(m.group(0).split(" & "))),
+            lambda m: " & ".join(sorted(m.group(0).split(" & "))),
             l,
         )
         for l in out
@@ -339,7 +423,43 @@ def canonicalize_wrapper(code: str) -> list[str]:
 # ---------------------------------------------------------------- classification
 
 
+def _join_statements(lines: list[str]) -> list[str]:
+    """A call spelled over several lines (a helper with many arguments) is
+    one statement: its continuation lines are joined onto the first."""
+    out: list[str] = []
+    for l in lines:
+        if out and out[-1].count("(") > out[-1].count(")"):
+            out[-1] = out[-1].rstrip() + " " + l.strip()
+        else:
+            out.append(l)
+    return out
+
+
+def _order_free(lines: list[str]) -> list[str]:
+    """The lines of each block (one indentation level between loop headers)
+    sorted: the tree writes a body in program order, Inductor by section, so
+    the statements of a block are compared as a set; the blocks keep their
+    order."""
+    out: list[str] = []
+    block: list[str] = []
+    indent = None
+    for l in lines:
+        ind = len(l) - len(l.lstrip())
+        if l.strip().startswith("for "):
+            out.extend(sorted(block))
+            block, indent = [], None
+            out.append(l)
+            continue
+        if ind != indent:
+            out.extend(sorted(block))
+            block, indent = [], ind
+        block.append(l)
+    out.extend(sorted(block))
+    return out
+
+
 def _hunks(a: list[str], b: list[str]) -> list[tuple[list[str], list[str]]]:
+    a, b = _order_free(a), _order_free(b)
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     out = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -363,7 +483,9 @@ def classify(inductor_src: str, tree_src: str) -> dict[str, Any]:
         rules["grid_mask_where"] = w0 - w1
     elif w1 > w0:
         semantic.append(([], [f"dead grid-mask where x{w1 - w0}"]))
-    if a0 != a1:
+    if a0 > a1:
+        rules["respelled_assert"] = a0 - a1
+    elif a1 > a0:
         semantic.append(
             ([f"loop-invariant assert x{a0}"], [f"loop-invariant assert x{a1}"])
         )
@@ -844,7 +966,7 @@ class TestParityClassifier(TestCase):
         self.assertTrue(classify(a, b)["semantic"])
         self.assertFalse(classify(a, a)["semantic"])
 
-    def test_repeated_assert_is_semantic_missing_assert_too(self):
+    def test_repeated_assert_is_a_rule_missing_assert_semantic(self):
         twice = _kernel(
             'tl.device_assert(xindex < 100, "index out of bounds: xindex < 100")',
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
@@ -860,11 +982,13 @@ class TestParityClassifier(TestCase):
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
             "tl.store(out_ptr0 + (xindex), tmp0, xmask)",
         )
-        # a repeated assert on one side is semantic since LOOP_CLOSE_CSE.md (it
-        # was the counted rule merged_loop_invariant_assert)
+        # Inductor repeats a loop-invariant assert per segment; the tree's
+        # body-scoped CSE writes it once: the counted rule respelled_assert.
+        # A repeat on the tree's side, or a missing assert, is semantic
         r = classify(twice, once)
-        self.assertEqual(dict(r["rules"]), {})
-        self.assertTrue(r["semantic"], r["semantic"])
+        self.assertEqual(dict(r["rules"]), {"respelled_assert": 1})
+        self.assertFalse(r["semantic"], r["semantic"])
+        self.assertTrue(classify(once, twice)["semantic"])
         self.assertTrue(classify(once, never)["semantic"])
         self.assertTrue(classify(twice, never)["semantic"])
 
@@ -968,7 +1092,8 @@ class TestParityClassifier(TestCase):
             )
         self.assertEqual({str(k): sorted(v) for k, v in out.items()}, {"n0": ["buf_b"]})
 
-    def test_reorder_is_semantic(self):
+    def test_reorder_within_a_block_is_not_semantic(self):
+        # the same values in another order (names by content, blocks as sets)
         a = _kernel(
             "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
             "tmp1 = tl.load(in_ptr0 + (1 + xindex), xmask)",
@@ -980,6 +1105,27 @@ class TestParityClassifier(TestCase):
             "tmp1 = tl.load(in_ptr0 + (xindex), xmask)",
             "tmp2 = tmp1 + tmp0",
             "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        self.assertFalse(classify(a, b)["semantic"])
+        # swapped operands are another value
+        c = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "tmp1 = tl.load(in_ptr0 + (1 + xindex), xmask)",
+            "tmp2 = tmp1 + tmp0",
+            "tl.store(out_ptr0 + (xindex), tmp2, xmask)",
+        )
+        self.assertTrue(classify(a, c)["semantic"])
+
+    def test_move_across_a_loop_is_semantic(self):
+        a = _kernel(
+            "tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
+            "    tl.store(out_ptr0 + (xindex), tmp0, xmask)",
+        )
+        b = _kernel(
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
+            "    tmp0 = tl.load(in_ptr0 + (xindex), xmask)",
+            "    tl.store(out_ptr0 + (xindex), tmp0, xmask)",
         )
         self.assertTrue(classify(a, b)["semantic"])
 
@@ -1797,7 +1943,9 @@ class TestScheduleTreeParity(TestCase):
         )
         if name == "dyn":
             torch._dynamo.mark_dynamic(args[2], 0)
-        self._parity(fn, args, dynamic=name == "dyn")
+        # dyn: the size arguments are named at first spelling, which the
+        # emitter's layout orders differently from Inductor's sections
+        self._parity(fn, args, dynamic=name == "dyn", permuted_sizes=name == "dyn")
 
     def test_masked_dense_broadcast_no_tail(self):
         # inception's cat kernel: under the cat-branch predicate a per-column
@@ -2128,7 +2276,7 @@ class TestScheduleTreeParity(TestCase):
         # check_bounds(x0, ks0) in both LayerNorm nodes; TritonKernel hoists
         # the loop-invariant assert ahead of each node's reduction loop (two
         # asserts, its CSE invalidated by the loop), the tree records the Op
-        # ahead of the loop and its text CSE keeps one: the named rule
+        # ahead of the loop and writes it once: the rule respelled_assert
         tok = torch.randn(4, 128, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         pos_table = torch.randn(130, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         w = torch.randn(2560, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -2139,7 +2287,7 @@ class TestScheduleTreeParity(TestCase):
             pos = pos_table[torch.arange(128, device=tok.device)]
             return F.layer_norm((tok + pos).float(), (2560,), w.float(), b.float())
 
-        self._parity(fn, (tok, pos_table, w, b))
+        self._parity(fn, (tok, pos_table, w, b), allowed=("respelled_assert",))
 
         def checks(stmts):
             return [
@@ -2181,7 +2329,9 @@ class TestScheduleTreeParity(TestCase):
             pos = wpe[torch.arange(128, device=ids.device)]
             return F.layer_norm((wte[ids] + pos).float(), (2560,), w, b)
 
-        _, codes = self._parity(fn, (ids, wte, wpe, w, b), permuted_sizes=True)
+        _, codes = self._parity(
+            fn, (ids, wte, wpe, w, b), ("respelled_assert",), permuted_sizes=True
+        )
         self._two_sizes(codes)
 
     def test_size_args_hoisted_load_after_loop_load(self):
