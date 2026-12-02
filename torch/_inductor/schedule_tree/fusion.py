@@ -169,6 +169,17 @@ def kind_of(why: Any) -> str:
 shadow_log: list[ShadowRecord] = []
 
 
+def record_shadow(make: Callable[[], ShadowRecord]) -> ShadowRecord | None:
+    """Append a decision's record (built only when asked for: a record holds
+    the lowered Program) under config.triton.schedule_tree_shadow_log; None
+    otherwise, so a production compile keeps no IR alive."""
+    if not config.triton.schedule_tree_shadow_log:
+        return None
+    rec = make()
+    shadow_log.append(rec)
+    return rec
+
+
 def _shadow_tree_record(
     snodes: list[BaseSchedulerNode],
     plan: Plan,
@@ -1706,7 +1717,7 @@ def codegen_node_via_tree(
         ):
             plan = _retile_through_digit_split(scheduler, snodes, names, plan)
     if plan is None:
-        shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
+        record_shadow(lambda: ShadowRecord(names, "fallback", why or "no plan"))
         return False
     _emit(snodes, plan, backend)
     return True
@@ -1846,8 +1857,8 @@ def _emit(
     metrics.generated_kernel_count += 1
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
-    shadow_log.append(
-        _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
+    record_shadow(
+        lambda: _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
     )
     # a lowering-split partial renamed to its finalize's output is never
     # materialized; an unsplit member's output is allocated as usual and the
@@ -1920,7 +1931,7 @@ def combo_via_tree(
         # the ComboKernel below counted itself; Inductor's will count again
         metrics.generated_kernel_count = count
         # the pair stays the planner's: no tree spelling, whatever the inner reason
-        shadow_log.append(ShadowRecord(names, "fallback", Decline(f"combo: {why}")))
+        record_shadow(lambda: ShadowRecord(names, "fallback", Decline(f"combo: {why}")))
         return None
 
     if config.triton.use_tensor_descriptor:
@@ -1965,11 +1976,11 @@ def combo_via_tree(
                     snode.mark_run()
         V.graph.removed_buffers |= emitter.k.removed_buffers
         V.graph.inplaced_to_remove |= emitter.k.inplaced_to_remove
-    record = _shadow_tree_record(
-        [s for ss, _ in plans for s in ss], plans[0][1], "", "tree"
+    kernel.record = record_shadow(
+        lambda: _shadow_tree_record(
+            [s for ss, _ in plans for s in ss], plans[0][1], "", "tree"
+        )
     )
-    kernel.record = record
-    shadow_log.append(record)
     return kernel
 
 

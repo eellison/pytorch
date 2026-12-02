@@ -29,7 +29,7 @@ from .fusion import (
     _tune_chunk,
     Decline,
     plan_or_decline,
-    shadow_log,
+    record_shadow,
     ShadowRecord,
     split_finalize,
 )
@@ -129,7 +129,9 @@ def codegen_mix_order(scheduler: Scheduler, node: Any, backend: Any) -> bool:
         plan, absorbed = None, []
     if plan is None:
         # the pair stays the planner's: no tree spelling, whatever the inner reason
-        shadow_log.append(ShadowRecord(names, "fallback", Decline(f"mix-order: {why}")))
+        record_shadow(
+            lambda: ShadowRecord(names, "fallback", Decline(f"mix-order: {why}"))
+        )
         log.debug(
             "schedule_tree: mix-order pair %s stays the planner's: %s", names, why
         )

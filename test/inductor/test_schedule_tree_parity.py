@@ -1157,6 +1157,9 @@ class TestScheduleTreeParity(TestCase):
         super().setUp()
         TritonScheduling.define_kernel = _define_kernel
         self.addCleanup(setattr, TritonScheduling, "define_kernel", _orig_define_kernel)
+        ctx = inductor_config.patch({"triton.schedule_tree_shadow_log": True})
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
 
     @contextlib.contextmanager
     def _replays(self):
