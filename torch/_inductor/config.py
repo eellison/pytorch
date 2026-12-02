@@ -2367,6 +2367,13 @@ class triton:
     # can be satisfied, along with any existing requirements for index expressions
     use_tensor_descriptor = False
 
+    # Spell a streaming store (`cache_modifier='.cs'`) on a kernel output the
+    # kernel never reads back whose bytes exceed the device's L2: the output
+    # then does not displace the kernel's inputs from L2 (a cross-entropy
+    # backward's 823 MB gradient beside its 823 MB logits: 4.5%). Off by
+    # default; measured per kernel before flipping.
+    streaming_store_hint = False
+
     # (Experimental)
     # Whether to allow reordering tensor descriptor matches with descending
     # strides, at the expense of transposing values after load / before store.

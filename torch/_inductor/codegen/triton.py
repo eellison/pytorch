@@ -5450,6 +5450,33 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         return result_var
 
+    def _streaming_store_modifier(self, name: str) -> str:
+        """`, cache_modifier='.cs'` for an output this kernel never reads
+        (not an input nor an in-place buffer of the kernel) whose bytes
+        exceed the device's L2, under config.triton.streaming_store_hint;
+        else the empty string."""
+        if not config.triton.streaming_store_hint:
+            return ""
+        # an input the kernel also writes is read after the write by nobody
+        # in this kernel either (an in-place pointwise loads each element
+        # once, before its store), so only a buffer the kernel loads under
+        # its own name is excluded
+        if name in self.args.input_buffers:
+            return ""
+        try:
+            buf = V.graph.get_buffer(name)
+            numel = buf.get_numel()
+            if not sympy.sympify(numel).is_number:
+                numel = V.graph.sizevars.optimization_hint(numel, fallback=0)
+            nbytes = int(numel) * buf.get_dtype().itemsize
+            props = torch.cuda.get_device_properties(
+                V.graph.get_current_device_or_throw()
+            )
+            l2 = int(getattr(props, "L2_cache_size", 0)) or 50 * 2**20
+        except Exception:
+            return ""
+        return ", cache_modifier='.cs'" if nbytes > l2 else ""
+
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
@@ -5524,7 +5551,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self._reject_if_template_host_tma(var)
             self._host_tma_non_materializable.add(var)
             self.host_tma_descriptor_args.pop(var, None)
-            line = f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str})"
+            cachemod = self._streaming_store_modifier(name)
+            line = f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str}{cachemod})"
         elif mode == "atomic_add":
             self.atomic_add_found = True
             indexing_str = indexing.index_str
