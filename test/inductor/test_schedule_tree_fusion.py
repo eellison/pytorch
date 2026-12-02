@@ -602,6 +602,107 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
         self._close(out[1], ref_sum, dict(rtol=1e-2, atol=0.5))
 
+    def _peel_case(self, fn, args, n_kernels=1, peeled=True, tol=None):
+        """take_all: the peel move on a looped piecewise row; numerics vs eager."""
+        ref = fn(*args)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), n_kernels, names)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertEqual(any(m.startswith("piece:") for m in moves), peeled, moves)
+        self._close(out, ref, tol or dict(rtol=1e-2, atol=1e-2))
+        return codes, moves
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_softmax_sink_fwd(self):
+        # GPT-OSS sink: cat([scores, sink]) makes the row 1025 wide, a looped
+        # kernel re-streaming the row per pass; peeled at the cat boundary the
+        # 1024 piece is one persistent tile and the sink a per-row fold
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            x = x - x.amax(-1, keepdim=True)
+            return torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        codes, moves = self._peel_case(fn, (s, sinks))
+        self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
+        src = codes[0]
+        self.assertIn("@triton_heuristics.persistent_reduction(", src)
+        self.assertNotIn("for r0_offset", src)
+        self.assertIn("triton_helpers.online_softmax_combine(", src)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_sink_first(self):
+        # the small piece ahead of the large one: the main piece has an offset
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1), s], -1)
+            return torch.softmax(x, -1, dtype=x.dtype)[..., 1:]
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        _, moves = self._peel_case(fn, (s, sinks))
+        self.assertTrue(any("@[0:1, 1:1025]" in m for m in moves), moves)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_plain_row_pow2(self):
+        # no cat, no predicate: a 1025-wide row peels at the power of two
+        def fn(x):
+            return torch.softmax(x, -1)
+
+        x = torch.randn(4096, 1025, device=GPU_TYPE)
+        codes, moves = self._peel_case(fn, (x,))
+        self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
+        self.assertIn("@triton_heuristics.persistent_reduction(", codes[0])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_argmax_and_var(self):
+        # argmax over the cat: exact through the global lane index (ties at
+        # the sink column included); var_mean: the welford fold
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            v, m = torch.var_mean(x, -1)
+            return x.argmax(-1), v, m
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE)
+        sinks = torch.full((H,), 100.0, device=GPU_TYPE)  # the sink wins every row
+        s[0, 0, 0, 7] = 100.0  # a tie with the sink in one row: the lower index
+        ref = fn(s, sinks)
+        fusion.shadow_log.clear()
+        out, _ = run_and_get_code(torch.compile(fn), s, sinks)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertEqual(out[0], ref[0])
+        self._close(out[1:], ref[1:], dict(rtol=1e-4, atol=1e-4))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_not_taken(self):
+        # two 1024 halves (looped either way) and 512 + 1 (persistent already):
+        # the hook leaves them to today's kernels
+        def halves(a, b):
+            return torch.softmax(torch.cat([a, b], -1), -1)
+
+        def small(a, sink):
+            return torch.softmax(torch.cat([a, sink.expand(a.shape[0], 1)], -1), -1)
+
+        a = torch.randn(512, 1024, device=GPU_TYPE)
+        self._peel_case(
+            halves, (a, a.clone()), peeled=False, tol=dict(rtol=1e-4, atol=1e-4)
+        )
+        self._peel_case(
+            small,
+            (torch.randn(512, 512, device=GPU_TYPE), torch.randn(1, device=GPU_TYPE)),
+            peeled=False,
+            tol=dict(rtol=1e-4, atol=1e-4),
+        )
+
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
         # row chunks of 16 (Inductor's rsplit rule on an H100: 8191 rows over
