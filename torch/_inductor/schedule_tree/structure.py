@@ -897,7 +897,8 @@ def unify(
         # symbolic (the chain then gets a ceil top and a bound). The var is
         # named by its position in the member's own var order, which is the
         # same across the planning and codegen bodies (their symbols are not)
-        pts[(name, by_name[name].vars[pos])].splits.add(sympy.Integer(chunk))
+        for place in chunk if isinstance(chunk, tuple) else (chunk,):
+            pts[(name, by_name[name].vars[pos])].splits.add(sympy.Integer(place))
     acc = [
         (m, a)
         for m in members

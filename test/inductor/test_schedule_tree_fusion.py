@@ -432,6 +432,39 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, fn(t))
         self.assertIn("size_hints={'y': 64, 'x': 1024, 'r0_': 1024}", "\n".join(codes))
 
+    def test_retile_lane_group_across_reduction(self):
+        # T5's amax_sum (MOD_TILING.md 5c, 5d, 6): the node stores the big
+        # contiguous bf16 output, so Inductor merges the pointwise dims into
+        # one flat var (x 65536, r 1024) and reads the permuted fp32 operand,
+        # strides (8388608, 1, 8192, 8), as 8*r + 8192*(x % 1024) + ...: its
+        # stride-1 run is the size-8 head digit h and r continues it at
+        # stride 8, which no y/x split of the pointwise dims coalesces. The
+        # digit split seeded from the member's own terms exposes h, the lane
+        # group (h, r) is tiled innermost by the generalized realizer, and the
+        # roofline over the atoms takes it (648.7 -> 536.6 us on the repro)
+        a = torch.randn(64, 1024, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(8, 1024, 1024, 8, device=GPU_TYPE).permute(0, 3, 1, 2)
+
+        def fn(a, b):
+            y = (a.view(8, 8, 1024, 1024) + b).to(torch.bfloat16)
+            return y.view(64, 1024, 1024), y.float().amax(-1)
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        self.assertIn("size_hints={'x': 65536, 'r0_': 1024}", "\n".join(codes))
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        self.assertEqual(out, ref)
+        code = "\n".join(codes)
+        self.assertIn("R0_BLOCK", code)
+        self.assertNotIn("% 1024", code)
+        self.assertTrue(
+            any("retile:lane" in (r.tree or "") for r in fusion.shadow_log),
+            [r.tree for r in fusion.shadow_log],
+        )
+
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
         # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:

@@ -57,6 +57,8 @@ from .loopir import (
 )
 from .lower import lower
 from .realization import (
+    _lane_atom,
+    _lane_group,
     access_bytes,
     access_row_aligned,
     inductor_shape_reason,
@@ -65,6 +67,7 @@ from .realization import (
     split_chunk,
     tensor_axes,
 )
+from .retile import group_gain
 from .structure import contiguous_atom, Kernel, Member, splittable
 from .triton_emit import Emitter, TreeComboKernel
 
@@ -440,6 +443,7 @@ def plan_kernel(
     combo: ComboSeam | None = None,
     held: dict[tuple[str, int], int] | None = None,
     retile: bool = False,
+    generalized: bool = False,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -496,6 +500,7 @@ def plan_kernel(
                         chunked_only,
                         None if combo is None else combo.optimize_mask,
                         retile,
+                        generalized,
                     )
                     if not isinstance(res, dict):
                         real = res
@@ -1482,6 +1487,62 @@ def codegen_node_via_tree(
                 split,
                 why2 or "no retile",
             )
+            # the generalized realizer tiles the lane group (a stride-1 digit
+            # and the reduce atom that continues its run) innermost; taken
+            # when the roofline over the split's atoms says it pays
+            gen, why3 = plan_or_decline(
+                scheduler,
+                snodes,
+                split=split,
+                refined=OrderedSet(split),
+                codegen=True,
+                inductor_only=False,
+                generalized=True,
+            )
+            lane = _lane_atom(gen.kernel.members) if gen is not None else None
+            if gen is not None and log.isEnabledFor(logging.DEBUG):
+                for m in gen.kernel.members:
+                    for acc in m.accesses:
+                        log.debug(
+                            "schedule_tree: lane vote %s %s contiguous %s bytes %s terms %s",
+                            m.name,
+                            acc.buf,
+                            contiguous_atom(m, acc),
+                            access_bytes(m, acc),
+                            [
+                                (str(t.var), str(t.lo), str(t.hi), str(t.stride))
+                                for t in acc.terms
+                            ],
+                        )
+            group = (
+                _lane_group(gen.kernel.members, lane[0])
+                if gen is not None and lane is not None
+                else []
+            )
+            if gen is None or len(group) < 2:
+                log.debug(
+                    "schedule_tree: %s generalized on %s: %s (lane %s, group %s, dims %s)",
+                    names,
+                    split,
+                    why3 or "no lane group",
+                    lane,
+                    group,
+                    [(d.name, str(d.extent)) for d in gen.real.dims]
+                    if gen is not None
+                    else None,
+                )
+                continue
+            gain, text = group_gain(gen, group)
+            log.debug(
+                "schedule_tree: %s %s; dims %s",
+                names,
+                text,
+                [(d.name, str(d.extent)) for d in gen.real.dims],
+            )
+            if gain:
+                gen.kernel.moves.append(f"retile:lane{'x'.join(group)}")
+                plan = gen
+                break
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False
@@ -1489,34 +1550,37 @@ def codegen_node_via_tree(
     return True
 
 
-def _digit_splits(members: list[Member]) -> list[dict[tuple[str, int], int]]:
-    """Digit splits a member's own accesses ask for: every ModularIndexing(v,
-    1, C) or FloorDiv(v, C) on one of its vars with a static C dividing the
-    var's range gives {(member, i): C}, largest C first."""
+def _digit_splits(members: list[Member]) -> list[dict[tuple[str, int], Any]]:
+    """The digit splits a member's own accesses ask for: every
+    ModularIndexing(v, d, m) (places d and d*m) and FloorDiv(v, d) (place d)
+    on one of its vars, static and dividing the var's range, collected per var
+    into one split at all its places (the finest: the lane may be a middle
+    digit, as T5's size-8 head digit between 1024 and 8192)."""
     sv = V.graph.sizevars
-    out: list[tuple[int, dict[tuple[str, int], int]]] = []
-    seen: OrderedSet[tuple[str, int, int]] = OrderedSet()
+    places: dict[tuple[str, int], OrderedSet[int]] = {}
     for m in members:
         for acc in m.accesses:
             for f in acc.index.atoms(ModularIndexing, FloorDiv):
                 v = f.args[0]
                 if v not in m.vars:
                     continue
-                c = (
-                    f.args[2]
-                    if isinstance(f, ModularIndexing) and f.args[1] == 1
-                    else (f.args[1] if isinstance(f, FloorDiv) else None)
-                )
-                if c is None or not isinstance(c, (int, sympy.Integer)):
-                    continue
-                c = int(c)
+                cands = []
+                if isinstance(f, ModularIndexing):
+                    d, mod = f.args[1], f.args[2]
+                    if isinstance(d, (int, sympy.Integer)) and int(d) > 1:
+                        cands.append(int(d))
+                    if isinstance(d, (int, sympy.Integer)) and isinstance(
+                        mod, (int, sympy.Integer)
+                    ):
+                        cands.append(int(d) * int(mod))
+                elif isinstance(f.args[1], (int, sympy.Integer)):
+                    cands.append(int(f.args[1]))
                 r = sv.optimization_hint(m.ranges[v])
-                key = (m.name, m.vars.index(v), c)
-                if c <= 1 or c >= r or r % c or key in seen:
-                    continue
-                seen.add(key)
-                out.append((c, {(m.name, m.vars.index(v)): c}))
-    return [d for _, d in sorted(out, key=lambda t: -t[0])]
+                for c in cands:
+                    if 1 < c < r and r % c == 0:
+                        key = (m.name, m.vars.index(v))
+                        places.setdefault(key, OrderedSet()).add(c)
+    return [{key: tuple(sorted(ps))} for key, ps in places.items()]
 
 
 def _emit(

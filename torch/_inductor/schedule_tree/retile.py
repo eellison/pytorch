@@ -141,3 +141,56 @@ def retile(
         ynumel *= r
     note = f"retile y {ynumel} x {numel // ynumel}: 1-D {base * 1e6:.1f} us modeled, 2-D {best * 1e6:.1f} us (roofline of sectors and issue)"
     return ([ynumel, numel // ynumel], red), note
+
+
+def group_gain(plan: Any, group: list[str]) -> tuple[bool, str]:
+    """Whether a generalized plan tiling the lane group innermost beats
+    Inductor's 1-D tiling of the same kernel, by the sector side of the
+    roofline over the split kernel's atoms: with the group tiled together an
+    access coalesced on any atom of the group reads whole runs; under 1-D
+    only the innermost pointwise atom's accesses do (the issue side is the
+    same body either way)."""
+    from ..tiling_utils import analyze_normalized
+    from .tiling import normalized_read_writes
+
+    kernel = plan.kernel
+    grid = list(kernel.grid)
+    red = list(
+        OrderedSet(a for m in kernel.members for a in m.loop_atoms if a not in grid)
+    )
+    nrw = normalized_read_writes(kernel, grid, red, per_atom=True)
+    if nrw is None:
+        return False, "lane group: no per-atom view"
+    analyze_normalized(nrw)
+    atom_var = dict(zip(grid + red, list(nrw.index_vars) + list(nrw.reduce_vars)))
+    group_vars = OrderedSet(atom_var[a] for a in group if a in atom_var)
+    pw = list(nrw.index_vars)
+    if not pw or not group_vars:
+        return False, "lane group: no pointwise var"
+    accesses = []
+    for is_write, table in ((False, nrw.reads), (True, nrw.writes)):
+        for expr, bufs in table.items():
+            if has_indirect_access(expr):
+                continue
+            size = get_score(expr, nrw.var_ranges, bufs)
+            cv = find_coalesced_var(expr, nrw.var_ranges)
+            for b in bufs:
+                buf = V.graph.try_get_buffer(b)
+                if buf is None:
+                    continue
+                n = min(size, try_get_buf_size(b) or size)
+                accesses.append((cv, n, buf.dtype.itemsize, is_write))
+    if not accesses:
+        return False, "lane group: no accesses"
+    bw = get_gpu_dram_gbps() * 2**30
+
+    def sectors(lanes: OrderedSet[Any]) -> float:
+        total = 0.0
+        for cv, n, item, is_write in accesses:
+            total += n * (item if cv in lanes else SECTOR) * (2 if is_write else 1)
+        return total
+
+    base = sectors(OrderedSet([pw[-1]])) / bw
+    grouped = sectors(group_vars) / bw
+    text = f"lane group {group}: 1-D {base * 1e6:.1f} us of sectors modeled, grouped {grouped * 1e6:.1f} us"
+    return grouped < base * (1 - MARGIN), text

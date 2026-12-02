@@ -53,7 +53,7 @@ from .configs import (
 )
 from .loopir import Dim, GridDim, Index
 from .retile import retile as retile_tiling
-from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
+from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides, WHOLE
 from .tiling import normalized_read_writes, select_tiling
 
 
@@ -76,6 +76,10 @@ class LaneInfo:
     floor: int
     elem_bytes: int
     aligned: bool
+    # the lane's contiguity group, innermost first: the atoms whose run
+    # continues the lane's (each next atom's stride is the product of the
+    # extents before it), across the pointwise / reduction boundary
+    group: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass
@@ -303,6 +307,7 @@ def realize_inductor(
     chunked_only: bool = False,
     combo_mask: bool | None = None,
     retile: bool = False,
+    generalized: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -312,7 +317,7 @@ def realize_inductor(
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
     shape, _ = _inductor_shape(kernel)
-    if shape is None:
+    if shape is None or generalized:
         return _realize_generalized(kernel, snodes, chunked_only)
     res, why = _realize_inductor_shaped(
         kernel, shape, snodes, backend, chunked_only, combo_mask, retile
@@ -880,6 +885,20 @@ def _realize_generalized_levels(
     device = V.graph.get_current_device_or_throw()
     lane = _lane_atom(members)
     lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
+    group = _lane_group(members, lane_atom) if lane_atom is not None else []
+    if len(group) > 1 and group[0] != lane_atom:
+        # the group's first atom is the lane (the access that made the group
+        # is contiguous along it); its element size is that access's
+        lane_atom = group[0]
+        lane_elem = min(
+            (
+                V.graph.get_dtype(acc.buf).itemsize
+                for m in members
+                for acc in _lane_accesses(m)
+                if contiguous_atom(m, acc) == lane_atom
+            ),
+            default=lane_elem,
+        )
     # the lane in the grid: the program holds that many rows for its loads
     # to fill a line, and every nest's state multiplies by them
     grid_floor = 1
@@ -935,9 +954,12 @@ def _realize_generalized_levels(
         return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
-    if lane_atom is not None and lane_atom in levels:
-        levels.remove(lane_atom)
-        levels.insert(0, lane_atom)
+    # the lane's group leads the levels, innermost first: a reduce atom that
+    # continues a grid lane's run is the r0_ tree (its block fills the line
+    # the lane's extent could not)
+    for a in reversed([a for a in group if a in levels]):
+        levels.remove(a)
+        levels.insert(0, a)
     r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
     slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
     numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}
@@ -1086,8 +1108,23 @@ def _realize_generalized_levels(
         lane_cfg = (lane_prefix, min_blocks[block])
         if not persistent and lane_atom is not None:
             lane_info = LaneInfo(
-                lane_atom, block, min_blocks[block], lane_elem, lane_aligned
+                lane_atom,
+                block,
+                min_blocks[block],
+                lane_elem,
+                lane_aligned,
+                tuple(group),
             )
+    if lane_atom is not None and len(group) > 1 and lane_prefix is not None:
+        # the line floor on the group's second atom: what the lane's own
+        # extent leaves of a 128-byte line (T5's head digit: 8 bf16 = 16
+        # bytes, so R0_BLOCK >= 8)
+        run = _hint(kernel.sizes[lane_atom]) * lane_elem
+        nxt = group[1]
+        nxt_prefix = r_prefix.get(nxt) or (slots[nxt][0] if nxt in slots else None)
+        if nxt_prefix is not None and nxt_prefix not in pinned and run < SECTOR_LINE:
+            nb = f"{nxt_prefix.upper()}BLOCK"
+            min_blocks[nb] = max(min_blocks.get(nb, 1), -(-SECTOR_LINE // run))
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -1221,6 +1258,28 @@ def access_row_aligned(acc: Any, elem_bytes: int) -> bool:
     return not outer or (min(outer) * elem_bytes) % 32 == 0
 
 
+def _lane_accesses(m: Member) -> list[Any]:
+    """The member's accesses with its opaque input reads parsed too: the
+    structure parses only the reads that link members (Member.link), but a
+    lone kernel's inputs are what its lane is made of (T5's transposed
+    operand). Parsed here for the lane analysis alone; legality and unify
+    keep their view."""
+    out = []
+    for acc in m.accesses:
+        if (
+            acc.opaque
+            and not acc.indirect
+            and acc.index is not WHOLE
+            and not acc.is_write
+        ):
+            try:
+                acc = m._parse(acc.buf, acc.index, False)
+            except Exception:
+                pass
+        out.append(acc)
+    return out
+
+
 def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     """The stride-1 atom of the kernel's largest accesses (bytes, over every
     member's reads and writes), the element size of the largest access on it
@@ -1229,7 +1288,7 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     weight: dict[str, int] = {}
     widest: dict[str, tuple[int, int, bool]] = {}  # atom -> (bytes, elem, aligned)
     for m in members:
-        for acc in m.accesses:
+        for acc in _lane_accesses(m):
             atom = contiguous_atom(m, acc)
             if atom is None:
                 continue
@@ -1244,6 +1303,64 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
         return None
     atom = max(weight, key=lambda a: weight[a])
     return atom, widest[atom][1], widest[atom][2]
+
+
+def _lane_group(members: list[Member], lane_atom: str) -> list[str]:
+    """The lane's contiguity group, innermost first. Every parsed access has
+    a chain: its stride-1 atom, then the atoms whose stride on it is the
+    product of the extents already in the chain (a size-8 digit at stride 1
+    and a reduce atom at stride 8 are one run of 8 x R), grid and reduce
+    atoms alike; a term that does not span its atom whole ends the chain
+    inside that atom. The group is the two-atom chain prefix that coalesces
+    the most bytes (an access is coalesced when its stride-1 atom is in the
+    group), the lane atom's own chain on a tie; [lane_atom] when no chain
+    has two atoms."""
+    sv = V.graph.sizevars
+    chains: list[tuple[int, str, list[str]]] = []  # (bytes, stride-1 atom, chain)
+    for m in members:
+        for acc in _lane_accesses(m):
+            if acc.opaque or acc.indirect or not acc.terms:
+                continue
+            first = contiguous_atom(m, acc)
+            size = access_bytes(m, acc)
+            if first is None or not size:
+                continue
+            chain: list[str] = []
+            run = sympy.S.One
+            for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
+                atom = m.split_atom.get((t.var, t.lo))
+                if atom is None or not sv.statically_known_equals(t.stride, run):
+                    break
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                extent = sv.simplify(hi / t.lo)
+                chain.append(atom)
+                if not sv.statically_known_equals(extent, _atom_extent(m, t.var, t.lo)):
+                    break
+                run = sv.simplify(run * extent)
+            chains.append((size, first, chain))
+    best: tuple[int, int, list[str]] | None = None
+    for _, _, chain in chains:
+        if len(chain) < 2:
+            continue
+        group = chain[:2]
+        score = sum(size for size, first, _ in chains if first in group)
+        key = (score, 1 if group[0] == lane_atom else 0, group)
+        if best is None or key[:2] > best[:2]:
+            best = key
+    if best is None:
+        return [lane_atom]
+    return best[2]
+
+
+def _atom_extent(m: Member, v: Any, lo: Any) -> Any:
+    """The extent of the member's atom at split place `lo` of var `v`: the
+    next place over `lo`, or the var's range over it."""
+    places = sorted((p for p, _ in m.var_splits.get(v, [])), key=_hint)
+    for i, p in enumerate(places):
+        if p == lo:
+            top = places[i + 1] if i + 1 < len(places) else m.ranges[v]
+            return V.graph.sizevars.simplify(top / lo)
+    return m.ranges[v]
 
 
 def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
