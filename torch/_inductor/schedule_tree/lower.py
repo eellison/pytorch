@@ -1099,6 +1099,23 @@ class _Recorder(DefaultHandler):
                 or any(d is l.dim for l in inside)
             )
         ]
+        # a value spanning a loop nested inside this carry's loop, over a dim
+        # the fold does not reduce, has no slot in the carry (the carry would
+        # need that dim's whole extent as an axis; the loop steps through it
+        # in chunks): the member needs that level as a tile, and this shape
+        # declines (a 5-D broadcast into a carry without the dim otherwise)
+        stray = [
+            d
+            for d in vspan
+            if self.lw.is_loop(d)
+            and not any(d is x for x in dims)
+            and not any(d is x for x in done)
+            and d not in axes
+        ]
+        if stray:
+            raise NotImplementedError(
+                f"schedule_tree: a carry across {lp.dim.name} of a value spanning the nested loop {stray[0].name} it does not reduce (that level must be a tile for this member)"
+            )
         carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
         # `acc = where(mask, acc + v, acc)`; bit-exact with it under fp fusion)

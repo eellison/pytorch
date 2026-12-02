@@ -399,6 +399,32 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
 
+    def test_carry_across_a_nested_loop_declines(self):
+        # visformer's channel statistics (MOD_TILING.md 5b): two reductions of
+        # one channels-last tensor with different reduce sets fused into one
+        # kernel, the per-channel sum over (N, H, W) and the per-(C, H, W) sum
+        # over N. Where the realization loops a spatial level the second
+        # member iterates but does not reduce, that member's carry across the
+        # N loop has no slot for it, and the lowering emitted a broadcast of
+        # an r0-spanning value into a carry without r0 (Triton: Cannot
+        # broadcast ['32', '8', '1', '4', '8'] to [32, 1, 1, 4, 8]). The shape
+        # declines now; whichever plan the post-pass takes, the graph compiles
+        # and matches Inductor's own compile
+        x = torch.randn(128, 192, 28, 28, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w = torch.randn(192, device=GPU_TYPE)
+
+        def fn(x, w):
+            y = x.float() * w.view(1, -1, 1, 1)
+            return y.sum(dim=(0, 2, 3)), y.sum(dim=0), (y * y).sum(dim=(0, 2, 3))
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(x, w)
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out = torch.compile(fn, fullgraph=True)(x, w)
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-4)
+
     def test_recompute_through_a_chunked_grid_slot(self):
         # ghostnet's channel sums (MOD_TILING.md 5b): a channels-last pointwise
         # producer that is also an output (so it is materialized), a split
