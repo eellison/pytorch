@@ -229,17 +229,31 @@ def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
     return Partition([sympy.Integer(c) for c in cuts], main, live)
 
 
-def _fewer_lanes(main: int, n: int) -> bool:
-    """The cut pays when the main piece needs fewer lanes than the whole var:
-    a tile of next_pow2(main) lanes instead of next_pow2(n) (persistent or
-    not: a looped main piece takes one step fewer per pass, a persistent one
-    half the registers), the side pieces being per-row scalars."""
-    return next_power_of_2(main) < next_power_of_2(n)
+# Inductor's persistent limit for a row (ReductionHint.INNER): above it the
+# node's own kernel is looped and re-streams the row per pass
+INDUCTOR_PERSISTENT = 1024
+# the largest main piece the cut is known to pay for: at 2048 the looped
+# piece runs two steps of 1024 against Inductor's two steps of 2048 over
+# 2049 (3.3x on an H100); at 4096 the generator's 1024 block makes four
+# steps against Inductor's three of 2048 and loses 29%, so the cut waits
+# for the block (a config question, not the move's)
+MAX_MAIN = 2048
+
+
+def _pays(main: int, n: int) -> bool:
+    """The cut pays when Inductor's kernel over the whole row is looped and
+    the main piece needs fewer lanes (a persistent tile, or one step fewer
+    at the generator's block); measured on the H100 (PEEL_DESIGN.md)."""
+    return (
+        n > INDUCTOR_PERSISTENT
+        and main <= MAX_MAIN
+        and next_power_of_2(main) < next_power_of_2(n)
+    )
 
 
 def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
-    """The peel of each member var the hook takes: a reduce var whose largest
-    piece needs fewer lanes than its range (_fewer_lanes), and every other
+    """The peel of each member var the hook takes: a reduce var whose cut
+    pays (_pays), and every other
     member's var of the same range with the same pieces (a pointwise epilogue
     over the row). Empty when no reduce var qualifies, or when two members
     disagree on the pieces of one range."""
@@ -261,7 +275,7 @@ def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
             if by_range.setdefault(n, spec.cuts) != spec.cuts:
                 return {}
             specs.setdefault(s.get_name(), {})[v] = spec
-            if i >= n_iter and _fewer_lanes(int(spec.extent), n):
+            if i >= n_iter and _pays(int(spec.extent), n):
                 flips.add(n)
     if not flips:
         return {}

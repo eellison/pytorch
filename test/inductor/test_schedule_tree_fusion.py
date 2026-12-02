@@ -685,8 +685,9 @@ class TestScheduleTreeFusion(TestCase):
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_not_taken(self):
         # two 1024 halves: a side piece of extent 1024 is not a constant, no
-        # cut; 512 + 1 is cut (512 lanes instead of 1024, persistent either
-        # way); 1536 + 1 is not (1536 and 1537 both take 2048 lanes)
+        # cut; 512 + 1 is persistent already (Inductor's kernel too): no cut;
+        # 4096 + 1: the looped main piece would take four steps of the
+        # generator's 1024 block against Inductor's three of 2048: no cut
         def halves(a, b):
             return torch.softmax(torch.cat([a, b], -1), -1)
 
@@ -697,10 +698,8 @@ class TestScheduleTreeFusion(TestCase):
         tol = dict(rtol=1e-4, atol=1e-4)
         self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
         sink = torch.randn(1, device=GPU_TYPE)
-        self._peel_case(small, (torch.randn(512, 512, device=GPU_TYPE), sink), tol=tol)
-        self._peel_case(
-            small, (torch.randn(512, 1536, device=GPU_TYPE), sink), peeled=False, tol=tol
-        )
+        self._peel_case(small, (torch.randn(512, 512, device=GPU_TYPE), sink), peeled=False, tol=tol)
+        self._peel_case(small, (torch.randn(64, 4096, device=GPU_TYPE), sink), peeled=False, tol=tol)
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over
