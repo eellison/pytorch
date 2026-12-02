@@ -22,6 +22,7 @@ import sympy
 
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from .. import config, ir, metrics
 from ..runtime.hints import DeviceProperties
@@ -34,7 +35,13 @@ from ..scheduler import (
 )
 from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
-from .configs import lane_floor, persistent_programs
+from .configs import (
+    ISSUE_CLOCK_HZ,
+    ISSUE_LANES_PER_SM,
+    lane_floor,
+    persistent_programs,
+    SECTOR,
+)
 from .loopir import (
     defs,
     Fold,
@@ -432,6 +439,7 @@ def plan_kernel(
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     combo: ComboSeam | None = None,
     held: dict[tuple[str, int], int] | None = None,
+    retile: bool = False,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -487,6 +495,7 @@ def plan_kernel(
                         inductor_only,
                         chunked_only,
                         None if combo is None else combo.optimize_mask,
+                        retile,
                     )
                     if not isinstance(res, dict):
                         real = res
@@ -713,9 +722,6 @@ def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> boo
             if contiguous_atom(m, acc) != k:
                 return True
     return False
-
-
-SECTOR = 32  # bytes
 
 
 def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
@@ -999,14 +1005,6 @@ def held_traffic(plan: Plan, scheduler: Scheduler) -> Traffic:
     ]
     text = f"traffic: replicated reads add {added >> 20} MB over {plan.real.programs} programs {grid}, the fusion saves {saved >> 20} MB (one launch included)"
     return Traffic(added, saved, text)
-
-
-# A streaming program's issue rate, in emitted statements per element per
-# second: the device's SMs times 128 fp32 lanes at about 1.7 GHz. With
-# LAUNCH_GAP_S the second provisional constant of the post-pass's cost terms
-# (an issue-cost term the selection hook can own).
-ISSUE_LANES_PER_SM = 128
-ISSUE_CLOCK_HZ = 1.7e9
 
 
 def issue_elements(prog: Program) -> int:
@@ -1451,12 +1449,74 @@ def codegen_node_via_tree(
     why = _ineligible(scheduler, node)
     plan = None
     if why is None:
-        plan, why = plan_or_decline(scheduler, snodes, codegen=True, inductor_only=True)
+        plan, why = plan_or_decline(
+            scheduler, snodes, codegen=True, inductor_only=True, retile=True
+        )
+    if plan is not None and not any(m.startswith("retile:") for m in plan.kernel.moves):
+        # a lone kernel whose own accesses carry x % C and x // C on one flat
+        # var: the digit split x = C*a + b (the size default's algebra, seeded
+        # from the member itself) gives the retile term the two atoms
+        for split in _digit_splits(plan.kernel.members):
+            cand, why2 = plan_or_decline(
+                scheduler,
+                snodes,
+                split=split,
+                refined=OrderedSet(split),
+                codegen=True,
+                inductor_only=True,
+                retile=True,
+            )
+            if cand is not None and any(
+                m.startswith("retile:") for m in cand.kernel.moves
+            ):
+                log.debug(
+                    "schedule_tree: %s re-tiled through the digit split %s",
+                    names,
+                    split,
+                )
+                plan = cand
+                break
+            log.debug(
+                "schedule_tree: %s digit split %s: %s",
+                names,
+                split,
+                why2 or "no retile",
+            )
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False
     _emit(snodes, plan, backend)
     return True
+
+
+def _digit_splits(members: list[Member]) -> list[dict[tuple[str, int], int]]:
+    """Digit splits a member's own accesses ask for: every ModularIndexing(v,
+    1, C) or FloorDiv(v, C) on one of its vars with a static C dividing the
+    var's range gives {(member, i): C}, largest C first."""
+    sv = V.graph.sizevars
+    out: list[tuple[int, dict[tuple[str, int], int]]] = []
+    seen: OrderedSet[tuple[str, int, int]] = OrderedSet()
+    for m in members:
+        for acc in m.accesses:
+            for f in acc.index.atoms(ModularIndexing, FloorDiv):
+                v = f.args[0]
+                if v not in m.vars:
+                    continue
+                c = (
+                    f.args[2]
+                    if isinstance(f, ModularIndexing) and f.args[1] == 1
+                    else (f.args[1] if isinstance(f, FloorDiv) else None)
+                )
+                if c is None or not isinstance(c, (int, sympy.Integer)):
+                    continue
+                c = int(c)
+                r = sv.optimization_hint(m.ranges[v])
+                key = (m.name, m.vars.index(v), c)
+                if c <= 1 or c >= r or r % c or key in seen:
+                    continue
+                seen.add(key)
+                out.append((c, {(m.name, m.vars.index(v)): c}))
+    return [d for _, d in sorted(out, key=lambda t: -t[0])]
 
 
 def _emit(

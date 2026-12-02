@@ -33,6 +33,13 @@ MAX_LANE_BLOCK = 2048
 # programs per SM that keep a streaming program's bandwidth saturated: the
 # held move's persistent-grid candidate cuts its rows to this many programs
 PERSISTENT_WAVES = 8
+
+# A streaming program's issue rate, in emitted statements per element per
+# second: the device's SMs times 128 fp32 lanes at about 1.7 GHz. A
+# provisional constant of the post-pass's cost terms (fusion.issue_traffic,
+# retile), beside fusion.LAUNCH_GAP_S.
+ISSUE_LANES_PER_SM = 128
+ISSUE_CLOCK_HZ = 1.7e9
 ACC_WIDTH = {
     "welford_reduce": 3,
     "welford_combine": 3,
@@ -90,6 +97,7 @@ class ConfigInputs:
     store_floor: tuple[str, int] | None = None
 
 
+SECTOR = 32  # bytes: the DRAM sector, the unit a strided access pays per element
 SECTOR_LINE = 128  # bytes: a store's run per program should fill a line
 
 

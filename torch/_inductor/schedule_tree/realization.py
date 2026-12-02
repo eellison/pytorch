@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import logging
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -37,7 +38,7 @@ from ..codegen.simd_kernel_features import (
 )
 from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import next_power_of_2
-from ..tiling_utils import analyze_memory_coalescing_for_nodes
+from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
@@ -51,12 +52,16 @@ from .configs import (
     store_floor_of,
 )
 from .loopir import Dim, GridDim, Index
+from .retile import retile as retile_tiling
 from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
-from .tiling import select_tiling
+from .tiling import normalized_read_writes, select_tiling
 
 
 if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
+
+
+log = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,6 +302,7 @@ def realize_inductor(
     inductor_only: bool = True,
     chunked_only: bool = False,
     combo_mask: bool | None = None,
+    retile: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -309,7 +315,7 @@ def realize_inductor(
     if shape is None:
         return _realize_generalized(kernel, snodes, chunked_only)
     res, why = _realize_inductor_shaped(
-        kernel, shape, snodes, backend, chunked_only, combo_mask
+        kernel, shape, snodes, backend, chunked_only, combo_mask, retile
     )
     if res is None and not inductor_only:
         return _realize_generalized(kernel, snodes, chunked_only)
@@ -335,9 +341,12 @@ def _realize_inductor_shaped(
     backend: TritonScheduling,
     chunked_only: bool,
     combo_mask: bool | None = None,
+    retile: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """`combo_mask`: a ComboKernel sub-kernel, with the optimize_mask Inductor
-    gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise."""
+    gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise.
+    `retile`: a lone node may take a 2-D tiling its own accesses pay for
+    (retile.py) where Inductor's heuristic tiled it 1-D."""
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
@@ -386,6 +395,39 @@ def _realize_inductor_shaped(
         if selected is None:
             return None, "Inductor's var split does not cut at the atoms"
         (tiling, scores), _ = selected
+    if retile:
+        # the accesses over the tree's atoms (a digit split's two atoms are
+        # two vars here where Inductor's normalized view has one flat var)
+        nrw = normalized_read_writes(kernel, grid, red, per_atom=True)
+        analysis = analyze_normalized(nrw) if nrw is not None else coalesce
+        if analysis is None:
+            try:
+                analysis = analyze_memory_coalescing_for_nodes(snodes)
+            except (CantSplit, AssertionError):
+                analysis = None
+        if analysis is not None:
+            ops = sum(
+                1
+                for sn in snodes
+                for n in sn._body.get_nodes()
+                if n.op == "call_method"
+                and n.target
+                not in (
+                    "load",
+                    "store",
+                    "store_reduction",
+                    "index_expr",
+                    "get_index",
+                    "constant",
+                )
+            )
+            alt, note = retile_tiling(analysis, tiling, snodes[0].get_device(), ops)
+            log.debug(
+                "schedule_tree retile %s: %s", [s.get_name() for s in snodes], note
+            )
+            if alt is not None:
+                tiling, scores = backend.create_tiling(*alt), None
+                kernel.moves.append(f"retile:y{alt[0][0]}x{alt[0][1]}")
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type

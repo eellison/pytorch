@@ -399,6 +399,77 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
 
+    def test_retile_keeps_inductor_2d(self):
+        # a transposed operand beside a contiguous one: Inductor's own
+        # heuristic tiles it 2-D, and the retile term never runs on a 2-D
+        # tiling (the controls of MOD_TILING.md)
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(4096, 2048, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x, w):
+            return x + w.t()
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+        self.assertEqual(out, fn(x, w))
+        self.assertIn("size_hints={'y': 2048, 'x': 4096}", "\n".join(codes))
+
+    def test_retile_keeps_inductor_tiled_reduction(self):
+        # a permuted view reshaped into a reduction's rows: Inductor's view
+        # lowering keeps the two digits apart and tiles y x x x r itself, and
+        # the retile term never runs on a 2-D tiling. The merged-var form (T5's
+        # amax_sum in the BB corpus) is seeded as a digit split and declined
+        # there: a tiled reduction's configs keep YBLOCK at 1, so the outer
+        # digit is no lane (MOD_TILING.md 5c)
+        A, R, B = 64, 1024, 1024
+        t = torch.randn(B, R, A, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(t):
+            return t.permute(2, 0, 1).reshape(A * B, R).amax(-1)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), t)
+        self.assertEqual(out, fn(t))
+        self.assertIn("size_hints={'y': 64, 'x': 1024, 'r0_': 1024}", "\n".join(codes))
+
+    def test_retile_row_scale_stays_1d(self):
+        # a per-row scale read as x // C per element costs nothing under a
+        # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:
+        # the broadcast load and its derivation hide under the DRAM time), so
+        # the roofline keeps Inductor's 1-D tiling
+        x = torch.randn(1024, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        s = torch.randn(1024, device=GPU_TYPE)
+
+        def fn(x, s):
+            return (x.float() * s[:, None]).to(torch.bfloat16)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
+        self.assertEqual(out, fn(x, s))
+        self.assertIn("size_hints={'x': 4194304}", "\n".join(codes))
+
+    def test_retile_leaves_inductor_2d_and_inner_bias(self):
+        # Inductor's own 2-D tiling (a transposed copy) is left alone, and a
+        # bias along the inner dim (coalesced under 1-D) does not retile
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def transposed(x):
+            return x.t().contiguous() + 1
+
+        def inner_bias(x, b):
+            return x + b[None, :]
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(transposed, fullgraph=True), x)
+            self.assertEqual(out, transposed(x))
+            self.assertIn("size_hints={'y': 4096, 'x': 2048}", "\n".join(codes))
+            out, codes = run_and_get_code(
+                torch.compile(inner_bias, fullgraph=True), x, b
+            )
+            self.assertEqual(out, inner_bias(x, b))
+            self.assertIn("size_hints={'x': 8388608}", "\n".join(codes))
+
     @parametrize("returned", [True, False])
     def test_held_replicated_scalar_finalize(self, returned):
         # tensorwise fp8: the global amax is a split reduction whose finalize
