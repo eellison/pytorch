@@ -357,19 +357,24 @@ class _Recorder(DefaultHandler):
 
     def invariant(self, dims: list[Dim]) -> bool:
         """TritonKernel._reduction_invariant_indexing_shape: inside the
-        reduction, a masked load whose address and predicate do not depend on
-        the reduction coordinate keeps its [XBLOCK, 1] shape and no reduction
-        mask; a fixed-size (tile) reduction axis can be left out only when its
-        extent is provably positive, a loop runs no body when empty."""
+        reduction, a masked load whose address and predicate leave some
+        reduction axis out keeps that axis (and every pointwise axis it does
+        not span) singleton, with the masks of the axes it spans alone; a
+        fixed-size (tile) reduction axis can be left out only when its extent
+        is provably positive, a loop runs no body when empty; never in a
+        mix-order kernel."""
         if not self.in_reduction:
+            return False
+        if self.lw.real.inductor.kernel_kwargs.get("mix_order_reduction"):
             return False
         span = OrderedSet(dims) | self.lw.span_of(self.pred)
         reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
-        if any(d in span for d in reduced):
+        omitted = [d for d in reduced if d not in span]
+        if not omitted:
             return False
         sv = V.graph.sizevars
         return all(
-            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in reduced
+            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in omitted
         )
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
@@ -510,7 +515,7 @@ class _Recorder(DefaultHandler):
         key = (name, index)
         if key in lw.recomputed:
             return lw.recomputed[key]
-        producer, exprs, identity = lw.recompute_exprs(self.leaf, name, index)
+        producer, exprs, identity, coords = lw.recompute_exprs(self.leaf, name, index)
         if identity:  # same coordinates on every write atom: the stored value itself
             lw.recomputed[key] = value
             return value
@@ -523,12 +528,20 @@ class _Recorder(DefaultHandler):
             raise AssertionError(f"schedule_tree: {producer.name} has no body")
         self.recomputing += 1
         saved, self.leaf = self.leaf, producer
+        # the producer's atoms take the read's coordinates while its body
+        # runs: a read it makes of its own producer resolves at them
+        saved_coords = lw.coords.get(id(producer))
+        lw.coords[id(producer)] = coords
         lw.recompute_value = None
         try:
             body(exprs, [])
         finally:
             self.leaf = saved
             self.recomputing -= 1
+            if saved_coords is None:
+                del lw.coords[id(producer)]
+            else:
+                lw.coords[id(producer)] = saved_coords
         value = lw.recompute_value
         if value is None:
             raise NotImplementedError(
@@ -545,6 +558,10 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
+        """ops.store: the value is defined for later reads in this region
+        chain; a split partial goes to the kernel's workspace slice; a
+        replicated member's store is owned by the program at coordinate 0 of
+        its replicated atoms; under a recompute nothing is stored."""
         index = self.canon(index)
         if self.recomputing:
             self.lw.recompute_value = value
@@ -588,7 +605,17 @@ class _Recorder(DefaultHandler):
         if hi is not None:
             # the chunk slot is the program's index: no tail
             dims.discard(hi.dim)
-        mask = self.mask_for([d for d in lw.prog.dims if d in dims])
+        owners = []
+        if hi is None and mode is None:
+            # a replicated member computes the same value in every program
+            # along its replicated atoms: the program at coordinate 0 writes it
+            for a in self.leaf.member.replicated:
+                idx = self._default(
+                    "index_expr", (lw.real.indices[a].sym, torch.int32), {}
+                )
+                zero = self._default("constant", (0, torch.int32), {})
+                owners.append(self._default("eq", (idx, zero), {}))
+        mask = self.mask_for([d for d in lw.prog.dims if d in dims], *owners)
         if mask is None:
             # a value spanning a predicated dim its mask does not cover would
             # store garbage lanes (the Emitter trusted this of the IR before)
@@ -730,6 +757,9 @@ class _Recorder(DefaultHandler):
             out_dtypes = (dtype,)
             mid_rtype, mid_dtypes = rtype, ()
         done: list[Dim] = []
+        axes: OrderedSet[Dim] = OrderedSet()
+        for level in levels:
+            axes.update(level if isinstance(level, list) else [level.dim])
         for i, level in enumerate(levels):
             last = i == len(levels) - 1
             lrt = rtype if last or not arg else mid_rtype
@@ -783,7 +813,7 @@ class _Recorder(DefaultHandler):
                 vals = outs
                 done.extend(level)
             else:
-                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done)
+                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done, axes)
                 done.append(level.dim)
         for o in vals:
             self.lw.rtype_of[o] = rtype
@@ -970,11 +1000,15 @@ class _Recorder(DefaultHandler):
         out_dtypes: tuple[Any, ...],
         vals: tuple[Any, ...],
         done: list[Dim],
+        axes: OrderedSet[Dim],
     ) -> tuple[Any, ...]:
         """Accumulate `vals` across `lp` as explicit iter args, one per carried
         component: identity splats before the loop over the dims the values
         still span (not the `done` dims they were already reduced over) and a
-        Fold in the body yielded back. A carry spanning the loop dim is
+        Fold in the body yielded back. The carry spans the grid dims, the
+        values' dims, the reduction's own `axes` and the loops it sits in: a
+        sibling nest's tile is a size-1 axis of it, not a factor of every
+        step's work. A carry spanning the loop dim is
         tail-guarded (the Fold is masked) and reduced over the loop axis after
         the loop; one that does not (the loop dim is `done`: a per-step
         chunk was reduced in the body) is unmasked and final. Recording
@@ -996,12 +1030,20 @@ class _Recorder(DefaultHandler):
         n = len(accd)
         body = next(r for r in self.region.chain() if r.loop is lp)
         inside = body.loops
+        vspan: OrderedSet[Dim] = OrderedSet()
+        for v in vals:
+            vspan |= self.lw.span_of(v)
+        grid = prog.grid_dims
         dims = [
             d
             for d in prog.dims
             if d in self.lw.vector
             and not any(d is x for x in done)
-            and (not self.lw.is_loop(d) or any(d is l.dim for l in inside))
+            and (
+                d in grid
+                or (not self.lw.is_loop(d) and (d in vspan or d in axes))
+                or any(d is l.dim for l in inside)
+            )
         ]
         carried = any(d is lp.dim for d in dims)
         # lanes outside the mask keep the accumulator (TritonKernel's
@@ -1015,9 +1057,7 @@ class _Recorder(DefaultHandler):
         reds = tuple(prog.value() for _ in out_dtypes)
         self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
         span = self.lw.span
-        vspan = self.lw.span_of(mask)
-        for v in vals:
-            vspan |= self.lw.span_of(v)
+        vspan = vspan | self.lw.span_of(mask)
         for out, dt in zip(outs, accd):
             self.lw.define(out, OrderedSet(dims) | vspan, dt, body)
         ress = finish(outs)
@@ -1095,6 +1135,8 @@ class Lowering:
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
         self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
         self.recompute_value: Any = None
+        # a leaf under recompute (by id): its atoms' values at the read's coordinates
+        self.coords: dict[int, dict[str, sympy.Expr]] = {}
         self.leaves: dict[str, Leaf] = {}
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
@@ -1459,11 +1501,35 @@ class Lowering:
         with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
             body(leaf.syms[:n], leaf.syms[n:])
 
+    def atom_value(self, leaf: Leaf, atom: str) -> sympy.Expr:
+        """The leaf's coordinate on an atom: the program index, or under a
+        recompute the value the read gave it."""
+        return self.coords.get(id(leaf), {}).get(atom, self.real.indices[atom].sym)
+
+    def var_values(self, leaf: Leaf) -> list[sympy.Expr]:
+        """The leaf's var values: its own slots (a chunked kernel's member slot
+        is not the atom's index) unless it is under a recompute, where its
+        atoms hold the read's coordinates."""
+        if id(leaf) not in self.coords:
+            return leaf.exprs()
+        m = leaf.member
+        return [
+            sum(
+                (
+                    p * self.atom_value(leaf, m.split_atom[(v, p)])
+                    for p, _ in m.var_splits[v]
+                ),
+                sympy.S.Zero,
+            )
+            for v in m.vars
+        ]
+
     def recompute_exprs(
         self, consumer: Leaf, buf: str, index: sympy.Expr
-    ) -> tuple[Leaf, list[sympy.Expr], bool]:
-        """Producer leaf, its var values at the consumer's read coordinates, and
-        whether those are exactly the producer's own coordinates."""
+    ) -> tuple[Leaf, list[sympy.Expr], bool, dict[str, sympy.Expr]]:
+        """Producer leaf, its var values at the consumer's read coordinates,
+        whether those are exactly the producer's own coordinates, and its
+        atoms' values there (a nested recompute reads at those)."""
         c = consumer.member
         entry = self.kernel.read_maps.get((c.name, buf))
         if entry is None:
@@ -1471,38 +1537,42 @@ class Lowering:
                 f"schedule_tree: {c.name} reads {buf} without a proven edge"
             )
         producer, maps = entry
-        subs = dict(zip(c.vars, consumer.exprs()))
+        subs = dict(zip(c.vars, self.var_values(consumer)))
         read_map = None
         for orig, d in maps.items():
-            if self.canon_index(sympy_subs(orig, subs)) == index:
+            # the canonical address; a split consumer var substitutes as a
+            # sum, equal after expansion
+            cand = self.canon_index(sympy_subs(orig, subs))
+            if cand == index or sympy.expand(cand - index) == 0:
                 read_map = d
                 break
         if read_map is None:
+            seen = [f"{orig} -> {sympy_subs(orig, subs)}" for orig in maps]
             raise NotImplementedError(
-                f"schedule_tree: no read map for {c.name} reading {buf}[{index}]"
+                f"schedule_tree: no read map for {c.name} reading {buf}[{index}] (proven reads: {seen})"
             )
-        indices = self.real.indices
 
         def slot(atom: str) -> sympy.Expr:
             off, parts, div, mod = read_map.get(atom, (0, [], 1, None))
             flat = sympy.Integer(off) + sum(
-                (k * indices[a].sym for a, k in parts), sympy.S.Zero
+                (k * self.atom_value(consumer, a) for a, k in parts), sympy.S.Zero
             )
             return flat if mod is None else ModularIndexing(flat, div, mod)
 
-        identity = identity_map(read_map)
+        identity = identity_map(read_map) and id(consumer) not in self.coords
+        coords = {a: slot(a) for a in OrderedSet(producer.split_atom.values())}
         exprs = []
         for v in producer.vars:
             exprs.append(
                 sum(
                     (
-                        p * slot(producer.split_atom[(v, p)])
+                        p * coords[producer.split_atom[(v, p)]]
                         for p, _ in producer.var_splits[v]
                     ),
                     sympy.S.Zero,
                 )
             )
-        return self.leaf(producer), exprs, identity
+        return self.leaf(producer), exprs, identity, coords
 
 
 def lower(

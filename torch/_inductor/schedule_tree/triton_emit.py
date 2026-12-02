@@ -20,6 +20,7 @@ takes the schedule_tree decorator.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 from typing import Any, cast, TYPE_CHECKING
 
@@ -27,11 +28,12 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
 from .. import config, ir
-from ..codegen.common import CSEVariable, DeferredLine
+from ..codegen.common import ArgName, ConstexprArg, CSEVariable, DeferredLine
 from ..codegen.simd import CantSplit, constant_repr, IterationRangesRoot
 from ..codegen.triton import (
     is_sympy_integer_like,
@@ -47,6 +49,7 @@ from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
+from .configs import candidates
 from .loopir import (
     active_dims,
     Barrier,
@@ -183,6 +186,10 @@ class Adapter(TritonKernel):
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
+        # the candidate configs the decorator names (shadow record): the
+        # realization's and the ones Inductor's generator would have produced
+        self.tree_configs: list[dict[str, int]] | None = None
+        self.inductor_configs: list[dict[str, int]] | None = None
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -278,20 +285,133 @@ class Adapter(TritonKernel):
             return False
 
     def size_hints(self) -> dict[str, int]:
-        """A persistent generalized kernel's reduce trees are body constants,
-        so Inductor's heuristics see one reduction hint, the largest tile a
-        loop nest keeps live; a looped one keeps its two named trees."""
         hints = super().size_hints()
-        plan = self.real.inductor
-        if plan.generalized and plan.persistent_hint is not None:
-            for p in [p for p in hints if prefix_is_reduction(p)]:
-                hints.pop(p)
-            hints["r0_"] = plan.persistent_hint
         for g in self.prog.grid:
             if g.chunk is not None and g.dim not in self.prog.loop_dims():
                 # the tile over the dim is its chunk: hint cap + min_blocks floor
                 hints[g.dim.name] = next_power_of_2(int(g.chunk))
         return hints
+
+    def _tile_constants(self) -> dict[str, int]:
+        return {
+            f"{p.upper()}BLOCK": b for p, b in self.real.inductor.tile_blocks.items()
+        }
+
+    def kernel_signature(self) -> tuple[list[ArgName], list[Any], list[str]]:
+        """A looped generalized kernel's tile blocks are body constants
+        (codegen_static_numels), not constexpr arguments."""
+        argdefs, signature, mutated = super().kernel_signature()
+        consts = self._tile_constants()
+        if consts:
+            argdefs = [a for a in argdefs if a.name not in consts]
+            signature = [
+                a
+                for a in signature
+                if not (isinstance(a, ConstexprArg) and a.name in consts)
+            ]
+        return argdefs, signature, mutated
+
+    def codegen_static_numels(self, code: IndentedBuffer) -> None:
+        super().codegen_static_numels(code)
+        for name, block in self._tile_constants().items():
+            code.writeline(f"{name}: tl.constexpr = {block}")
+
+    def heuristics_decorator(
+        self,
+        size_hints: dict[str, int],
+        signature: list[Any],
+        triton_meta: Any,
+        inductor_meta: dict[str, Any],
+    ) -> str:
+        """A generalized reduction kernel's decorator names its configs: the
+        realization's candidates (configs.candidates) and, when Inductor's
+        generator accepts the kernel's hints, the configs it would have
+        produced, enforced with the same floors (a superset of the old list);
+        the runtime keeps its filters, floors, cache and rblock scaling."""
+        plan = self.real.inductor
+        if plan.configs is None or not self.inside_reduction or self.fixed_config:
+            return super().heuristics_decorator(
+                size_hints, signature, triton_meta, inductor_meta
+            )
+        reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
+        own = candidates(plan.configs)
+        theirs = self._inductor_configs(
+            size_hints, reduction_hint, triton_meta, inductor_meta
+        )
+        seen = OrderedSet([tuple(sorted(c.items())) for c in own])
+        configs = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+        self.tree_configs, self.inductor_configs = own, theirs
+        return f"""
+            @triton_heuristics.{self._get_heuristic()}(
+                size_hints={size_hints!r},
+                reduction_hint={reduction_hint},
+                configs={configs!r},
+                filename=__file__,
+                triton_meta={triton_meta!r},
+                inductor_meta={inductor_meta!r}
+            )
+            @triton.jit
+        """
+
+    def _inductor_configs(
+        self,
+        size_hints: dict[str, int],
+        reduction_hint: Any,
+        triton_meta: Any,
+        inductor_meta: dict[str, Any],
+    ) -> list[dict[str, int]]:
+        """Inductor's generator on the hints the old path passed it (a
+        persistent kernel's one collapsed reduction hint), its configs put
+        through the old path's floors (chunk, lane, tiles); the tile kwargs
+        go (the tile is a body constant of that value); [] when the hints
+        name reduce trees Inductor's generator does not."""
+        from ..runtime.triton_heuristics import (
+            _enforce_reduction_config_block_minimums,
+            _persistent_reduction_configs,
+            _reduction_configs,
+        )
+
+        plan = self.real.inductor
+        hints = dict(size_hints)
+        if plan.persistent_hint is not None:
+            for p in [p for p in hints if prefix_is_reduction(p)]:
+                hints.pop(p)
+            hints["r0_"] = plan.persistent_hint
+        # Inductor's reduction generator names x and y blocks and r0_ / r1_
+        # (never ZBLOCK): with a z tree there is no list to be a superset of
+        if "z" in hints or any(
+            prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
+        ):
+            return []
+        meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
+        if meta.get("no_x_dim"):
+            hints["x"] = 1
+        cfgs: list[Any]
+        if plan.persistent:
+            cfgs = _persistent_reduction_configs(
+                hints, reduction_hint, meta, triton_meta
+            )
+        else:
+            num_dynamic = sum("ks" in k for k in triton_meta["signature"])
+            cfgs = _reduction_configs(
+                size_hints=hints,
+                inductor_meta=meta,
+                triton_meta=triton_meta,
+                num_dynamic=num_dynamic,
+            )
+        tiles = self._tile_constants()
+        floors = {**plan.min_blocks, **tiles}
+        enforced: list[Any] = _enforce_reduction_config_block_minimums(
+            copy.deepcopy(cfgs), hints, {"min_blocks": floors}
+        )
+        return [
+            {
+                **{k: v for k, v in c.kwargs.items() if k not in tiles},
+                "num_warps": c.num_warps,
+                "num_stages": c.num_stages,
+            }
+            for c in enforced
+        ]
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
     # constructed; here Emitter.prologue writes them, per dim, into its Env.
@@ -847,7 +967,24 @@ class Emitter:
     def op(self, s: Op) -> None:
         """One ops-handler call through TritonKernel; the IR's own forms
         (barrier, load_seed, indirect_indexing, a reduction identity or
-        ops.masked `where`, a tree-mask conjunction) are spelled here."""
+        ops.masked `where`, a tree-mask conjunction) are spelled here. The
+        dense tile TritonKernel spells a constant, a splat or an index over
+        is the statement's own: the grid dims, the loops it sits in and the
+        dims its value spans (a sibling nest's tile or loop is a size-1
+        axis), so a nest's carries and broadcasts never take another nest's
+        block."""
+        k = self.k
+        scope = OrderedSet(d.name for d in self.p.grid_dims)
+        scope |= OrderedSet(p for p in k.active if p in self.loop_prefixes_now)
+        scope |= OrderedSet(d.name for v in values(s.out) for d in v.dims)
+        with self.active(scope):
+            self._op(s)
+
+    @property
+    def loop_prefixes_now(self) -> OrderedSet[str]:
+        return OrderedSet(d.name for d in self.p.loop_dims())
+
+    def _op(self, s: Op) -> None:
         args = [self.arg(a) for a in s.args]
         if s.name == "load_seed":
             # CSEProxy.load_seed: tl.load(in_ptr + load_seed_offset), the index
@@ -1130,8 +1267,10 @@ class Emitter:
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
             if s.buf.role == "workspace" and self.chunked is not None:
-                # codegen_body's mix-order partial store: the program's
-                # slice of the pooled workspace, by program id and count
+                # codegen_body's mix-order partial store. The IR addresses
+                # slot (i_chunked // chunk) of the partial's own [parts, numel]
+                # layout; that slot is the program id along the chunked dim's
+                # launch axis, the pooled workspace's slice `nth` an offset
                 ptr, _, off = self.workspace[s.buf]
                 parts, numel = s.buf.shape
                 nth = V.graph.sizevars.simplify(off / (parts * numel))
@@ -1139,23 +1278,54 @@ class Emitter:
                     raise NotImplementedError(
                         f"schedule_tree: partial {s.buf.name} not at a slice boundary"
                     )
-                # the program id by the chunked dim's launch axis; the slice
-                # in row-major over the inner dims (numel is their product)
                 axis = self.p.grid_dims.index(self.chunked)
-                pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
-                inner = [d for d in self.p.dims if d is not self.chunked]
-                strides = [
-                    [f"{e.name}numel" for e in inner[i + 1 :]]
-                    for i in range(len(inner))
-                ]
-                off = " + ".join(
-                    " * ".join([self.tree_of[d].name] + st)
-                    for d, st in zip(inner, strides)
+                chunk = self.p.chunk_of(self.chunked)
+                syms = OrderedSet(
+                    self.sub[ix.sym] for ix in self.p.indices if ix.dim is self.chunked
                 )
-                mask = " & ".join(self.tree_of[d].mask_name() for d in inner)
-                numel_s = " * ".join(f"{d.name}numel" for d in inner)
+                slots = [
+                    f
+                    for f in index.atoms(FloorDiv)
+                    if f.args[0] in syms and f.args[1] == chunk
+                ]
+                inner = index.xreplace(dict.fromkeys(slots, sympy.S.Zero))
+                if (
+                    len(slots) != 1
+                    or sympy.expand(index - inner - numel * slots[0]) != 0
+                ):
+                    raise AssertionError(
+                        f"schedule_tree: partial {s.buf.name} index {index} is not "
+                        f"slot {chunk} of [{parts}, {numel}]"
+                    )
+                # Inductor spells the slice by the dims the address spans: a
+                # whole-dim entry as the dim's index, its extent as the numel
+                # argument, the mask as the dim's mask
+                spanned = OrderedSet(self.p.index_dims(s.index)) | OrderedSet(
+                    s.value.dims
+                )
+                dims = [
+                    d for d in self.p.dims if d in spanned and d is not self.chunked
+                ]
+                whole = {
+                    e.symbol(): self.tree_of[ix.dim].index_sym()
+                    for ix, e in self.entry.items()
+                    if e.expr == self.tree_of[ix.dim].index_sym()
+                }
+                inner_s = k.index_to_str(inner.xreplace(whole))
+                if not dims:
+                    # one element per program: the value is a tile of ones,
+                    # and Triton stores a tile through a tile of pointers
+                    ones = ", ".join(["1"] * k.triton_tensor_ndim())
+                    inner_s = f"tl.full([{ones}], {inner_s}, tl.int32)"
+                extent = sympy.Mul(*[d.extent for d in dims])
+                if V.graph.sizevars.statically_known_equals(extent, numel):
+                    numel_s = " * ".join(f"{d.name}numel" for d in dims) or "1"
+                else:
+                    numel_s = k.index_to_str(numel)
+                mask = " & ".join(self.tree_of[d].mask_name() for d in dims) or "None"
+                pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
                 code.writeline(
-                    f"tl.store({ptr} + ({pid}) * {numel_s} + {off}, {v}, {mask})"
+                    f"tl.store({ptr} + ({pid}) * {numel_s} + {inner_s}, {v}, {mask})"
                 )
                 return
             if s.buf.role == "workspace":
@@ -1173,21 +1343,34 @@ class Emitter:
                 mask_constant_index=s.mode == "atomic_add",
             )
             index_str = indexing.index_str
+            mask_str = indexing.mask_str
+            if mask is not None and is_sympy_integer_like(index):
+                # TritonKernel.indexing drops override_mask for a constant
+                # address (no tree is spanned); the IR's mask still applies
+                # (a replicated member's owner predicate)
+                mask_str = str(mask) if mask_str == "None" else f"{mask_str} & {mask}"
             if is_sympy_integer_like(index) and k.is_combo_kernel:
                 # TritonKernel.store in a combo kernel: the pointer takes the
                 # dense tile shape, whatever the value's
                 index_str += f".broadcast_to({k.dense_size_str()})"
             elif is_sympy_integer_like(index) and v.shape is not None:
-                # as TritonKernel.store: a constant pointer takes the value's shape
-                if not all(str(x) == "1" for x in v.shape):
-                    index_str += f".broadcast_to({', '.join(map(str, v.shape))})"
+                # as TritonKernel.store: a constant pointer takes the value's
+                # shape, joined with the mask's (Triton broadcasts the value and
+                # the mask to the pointer; a scoped constant stored under the
+                # lanes `x == 0` is [1, 1, 1] while its mask spans x)
+                shape = list(v.shape)
+                mshape = getattr(mask, "shape", None) if mask is not None else None
+                if mshape is not None and len(mshape) == len(shape):
+                    shape = [m if str(x) == "1" else x for x, m in zip(shape, mshape)]
+                if not all(str(x) == "1" for x in shape):
+                    index_str += f".broadcast_to({', '.join(map(str, shape))})"
             if s.mode == "atomic_add":
                 # TritonKernel.store's atomic_add: bool accumulates with OR
                 k.atomic_add_found = True
                 op_name = "atomic_or" if s.buf.dtype == torch.bool else "atomic_add"
-                line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {indexing.mask_str}, sem='relaxed')"
+                line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {mask_str}, sem='relaxed')"
             else:
-                line = f"tl.store({ptr} + ({index_str}), {v}, {indexing.mask_str})"
+                line = f"tl.store({ptr} + ({index_str}), {v}, {mask_str})"
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:

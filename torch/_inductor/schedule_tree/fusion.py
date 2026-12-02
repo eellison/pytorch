@@ -24,6 +24,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config, ir, metrics
+from ..runtime.hints import DeviceProperties
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
@@ -31,11 +32,13 @@ from ..scheduler import (
     Scheduler,
     SchedulerNode,
 )
-from ..utils import Placeholder
+from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
+    access_bytes,
+    access_row_aligned,
     inductor_shape_reason,
     Realization,
     realize_inductor,
@@ -48,6 +51,8 @@ from .triton_emit import Emitter, TreeComboKernel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    import torch
 
     from ..codegen.triton import TritonScheduling
 
@@ -175,6 +180,9 @@ def _shadow_tree_record(
             min_blocks=dict(ip.min_blocks),
             persistent_hint=ip.persistent_hint,
             generalized=ip.generalized,
+            tile_blocks=dict(ip.tile_blocks),
+            configs=plan.emitter.k.tree_configs,
+            inductor_configs=plan.emitter.k.inductor_configs,
         )
     return ShadowRecord(
         [s.get_name() for s in snodes],
@@ -410,6 +418,7 @@ def plan_kernel(
     chunked_only: bool = False,
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     combo: ComboSeam | None = None,
+    held: dict[tuple[str, int], int] | None = None,
 ) -> tuple[Plan | None, str]:
     """Structure -> legality -> realization -> lowering + emission (kept for
     codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
@@ -428,7 +437,7 @@ def plan_kernel(
             return None, Decline(f"{m.name}: {m.bad}")
     split = dict(split or {})
     refined = OrderedSet(refined or ())
-    kernel = Kernel(members, split, grid_reduced, refined, chunked)
+    kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -436,7 +445,7 @@ def plan_kernel(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(members, split, grid_reduced, refined, chunked)
+        kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     renames = dict(renames or {})
@@ -470,7 +479,9 @@ def plan_kernel(
                         real = res
                         break
                     split.update(res)
-                    kernel = Kernel(members, split, grid_reduced, refined, chunked)
+                    kernel = Kernel(
+                        members, split, grid_reduced, refined, chunked, held
+                    )
                     if kernel.error:
                         return None, _why(kernel.error, members, "illegal")
                 else:
@@ -669,6 +680,235 @@ def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> boo
     return False
 
 
+SECTOR = 32  # bytes
+
+
+def lane_segment_traffic(plan: Plan) -> tuple[int, int]:
+    """The post-pass's traffic term for a looped tree kernel, in bytes: what
+    the lane block the realization's generator picks (configs.candidates'
+    primary) adds against what the fusion saves.
+
+    Added: the accesses contiguous along the lane are fetched in row
+    segments of `elem_bytes * block`; below one sector a segment still costs
+    a sector, and on a row stride that is not a whole number of sectors every
+    segment straddles one extra sector (the sink backward's 1025-column rows
+    at lane 256: +1/16 at bf16, measured 7% behind Inductor's whole-row
+    kernel, whose segments are whole rows). Saved: for a buffer that members
+    on two or more of the pair's Inductor-side nodes read, every side's read
+    but the largest (a side reading one column of a buffer another side
+    streams saves that column, not the buffer). Provisional: the mix-order
+    plan's C1 `select` owns the selection terms and absorbs this one."""
+    lane = plan.real.inductor.lane
+    if lane is None:
+        return 0, 0
+    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
+    width = cfgs[0].get(lane.block, lane.floor) if cfgs else lane.floor
+    members = plan.kernel.members
+    added = 0.0
+    for m in members:
+        for acc in m.accesses:
+            if contiguous_atom(m, acc) != lane.atom:
+                continue
+            size = access_bytes(m, acc)
+            if not size:
+                continue
+            segment = V.graph.get_dtype(acc.buf).itemsize * width
+            if segment < SECTOR:
+                added += size * (SECTOR / segment - 1)
+            elif not access_row_aligned(acc, segment // width):
+                added += size * SECTOR / segment
+    reads: dict[str, dict[str, int]] = {}  # buffer -> side -> its largest read
+    for m in members:
+        container = (
+            m.snode.scheduler.name_to_fused_node.get(m.name) if m.snode else None
+        )
+        side = container.get_name() if container is not None else m.name
+        for acc in m.accesses:
+            if acc.is_write:
+                continue
+            by_side = reads.setdefault(acc.buf, {})
+            by_side[side] = max(by_side.get(side, 0), access_bytes(m, acc))
+    saved = sum(
+        sum(fp.values()) - max(fp.values()) for fp in reads.values() if len(fp) > 1
+    )
+    return int(added), saved
+
+
+SERIAL_STEPS_MAX = 1024  # loop iterations per program: ~1 ms of serial latency
+
+
+def serial_steps(plan: Plan) -> int:
+    """The loop iterations one program of a looped tree kernel runs with the
+    generator's primary configs: the product over its loops of ceil(hint /
+    block). Each is a dependent memory round trip (Little's law), so a plan
+    past SERIAL_STEPS_MAX is latency-bound whatever its bytes
+    (BB_hardswish_bn_bwd: 256 programs x 8192 steps, 1.4 -> 6.5 ms).
+    Provisional until the mix-order plan's C1 time estimate."""
+    inputs = plan.real.inductor.configs
+    cfgs = plan.emitter.k.tree_configs if plan.emitter is not None else None
+    if inputs is None or not cfgs or inputs.persistent:
+        return 1
+    steps = 1
+    for prefix, hint in inputs.hints.items():
+        block = cfgs[0].get(f"{prefix.upper()}BLOCK", 1)
+        steps *= -(-hint // block)
+    return steps
+
+
+def _lane_amp(plan: Plan) -> Decline | None:
+    steps = serial_steps(plan)
+    if steps > SERIAL_STEPS_MAX:
+        return Decline(
+            f"latency: {steps} serial loop steps per program (SERIAL_STEPS_MAX {SERIAL_STEPS_MAX})",
+            "unsupported",
+        )
+    added, saved = lane_segment_traffic(plan)
+    if added <= saved:
+        return None
+    lane = plan.real.inductor.lane
+    if lane is None:
+        raise AssertionError("lane traffic without a lane")
+    return Decline(
+        f"traffic: lane {lane.block} segments add {added / 1e6:.1f} MB of sectors (unaligned rows or sub-sector blocks), the fusion saves {saved / 1e6:.1f} MB",
+        "unsupported",
+    )
+
+
+def _held_candidates(
+    members: list[Member], min_programs: int = 1
+) -> list[dict[tuple[str, int], int]]:
+    """Held moves to try: a pointwise member whose atoms some other member
+    does not iterate at all (today a loop, so the kernel has few programs)
+    keeps its inner vars inside the program as loops; the outer vars are the
+    grid and the members without their atoms are replicated along them. The
+    held vars are the shortest suffix leaving about a wave of programs; when
+    only the last var remains it is cut into (programs, rows). Candidates are
+    structural guesses: Kernel decides their legality."""
+    out: list[dict[tuple[str, int], int]] = []
+    sv = V.graph.sizevars
+    Kernel(members)  # unify, so atoms are comparable across members
+    for m in members:
+        if m.is_reduction or m.snode is None or not m.iter_vars:
+            continue
+        others = [o for o in members if o is not m]
+        mine = OrderedSet(m.parallel)
+        if not any(
+            not (mine & OrderedSet(o.loop_atoms + o.grid_reduced)) for o in others
+        ):
+            continue
+        if any(
+            o.scatters or o.mutates
+            for o in others
+            if not (mine & OrderedSet(o.loop_atoms))
+        ):
+            continue
+        sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
+        target = max(min_programs, 4 * sms)
+        ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
+        programs = 1
+        for j, r in enumerate(ranges):
+            programs *= r
+            if programs < target:
+                continue
+            held = {(m.name, i): ranges[i] for i in range(j + 1, len(ranges))}
+            if not held:
+                chunk = held_chunk(r, m.snode.get_device(), min_programs)
+                if chunk is None:
+                    break
+                held = {(m.name, j): chunk}
+            if held not in out:
+                out.append(held)
+            break
+        log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
+    return out
+
+
+def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | None:
+    """Rows per program for the held move: a power of two dividing `rows`
+    that leaves about sixteen programs per SM (a streaming pointwise lane
+    wants a few waves of programs, a replicated member wants few programs),
+    at least 256 and at least `min_programs` programs."""
+    sms = DeviceProperties.create(device).multi_processor_count
+    chunk = 1 << max(0, (rows // max(16 * sms, min_programs)).bit_length() - 1)
+    while chunk >= 256 and rows % chunk:
+        chunk //= 2
+    if chunk < 256 or rows // chunk < min_programs:
+        return None
+    return chunk
+
+
+# A kernel launch's cost in bytes of DRAM time: the gap between two
+# back-to-back Inductor kernels on the device (wrapper call, launch, fill and
+# drain), ~3 us, at the device's DRAM bandwidth. A provisional local term
+# until the post-pass selection hook (st-mixorder-fp `select`) owns it.
+LAUNCH_GAP_S = 3e-6
+
+
+@dataclasses.dataclass
+class Traffic:
+    added: int  # bytes the fused kernel moves that the pair did not
+    saved: int  # bytes the pair moved that the fused kernel does not, plus a launch
+    text: str
+
+
+def held_traffic(plan: Plan, scheduler: Scheduler) -> Traffic:
+    """The held move's traffic, in bytes: every program repeats the
+    replicated members' reads (added); the pair's intermediates are no
+    longer read back, their writes are dropped when nothing outside the
+    kernel reads them, and one launch goes (saved). Pure in the plan, so a
+    selection hook can take it as one term."""
+    sv = V.graph.sizevars
+    members = plan.kernel.members
+    names = OrderedSet(m.name for m in members)
+
+    def access_bytes(m: Member, acc: Any) -> int:
+        free = acc.index.free_symbols
+        numel = sympy_product(m.ranges[v] for v in m.vars if v in free)
+        return sv.optimization_hint(numel) * V.graph.get_dtype(acc.buf).itemsize
+
+    added = (
+        sum(
+            access_bytes(m, acc)
+            for m in members
+            if m.replicated
+            for acc in m.accesses
+            if not acc.is_write
+        )
+        * plan.real.programs
+    )
+    saved = 0
+    written = {b: m for m in members for b in m.write_bufs}
+    for c in members:
+        for acc in c.accesses:
+            if not acc.is_write and acc.buf in written:
+                saved += access_bytes(c, acc)
+    for b, p in written.items():
+        buf = scheduler.name_to_buf.get(b)
+        inside = buf is not None and all(
+            isinstance(u.node, BaseSchedulerNode)
+            and OrderedSet(u.node.get_operation_names()) <= names
+            for u in buf.users
+        )
+        if inside:  # the write goes with the buffer
+            saved += sum(
+                access_bytes(p, a) for a in p.accesses if a.is_write and a.buf == b
+            )
+    device = members[0].snode.get_device() if members[0].snode is not None else None
+    gbps = get_gpu_dram_gbps() if device is not None else 0.0
+    saved += int(LAUNCH_GAP_S * gbps * 2**30)
+    grid = [
+        (d.name, str(d.extent), "loop" if d in plan.real.looped else "tile")
+        for d in plan.real.dims
+    ]
+    text = f"traffic: replicated reads add {added >> 20} MB over {plan.real.programs} programs {grid}, the fusion saves {saved >> 20} MB (one launch included)"
+    return Traffic(added, saved, text)
+
+
+def _held_declined(plan: Plan, scheduler: Scheduler) -> Decline | None:
+    t = held_traffic(plan, scheduler)
+    return None if t.added <= t.saved else Decline(t.text, "unsupported")
+
+
 def _plan_with_split(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -684,9 +924,13 @@ def _plan_with_split(
     plan, why = plan_or_decline(
         scheduler, snodes, min_programs=min_programs, renames=renames
     )
-    if plan is not None and plan.real.programs >= min_programs:
-        return plan, why
-    short = plan
+    enough = plan is not None and plan.real.programs >= min_programs
+    if enough:
+        amp = _lane_amp(plan)
+        if amp is None:
+            return plan, why
+        why = amp
+    short = None if enough else plan
     members = [Member.from_scheduler_node(s) for s in snodes]
     Kernel(members)  # unify, so atoms are comparable across members
     chunked = _chunk_candidate(members, min_programs)
@@ -699,7 +943,9 @@ def _plan_with_split(
             chunked=chunked,
         )
         if cand is not None and cand.real.programs >= min_programs:
-            return cand, why2
+            why2 = _lane_amp(cand) or why2
+            if not isinstance(why2, Decline):
+                return cand, why2
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; chunked {chunked[1]}: {why2 or programs}", kind_of(why))
     for split, levels in _split_candidates(members, min_programs):
@@ -707,9 +953,21 @@ def _plan_with_split(
             scheduler, snodes, split, levels, min_programs, renames
         )
         if cand is not None and cand.real.programs >= min_programs:
-            return cand, why2
+            why2 = _lane_amp(cand) or why2
+            if not isinstance(why2, Decline):
+                return cand, why2
         programs = f"{cand.real.programs} programs" if cand is not None else ""
         why = Decline(f"{why}; split {split}: {why2 or programs}", kind_of(why))
+    for held in _held_candidates(members, min_programs):
+        cand, why2 = plan_or_decline(
+            scheduler, snodes, min_programs=min_programs, renames=renames, held=held
+        )
+        if cand is not None and cand.real.programs >= min_programs:
+            why2 = _held_declined(cand, scheduler) or why2
+            if not isinstance(why2, Decline):
+                return cand, why2
+        programs = f"{cand.real.programs} programs" if cand is not None else ""
+        why = Decline(f"{why}; held {held}: {why2 or programs}", kind_of(why))
     if short is not None:
         text = f"{short.real.programs} programs after the split move (< {min_programs}); {why}"
         return None, Decline(text, kind_of(why))
@@ -731,6 +989,19 @@ def try_fuse(
     absorbed = _absorbed(a) + _absorbed(b)
     finalizes = finalizes or {}
     member_names = OrderedSet(s.get_name() for s in members)
+    # the wrapper writes an absorbed finalize's output after the kernel: a
+    # member downstream of one would read it inside the kernel
+    taken = OrderedSet(f.get_name() for f in absorbed)
+    for m in members:
+        if reads := taken & m.ancestors:
+            log.debug(
+                "schedule_tree: %s + %s rejected: %s reads absorbed finalize %s",
+                a.get_name(),
+                b.get_name(),
+                m.get_name(),
+                ", ".join(sorted(reads)),
+            )
+            return None
     pending: list[tuple[BaseSchedulerNode, SchedulerNode]] = []
     for s in members:
         f = finalizes.get(s)
@@ -885,6 +1156,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         codegen=True,
         refined=node.plan.kernel.refined,
         chunked=chunked,
+        held=node.plan.kernel.held,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")

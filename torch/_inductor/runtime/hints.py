@@ -18,6 +18,9 @@ TRITON_MAX_BLOCK = {
     "Z": 1024,
     "R0_": 4096 * 16,  # * 16 is multi-kernel only
     "R1_": 2048 * 16,  # * 16 is multi-kernel only
+    # r2_ / r3_: the schedule tree's kernels, one reduce tree per loop level
+    "R2_": 2048 * 16,
+    "R3_": 2048 * 16,
 }
 TRITON_MAX_RSPLIT = 64
 TRITON_MAX_TENSOR_NUMEL = 1 << 20

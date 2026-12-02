@@ -455,6 +455,8 @@ class Member:
         self.parallel: list[str] = []
         self.reduced: list[str] = []  # reduced in the kernel (loops / tiles)
         self.grid_reduced: list[str] = []  # reduce levels placed across programs
+        # grid atoms the member does not iterate: every program recomputes it
+        self.replicated: list[str] = []
         self.reads: dict[str, OrderedSet[str]] = {}
         self.writes: dict[str, OrderedSet[str]] = {}
 
@@ -1130,6 +1132,7 @@ class Kernel:
         grid_reduced: dict[str, sympy.Symbol] | None = None,
         refined: OrderedSet[tuple[str, int]] | None = None,
         chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
+        held: dict[tuple[str, int], int] | None = None,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -1151,7 +1154,17 @@ class Kernel:
         grid-reduces all of them, and holds them in flat order."""
         self.cmp = Cmp()
         self.error: str | None = None
+        # the held move: a split whose inner atoms stay inside the program as
+        # loops; the outer atom joins the grid and members that do not
+        # iterate it are replicated along it
+        self.held = dict(held or {})
+        self.held_atoms: OrderedSet[str] = OrderedSet()  # the rows kept in-program
+        named0 = {m.name: m for m in members}
         self.split = dict(split or {})
+        for (n, i), chunk in self.held.items():
+            m = named0[n]
+            if V.graph.sizevars.statically_known_lt(chunk, m.ranges[m.vars[i]]):
+                self.split[(n, i)] = chunk  # a whole held var needs no split
         self.refined: OrderedSet[tuple[str, int]] = OrderedSet(refined or ())
         written = OrderedSet(b for m in members for b in m.write_bufs)
         readers = collections.Counter(b for m in members for b in m.read_bufs)
@@ -1176,6 +1189,8 @@ class Kernel:
                     str(q / p) for p, q in reversed(m.var_splits.get(v, []))
                 )
                 self.moves.append(f"size_default:{n} (split {m.ranges[v]}={pieces})")
+            elif (n, i) in self.held:
+                self.moves.append(f"held:{n}.{v} x {self.held[(n, i)]}")
             else:
                 self.moves.append(f"split:{n}.{v}")
         aligned, self.wanted_split = default_align(members, self.sizes, self.cmp)
@@ -1276,33 +1291,60 @@ class Kernel:
                     rows = held_rows(m)
                     break
             for m in self.members:
-                held = held_rows(m)
+                rows_held = held_rows(m)
                 if m.name in col_vars:
-                    m.grid_reduced = held
+                    m.grid_reduced = rows_held
                     continue
                 if any(a not in m.parallel for a in rows):
                     self.error = (
                         f"{m.name} is not parallel along the chunked rows {rows}"
                     )
                     return
-                if held != [a for a in rows if a in held]:
-                    self.error = f"chunked rows out of flat order in {m.name}: {held}"
+                if rows_held != [a for a in rows if a in rows_held]:
+                    self.error = (
+                        f"chunked rows out of flat order in {m.name}: {rows_held}"
+                    )
                     return
             self.chunked = (rows, chunk)
             self.finalize["chunk"] = "wrapper"
             for name_ in col_vars:
                 self.moves.append(f"blocked:{name_}.{{{', '.join(rows)}}}")
-        common = OrderedSet(self.members[0].parallel + self.members[0].grid_reduced)
-        for m in self.members[1:]:
-            common &= OrderedSet(m.parallel + m.grid_reduced)
-        first = self.members[0]
-        self.replan(
-            [
-                a
-                for a in first.parallel + first.grid_reduced
-                if a in common and a not in rows
+        # an atom is a grid atom iff every member is parallel along it or
+        # grid-reduces it; under the held move a pure member that does not
+        # iterate the atom at all is replicated along it instead (its body is
+        # invariant in the atom), and the split's inner atoms stay loops
+        inner: OrderedSet[str] = OrderedSet()
+        for (n, i), chunk in self.held.items():
+            m = self.by_name[n]
+            v = m.vars[i]
+            # the atoms within the chunk (a later refinement may cut it again)
+            for p, _ in m.var_splits.get(v, []):
+                if self.cmp.lt(p, chunk):
+                    inner.add(m.split_atom[(v, p)])
+
+        def replicable(m: Member) -> bool:
+            return bool(self.held) and not m.scatters and not m.mutates
+
+        def admits(m: Member, a: str) -> bool:
+            if a in m.parallel or a in m.grid_reduced:
+                return True
+            return replicable(m) and a not in m.loop_atoms
+
+        self.held_atoms = inner
+        grid: list[str] = []
+        for m in self.members:
+            for a in m.parallel + m.grid_reduced:
+                if a in grid or a in rows or a in inner:
+                    continue
+                if all(admits(o, a) for o in self.members):
+                    grid.append(a)
+        for m in self.members:
+            m.replicated = [
+                a for a in grid if a not in m.parallel and a not in m.grid_reduced
             ]
-        )
+            if m.replicated:
+                self.moves.append(f"replicate:{m.name}.{{{', '.join(m.replicated)}}}")
+        self.replan(grid)
         if self.chunked is not None:
             # the natural placement only groups the members; the chunked
             # placement is verified (sibling nests over the rows would be
@@ -1484,6 +1526,9 @@ class Kernel:
                 shared = (
                     OrderedSet(self.grid) | self.chunked_atoms() | OrderedSet(common)
                 )
+                # a replicated producer holds the same value in every program
+                # along its replicated atoms: no coordinate to pin there
+                shared -= OrderedSet(by[pn].replicated)
                 err, maps = check_edge(c, by[pn], buf, shared, self.cmp)
                 if err:
                     return err
@@ -1626,6 +1671,8 @@ class Kernel:
                 s = f"{m.name} ({m.rtype or 'pw'}; par={m.parallel} red={m.reduced}"
                 if m.grid_reduced:
                     s += f" red@grid={m.grid_reduced}"
+                if m.replicated:
+                    s += f" replicated={m.replicated}"
                 lines.append("  " * d + s + ")")
             else:
                 kind = ""
