@@ -318,7 +318,12 @@ def _mla_args(rot, dtype=torch.float32):
 class TestScheduleTreeFusion(TestCase):
     def setUp(self):
         super().setUp()
-        ctx = inductor_config.patch({"triton.schedule_tree_fusion": True})
+        ctx = inductor_config.patch(
+            {
+                "triton.schedule_tree_fusion": True,
+                "triton.schedule_tree_shadow_log": True,
+            }
+        )
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
         self._shadow_start = len(fusion.shadow_log)
@@ -2090,7 +2095,9 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
         return k0, k1, rec
 
-    @parametrize("mode", ["replace", "additive"])
+    # "additive" keeps Inductor's mix-order pair on Inductor's codegen (the
+    # purity test below); the tree's re-emission of the pair is replace mode's
+    @parametrize("mode", ["replace"])
     @parametrize(
         "rows, cols, dtype, dynamic",
         [
@@ -2109,6 +2116,38 @@ class TestScheduleTreeFusion(TestCase):
         self._chunked_against_planner(
             lambda: layer_norm_fwd_bwd(rows, cols, dtype, dynamic), mode=mode
         )
+
+    def test_additive_leaves_inductor_mix_order_pair_on_inductor_codegen(self):
+        # the default mode is pure: a FusedMixOrderReductions Inductor's own
+        # fuser formed is emitted by Inductor's mix-order codegen, never
+        # re-planned by the tree (scheduler._codegen_mix_order_via_tree);
+        # replace mode is where the tree spells the pair
+        from torch._inductor.schedule_tree import policy
+
+        make = lambda: layer_norm_fwd_bwd(8192, 768, torch.float32, False)  # noqa: E731
+        torch.manual_seed(0)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, codes0 = run_and_get_code(torch.compile(make()))
+        for mode, calls in (("additive", 0), ("replace", 1)):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            torch.manual_seed(0)
+            with (
+                mock.patch.object(
+                    policy, "codegen_mix_order", wraps=policy.codegen_mix_order
+                ) as spy,
+                inductor_config.patch({"triton.schedule_tree_mode": mode}),
+            ):
+                out, codes1 = run_and_get_code(torch.compile(make()))
+            self.assertEqual(bool(spy.call_count), bool(calls), (mode, spy.call_count))
+            k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
+            self.assertIsNotNone(k1, mode)
+            if mode == "additive":
+                self.assertEqual(k1, k0)
+                self.assertFalse(
+                    [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
+                )
+            self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
     @parametrize(
         "shape, consumer, dynamic",

@@ -2479,6 +2479,10 @@ class triton:
     schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
         "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
     )
+    # Keep a ShadowRecord (with its lowered Program) per tree decision in
+    # schedule_tree.fusion.shadow_log, for the census, the catalog and the
+    # tests. Off, a compile retains no IR.
+    schedule_tree_shadow_log: bool = False
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}

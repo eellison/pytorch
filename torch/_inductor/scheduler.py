@@ -5344,8 +5344,13 @@ def _codegen_mix_order_via_tree(
     scheduler: Scheduler, node: BaseSchedulerNode, backend: BaseScheduling
 ) -> bool:
     """The tree emits the fuser's mix-order pair under the flag; False leaves
-    it to the planner's codegen."""
-    if not config.triton.schedule_tree_fusion:
+    it to the planner's codegen. "additive" is pure: every kernel Inductor's
+    fuser grouped, a mix-order pair included, keeps Inductor's codegen (the
+    arbiter brings the tree's spelling back per pair, by measurement)."""
+    if (
+        not config.triton.schedule_tree_fusion
+        or config.triton.schedule_tree_mode == "additive"
+    ):
         return False
     from .schedule_tree.policy import codegen_mix_order
 
