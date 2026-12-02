@@ -4223,11 +4223,11 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out[1:], ref[1:], dict(rtol=1e-4, atol=1e-4))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_peel_not_taken(self):
-        # two 1024 halves: a side piece of extent 1024 is not a constant, no
-        # cut; 512 + 1 is persistent already (Inductor's kernel too): no cut;
-        # 4096 + 1: the looped main piece would take four steps of the
-        # generator's 1024 block against Inductor's three of 2048: no cut
+    def test_peel_side_pieces(self):
+        # every static breakpoint is cut: 512 + 1 (persistent either way),
+        # 1536 + 1 (the same lanes, no select on the sink), 4096 + 1 (a
+        # looped main piece); two 1024 halves are not yet (a side piece of
+        # extent 1024 is not a constant: the next step)
         def halves(a, b):
             return torch.softmax(torch.cat([a, b], -1), -1)
 
@@ -4238,12 +4238,11 @@ class TestScheduleTreeFusion(TestCase):
         tol = dict(rtol=1e-4, atol=1e-4)
         self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
         sink = torch.randn(1, device=GPU_TYPE)
-        self._peel_case(
-            small, (torch.randn(512, 512, device=GPU_TYPE), sink), peeled=False, tol=tol
-        )
-        self._peel_case(
-            small, (torch.randn(64, 4096, device=GPU_TYPE), sink), peeled=False, tol=tol
-        )
+        for cols in (512, 1536, 4096):
+            self._peel_case(
+                small, (torch.randn(64, cols, device=GPU_TYPE), sink), tol=tol
+            )
+
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows x 96 columns, bf16: the post-pass's chunked kernel (512
