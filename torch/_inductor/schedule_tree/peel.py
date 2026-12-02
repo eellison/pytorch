@@ -19,7 +19,6 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
-from ..runtime.runtime_utils import next_power_of_2
 from . import fusion
 from .structure import Partition
 
@@ -229,31 +228,19 @@ def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
     return Partition([sympy.Integer(c) for c in cuts], main, live)
 
 
-# Inductor's persistent limit for a row (ReductionHint.INNER): above it the
-# node's own kernel is looped and re-streams the row per pass
-INDUCTOR_PERSISTENT = 1024
-# the largest main piece the cut is known to pay for: at 2048 the looped
-# piece runs two steps of 1024 against Inductor's two steps of 2048 over
-# 2049 (3.3x on an H100); at 4096 the generator's 1024 block makes four
-# steps against Inductor's three of 2048 and loses 29%, so the cut waits
-# for the block (a config question, not the move's)
-MAX_MAIN = 2048
-
-
 def _pays(main: int, n: int) -> bool:
-    """The cut pays when Inductor's kernel over the whole row is looped and
-    the main piece needs fewer lanes (a persistent tile, or one step fewer
-    at the generator's block); measured on the H100 (PEEL_DESIGN.md)."""
-    return (
-        n > INDUCTOR_PERSISTENT
-        and main <= MAX_MAIN
-        and next_power_of_2(main) < next_power_of_2(n)
-    )
+    """A cut at a data boundary never adds work: it removes the padding lanes
+    and the per-element selects and masks, and the side pieces are small. So
+    every static breakpoint is taken; the realizer configures the main piece
+    as it does any reduction (block, persistent or looped, from the per-nest
+    budget). A measured loss is a realizer or config gap to fix (the 4097
+    row at a fixed 1024 block was one), not a limit to reinstate here."""
+    return 0 < main < n
 
 
 def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
-    """The peel of each member var the hook takes: a reduce var whose cut
-    pays (_pays), and every other
+    """The peel of each member var the hook takes: a reduce var with a
+    static breakpoint (_pays), and every other
     member's var of the same range with the same pieces (a pointwise epilogue
     over the row). Empty when no reduce var qualifies, or when two members
     disagree on the pieces of one range."""
