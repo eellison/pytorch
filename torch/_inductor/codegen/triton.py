@@ -6913,13 +6913,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         broadcasted_values: Sequence[CSEVariable],
         masks: list[str],
         helper: str | None = None,
+        dim: int | None = None,
     ) -> tuple[CSEVariable, ...]:
-        """The inclusive scan of the dense tile along the reduction axis:
+        """The inclusive scan of the dense tile along the reduction axis (the
+        first reduction axis unless `dim` names the tensor axis to scan):
         `tl.associative_scan` with the lifted combine, one line for every
         operand (CSE'd as one), the results carrying `masks`."""
         if helper is None:
             helper = self._lift_helper(combine_fn, tuple(broadcasted_values), dtypes)
-        dim = self.triton_tensor_ndim() - self.num_reduction_dims
+        if dim is None:
+            dim = self.triton_tensor_ndim() - self.num_reduction_dims
 
         def csv(values):
             return " ".join(f"{value}," for value in values)
