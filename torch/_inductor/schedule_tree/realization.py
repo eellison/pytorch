@@ -44,7 +44,6 @@ from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling
 
 
-
 if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
 
@@ -100,6 +99,46 @@ class Realization:
     member_indices: dict[tuple[str, str], Index] = dataclasses.field(
         default_factory=dict
     )
+
+
+TILE_ELEMS = 2048  # Inductor's reduction configs size a tile about this large
+# a looped generalized kernel with more looped trees than this has configs
+# nobody owns (the autotuner halves their blocks to fit its tile budget); the
+# realization-owned config generator retires this
+MAX_LOOPED_TREES = 1
+MIN_LANES = 16  # half a sector of 2-byte lanes
+
+
+def unconfigured(real: Realization) -> str | None:
+    """A looped generalized realization whose configs the realizer does not
+    own yet, by name: more looped trees than the autotuner's configs name,
+    or a looped tree with no pinned block left fewer lanes than MIN_LANES by
+    the pinned blocks under Inductor's tile budget (the autotuner halves the
+    unpinned block to fit: the GPT-OSS sink backward's 1025-lane row sum
+    beside a 1024-wide tile ran in 2-lane steps, 17x)."""
+    plan = real.inductor
+    # the autotuner refuses a block over a dim of extent 1 (check_config:
+    # numel == 1 => BLOCK == 1); a pinned block there is a plan it cannot run
+    if math.prod(_hint(g.dim.extent) for g in real.grid) == 1:
+        pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
+        if pinned:
+            return f"one program under pinned blocks {pinned}: not configured"
+    if not plan.generalized or plan.persistent:
+        return None
+    if len(real.looped) > MAX_LOOPED_TREES:
+        return f"{len(real.looped)} looped trees in a generalized kernel are not configured yet"
+    for d in real.looped:
+        key = f"{d.name.upper()}BLOCK"
+        if key in plan.min_blocks:
+            continue
+        others = math.prod(int(b) for k, b in plan.min_blocks.items() if k != key)
+        lanes = max(1, TILE_ELEMS // max(1, others))
+        if lanes < MIN_LANES:
+            return (
+                f"looped {d.name} is left {lanes} lanes under the pinned blocks"
+                f" {dict(plan.min_blocks)}: not configured yet"
+            )
+    return None
 
 
 def _hint(e: sympy.Expr) -> int:

@@ -39,6 +39,7 @@ from .realization import (
     Realization,
     realize_inductor,
     tensor_axes,
+    unconfigured,
 )
 from .structure import Kernel, Member, splittable
 from .triton_emit import Emitter, TreeComboKernel
@@ -668,7 +669,7 @@ def propose(members: list[Member]) -> list[Candidate]:
                 break
             col_vars[m.name] = vs
         else:
-            k = cost.CHUNKS[0]
+            k = CHUNKS[0]
             for construction in ("chunked", "split"):
                 if construction == "chunked":
                     cand = Candidate(
@@ -722,6 +723,9 @@ def _internal_text(e: Exception) -> str:
     return f"internal error: {type(e).__name__}: {e}{site}"
 
 
+CHUNKS = (16, 32, 64, 128, 256)  # rows per program the move tries, smallest first
+
+
 def select(
     scheduler: Scheduler,
     base: list[KernelCost],
@@ -729,54 +733,43 @@ def select(
     device: torch.device,
 ) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
     """The hook (MIXORDER_FP_PLAN.md section 3): each realized candidate
-    against Inductor's choice (`base`, the sides as Inductor emits them, in
-    schedule order) through the named terms of `cost.Terms`; a grid-reduce
-    candidate takes the smallest chunk (the most programs) that passes. The
-    passing candidates, least traffic first, each with the candidate it was
-    realized as, and the decision text."""
+    against the kernels it replaces (`base`: the sides as Inductor emits
+    them and the split finalizes it absorbs) through `cost.decide`; a
+    grid-reduce candidate takes the smallest chunk (the most programs) whose
+    partials the saving carries. The taken candidates, largest net saving
+    first, each with the candidate it was realized as, and the decision
+    text."""
     dev = cost.device_constants(device)
-    bytes_base, base_lines = cost.traffic(base, dev)
-    alone = max((k.programs for k in base), default=1)
+    bytes_base, base_lines = cost.base_bytes(base, dev)
     scored: list[tuple[Candidate, Candidate, Realized, float]] = []
     notes = []
-    chunks: tuple[int, ...] = cost.CHUNKS
+    chunks: tuple[int, ...] = CHUNKS
     if config.triton.mix_order_reduction_split_size is not None:
         chunks = (config.triton.mix_order_reduction_split_size,)
+    bypass = os.environ.get("ST_HOOK_BYPASS") == "1"  # the gate's forced mode
     for cand, rz in realized:
-        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
-        options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
-        if cand.kind != "grid_reduce" or not kc.rows:
-            options = [kc]
-        # chunks ascending: a larger chunk (fewer programs, fewer partials)
-        # is taken only while every term holds and it moves PARTIAL_STEP less
-        # (a difference below the model's resolution goes to parallelism)
-        failed: list[str] = []
-        taken = None
-        for option in options:
-            nbytes, lines = cost.traffic([option], dev)
-            terms = cost.Terms(
-                option.programs, alone, nbytes, bytes_base, option.partial_bytes
-            )
-            failed = terms.failing(dev)
-            if failed:
-                if taken is not None:
-                    break
-                continue
-            if taken is not None and nbytes > (1 - cost.PARTIAL_STEP) * taken[1]:
-                break
-            taken = (
-                cand.with_chunk(option.chunk) if option.chunk else cand,
-                nbytes,
-                lines,
-            )
-        if taken is None:
-            notes.append(f"{cand}: {', '.join(failed)} [{'; '.join(lines)}]")
+        if (gap := unconfigured(rz.real)) is not None:
+            notes.append(f"{cand}: {gap}")
             continue
-        chosen, nbytes, lines = taken
-        notes.append(f"{chosen}: ok [{'; '.join(lines)}]")
-        scored.append((chosen, cand, rz, nbytes))
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        options = [kc]
+        if cand.kind == "grid_reduce" and kc.rows:
+            options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
+        # chunks ascending: the first whose partials the saving carries
+        decisions = [(o, cost.decide(base, o, dev)) for o in options]
+        option, decision = next(
+            ((o, d) for o, d in decisions if d.taken or bypass), decisions[0]
+        )
+        if not (decision.taken or bypass):
+            notes.append(f"{cand}: {decision.text}")
+            continue
+        chosen = cand.with_chunk(option.chunk) if option.chunk else cand
+        notes.append(
+            f"{chosen}: {'forced' if bypass and not decision.taken else 'ok'} {decision.text}"
+        )
+        scored.append((chosen, cand, rz, -decision.net))
     scored.sort(key=lambda x: x[3])
-    text = f"unfused {bytes_base / 2**20:.1f} MB [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
+    text = f"sides {bytes_base / 2**20:.1f} MB in {len(base)} kernels [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
     return scored, text
 
 
@@ -812,9 +805,16 @@ def fuse_candidates(
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
     for cand, realized_as, rz, _ in scored:
         if cand.chunk != realized_as.chunk:
+            # the chunk was decided on another chunk's realization: realized
+            # itself, it must still pass (its blocks, tile and amplification)
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 whys.append(f"{cand}: {why}")
+                continue
+            kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+            d = cost.decide(base, kc, cost.device_constants(device))
+            if not d.taken and os.environ.get("ST_HOOK_BYPASS") != "1":
+                whys.append(f"{cand} realized: {d.text}")
                 continue
         plan, why = plan_or_decline(
             scheduler,
@@ -893,7 +893,19 @@ def try_fuse(
     # Inductor's choice, costed before any body changes: the two sides as
     # they are, then the finalizes the unsplit attempt would absorb
     base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
-    base += [_cost_alone(scheduler, f, cache) for _, f in pending]
+    for _, f in pending:
+        c, why = _cost_alone(scheduler, f, cache)
+        if c is not None:
+            # a consumer Inductor fuses into the finalize (a bf16 dw's cast)
+            # outlives the eager finalize as a kernel of its own
+            out = f.get_outputs()[0].get_name()
+            buf = scheduler.name_to_buf.get(out)
+            users = [] if buf is None else [u for u in buf.users if not u.is_weak]
+            consumed = any(
+                isinstance(u.node, (SchedulerNode, FusedSchedulerNode)) for u in users
+            )
+            c = dataclasses.replace(c, epilogue=consumed)
+        base.append((c, why))
     costs = [c for c, _ in base if c is not None]
     if len(costs) < len(base):
         why = "; ".join(w for c, w in base if c is None)
