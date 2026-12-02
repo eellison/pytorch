@@ -820,11 +820,13 @@ def _held_candidates(
 ) -> list[dict[tuple[str, int], int]]:
     """Held moves to try: a pointwise member whose atoms some other member
     does not iterate at all (today a loop, so the kernel has few programs)
-    keeps its inner vars inside the program as loops; the outer vars are the
-    grid and the members without their atoms are replicated along them. The
-    held vars are the shortest suffix leaving about a wave of programs; when
-    only the last var remains it is cut into (programs, rows). Candidates are
-    structural guesses: Kernel decides their legality."""
+    keeps rows of its vars inside the program; the quotients are the grid
+    and the members without its atoms are replicated along them. The hold is
+    a tile first (`_tiled_hold`: a lane of rows on every var, the innermost
+    grown to about a wave of programs), then the suffix holds behind it for
+    the members whose tile the realizer refuses. Candidates are structural
+    guesses: Kernel and the realization decide their legality; the one
+    adding the fewest bytes wins, the tile on a tie."""
     out: list[dict[tuple[str, int], int]] = []
     sv = V.graph.sizevars
     Kernel(members)  # unify, so atoms are comparable across members
@@ -843,14 +845,17 @@ def _held_candidates(
             if not (mine & OrderedSet(o.loop_atoms))
         ):
             continue
-        sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
-        target = max(min_programs, 4 * sms)
         ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
-        wave = persistent_programs(m.snode.get_device())
-        # first, so that it wins a tie in added bytes against the holds below
-        tiled = _tiled_hold(m, ranges, wave)
+        tiled = _tiled_hold(m, ranges, persistent_programs(m.snode.get_device()))
         if tiled is not None and tiled not in out:
             out.append(tiled)
+        # the suffix holds behind the tile: the shortest suffix of whole vars
+        # leaving about a wave of programs, or the last var cut into
+        # (programs, rows). The realizer refuses the tile on some members (a
+        # three-var member's tile is five loop nests), and there the suffix
+        # hold is the fusion (Q_nvfp4_global's last step, 157 -> 47.5 us).
+        sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
+        target = max(min_programs, 4 * sms)
         programs = 1
         for j, r in enumerate(ranges):
             programs *= r
@@ -864,24 +869,8 @@ def _held_candidates(
                 held = {(m.name, j): chunk}
             if held not in out:
                 out.append(held)
-            # the persistent grid: the outermost grid var cut so that about a
-            # wave of programs remains, each looping its rows; the replicated
-            # members then run once per program (PERSISTENT_GRID.md)
-            outer = programs // r  # the grid vars before var j
-            if programs > 2 * wave and (m.name, j) not in held:
-                rows = 1
-                while (
-                    rows * 2 <= r
-                    and outer * (r // (rows * 2)) >= wave
-                    and r % (rows * 2) == 0
-                ):
-                    rows *= 2
-                if rows > 1:
-                    persistent = {**held, (m.name, j): rows}
-                    if persistent not in out:
-                        out.append(persistent)
             break
-        log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
+        log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-2:])
     return out
 
 
@@ -890,9 +879,11 @@ def _tiled_hold(
 ) -> dict[tuple[str, int], int] | None:
     """The hold as a tile: a lane of rows on every var of the member, since
     the kernel's members may read or write contiguously along any of them (a
-    lane of 2 elements fetches a 32-byte sector for 4 bytes; the hold of the
+    lane of 2 elements fetches a 32-byte sector for 4 bytes; a hold of the
     outermost var alone gave the Float8Linear casts 8x the sectors), and the
-    innermost var grown until about a wave of programs remains."""
+    innermost var grown until about a wave of programs remains. The rows are
+    the generator's lane floor (configs.lane_floor) applied to the held
+    member; where it lives is open with st-configs (notes_for_configs.md 7)."""
     if len(ranges) < 2:
         return None
     elem = min(
