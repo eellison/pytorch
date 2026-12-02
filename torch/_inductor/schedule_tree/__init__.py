@@ -10,4 +10,10 @@ Layers (one module each):
   lower       tree + LoopBodys -> loopir.Program
   triton_emit loopir.Program -> Triton source through a TritonKernel adapter
   fusion      the additive post-pass over the scheduler's node list
+  peel        the peel move: a looped piecewise row cut into pieces
 """
+
+from . import peel as _peel  # registers the move with the post-pass
+
+
+__all__ = ["_peel"]

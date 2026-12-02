@@ -29,6 +29,7 @@ from torch._inductor.schedule_tree.structure import (
     Cmp,
     Kernel,
     Member,
+    Partition,
     terms,
     WHOLE,
 )
@@ -1343,6 +1344,109 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("* xnumel + xindex, tmp", src)
         self.assertNotIn("r1_numel + r1_index", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+
+    def _peel_case(self, fn, args, n_kernels=1, peeled=True, tol=None):
+        """take_all: the peel move on a looped piecewise row; numerics vs eager."""
+        ref = fn(*args)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), n_kernels, names)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertEqual(any(m.startswith("piece:") for m in moves), peeled, moves)
+        self._close(out, ref, tol or dict(rtol=1e-2, atol=1e-2))
+        return codes, moves
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_softmax_sink_fwd(self):
+        # GPT-OSS sink: cat([scores, sink]) makes the row 1025 wide, a looped
+        # kernel re-streaming the row per pass; peeled at the cat boundary the
+        # 1024 piece is one persistent tile and the sink a per-row fold
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            x = x - x.amax(-1, keepdim=True)
+            return torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        codes, moves = self._peel_case(fn, (s, sinks))
+        self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
+        src = codes[0]
+        self.assertIn("@triton_heuristics.persistent_reduction(", src)
+        self.assertNotIn("for r0_offset", src)
+        self.assertIn("triton_helpers.online_softmax_combine(", src)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_sink_first(self):
+        # the small piece ahead of the large one: the main piece has an offset
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1), s], -1)
+            return torch.softmax(x, -1, dtype=x.dtype)[..., 1:]
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        _, moves = self._peel_case(fn, (s, sinks))
+        self.assertTrue(any("@[0:1, 1:1025]" in m for m in moves), moves)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_plain_row_pow2(self):
+        # no cat, no predicate: a 1025-wide row peels at the power of two
+        def fn(x):
+            return torch.softmax(x, -1)
+
+        x = torch.randn(4096, 1025, device=GPU_TYPE)
+        codes, moves = self._peel_case(fn, (x,))
+        self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
+        self.assertIn("@triton_heuristics.persistent_reduction(", codes[0])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_argmax_and_var(self):
+        # argmax over the cat: exact through the global lane index (ties at
+        # the sink column included); var_mean: the welford fold
+        B, H, S = 2, 4, 1024
+
+        def fn(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            v, m = torch.var_mean(x, -1)
+            return x.argmax(-1), v, m
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE)
+        sinks = torch.full((H,), 100.0, device=GPU_TYPE)  # the sink wins every row
+        s[0, 0, 0, 7] = 100.0  # a tie with the sink in one row: the lower index
+        ref = fn(s, sinks)
+        fusion.shadow_log.clear()
+        out, _ = run_and_get_code(torch.compile(fn), s, sinks)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertEqual(out[0], ref[0])
+        self._close(out[1:], ref[1:], dict(rtol=1e-4, atol=1e-4))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_not_taken(self):
+        # two 1024 halves: a side piece of extent 1024 is not a constant, no
+        # cut; 512 + 1 is persistent already (Inductor's kernel too): no cut;
+        # 4096 + 1: the looped main piece would take four steps of the
+        # generator's 1024 block against Inductor's three of 2048: no cut
+        def halves(a, b):
+            return torch.softmax(torch.cat([a, b], -1), -1)
+
+        def small(a, sink):
+            return torch.softmax(torch.cat([a, sink.expand(a.shape[0], 1)], -1), -1)
+
+        a = torch.randn(512, 1024, device=GPU_TYPE)
+        tol = dict(rtol=1e-4, atol=1e-4)
+        self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
+        sink = torch.randn(1, device=GPU_TYPE)
+        self._peel_case(
+            small, (torch.randn(512, 512, device=GPU_TYPE), sink), peeled=False, tol=tol
+        )
+        self._peel_case(
+            small, (torch.randn(64, 4096, device=GPU_TYPE), sink), peeled=False, tol=tol
+        )
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows x 96 columns, bf16: the post-pass's chunked kernel (512
@@ -4348,6 +4452,90 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ln for ln in inspect.getsource(mod).splitlines() if banned.search(ln)
             ]
             self.assertEqual(hits, [], name)
+
+    def test_partition_piece_shares_the_atom(self):
+        # a 1025-wide row cut at 1024: the main piece is the member's var and
+        # unifies with another member's 1024 var through the shared read
+        P, main, side = "P", 1088 * d0 + d1, 1088 * d0 + 1024
+        op0 = Member(
+            "op0",
+            {d0: 32768, d1: 1024},
+            1,
+            [(P, main), (P, side)],
+            [("s", d0)],
+            "sum",
+            partition={d1: Partition([0, 1024, 1025], 0)},
+            pieces_of={(P, main): 0, (P, side): 1},
+        )
+        op1 = _node(
+            "op1",
+            [(d0, 32768), (d2, 1024)],
+            [],
+            [(P, 1088 * d0 + d2), ("s", d0)],
+            [("y", 1024 * d0 + d2)],
+        )
+        k = Kernel([op0, op1])
+        self.assertIsNone(k.error)
+        self.assertEqual(op0.atoms_of(d1), op1.atoms_of(d2))
+        atom = op0.atoms_of(d1)[-1]
+        self.assertEqual(k.pieces[atom].cuts, [0, 1024, 1025])
+        self.assertEqual(k.pieces[atom].offset, 0)
+        self.assertIn("piece:op0.d1@[0:1024, 1024:1025]", k.moves)
+
+    def test_partition_offset_and_index(self):
+        # the small piece first: the main piece starts at 1 (Index.offset);
+        # the lowering's var value is offset + slot
+        from torch._inductor.schedule_tree.loopir import Dim, Index
+        from torch._inductor.schedule_tree.lower import Leaf as LowerLeaf
+
+        op0 = Member(
+            "op0",
+            {d0: 32768, d1: 1024},
+            1,
+            [("P", 1088 * d0 + d1 + 1), ("P", 1088 * d0)],
+            [("s", d0)],
+            "sum",
+            partition={d1: Partition([0, 1, 1025], 1)},
+            pieces_of={("P", 1088 * d0 + d1 + 1): 1, ("P", 1088 * d0): 0},
+        )
+        k = Kernel([op0])
+        self.assertIsNone(k.error)
+        atom = op0.atoms_of(d1)[-1]
+        self.assertEqual(k.pieces[atom].offset, 1)
+        self.assertEqual(k.pieces[atom].sides(), [0])
+        ix = Index("l1", Dim("r0_", 1024), offset=1)
+        self.assertEqual(repr(ix), "l1=r0_+1")
+        leaf = LowerLeaf(op0, [(d0, 32768, []), (d1, 1024, [ix])])
+        self.assertEqual(leaf.exprs()[1], ix.sym + 1)
+
+    def test_partition_piece_writes_are_disjoint(self):
+        # one member writes a buffer in two pieces (the tile and the constant
+        # column); an in-kernel reader of the main piece proves against that
+        # write alone. Without the piece tags the two writes decline.
+        def writer(tagged):
+            main, side = 1088 * d0 + d1, 1088 * d0 + 1024
+            return Member(
+                "op0",
+                {d0: 32768, d1: 1024},
+                2,
+                [("x", 1024 * d0 + d1)],
+                [("P", main), ("P", side)],
+                None,
+                partition={d1: Partition([0, 1024, 1025], 0)},
+                pieces_of={("P", main): 0, ("P", side): 1} if tagged else {},
+            )
+
+        reader = _node(
+            "op1",
+            [(d0, 32768), (d2, 1024)],
+            [],
+            [("P", 1088 * d0 + d2)],
+            [("y", 1024 * d0 + d2)],
+        )
+        self.assertIsNone(Kernel([writer(True), reader]).error)
+        err = Kernel([writer(False), reader]).error
+        self.assertIsNotNone(err)
+        self.assertIn("writes P 2 times", err)
 
 
 class TestLoopIR(TestCase):

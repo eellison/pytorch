@@ -42,7 +42,7 @@ from .realization import (
     tensor_axes,
     unconfigured,
 )
-from .structure import Kernel, Member, splittable
+from .structure import Kernel, Member, Partition, splittable
 from .triton_emit import Emitter, TreeComboKernel
 
 
@@ -429,6 +429,7 @@ def realize_candidate(
     chunked_only: bool = False,
     combo_mask: bool | None = None,
     held: dict[tuple[str, int], int] | None = None,
+    partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. One realizer: an Inductor-shaped kernel takes Inductor's
@@ -439,7 +440,13 @@ def realize_candidate(
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
     declines."""
     backend = _triton_backend(scheduler, snodes[0])
-    members = [Member.from_scheduler_node(s) for s in snodes]
+    partition = partition or {}
+    members = [
+        Member.from_scheduler_node(s, partition[s.get_name()])
+        if s.get_name() in partition
+        else Member.from_scheduler_node(s)
+        for s in snodes
+    ]
     for m in members:
         if m.bad:
             return None, Decline(f"{m.name}: {m.bad}")
@@ -507,6 +514,7 @@ def plan_kernel(
     combo: ComboSeam | None = None,
     realized: Realized | None = None,
     held: dict[tuple[str, int], int] | None = None,
+    partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -524,6 +532,7 @@ def plan_kernel(
             chunked_only,
             None if combo is None else combo.optimize_mask,
             held,
+            partition,
         )
         if realized is None:
             return None, why
@@ -752,6 +761,11 @@ def _held_candidates(
             break
         log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
     return out
+
+
+# a move's partition proposal for a node's members: snodes -> {member name:
+# {var: Partition}}; a move registers itself here (none in this commit)
+PARTITION_PROPOSER: Callable[[list[Any]], dict[str, dict[Any, Partition]]] | None = None
 
 
 def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | None:
@@ -1214,7 +1228,19 @@ def codegen_node_via_tree(
     names = [s.get_name() for s in snodes]
     why = _ineligible(scheduler, node)
     plan = None
-    if why is None:
+    if why is None and config.triton.schedule_tree_mode == "take_all":
+        # a move that partitions a var (structure.Partition) plans the node
+        # as a generalized kernel of the tree's own; none is registered yet
+        proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
+        if proposed:
+            plan, why_part = plan_or_decline(
+                scheduler, snodes, codegen=True, inductor_only=False, partition=proposed
+            )
+            if plan is None:
+                log.debug(
+                    "schedule_tree: partition of %s declined: %s", names, why_part
+                )
+    if why is None and plan is None:
         plan, why = plan_or_decline(scheduler, snodes, codegen=True, inductor_only=True)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))

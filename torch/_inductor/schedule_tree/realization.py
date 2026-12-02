@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import logging
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -50,8 +51,11 @@ from .configs import (
     store_floor_of,
 )
 from .loopir import Dim, GridDim, Index
-from .structure import contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
+from .structure import Cmp, contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
 from .tiling import select_tiling
+
+
+log = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
@@ -349,7 +353,8 @@ def realize_inductor(
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
     shape, _ = _inductor_shape(kernel)
-    if shape is None:
+    if shape is None or kernel.pieces:
+        # a partitioned kernel's extents are the pieces', not the nodes' features
         return _realize_generalized(kernel, snodes, chunked_only)
     res, why = _realize_inductor_shaped(
         kernel, shape, snodes, backend, chunked_only, combo_mask
@@ -359,15 +364,20 @@ def realize_inductor(
     return res, why
 
 
-def _entry_order(dims: dict[str, Dim], slots: dict[str, Any]) -> dict[str, Index]:
-    """Inductor's entry order: per range tree, innermost slot first."""
+def _entry_order(
+    dims: dict[str, Dim], slots: dict[str, Any], kernel: Kernel | None = None
+) -> dict[str, Index]:
+    """Inductor's entry order: per range tree, innermost slot first. A
+    partitioned var's innermost slot carries its main piece's start."""
     indices: dict[str, Index] = {}
+    pieces = kernel.pieces if kernel is not None else {}
     for prefix in dims:
         for a, (p, divisor, length) in sorted(
             slots.items(), key=lambda kv: _hint(kv[1][1])
         ):
             if p == prefix:
-                indices[a] = Index(a, dims[prefix], divisor, length)
+                offset = pieces[a].offset if a in pieces else 0
+                indices[a] = Index(a, dims[prefix], divisor, length, offset)
     return indices
 
 
@@ -525,7 +535,7 @@ def _realize_inductor_shaped(
             strict_rblock,
             combo_mask is not None,
         )
-    indices = _entry_order(dims, slots)
+    indices = _entry_order(dims, slots, kernel)
     programs = math.prod(_hint(n) for _, n in pw_trees)
     kwargs.update(
         override_persistent_reduction=persistent,
@@ -914,6 +924,21 @@ def _realize_generalized_levels(
             else:
                 slots.update(pw_slots)
     pinned: dict[str, int] = {}  # a chunked grid prefix -> its chunk
+    if pw_trees is not None and len(pw_trees) > 2 and n_r > 0:
+        # Inductor's reduction kernels have at most two pointwise trees (no
+        # ZBLOCK in their configs); the rows flatten into x below
+        pw_trees = None
+    if pw_trees is None and len(grid) > 2 and n_r > 0 and not chunked:
+        # the rows in the storage order of the heaviest accesses (the
+        # min-stride order puts a per-row scalar's atom first)
+        scores = None
+        heavy = _dominant_strides(members)
+        order = sorted(grid, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
+        flat, _ = _slots(kernel, order, [("x", grid_numel)])
+        if flat is None:
+            return None, f"{len(grid)} grid atoms do not flatten into one tree"
+        pw_trees = [("x", grid_numel)]
+        slots.update(flat)
     if pw_trees is None:
         scores = None
         pw_trees = [(p, kernel.sizes[a]) for p, a in zip(("x", "y", "z"), grid)]
@@ -969,7 +994,7 @@ def _realize_generalized_levels(
         )
     # a chunked dim's own entry first (a var spanning the rows is `x0 = xindex`)
     indices = {p: Index(p, dims[p]) for p in pinned}
-    indices.update(_entry_order(dims, slots))
+    indices.update(_entry_order(dims, slots, kernel))
     features = SIMDKernelFeatures(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,
@@ -1090,6 +1115,33 @@ def access_row_aligned(acc: Any, elem_bytes: int) -> bool:
     number of 32-byte sectors; a one-dimensional access is."""
     outer = [_hint(t.stride) for t in acc.terms if _hint(t.stride) > 1]
     return not outer or (min(outer) * elem_bytes) % 32 == 0
+
+
+def _dominant_strides(members: list[Member]) -> dict[str, sympy.Expr]:
+    """atom -> its stride in the heaviest access (bytes) that touches it."""
+    cmp = Cmp()
+    best: dict[str, tuple[int, sympy.Expr]] = {}
+    for m in members:
+        for a in m.accesses:
+            if not a.terms:
+                continue
+            try:
+                elem = V.graph.get_dtype(a.buf).itemsize
+            except KeyError:
+                continue
+            spans = [
+                (t.hi if t.hi is not None else m.ranges[t.var]) / t.lo for t in a.terms
+            ]
+            weight = _hint(sympy_product(spans)) * elem
+            for t in a.terms:
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                for p, _ in m.var_splits.get(t.var, []):
+                    if cmp.leq(t.lo, p) and cmp.leq(p, hi):
+                        atom = m.split_atom[(t.var, p)]
+                        stride = cmp.sv.simplify(t.stride * cmp.div(p, t.lo))
+                        if atom not in best or weight > best[atom][0]:
+                            best[atom] = (weight, stride)
+    return {a: st for a, (_, st) in best.items()}
 
 
 def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:

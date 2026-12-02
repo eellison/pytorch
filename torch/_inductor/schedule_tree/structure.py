@@ -228,6 +228,46 @@ def terms(
 
 
 @dataclasses.dataclass
+class Partition:
+    """A var cut into pieces at boundaries: `cuts` ascending from 0 to the
+    var's range, piece i the sub-range [cuts[i], cuts[i+1]). The largest
+    piece (`main`) is the member's var in the kernel (its range the piece's
+    extent, its slot offset the piece's start: Index.offset); every other
+    piece is a replay of the body with the var bound to a constant (extent
+    1; a larger side piece, its own Dim, is not lowered yet). `live`, per
+    piece: the loads (buffer, index name) the piece reads (a move that
+    decided a load is dead on a piece, by its predicates, leaves it out);
+    None: every load. The split move's digits are the uniform case of this
+    cut and a chunked grid dim the case indexed by pid; they stay apart."""
+
+    cuts: list[int]
+    main: int
+    live: list[OrderedSet[tuple[str | None, str]]] | None = None
+
+    @property
+    def pieces(self) -> list[tuple[int, int]]:
+        return list(zip(self.cuts, self.cuts[1:]))
+
+    @property
+    def extent(self) -> int:
+        lo, hi = self.pieces[self.main]
+        return hi - lo
+
+    @property
+    def offset(self) -> int:
+        return self.pieces[self.main][0]
+
+    def sides(self) -> list[int]:
+        return [i for i in range(len(self.pieces)) if i != self.main]
+
+    def alive(self, i: int, key: tuple[str | None, str]) -> bool:
+        return self.live is None or key in self.live[i]
+
+    def __repr__(self) -> str:
+        return "[" + ", ".join(f"{lo}:{hi}" for lo, hi in self.pieces) + "]"
+
+
+@dataclasses.dataclass
 class Access:
     buf: str
     index: sympy.Expr
@@ -242,6 +282,9 @@ class Access:
     # It must not read a buffer produced in the same kernel (legality).
     opaque: bool = False
     indirect: bool = False  # a gather: the index carries a data-dependent symbol
+    # the piece of a partitioned var this access belongs to (None: the
+    # whole var); a member's piece writes of one buffer are disjoint
+    piece: int | None = None
 
 
 def _offset_outside(
@@ -388,8 +431,14 @@ class Member:
         read_alias: OrderedSet[str] | None = None,
         alias_layout: dict[str, tuple[Any, list[Any], list[Any]]] | None = None,
         base_layout: dict[str, tuple[list[Any], list[Any]]] | None = None,
+        partition: dict[sympy.Symbol, Partition] | None = None,
+        pieces_of: dict[tuple[str, sympy.Expr], int] | None = None,
     ) -> None:
         self.name = name
+        # var -> its Partition: the var's range here is the main piece's
+        # extent (the caller rewrote the accesses); (buf, index) -> piece
+        self.partition: dict[sympy.Symbol, Partition] = dict(partition or {})
+        self._pieces_of = dict(pieces_of or {})
         # read name -> the storage it stands for, where they differ: an
         # earlier mutation's name of a mutated storage, or a view of a base
         # buffer (`read_alias`: the names resolved through an alias; a read of
@@ -441,9 +490,12 @@ class Member:
                 self.scatters[buf] = self.store_modes.get(buf)
                 continue
             try:
-                self._writes.append(self._parse(buf, index, True))
+                acc = self._parse(buf, index, True)
             except NotImplementedError as e:
                 self.bad = self.bad or str(e)
+                continue
+            acc.piece = self._pieces_of.get((buf, index))
+            self._writes.append(acc)
         self.accesses: list[Access] = list(self._writes)
         self.inconsistent: OrderedSet[str] = OrderedSet()
         self.read_bufs = OrderedSet(b for b, _ in reads)
@@ -509,26 +561,74 @@ class Member:
         self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
 
     @staticmethod
-    def from_scheduler_node(snode: Any) -> Member:
+    def from_scheduler_node(
+        snode: Any, partition: dict[sympy.Symbol, Partition] | None = None
+    ) -> Member:
         """A Member from a SchedulerNode's LoopBody: its vars, reads and
         writes by index, reduction type, mutations, aliases and store modes;
-        `bad` names what the tree has no spelling for."""
+        `bad` names what the tree has no spelling for. `partition`: var ->
+        Partition; the member's accesses are the main piece's (the var offset
+        by the piece start) plus each side piece's live accesses at its
+        constant."""
         body: LoopBody = snode._body
         # the body loads a mutated storage under the name it had when the
         # IR was built; the scheduler renames the dep to the mutating buffer
         # the node comes after (SchedulerNode.mutation_renames), i.e. the
         # read is of the new value: the writer's output, under its name
         renames = dict(snode.mutation_renames)
+        partition = dict(partition or {})
+        bad: str | None = None
+        if len(partition) > 1:
+            partition, bad = {}, f"partition: {len(partition)} vars of one member"
+        for spec in partition.values():
+            if any(
+                hi - lo != 1 for i, (lo, hi) in enumerate(spec.pieces) if i != spec.main
+            ):
+                partition, bad = {}, f"partition: a side piece of extent > 1 {spec}"
+        var_ranges = dict(body.var_ranges)
+        for v, spec in partition.items():
+            var_ranges[v] = sympy.Integer(spec.extent)
+        pieces_of: dict[tuple[str, sympy.Expr], int] = {}
+
+        def by_piece(
+            buf: str, index: sympy.Expr, key: tuple[str | None, str], is_read: bool
+        ) -> list[Any]:
+            nonlocal bad
+            vs = [v for v in partition if v in index.free_symbols]
+            if not vs:
+                return [index]
+            if len(vs) > 1:
+                bad = bad or f"partition: {vs} in one index"
+                return [index]
+            (v,), spec = vs, partition[vs[0]]
+            out = []
+            if not is_read or spec.alive(spec.main, key):
+                out.append(index.subs(v, v + spec.offset))
+                pieces_of[(buf, out[-1])] = spec.main
+            for i in spec.sides():
+                if is_read and not spec.alive(i, key):
+                    continue
+                out.append(index.subs(v, spec.pieces[i][0]))
+                pieces_of[(buf, out[-1])] = i
+            return out
+
         reads, writes = [], []
         for mtype, lst in body.memory_usage.items():
             for entry in lst:
                 index = body.indexing_exprs[entry.index_name]
+                key = (entry.buffer_name, entry.index_name)
                 if mtype == MemoryUsageType.LOAD:
                     name = renames.get(entry.buffer_name, entry.buffer_name)
-                    if (name, index) not in reads:
-                        reads.append((name, index))
+                    for idx in by_piece(name, index, key, True):
+                        if (name, idx) not in reads:
+                            reads.append((name, idx))
                 elif mtype in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION):
-                    writes.append((entry.buffer_name, index))
+                    buf = entry.buffer_name
+                    if buf is None:
+                        continue
+                    for idx in by_piece(buf, index, key, False):
+                        if (buf, idx) not in writes:
+                            writes.append((buf, idx))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
         real: dict[str, str] = getattr(snode.scheduler, "mutation_real_name", {})
         mutates = {
@@ -583,7 +683,7 @@ class Member:
         }
         m = Member(
             snode.get_name(),
-            dict(body.var_ranges),
+            var_ranges,
             len(body.iter_vars),
             reads,
             writes,
@@ -597,8 +697,11 @@ class Member:
             read_alias=read_alias,
             alias_layout=alias_layout,
             base_layout=base_layout,
+            partition=partition,
+            pieces_of=pieces_of,
         )
         m.renamed_reads = renames
+        m.bad = m.bad or bad
         if ambiguous is not None:
             m.bad = m.bad or f"ambiguous alias of {ambiguous}"
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
@@ -1182,6 +1285,14 @@ class Kernel:
         # and a kernel with no moves must be Inductor's text (census rule)
         named = {m.name: m for m in members}
         self.moves: list[str] = []
+        # a partitioned var's innermost atom -> its Partition (Index.offset
+        # is the main piece's start; the side pieces replay the body)
+        self.pieces: dict[str, Partition] = {}
+        for m in members:
+            for v, spec in m.partition.items():
+                self.moves.append(f"piece:{m.name}.{v}@{spec}")
+                if v in m.var_splits:
+                    self.pieces[m.atoms_of(v)[-1]] = spec
         for n, i in self.split:
             m, v = named[n], named[n].vars[i]
             if (n, i) in self.refined:
