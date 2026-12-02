@@ -35,7 +35,19 @@ from ..scheduler import (
 from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
 from .configs import lane_floor, persistent_programs
-from .loopir import verify_combo
+from .loopir import (
+    defs,
+    Fold,
+    Load,
+    Loop,
+    Masked,
+    Op,
+    Program,
+    reads,
+    Reduce,
+    Store,
+    verify_combo,
+)
 from .lower import lower
 from .realization import (
     access_bytes,
@@ -553,16 +565,38 @@ def plan_or_decline(
         )
 
 
-def _programs_alone(
-    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, int]
-) -> int:
+@dataclasses.dataclass
+class Side:
+    """A side of a pair planned by itself: its program count, its Program
+    and its member names (the issue term compares the fused kernel's issue
+    against the sides' own, and the bytes the sides exchanged)."""
+
+    programs: int
+    prog: Program | None
+    names: OrderedSet[str]
+
+
+def _alone(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, Side]
+) -> Side:
     if id(node) not in cache:
+        plan: Plan | None
         if isinstance(node, ScheduleTreeFusedNode):
-            cache[id(node)] = node.plan.real.programs
+            plan = node.plan
         else:
             plan, _ = plan_or_decline(scheduler, _members(node))
-            cache[id(node)] = plan.real.programs if plan else 1 << 30
+        names = OrderedSet(n.get_name() for n in _members(node))
+        if plan is None or plan.emitter is None:
+            cache[id(node)] = Side(1 << 30, None, names)
+        else:
+            cache[id(node)] = Side(plan.real.programs, plan.emitter.p, names)
     return cache[id(node)]
+
+
+def _programs_alone(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, Side]
+) -> int:
+    return _alone(scheduler, node, cache).programs
 
 
 def _split_candidates(
@@ -907,6 +941,15 @@ def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | 
 LAUNCH_GAP_S = 3e-6
 
 
+# A streaming program's issue rate, in ops per second: the device's SMs
+# times 128 fp32 lanes at about 1.7 GHz. With LAUNCH_GAP_S the second
+# provisional constant of the post-pass's cost terms (an issue-cost term the
+# selection hook can own); the ops the lowering issues per element are the
+# work it prices, the recompute move is its first user.
+ISSUE_LANES_PER_SM = 128
+ISSUE_CLOCK_HZ = 1.7e9
+
+
 @dataclasses.dataclass
 class Traffic:
     added: int  # bytes the fused kernel moves that the pair did not
@@ -965,6 +1008,119 @@ def held_traffic(plan: Plan, scheduler: Scheduler) -> Traffic:
     ]
     text = f"traffic: replicated reads add {added >> 20} MB over {plan.real.programs} programs {grid}, the fusion saves {saved >> 20} MB (one launch included)"
     return Traffic(added, saved, text)
+
+
+# A streaming program's issue rate, in emitted statements per element per
+# second: the device's SMs times 128 fp32 lanes at about 1.7 GHz. With
+# LAUNCH_GAP_S the second provisional constant of the post-pass's cost terms
+# (an issue-cost term the selection hook can own).
+ISSUE_LANES_PER_SM = 128
+ISSUE_CLOCK_HZ = 1.7e9
+
+
+def issue_elements(prog: Program) -> int:
+    """Statement-elements a Program issues: every Op, Load, Store, Reduce and
+    Fold, times the extents of the dims it runs over (its value's own, the
+    loops enclosing it, and the grid: every program runs it)."""
+    sv = V.graph.sizevars
+    grid = OrderedSet(g.dim for g in prog.grid)
+
+    def span(dims: OrderedSet[Any]) -> int:
+        n = 1
+        for d in dims:
+            n *= sv.optimization_hint(d.extent)
+        return n
+
+    def count(stmts: list[Any], loops: OrderedSet[Any]) -> int:
+        total = 0
+        for st in stmts:
+            if isinstance(st, (Loop, Masked)):
+                inner = loops | OrderedSet([st.dim]) if isinstance(st, Loop) else loops
+                total += count(st.body, inner)
+                continue
+            if not isinstance(st, (Op, Load, Store, Reduce, Fold)):
+                continue
+            vals = defs(st) or reads(st)
+            dims = OrderedSet(d for v in vals for d in getattr(v, "dims", ()))
+            total += span(dims | loops | grid)
+        return total
+
+    return count(prog.body, OrderedSet())
+
+
+def issue_traffic(plan: Plan, sides: list[Side], scheduler: Scheduler) -> Traffic:
+    """The fusion's issue, in nanoseconds: the statement-elements the fused
+    kernel issues beyond the sides' own (a recompute re-evaluates a
+    producer's body at the consumer's coordinates; a replicated finalize
+    runs in every program), at the issue rate (added); the buffers one side
+    wrote and the other read are no longer read back, their writes go when
+    nothing outside the kernel reads them, and one launch goes, at the DRAM
+    rate (saved). Counted on the lowered Programs, after the lowering's
+    coordinate cache and ahead of Triton's own CSE."""
+    sv = V.graph.sizevars
+    members = plan.kernel.members
+    names = OrderedSet(m.name for m in members)
+    if plan.emitter is None or any(sd.prog is None for sd in sides):
+        return Traffic(0, 0, "issue: no program to count")
+    fused = issue_elements(plan.emitter.p)
+    alone = sum(issue_elements(sd.prog) for sd in sides if sd.prog is not None)
+    added = max(0, fused - alone)
+
+    def side_of(name: str) -> int:
+        return next((i for i, sd in enumerate(sides) if name in sd.names), -1)
+
+    def access_bytes(m: Member, acc: Any) -> int:
+        free = acc.index.free_symbols
+        n = sympy_product(m.ranges[v] for v in m.vars if v in free)
+        return sv.optimization_hint(n) * V.graph.get_dtype(acc.buf).itemsize
+
+    saved = 0
+    written = {b: m for m in members for b in m.write_bufs}
+    exchanged = OrderedSet()
+    for c in members:
+        for acc in c.accesses:
+            if (
+                not acc.is_write
+                and acc.buf in written
+                and side_of(written[acc.buf].name) != side_of(c.name)
+            ):
+                saved += access_bytes(c, acc)
+                exchanged.add(acc.buf)
+    for b in exchanged:
+        p = written[b]
+        buf = scheduler.name_to_buf.get(b)
+        if buf is not None and all(
+            isinstance(u.node, BaseSchedulerNode)
+            and OrderedSet(u.node.get_operation_names()) <= names
+            for u in buf.users
+        ):
+            saved += sum(
+                access_bytes(p, a) for a in p.accesses if a.is_write and a.buf == b
+            )
+    device = members[0].snode.get_device() if members[0].snode is not None else None
+    sms = (
+        DeviceProperties.create(device).multi_processor_count
+        if device is not None
+        else 1
+    )
+    added_s = added / (sms * ISSUE_LANES_PER_SM * ISSUE_CLOCK_HZ)
+    saved_s = saved / (get_gpu_dram_gbps() * 2**30) + LAUNCH_GAP_S
+    text = f"issue: the fused kernel issues {added / 1e9:.2f} G statement-elements beyond its sides ({added_s * 1e6:.0f} us at the issue rate), the fusion saves {saved >> 20} MB ({saved_s * 1e6:.0f} us, one launch included)"
+    return Traffic(int(added_s * 1e9), int(saved_s * 1e9), text)
+
+
+def _issue_declined(
+    plan: Plan, sides: list[Side], scheduler: Scheduler
+) -> Decline | str:
+    """The issue term decides for the recompute move, its first user; a held
+    plan's replicated members are priced in bytes by held_traffic, and their
+    statements would be counted here again, so a held plan is only logged."""
+    t = issue_traffic(plan, sides, scheduler)
+    log.debug("schedule_tree: %s", t.text)
+    recomputes = any(m.startswith("recompute:") for m in plan.kernel.moves)
+    if recomputes and not plan.kernel.held and t.added > t.saved:
+        return Decline(t.text, "unsupported")
+    return ""
 
 
 def _held_declined(plan: Plan, scheduler: Scheduler) -> Decline | None:
@@ -1049,7 +1205,7 @@ def try_fuse(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
     b: BaseSchedulerNode,
-    cache: dict[int, int],
+    cache: dict[int, Side],
     finalizes: dict[BaseSchedulerNode, SchedulerNode] | None = None,
 ) -> tuple[Plan, list[SchedulerNode]] | None:
     """Plan a + b. Members that lowering split are first tried as their
@@ -1086,9 +1242,10 @@ def try_fuse(
         if any(f.get_name() in m.ancestors for m in members):
             return None
         pending.append((s, f))
+    sides = [_alone(scheduler, a, cache), _alone(scheduler, b, cache)]
     min_programs = min(
         config.triton.schedule_tree_min_programs,
-        max(_programs_alone(scheduler, a, cache), _programs_alone(scheduler, b, cache)),
+        max(sides[0].programs, sides[1].programs),
     )
     renames = {
         next(iter(f.read_writes.reads)).name: f.get_outputs()[0].get_name()
@@ -1102,12 +1259,16 @@ def try_fuse(
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
         plan, why = _plan_with_split(scheduler, members, min_programs, trial)
         if plan is not None:
-            return plan, absorbed + [f for _, f in pending]
+            why = _issue_declined(plan, sides, scheduler)
+            if not why:
+                return plan, absorbed + [f for _, f in pending]
         for r in restores:
             r()
         why = f"unsplit: {why}; split: "
     plan, why2 = _plan_with_split(scheduler, members, min_programs, renames)
-    if plan is None:
+    if plan is not None:
+        why2 = _issue_declined(plan, sides, scheduler)
+    if plan is None or why2:
         log.debug(
             "schedule_tree: %s + %s rejected: %s%s",
             a.get_name(),
@@ -1140,7 +1301,7 @@ def _drop_from_container(
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
-    cache: dict[int, int] = {}
+    cache: dict[int, Side] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     fused_any = False
