@@ -55,7 +55,7 @@ from .loopir import (
     Store,
     verify_combo,
 )
-from .lower import lower
+from .lower import lower, RANDOM_OPS
 from .realization import (
     _lane_atom,
     _lane_group,
@@ -841,6 +841,18 @@ def _held_candidates(
     out: list[dict[tuple[str, int], int]] = []
     sv = V.graph.sizevars
     Kernel(members)  # unify, so atoms are comparable across members
+    # a kernel drawing random values (in any member: Inductor realizes a
+    # rand_like as its own node beside the cast that reads it) keeps the
+    # layout the stream is drawn on: Inductor's four-per-round draw (rand4x)
+    # wants the tile's offsets in one contiguous run, which the plain hold's
+    # flattened tile gives and a [rows x lane] tile does not (tl.rand per
+    # element then, and a different stream from the flag-off kernel's)
+    draws = any(
+        n.op == "call_method" and n.target in RANDOM_OPS
+        for o in members
+        if o.body is not None
+        for n in o.body.get_nodes()
+    )
     for m in members:
         if m.is_reduction or m.snode is None or not m.iter_vars:
             continue
@@ -857,7 +869,11 @@ def _held_candidates(
         ):
             continue
         ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
-        tiled = _tiled_hold(m, ranges, persistent_programs(m.snode.get_device()))
+        tiled = (
+            None
+            if draws
+            else _tiled_hold(m, ranges, persistent_programs(m.snode.get_device()))
+        )
         if tiled is not None and tiled not in out:
             out.append(tiled)
         # the suffix holds behind the tile: the shortest suffix of whole vars
