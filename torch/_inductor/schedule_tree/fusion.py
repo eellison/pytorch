@@ -755,13 +755,19 @@ def serial_steps(plan: Plan) -> int:
     return steps
 
 
-def _lane_amp(plan: Plan) -> Decline | None:
+def _latency(plan: Plan) -> Decline | None:
     steps = serial_steps(plan)
-    if steps > SERIAL_STEPS_MAX:
-        return Decline(
-            f"latency: {steps} serial loop steps per program (SERIAL_STEPS_MAX {SERIAL_STEPS_MAX})",
-            "unsupported",
-        )
+    if steps <= SERIAL_STEPS_MAX:
+        return None
+    return Decline(
+        f"latency: {steps} serial loop steps per program (SERIAL_STEPS_MAX {SERIAL_STEPS_MAX})",
+        "unsupported",
+    )
+
+
+def _lane_amp(plan: Plan) -> Decline | None:
+    if (late := _latency(plan)) is not None:
+        return late
     added, saved = lane_segment_traffic(plan)
     if added <= saved:
         return None
@@ -905,6 +911,8 @@ def held_traffic(plan: Plan, scheduler: Scheduler) -> Traffic:
 
 
 def _held_declined(plan: Plan, scheduler: Scheduler) -> Decline | None:
+    if (late := _latency(plan)) is not None:
+        return late
     t = held_traffic(plan, scheduler)
     return None if t.added <= t.saved else Decline(t.text, "unsupported")
 
