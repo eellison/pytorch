@@ -40,15 +40,41 @@ class Cmp:
     def __init__(self) -> None:
         self.sv = V.graph.sizevars
 
-    @staticmethod
-    def _relax(e: sympy.Expr, upper: bool) -> sympy.Expr:
-        # floor(n/d) <= n/d and floor(n/d) >= (n - d + 1)/d; sound for the
-        # non-negative sizes these expressions describe.
-        def rep(f: sympy.Expr) -> sympy.Expr:
-            n, d = f.args
+    def _relax(self, e: sympy.Expr, upper: bool) -> sympy.Expr | None:
+        """An upper (lower) bound of e with its FloorDivs removed: floor(n/d)
+        is at most n/d and at least (n - d + 1)/d for an integer n and d >= 1.
+        Which bound a FloorDiv takes follows the sign of its occurrence (one
+        under a negative coefficient takes the other bound: s - s//2 is at
+        most s - (s-1)/2, not s - s/2), so a FloorDiv under a factor whose
+        sign is not proved, a denominator not proved >= 1, or any function
+        other than a sum, product, Min or Max around it gives None."""
+        if not e.has(FloorDiv):
+            return e
+        if isinstance(e, FloorDiv):
+            n, d = e.args
+            if d.has(FloorDiv) or not self.sv.statically_known_geq(d, 1):
+                return None
+            n = self._relax(n, upper)
+            if n is None:
+                return None
             return n / d if upper else (n - d + 1) / d
-
-        return e.replace(lambda f: isinstance(f, FloorDiv), rep)
+        if isinstance(e, sympy.Add) or type(e).__name__ in ("Max", "Min"):
+            parts = [self._relax(t, upper) for t in e.args]
+            if any(part is None for part in parts):
+                return None
+            return sympy.Add(*parts) if isinstance(e, sympy.Add) else type(e)(*parts)
+        if isinstance(e, sympy.Mul):
+            coeff, rest = e.as_coeff_Mul()
+            factors = sympy.Mul.make_args(rest)
+            inner = [f for f in factors if f.has(FloorDiv)]
+            outer = [f for f in factors if not f.has(FloorDiv)]
+            if len(inner) != 1 or not all(
+                self.sv.statically_known_geq(f, 0) for f in outer
+            ):
+                return None
+            r = self._relax(inner[0], upper if coeff > 0 else not upper)
+            return None if r is None else coeff * sympy.Mul(*outer) * r
+        return None
 
     def norm(self, e: Any) -> sympy.Expr:
         """Drop the `Max(1, x)` clamp Inductor puts on dynamic sizes when x is
@@ -102,7 +128,10 @@ class Cmp:
             return True
         # relax FloorDivs, then bound the difference (ranges of a and b alone
         # cannot show ceil(s/256) < s; their difference can)
-        diff = sympy.expand(self._relax(b, False) - self._relax(a, True))
+        lo_b, hi_a = self._relax(b, False), self._relax(a, True)
+        if lo_b is None or hi_a is None:
+            return False
+        diff = sympy.expand(lo_b - hi_a)
         if diff.free_symbols:
             return (
                 self.sv.statically_known_gt if strict else self.sv.statically_known_geq
