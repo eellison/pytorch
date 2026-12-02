@@ -3394,6 +3394,81 @@ class TestScheduleTreeLegality(TestCase):
             self.assertTrue(cmp.divides(128, s2))
             self.assertTrue(cmp.leq(1, FloorDiv(s2, 128)))
 
+    def test_cmp_relax_follows_the_sign_of_the_floordiv(self):
+        # a = s - s//2 (= ceil(s/2)) and b = s - (s+1)//2 (= floor(s/2)): at
+        # s = 3 they are 2 and 1, so a <= b is false; the old relaxation took
+        # the upper bound s/2 of every FloorDiv and proved it. A FloorDiv under
+        # a negative coefficient takes the other bound, and b <= a still holds
+        with V.set_graph_handler(_FakeGraph()):
+            cmp = Cmp()
+            s = sympy.Symbol("s", integer=True, nonnegative=True)
+            a = s - FloorDiv(s, 2)
+            b = s - FloorDiv(s + 1, 2)
+            self.assertEqual((a.subs(s, 3), b.subs(s, 3)), (2, 1))
+            self.assertFalse(cmp.leq(a, b))
+            self.assertFalse(cmp.lt(a, b))
+            self.assertTrue(cmp.leq(b, a))
+            # admissible: floor(s/2) <= floor(s/2) + 1 with the left spelled
+            # as s - ceil(s/2), and positive occurrences as before
+            self.assertTrue(cmp.leq(b, FloorDiv(s, 2) + 1))
+            self.assertTrue(cmp.leq(FloorDiv(s, 2), s))
+            self.assertTrue(cmp.leq(2 * FloorDiv(s, 2), s))
+            self.assertFalse(cmp.leq(s, 2 * FloorDiv(s, 2)))
+
+    def test_cmp_relax_admissible_substitutions(self):
+        with V.set_graph_handler(_FakeGraph()):
+            cmp = Cmp()
+            sv = cmp.sv
+            s = sympy.Symbol("s", integer=True, nonnegative=True)
+            u = sympy.Symbol("u", integer=True)
+            d = sympy.Symbol("d", integer=True, nonnegative=True)
+            half = sympy.Rational(1, 2)
+            # a positive occurrence takes n/d above and (n - d + 1)/d below
+            self.assertEqual(cmp._relax(FloorDiv(s, 2), True), s * half)
+            self.assertEqual(cmp._relax(FloorDiv(s, 2), False), (s - 1) * half)
+            # a negative one swaps them
+            self.assertEqual(cmp._relax(-FloorDiv(s, 2), True), -(s - 1) * half)
+            self.assertEqual(cmp._relax(s - FloorDiv(s, 2), False), s * half)
+            # a non-negative factor keeps the direction, one of unknown sign
+            # fails closed
+            self.assertEqual(cmp._relax(s * FloorDiv(s, 2), True), s * s * half)
+            self.assertIsNone(cmp._relax(u * FloorDiv(s, 2), True))
+            # nested FloorDivs relax inside out
+            self.assertEqual(cmp._relax(FloorDiv(FloorDiv(s, 2), 3), True), s / 6)
+            # a denominator not proved >= 1 fails closed; with a range it is fine
+            self.assertIsNone(cmp._relax(FloorDiv(s, d), True))
+            sv.shape_env.var_to_range[d] = ValueRanges(1, 2**31)
+            self.assertEqual(cmp._relax(FloorDiv(s, d), True), s / d)
+            # Min / Max are monotone in their arguments; Mod and friends are
+            # not handled
+            self.assertEqual(cmp._relax(sympy.Max(s, FloorDiv(s, 2)), True), s)
+            self.assertIsNone(
+                cmp._relax(ModularIndexing(FloorDiv(s, 2) + 1, 1, 4), True)
+            )
+            self.assertIsNone(cmp._relax(FloorDiv(s, 2) ** 2, True))
+
+    def test_cmp_max1_clamp_keeps_a_floordiv_of_unproved_sign(self):
+        # x = 2s - 3 (s+1)//2 is -1 at s = 1 and 0 at s = 3; the old lower
+        # bound s/2 dropped the Max(1, x) clamp for s >= 2
+        from torch.utils._sympy.functions import Max as TMax
+
+        with V.set_graph_handler(_FakeGraph()):
+            cmp = Cmp()
+            sv = cmp.sv
+            s = sympy.Symbol("s", integer=True, positive=True)
+            sv.shape_env.var_to_range[s] = ValueRanges(2, 2**31)
+            x = 2 * s - 3 * FloorDiv(s + 1, 2)
+            self.assertEqual(x.subs(s, 3), 0)
+            self.assertFalse(cmp.leq(1, x))
+            self.assertEqual(cmp.norm(TMax(1, x)), TMax(1, x))
+            # x >= (s - 3)/2 >= 1 once s >= 5 (a second symbol: the sizevars
+            # cache their verdicts per expression)
+            s5 = sympy.Symbol("s5", integer=True, positive=True)
+            sv.shape_env.var_to_range[s5] = ValueRanges(5, 2**31)
+            x5 = 2 * s5 - 3 * FloorDiv(s5 + 1, 2)
+            self.assertTrue(cmp.leq(1, x5))
+            self.assertEqual(cmp.norm(TMax(1, x5)), x5)
+
     def test_padded_write_identity(self):
         # pyhpc / BERT: read back at the write's own index; identity map on
         # both slots, the padded split linked by the size default
