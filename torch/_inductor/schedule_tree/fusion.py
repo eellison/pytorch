@@ -34,7 +34,7 @@ from ..scheduler import (
 )
 from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
-from .configs import persistent_programs
+from .configs import lane_floor, persistent_programs
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
@@ -812,6 +812,11 @@ def _held_candidates(
         sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
         target = max(min_programs, 4 * sms)
         ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
+        wave = persistent_programs(m.snode.get_device())
+        # first, so that it wins a tie in added bytes against the holds below
+        tiled = _tiled_hold(m, ranges, wave)
+        if tiled is not None and tiled not in out:
+            out.append(tiled)
         programs = 1
         for j, r in enumerate(ranges):
             programs *= r
@@ -828,7 +833,6 @@ def _held_candidates(
             # the persistent grid: the outermost grid var cut so that about a
             # wave of programs remains, each looping its rows; the replicated
             # members then run once per program (PERSISTENT_GRID.md)
-            wave = persistent_programs(m.snode.get_device())
             outer = programs // r  # the grid vars before var j
             if programs > 2 * wave and (m.name, j) not in held:
                 rows = 1
@@ -845,6 +849,41 @@ def _held_candidates(
             break
         log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
     return out
+
+
+def _tiled_hold(
+    m: Member, ranges: list[int], wave: int
+) -> dict[tuple[str, int], int] | None:
+    """The hold as a tile: a lane of rows on every var of the member, since
+    the kernel's members may read or write contiguously along any of them (a
+    lane of 2 elements fetches a 32-byte sector for 4 bytes; the hold of the
+    outermost var alone gave the Float8Linear casts 8x the sectors), and the
+    innermost var grown until about a wave of programs remains."""
+    if len(ranges) < 2:
+        return None
+    elem = min(
+        (V.graph.get_dtype(b).itemsize for b in m.read_bufs | m.write_bufs), default=4
+    )
+    rows = []
+    for r in ranges:
+        p = lane_floor(r, elem)
+        while p > 1 and r % p:
+            p //= 2
+        rows.append(p)
+    programs = 1
+    for r, p in zip(ranges, rows):
+        programs *= r // p
+    last = len(ranges) - 1
+    while (
+        programs > 2 * wave
+        and rows[last] * 2 <= ranges[last]
+        and ranges[last] % (rows[last] * 2) == 0
+    ):
+        rows[last] *= 2
+        programs //= 2
+    if all(p == 1 for p in rows):
+        return None
+    return {(m.name, i): p for i, p in enumerate(rows) if p > 1}
 
 
 def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | None:
