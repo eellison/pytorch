@@ -822,6 +822,12 @@ def _realize_chunked(
         n for n in all_reductions() if n not in col_snodes
     ]
     tiling = {"x": numel, "r0_": rnumel}
+    # the planner's kernel is persistent over the columns: a dynamic rnumel
+    # has no persistent RBLOCK (apply_feature_required_overrides raises on
+    # the override), so the chunked spelling declines by name and the split
+    # form or the sides stand
+    if not TritonKernel.has_persistent_RBLOCK(rnumel):
+        return None, "chunked rows: dynamic columns have no persistent RBLOCK"
     kwargs: dict[str, Any] = {
         "features": features,
         "tiling_scores": None,

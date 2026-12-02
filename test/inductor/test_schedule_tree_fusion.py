@@ -458,6 +458,89 @@ class TestScheduleTreeFusion(TestCase):
             whys,
         )
 
+    def test_chunked_realization_declines_dynamic_columns(self):
+        # the nested dynamic subset under take_all (the nested parity runner's
+        # mode): layernorm + block amax under dynamic=True, the sub-parent
+        # epilogue with a dynamic reduction axis, the materialized parent
+        # output with a dynamic batch. The chunked (mix-order) realization is
+        # persistent over the columns and a symbolic rnumel has no persistent
+        # RBLOCK: Inductor's apply_feature_required_overrides raised on the
+        # override ("cannot override persistent reduction with unknown
+        # dynamic rnumel") and the pair was an internal error on st-integ's
+        # tip. The chunked spelling declines by name instead; every graph
+        # compiles and matches, no pair is an internal decline
+        G = 16
+
+        def ln_amax(x):
+            y = F.layer_norm(x, (x.shape[-1],))
+            return y.reshape(x.shape[0], -1, G).abs().amax(dim=-1)
+
+        def sub_parent(x, weight):
+            batch, dim = x.shape
+            y = F.rms_norm(x, (dim,), weight)
+            yg = y.view(batch, dim // G, G)
+            scale = (yg.abs().amax(dim=-1) / 6.0).clamp(min=1e-12, max=448.0)
+            pairs = yg.view(batch, dim // G, G // 2, 2)
+            return (pairs[..., 0] + 2 * pairs[..., 1]) / scale.unsqueeze(-1)
+
+        def materialized(x):
+            n = x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)
+            return n, n.view(x.shape[0], 1024 // 32, 32).abs().amax(dim=-1)
+
+        def mark(tensors, dims):
+            for t, d in zip(tensors, dims):
+                torch._dynamo.mark_dynamic(t, d)
+            return tensors
+
+        cases = [
+            (
+                ln_amax,
+                True,
+                [(torch.randn(B, 4096, device=GPU_TYPE),) for B in (32, 64)],
+            ),
+            (
+                sub_parent,
+                False,
+                [
+                    mark(
+                        (
+                            torch.randn(4, D, device=GPU_TYPE),
+                            torch.randn(D, device=GPU_TYPE),
+                        ),
+                        (1, 0),
+                    )
+                    for D in (4096, 4608)
+                ],
+            ),
+            (
+                materialized,
+                False,
+                [
+                    mark((torch.randn(B, 1024, device=GPU_TYPE),), (0,))
+                    for B in (32, 48)
+                ],
+            ),
+        ]
+        for fn, dynamic, inputs in cases:
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.schedule_tree_mode": "take_all",
+                        "triton.nested_reduction": True,
+                    }
+                ),
+                self._declines() as declines,
+            ):
+                cfn = torch.compile(fn, dynamic=dynamic, fullgraph=True)
+                for args in inputs:
+                    self.assertEqual(cfn(*args), fn(*args), atol=1e-2, rtol=1e-2)
+            whys = [str(r.why) for r in fusion.shadow_log] + list(declines)
+            self.assertFalse(
+                [w for w in whys if "internal" in w or "cannot override" in w], whys
+            )
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
