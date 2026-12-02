@@ -50,13 +50,52 @@ class Cmp:
 
         return e.replace(lambda f: isinstance(f, FloorDiv), rep)
 
+    def norm(self, e: Any) -> sympy.Expr:
+        """Drop the `Max(1, x)` clamp Inductor puts on dynamic sizes when x is
+        provably at least 1 (the clamp is then the identity), so places,
+        strides and sizes spelled with and without it compare equal."""
+        e = sympy.sympify(e)
+
+        def is_max1(f: Any) -> bool:
+            # sympy's Max and torch's own (torch.utils._sympy.functions.Max)
+            return (
+                isinstance(f, sympy.Basic)
+                and type(f).__name__ == "Max"
+                and len(f.args) == 2
+                and 1 in f.args
+            )
+
+        if not any(is_max1(f) for f in sympy.preorder_traversal(e)):
+            return e
+        return e.replace(
+            is_max1,
+            lambda f: next(x for x in f.args if x != 1)
+            if self._rel(1, next(x for x in f.args if x != 1), False, False)
+            else f,
+        )
+
     def eq(self, a: Any, b: Any) -> bool:
+        if a == b or self.sv.statically_known_equals(a, b):
+            return True
+        a, b = self.norm(a), self.norm(b)
         return a == b or self.sv.statically_known_equals(a, b)
 
-    def _rel(self, a: Any, b: Any, strict: bool) -> bool:
+    def _rel(self, a: Any, b: Any, strict: bool, normalize: bool = True) -> bool:
         a, b = sympy.sympify(a), sympy.sympify(b)
+        if normalize:
+            a, b = self.norm(a), self.norm(b)
         if a == b:
             return not strict
+        # a positive multiple of d is at least d: 1 <= n // d when d | n, n >= 1
+        if (
+            not strict
+            and a == 1
+            and isinstance(b, FloorDiv)
+            and self.divides(b.args[1], b.args[0])
+            and self._rel(1, b.args[0], False, False)
+            and self._rel(1, b.args[1], False, False)
+        ):
+            return True
         if (self.sv.statically_known_lt if strict else self.sv.statically_known_leq)(
             a, b
         ):
@@ -80,7 +119,8 @@ class Cmp:
         return self.sv.statically_known_multiple_of(q, p)
 
     def div(self, q: Any, p: Any) -> sympy.Expr:
-        return self.sv.simplify(sympy.cancel(sympy.sympify(q) / sympy.sympify(p)))
+        q, p = self.norm(q), self.norm(p)
+        return self.sv.simplify(sympy.cancel(q / p))
 
     def order(self, items: list[Any]) -> list[Any] | None:
         """Sort expressions non-decreasingly (ties allowed: a split may have
@@ -1000,7 +1040,13 @@ def unify(
         # symbolic (the chain then gets a ceil top and a bound). The var is
         # named by its position in the member's own var order, which is the
         # same across the planning and codegen bodies (their symbols are not)
-        pts[(name, by_name[name].vars[pos])].splits.add(sympy.Integer(chunk))
+        chunk = cmp.sv.simplify(cmp.norm(chunk))
+        if not chunk.is_Integer:
+            # a symbolic split place cannot seed the chain (it came from a size
+            # ratio the facts could not reduce): the member is inexpressible
+            by_name[name].bad = f"symbolic split chunk {chunk}"
+            continue
+        pts[(name, by_name[name].vars[pos])].splits.add(chunk)
     acc = [
         (m, a)
         for m in members

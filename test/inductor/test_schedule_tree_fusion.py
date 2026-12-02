@@ -377,6 +377,86 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    @inductor_config.patch({"triton.nested_reduction": True})
+    def test_nested_planner_stands_down(self):
+        # rmsnorm + block amax is the nested planner's pair (small dim in r).
+        # With the tree's post-pass taking pairs the planner stands down and
+        # the tree's split move fuses the same two reductions into one
+        # kernel; in "additive" / "replace" and with the tree off the planner
+        # keeps the pair
+        mode = "take_all"
+        B, D, G = 256, 4096, 32
+
+        def fn(x):
+            y = x / torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
+            return y.view(B, D // G, G).abs().amax(dim=-1)
+
+        x = torch.randn(B, D, device=GPU_TYPE)
+        metrics.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+            self._check(fn, (x,), 1, 1)
+        self.assertEqual(metrics.codegen_nested_reduction, 0)
+        for flags in (
+            {"triton.schedule_tree_mode": "additive"},
+            {"triton.schedule_tree_mode": "replace"},
+            {"triton.schedule_tree_fusion": False},
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            with inductor_config.patch(flags):
+                out = torch.compile(fn)(x)
+            self.assertEqual(out, fn(x), rtol=1e-3, atol=1e-2)
+            self.assertEqual(metrics.codegen_nested_reduction, 1)
+
+    @parametrize("dynamic", ["rows", "rows_and_cols"])
+    @inductor_config.patch(
+        {"triton.schedule_tree_mode": "take_all", "triton.nested_reduction": True}
+    )
+    def test_dynamic_nested_pair_fuses(self, dynamic):
+        # rmsnorm + block amax with a dynamic batch (and a dynamic D): the
+        # consumer's row var carries a size-1 split at the symbolic place
+        # (s//128)/Max(1, s//128) that Inductor spells for dynamic sizes; a
+        # size-1 split addresses nothing and takes no part in the write
+        # strides' disjointness, and Max(1, s//128) is s//128 once s//128 is
+        # provably at least 1, so the pair is proven same-program and fuses
+        def fn(x):
+            B, D = x.shape
+            y = x / torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
+            return y.view(B, D // 128, 128).abs().amax(dim=-1)
+
+        metrics.reset()
+        # at least a wave of rows: the selection hook declines pairs under
+        # 132 programs on occupancy, which is not what this test is about
+        if dynamic == "rows":
+            x = torch.randn(256, 1024, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            cfn = torch.compile(fn)
+            shapes = [(256, 1024), (384, 1024)]
+        else:
+            cfn = torch.compile(fn, dynamic=True)
+            shapes = [(256, 512), (384, 1024), (512, 2048)]
+        start = len(fusion.shadow_log)
+        for B, D in shapes:
+            x = torch.randn(B, D, device=GPU_TYPE)
+            out, codes = run_and_get_code(cfn, x)
+            self.assertEqual(out, fn(x), rtol=1e-3, atol=1e-2)
+            whys = [str(r.why) for r in fusion.shadow_log[start:]]
+            if dynamic == "rows":
+                self.assertEqual(len(kernel_names(codes)), 1, whys)
+        self.assertEqual(metrics.codegen_nested_reduction, 0)
+        # with a dynamic D the realization still declines the pair ("2 looped
+        # trees in a generalized kernel are not configured yet"); legality
+        # must not be the reason in either case
+        whys = [str(r.why) for r in fusion.shadow_log[start:]]
+        self.assertFalse(
+            [
+                w
+                for w in whys
+                if "disjoint" in w or "symbolic split chunk" in w or "internal" in w
+            ],
+            whys,
+        )
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
@@ -2622,6 +2702,61 @@ class TestScheduleTreeLegality(TestCase):
             "op0", [(d0, 204), (d1, 5304)], [], [("x", 5304 * d0 + d1)], [("y", write)]
         )
         return self._kernel([producer, consumer])
+
+    def test_overlapping_write_is_not_disjoint(self):
+        # the producer writes y at 4*d0 + d1 with d1 of size 8: the rows
+        # overlap (row r covers [4r, 4r+8)), so the write is not an injective
+        # strided map and the edge must decline, whatever the reader does
+        k = self._kernel(
+            [
+                _node(
+                    "op0",
+                    [(d0, 16), (d1, 8)],
+                    [],
+                    [("x", 8 * d0 + d1)],
+                    [("y", 4 * d0 + d1)],
+                ),
+                _node(
+                    "op1",
+                    [(d0, 16), (d1, 8)],
+                    [],
+                    [("y", 4 * d0 + d1)],
+                    [("z", 8 * d0 + d1)],
+                ),
+            ]
+        )
+        err = strided_write(k.by_name["op0"], 4 * d0 + d1, k.cmp)
+        self.assertIsInstance(err, str)
+        self.assertIn("not provably disjoint", err)
+        self.assertIsNotNone(k.error)
+
+    def test_cmp_clamp_and_positive_multiple(self):
+        # Inductor spells dynamic sizes as Max(1, s // 128); with s >= 256 the
+        # clamp is the identity and (s//128)/Max(1, s//128) is 1; a positive
+        # multiple of d is at least d, so 1 <= s // 128 also follows from
+        # 128 | s and s >= 1 alone, without a range
+        from torch.utils._sympy.functions import Max as TMax
+
+        with V.set_graph_handler(_FakeGraph()):
+            cmp = Cmp()
+            sv = cmp.sv
+            s0 = sympy.Symbol("s0", integer=True, positive=True)
+            sv.shape_env.var_to_range[s0] = ValueRanges(256, 2**31)
+            q = FloorDiv(s0, 128)
+            self.assertTrue(cmp.leq(1, q))
+            self.assertEqual(cmp.norm(TMax(1, q)), q)
+            self.assertTrue(cmp.eq(cmp.div(q, TMax(1, q)), 1))
+            self.assertEqual(cmp.div(TMax(1, q), q), 1)
+            # an unknown-range symbol: the clamp stays, the ratio stays symbolic
+            s1 = sympy.Symbol("s1", integer=True, positive=True)
+            sv.shape_env.var_to_range[s1] = ValueRanges(2, 2**31)
+            q1 = FloorDiv(s1, 128)
+            self.assertFalse(cmp.leq(1, q1))
+            self.assertEqual(cmp.norm(TMax(1, q1)), TMax(1, q1))
+            # the positive-multiple bound: 128 | s2 and s2 >= 1 gives s2 // 128 >= 1
+            s2 = 128 * sympy.Symbol("m", integer=True, positive=True)
+            self.assertTrue(cmp.divides(128, s2))
+            self.assertTrue(cmp.leq(1, FloorDiv(s2, 128)))
 
     def test_padded_write_identity(self):
         # pyhpc / BERT: read back at the write's own index; identity map on
