@@ -636,23 +636,31 @@ def kernel_cost(
     # the iteration space and per-program tile of the widest member, over
     # its own atoms (op4's 192 columns beside op0's 256 are not a 192 x 256
     # space); the tile is the blocks the realization owns (persistent
-    # extents, pinned blocks), unowned dims count 1
+    # extents, pinned blocks), unowned dims count 1. A block is a dim's: two
+    # atoms of one member on one dim (a split var's chunk and within-chunk
+    # digits, both on the chunked x) share it, so the tile along a dim is
+    # the block against the member's span on that dim, once (T6's 16-row
+    # chunk is a tile of 16 x the column block, not 16 x 16 x it)
     numel = 1
     tile = 1
     tile_est = 1
     for m in members:
         m_numel = 1
-        m_tile = 1
-        m_tile_est = 1
+        spans: dict[str, int] = {}  # dim -> the member's elements along it
         for atom in m.loop_atoms:
             if atom not in kernel.sizes:
                 continue
             n = hint(kernel.sizes[atom])
             m_numel *= n
             ix = real.member_indices.get((m.name, atom)) or real.indices.get(atom)
-            b = known_block(ix.dim.name) if ix is not None else None
-            m_tile *= min(n, b) if b is not None else 1
-            m_tile_est *= min(n, block(ix.dim.name)) if ix is not None else 1
+            if ix is not None:
+                spans[ix.dim.name] = spans.get(ix.dim.name, 1) * n
+        m_tile = 1
+        m_tile_est = 1
+        for dim, span in spans.items():
+            b = known_block(dim)
+            m_tile *= min(span, b) if b is not None else 1
+            m_tile_est *= min(span, block(dim))
         numel = max(numel, m_numel)
         tile = max(tile, m_tile)
         tile_est = max(tile_est, m_tile_est)
