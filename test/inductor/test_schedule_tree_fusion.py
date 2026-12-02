@@ -770,6 +770,42 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("replicated=", rec.tree, rec.tree)
         self.assertGreaterEqual(rec.programs, 64, rec.tree)
 
+    def test_held_candidates_offer_every_prefix(self):
+        # case 7 (the config agent's note): the suffix holds were one, behind
+        # the shortest prefix of about a wave of programs, so a program per
+        # token holding heads x D was the only hold offered and the program
+        # per token and head (D held) never reached the decision. Every
+        # prefix from the first that reaches the target offers its suffix
+        # hold (the last var as a (programs, rows) cut), shortest first;
+        # the priced decision and the arbiter choose among them
+        # a (T, H, D) member: the token axis alone is a wave or more (1024
+        # programs), so the holds are "heads x D per token" and "D per token
+        # and head" (the last var's cut, 128 rows, is under the chunk floor)
+        x = torch.randn(1024, 32, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(128, device=GPU_TYPE)
+
+        def fn(x, w):
+            return x.float() * w.sum()
+
+        seen: list[list[dict[tuple[str, int], int]]] = []
+        real = fusion._held_candidates
+
+        def record(members, min_programs=1):
+            out = real(members, min_programs)
+            seen.append(out)
+            return out
+
+        with (
+            unittest.mock.patch.object(fusion, "_held_candidates", record),
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            torch.compile(fn)(x, w)
+        holds = [h for out in seen for h in out]
+        suffix = [h for h in holds if len(h) < 3]  # the tile holds all three
+        self.assertEqual([len(h) for h in suffix], [2, 1], holds)
+        self.assertEqual(sorted(suffix[0].values()), [32, 128], holds)
+        self.assertEqual(list(suffix[1].values()), [128], holds)
+
     def test_held_replicated_declines_on_traffic(self):
         # negative control for the held move: the member without the cast's
         # atoms reads 4096 floats (16 KB); replicating it over ~4096 programs
