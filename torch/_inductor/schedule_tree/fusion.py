@@ -65,6 +65,9 @@ class Plan:
     renames: dict[str, str] = dataclasses.field(default_factory=dict)
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
+    # the members' partitions the plan was made with (structure.Partition),
+    # re-applied by the codegen and autotune re-plans
+    partition: dict[str, dict[Any, Any]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -404,7 +407,7 @@ def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     split: dict[tuple[str, int], Any] | None = None,
-    grid_reduced: dict[str, sympy.Symbol] | None = None,
+    grid_reduced: dict[str, sympy.Symbol | list[sympy.Symbol]] | None = None,
     min_programs: int = 1,
     renames: dict[str, str] | None = None,
     codegen: bool = False,
@@ -509,6 +512,11 @@ def plan_kernel(
                         raise AssertionError(f"{s.get_name()}: not a SchedulerNode")
                     backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
+            log.debug(
+                "schedule_tree lowering (%s):\n%s",
+                "codegen" if codegen else "plan",
+                prog,
+            )
             emitter = Emitter(prog, snodes, real, inplace=codegen)
             if combo is None:
                 src = emitter.source()
@@ -523,7 +531,7 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
-    plan = Plan(kernel, real, min_programs, renames, emitter, src)
+    plan = Plan(kernel, real, min_programs, renames, emitter, src, dict(partition))
     return plan, ""
 
 
@@ -703,6 +711,54 @@ def _lane_amp(plan: Plan) -> Decline | None:
     )
 
 
+def _grid_reduce_candidates(
+    members: list[Member],
+) -> list[dict[str, list[sympy.Symbol]]]:
+    """The grid-reduce move without a chunk: every reduce var of a column
+    member whose atoms another member is parallel along joins the grid, one
+    partial per lane along them, the finalize reducing the slots (a row
+    kernel's shape: the sink grad's (B, S) under a row member over (B, H,
+    S)). Every reduction member reducing those atoms grid-reduces them too.
+    Taken only when the partials are small against the kernel's traffic
+    (numel of the column member's outputs x the rows, at most a twentieth of
+    the largest member's elements); the chunked split is the move for the
+    rest (a column sum's partials would be the matrix again)."""
+    out: list[dict[str, list[sympy.Symbol]]] = []
+    sv = V.graph.sizevars
+    elems = max(sv.optimization_hint(sympy.Mul(*m.ranges.values())) for m in members)
+    for c in members:
+        if not c.is_reduction or not splittable(c.rtype) or c.snode is None:
+            continue
+        elsewhere = OrderedSet(a for o in members if o is not c for a in o.parallel)
+        vs = [
+            v
+            for v in c.reduce_vars
+            if v in c.var_splits and all(a in elsewhere for a in c.atoms_of(v))
+        ]
+        if not vs:
+            continue
+        numel = sv.optimization_hint(sympy.Mul(*[c.ranges[v] for v in c.iter_vars]))
+        rows = sv.optimization_hint(sympy.Mul(*[c.ranges[v] for v in vs]))
+        if numel * rows * 20 > elems:
+            continue
+        atoms = OrderedSet(a for v in vs for a in c.atoms_of(v))
+        levels: dict[str, list[sympy.Symbol]] = {}
+        for o in members:
+            if not o.is_reduction:
+                continue
+            us = [
+                u
+                for u in o.reduce_vars
+                if u in o.var_splits and atoms & OrderedSet(o.atoms_of(u))
+            ]
+            if us:
+                levels[o.name] = us
+        by = {m.name: m for m in members}
+        if all(splittable(by[n].rtype) for n in levels):
+            out.append(levels)
+    return out
+
+
 def _plan_with_split(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -715,6 +771,25 @@ def _plan_with_split(
     enough programs is taken. `min_programs` is the post-pass's one policy
     input, not a realizer's: a kernel short of it after the split move is
     the post-pass's decline."""
+    # a move's partition of the pair's members first (the peel: a looped
+    # piecewise row cut so its largest piece is one tile, which then shares
+    # its domain with a pointwise member over the row); today's plan after
+    proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
+    if proposed:
+        cand, why_part = plan_or_decline(
+            scheduler,
+            snodes,
+            min_programs=min_programs,
+            renames=renames,
+            partition=proposed,
+        )
+        if (
+            cand is not None
+            and cand.real.programs >= min_programs
+            and _lane_amp(cand) is None
+        ):
+            return cand, why_part
+        log.debug("schedule_tree: partition of the pair declined: %s", why_part)
     plan, why = plan_or_decline(
         scheduler, snodes, min_programs=min_programs, renames=renames
     )
@@ -727,6 +802,19 @@ def _plan_with_split(
     short = None if enough else plan
     members = [Member.from_scheduler_node(s) for s in snodes]
     Kernel(members)  # unify, so atoms are comparable across members
+    for levels in _grid_reduce_candidates(members):
+        for part in ([proposed] if proposed else []) + [None]:
+            cand, why2 = plan_or_decline(
+                scheduler, snodes, None, levels, min_programs, renames, partition=part
+            )
+            if cand is not None and cand.real.programs >= min_programs:
+                why2 = _lane_amp(cand) or why2
+                if not isinstance(why2, Decline):
+                    return cand, why2
+            programs = f"{cand.real.programs} programs" if cand is not None else ""
+            why = Decline(
+                f"{why}; grid_reduce {levels}: {why2 or programs}", kind_of(why)
+            )
     chunked = _chunk_candidate(members, min_programs)
     if chunked is not None:
         cand, why2 = plan_kernel(
@@ -927,6 +1015,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         codegen=True,
         refined=node.plan.kernel.refined,
         chunked=chunked,
+        partition=node.plan.partition,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -967,6 +1056,7 @@ def _tune_chunk(
                 plan.min_programs,
                 plan.renames,
                 refined=plan.kernel.refined,
+                partition=plan.partition,
                 chunked=(chunk_vars, candidate),
             )
         if cand is None:
@@ -1062,17 +1152,27 @@ def _emit(
         backend.free_buffers_in_scheduler()
 
 
-def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
+def _grid_reduced_vars(plan: Plan) -> dict[str, Any]:
     """The plan's grid levels as plan_kernel takes them: member -> the var
-    whose outermost atom is grid-reduced."""
-    out = {}
+    whose outermost atom is grid-reduced (the split move, a bare var), or the
+    vars every atom of which is (the grid-reduce move, a list)."""
+    out: dict[str, Any] = {}
     if plan.kernel.chunked is not None:
         return out  # the chunked-rows fact carries its own members
     for m in plan.kernel.members:
-        for atom in m.grid_reduced:
-            for v in m.reduce_vars + m.iter_vars:
-                if atom in m.atoms_of(v):
-                    out[m.name] = v
+        if not m.grid_reduced:
+            continue
+        full, outer = [], None
+        for v in m.reduce_vars + m.iter_vars:
+            atoms = m.atoms_of(v)
+            if atoms and all(a in m.grid_reduced for a in atoms):
+                full.append(v)
+            elif atoms and atoms[0] in m.grid_reduced:
+                outer = v
+        if full:
+            out[m.name] = full
+        elif outer is not None:
+            out[m.name] = outer
     return out
 
 

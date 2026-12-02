@@ -838,7 +838,12 @@ def _realize_generalized_levels(
                 for p, n in tiling.items()
                 if not prefix_is_reduction(p)
             ]
-            pw_slots, split = _slots(kernel, grid, pw_trees)
+            # the trees fill from the innermost atom: the grid in storage
+            # order (the heaviest accesses' strides, outer first), not the
+            # min-stride order that put a per-row scalar's atom first
+            heavy = _dominant_strides(members)
+            order = sorted(grid, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
+            pw_slots, split = _slots(kernel, order, pw_trees)
             if pw_slots is None and split is not None:
                 return split, f"tiling {tiling} does not fit the grid atoms"
             if pw_slots is None:

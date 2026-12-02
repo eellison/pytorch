@@ -84,9 +84,9 @@ class Leaf:
     vars: list[
         tuple[sympy.Symbol, sympy.Expr, list[Index]]
     ]  # (var, range, index slots outer..inner)
-    partial_over: Index | None = (
-        None  # the member's grid-reduced level: it writes a partial per program
-    )
+    # the member's grid-reduced levels (one slot each): it writes a partial
+    # per slot, the finalize reducing the slots
+    partial_over: list[Index] = dataclasses.field(default_factory=list)
     # the body runs on one placeholder symbol per var; `subs` is each one's
     # value in the program's indices (exprs()), `spell` its value in the
     # member's own coordinates (Inductor's range-tree entries, Load.spelled)
@@ -717,6 +717,10 @@ class _Recorder(DefaultHandler):
         mode: Any = None,
         reduction: bool = False,
     ) -> None:
+        """ops.store / store_reduction: a Store of the member's output (its
+        buffer, or the workspace slice of a grid-reduced member's partial),
+        masked by the dims the value spans; under a partition a reduction's
+        store waits for the last replay."""
         spelled, index = self.spelled(index)
         if self.recomputing:
             self.lw.recompute_value = value
@@ -732,9 +736,12 @@ class _Recorder(DefaultHandler):
             # CSEProxy.store: an atomic add never seeds the store cache (the
             # memory holds the sum, not the value); a later load is a Load
             lw.defs[name] = (value, index, self.region)
-        if (hi := self.leaf.partial_over) is not None:
+        his = self.leaf.partial_over
+        if his:
             ivars = self.leaf.vars[: self.leaf.member.n_iter]
-            numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
+            numel = sympy.Mul(
+                *[r for _, r, ixs in ivars if not any(h in ixs for h in his)]
+            )
             rtype = lw.rtype_of[value]
             if not splittable(rtype):
                 raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
@@ -743,27 +750,38 @@ class _Recorder(DefaultHandler):
             ws_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
-            # one slice per program: the chunk slot of the chunked grid dim
-            chunk = lw.prog.chunk_of(hi.dim)
-            if chunk is None:
-                raise NotImplementedError(
-                    f"schedule_tree: partial over unchunked {hi.dim}"
-                )
-            parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
+            # one slice per slot of the grid-reduced levels, row-major: a
+            # chunked grid dim's slot is its chunk (the program), a plain
+            # one's the slot's own index (one partial per lane along it)
+            parts_each, slots = [], []
+            for h in his:
+                chunk = lw.prog.chunk_of(h.dim)
+                if chunk is None:
+                    parts_each.append(h.length)
+                    slots.append(h.sym)
+                else:
+                    parts_each.append(
+                        V.graph.sizevars.simplify((h.dim.extent + chunk - 1) // chunk)
+                    )
+                    slots.append(FloorDiv(lw.real.indices[h.dim.name].sym, chunk))
+            parts = sympy.Mul(*parts_each)
+            flat = sympy.S.Zero
+            for i, slot in enumerate(slots):
+                flat = flat + slot * sympy.Mul(*parts_each[i + 1 :])
             ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
             lw.prog.params.append(ws)
             lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
-            part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
-            buf, index, spelled = ws, index + numel * part, None
+            buf, index, spelled = ws, index + numel * flat, None
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index, spelled)
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
-        if hi is not None:
-            # the chunk slot is the program's index: no tail
-            dims.discard(hi.dim)
+        for h in his:
+            if lw.prog.chunk_of(h.dim) is not None:
+                # the chunk slot is the program's index: no tail
+                dims.discard(h.dim)
         mask = self.mask_for([d for d in lw.prog.dims if d in dims])
         if mask is None:
             # a value spanning a predicated dim its mask does not cover would
@@ -798,7 +816,7 @@ class _Recorder(DefaultHandler):
         # (the planner's converted node), not a reduction
         if self.partitioned and not self.nested:
             return self._partitioned_reduction(dtype, src_dtype, rtype, value)
-        if self.leaf.partial_over is None:
+        if not self.leaf.partial_over:
             self.lw.prog.n_reductions += 1
         key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
@@ -832,7 +850,7 @@ class _Recorder(DefaultHandler):
             return {"index": idx, "value": val, "value_and_index": (val, idx)}[kind]
 
         if self.piece is None:
-            if self.leaf.partial_over is None:
+            if not self.leaf.partial_over:
                 self.lw.prog.n_reductions += 1
             acc_dtype = (
                 (_acc_upcast(src_dtype), self.lw.real.index_dtype) if arg else dtype
@@ -1594,7 +1612,16 @@ class Lowering:
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
-            partial = m.grid_reduced[0] if m.grid_reduced else None
+            # one slot per grid-reduced level: the atoms of one chunked dim
+            # (the chunked-rows kernel's row digits) share the program's
+            # chunk slot; a plain grid dim's atom is its own slot
+            chunked = OrderedSet(g.dim for g in self.real.grid if g.chunk is not None)
+            partials: list[Index] = []
+            for a in m.grid_reduced:
+                ix = self.real.indices[a]
+                if ix.dim in chunked and any(h.dim is ix.dim for h in partials):
+                    continue
+                partials.append(ix)
             vars_ = []
             own = self.real.member_indices
             for v in m.vars:
@@ -1603,7 +1630,7 @@ class Lowering:
                     m.ranges[v],
                 )
                 vars_.append((v, m.ranges[v], ixs))
-            leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
+            leaf = Leaf(m, vars_, partials)
             leaf.syms = [
                 sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
                 for i in range(len(m.vars))

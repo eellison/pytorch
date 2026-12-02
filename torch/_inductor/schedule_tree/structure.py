@@ -589,7 +589,7 @@ class Member:
         pieces_of: dict[tuple[str, sympy.Expr], int] = {}
 
         def by_piece(
-            buf: str, index: sympy.Expr, key: tuple[str | None, str], is_read: bool
+            buf: str | None, index: sympy.Expr, key: tuple[str | None, str], is_read: bool
         ) -> list[Any]:
             nonlocal bad
             vs = [v for v in partition if v in index.free_symbols]
@@ -1227,7 +1227,7 @@ class Kernel:
         self,
         members: list[Member],
         split: dict[tuple[str, int], int] | None = None,
-        grid_reduced: dict[str, sympy.Symbol] | None = None,
+        grid_reduced: dict[str, sympy.Symbol | list[sympy.Symbol]] | None = None,
         refined: OrderedSet[tuple[str, int]] | None = None,
         chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     ) -> None:
@@ -1301,11 +1301,18 @@ class Kernel:
         # (row atoms in flat order, chunk) and the input it was keyed by
         self.chunked: tuple[list[str], int] | None = None
         self.chunked_vars = chunked
-        levels: dict[str, str] = {}  # member name -> grid-reduced atom
+        levels: dict[str, list[str]] = {}  # member name -> grid-reduced atoms
+        # a var given bare grid-reduces its outermost atom (the split move's
+        # chunk slot; the inner digit stays the program's loop), a list of
+        # vars every atom of each (the grid-reduce move without a chunk)
         for name_, v in (grid_reduced or {}).items():
             m = next(x for x in members if x.name == name_)
-            if v in m.var_splits:
-                levels[name_] = m.atoms_of(v)[0]
+            if isinstance(v, (list, tuple)):
+                atoms = [a for u in v if u in m.var_splits for a in m.atoms_of(u)]
+            else:
+                atoms = [m.atoms_of(v)[0]] if v in m.var_splits else []
+            if atoms:
+                levels[name_] = atoms
         # (reader, writer, storage) -> the reader's maps onto the writer's write
         # of the storage's old value: all identity (Inductor's fusable_weak_dep:
         # same index, same size); filled by _verify
@@ -1331,24 +1338,24 @@ class Kernel:
             self.grid: list[str] = []
             self.root: list[Any] = []
             return
-        for name_, atom in levels.items():
+        for name_, atoms in levels.items():
             m = self.by_name[name_]
-            if atom not in m.reduced:
-                self.error = f"{name_} does not reduce {atom}"
-                return
-            m.reduced.remove(atom)
-            m.grid_reduced.append(atom)
-            self.finalize[atom] = "wrapper"
-            self.moves.append(f"grid_reduce:{name_}.{atom}")
+            for atom in atoms:
+                if atom not in m.reduced:
+                    self.error = f"{name_} does not reduce {atom}"
+                    return
+                m.reduced.remove(atom)
+                m.grid_reduced.append(atom)
+                self.finalize[atom] = "wrapper"
+                self.moves.append(f"grid_reduce:{name_}.{atom}")
         # a grid level is shared: every member reducing that atom splits it
         # the same way (its split is one atom), so it can join the grid
-        for name_, atom in levels.items():
-            for m in self.members:
-                if atom not in m.parallel and atom not in m.grid_reduced:
-                    self.error = (
-                        f"{atom} is grid-reduced by {name_} but not split by {m.name}"
-                    )
-                    return
+        for name_, atoms in levels.items():
+            for atom in atoms:
+                for m in self.members:
+                    if atom not in m.parallel and atom not in m.grid_reduced:
+                        self.error = f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                        return
         rows: list[str] = []
         if chunked is not None:
             col_vars, chunk = chunked
