@@ -814,9 +814,21 @@ def tailed_dims(prog: Program) -> OrderedSet[Dim]:
     return OrderedSet(m.dim for m in walk(prog.body) if isinstance(m, Mask))
 
 
-def has_workspace_store(prog: Program) -> bool:
+def has_partial_store(prog: Program) -> bool:
+    """Some store writes a program's slice: a workspace store, or a store
+    whose address has the chunk slot of a chunked grid dim (MO2's node
+    form, the member's own [P, cols] buffer)."""
+    slots = [
+        FloorDiv(ix.sym, g.chunk)
+        for g in prog.grid
+        if g.chunk is not None
+        for ix in prog.indices
+        if ix.dim is g.dim and ix.length == g.dim.extent
+    ]
     return any(
-        isinstance(s, Store) and s.buf.role == "workspace" for s in walk(prog.body)
+        isinstance(s, Store)
+        and (s.buf.role == "workspace" or any(s.index.has(x) for x in slots))
+        for s in walk(prog.body)
     )
 
 
@@ -860,7 +872,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     ahead of a loop."""
     problems: list[str] = []
     looped, grid = prog.loop_dims(), prog.grid_dims
-    tailed, has_ws = tailed_dims(prog), has_workspace_store(prog)
+    tailed, has_ws = tailed_dims(prog), has_partial_store(prog)
 
     def is_loop(d: Dim) -> bool:
         return prog.is_loop(d, looped)
@@ -1106,14 +1118,15 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
                 for d in (d for d in s.axes if d in grid):
                     # a program's partial over the chunk its GridDim gives it,
-                    # on its way to a Partial (the proxy: some workspace store)
+                    # on its way to a Partial or its own buffer (the proxy:
+                    # some store of a program's slice)
                     if prog.chunk_of(d) is None:
                         problems.append(f"{s.rtype} {s.out}: grid dim {d} has no chunk")
                     if any(d in o.dims for o in values(s.out)):
                         problems.append(f"{s.rtype} {s.out}: result spans grid dim {d}")
-                    if not prog.partials or not has_ws:
+                    if not has_ws:
                         problems.append(
-                            f"{s.rtype} {s.out}: over grid dim {d} with no Partial"
+                            f"{s.rtype} {s.out}: over grid dim {d} with no partial store"
                         )
                 if s.rtype == "any" and s.out.dtype not in (None, torch.bool):
                     problems.append(f"any {s.out}: dtype {s.out.dtype}")

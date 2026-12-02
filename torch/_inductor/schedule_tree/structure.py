@@ -1293,8 +1293,9 @@ class Kernel:
         own seeds (its third arm) and print as that move; `grid_reduced` names, per
         member, a reduce var whose outermost atom is a reduce level placed
         across programs: the member writes one partial per program and the
-        level is finalized after the kernel (`finalize`, per atom; only the
-        wrapper finalize exists today). An atom is a grid atom iff every
+        level is finalized after the kernel (`finalize`, per atom: `wrapper`,
+        a workspace the wrapper reduces; `node`, the member's own [P, cols]
+        buffer an ordinary graph node reduces). An atom is a grid atom iff every
         member is parallel along it or grid-reduces it. `chunked` is the
         kernel-level fact of CHUNKED_ROWS.md: ({column member: its reduce
         vars}, chunk): the rows (the atoms of those vars, in flat order)
@@ -1506,6 +1507,14 @@ class Kernel:
                 self.moves.append(f"replicate:{m.name}.{{{', '.join(m.replicated)}}}")
         self.replan(grid)
         if self.chunked is not None:
+            # MO2's node form: the chunk index is a grid atom and the rows are
+            # one program's chunk, so a column member's partial is a store to
+            # its own [P, cols] buffer and the finalize an ordinary graph node;
+            # with no grid atom the partials go to a workspace the wrapper
+            # finalizes
+            total = sympy.Mul(*[self.sizes[a] for a in rows])
+            if self.grid and self.cmp.eq(total, sympy.Integer(self.chunked[1])):
+                self.finalize["chunk"] = "node"
             # the natural placement only groups the members; the chunked
             # placement is verified (sibling nests over the rows would be
             # declined by the row-loop rule)
@@ -1537,8 +1546,13 @@ class Kernel:
                 groups.append(([a for a in path if a not in rows], run))
 
         collect(self.root, [])
-        col_path = [a for a in cols[0].loop_atoms if a not in rows] if cols else []
-        if not groups or groups[-1][0] != col_path:
+        skip = OrderedSet([*rows, *self.grid])
+        col_path = [a for a in cols[0].loop_atoms if a not in skip] if cols else []
+        # a column member reading what a member of the last sub-nest reduces
+        # there (a row stat) runs after that nest closes: its own sub-nest
+        read = OrderedSet(b for c in cols for b in c.read_bufs)
+        after = groups and any(m.write_bufs & read for m in groups[-1][1])
+        if not groups or groups[-1][0] != col_path or after:
             groups.append((col_path, []))
         groups[-1][1].extend(cols)
         outer = Loop(rows[0])

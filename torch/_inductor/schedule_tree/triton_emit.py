@@ -1350,28 +1350,37 @@ class Emitter:
         with self.active(prefixes):
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
-            if s.buf.role == "workspace" and self.chunked is not None:
-                # codegen_body's mix-order partial store. The IR addresses
-                # slot (i_chunked // chunk) of the partial's own [parts, numel]
-                # layout; that slot is the program id along the chunked dim's
-                # launch axis, the pooled workspace's slice `nth` an offset
-                ptr, _, off = self.workspace[s.buf]
-                parts, numel = s.buf.shape
-                nth = V.graph.sizevars.simplify(off / (parts * numel))
-                if not nth.is_Integer:
-                    raise NotImplementedError(
-                        f"schedule_tree: partial {s.buf.name} not at a slice boundary"
-                    )
-                axis = self.p.grid_dims.index(self.chunked)
-                chunk = self.p.chunk_of(self.chunked)
+            slots: list[Any] = []
+            chunked, chunk = self.chunked, None
+            if chunked is not None:
+                chunk = self.p.chunk_of(chunked)
                 syms = OrderedSet(
-                    self.sub[ix.sym] for ix in self.p.indices if ix.dim is self.chunked
+                    self.sub[ix.sym] for ix in self.p.indices if ix.dim is chunked
                 )
                 slots = [
                     f
                     for f in index.atoms(FloorDiv)
                     if f.args[0] in syms and f.args[1] == chunk
                 ]
+            if slots and chunked is not None and s.buf.role in ("workspace", "out"):
+                # codegen_body's mix-order partial store. The IR addresses
+                # slot (i_chunked // chunk) of the partial's own [parts, numel]
+                # layout (a pooled workspace slice `nth` at an offset, or the
+                # member's own buffer: MO2's node form); that slot is the
+                # program id along the chunked dim's launch axis
+                if s.buf.role == "workspace":
+                    ptr, _, off = self.workspace[s.buf]
+                else:
+                    ptr, off = self.ptr[s.buf], sympy.S.Zero
+                    k.num_store += 1
+                    k.store_buffer_names.add(s.buf.name)
+                parts, numel = s.buf.shape[0], sympy.Mul(*s.buf.shape[1:])
+                nth = V.graph.sizevars.simplify(off / (parts * numel))
+                if not nth.is_Integer:
+                    raise NotImplementedError(
+                        f"schedule_tree: partial {s.buf.name} not at a slice boundary"
+                    )
+                axis = self.p.grid_dims.index(chunked)
                 inner = index.xreplace(dict.fromkeys(slots, sympy.S.Zero))
                 if (
                     len(slots) != 1
