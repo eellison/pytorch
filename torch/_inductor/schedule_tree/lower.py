@@ -1134,10 +1134,18 @@ class _Recorder(DefaultHandler):
     def along(self, stmt: Any, outs: tuple[Value, ...], dtypes: Any) -> Any:
         """Record an along-axis statement: its results are the dense tile
         (TritonKernel broadcasts the operands to dense_size and the results
-        carry every range-tree mask), typed by the op's dtypes."""
+        carry every range-tree mask), typed by the op's dtypes. A looped dim
+        the statement sits outside of is not part of its tile (a one-program
+        reduce-then-cumsum scans after the reduction's loop closed: its
+        result spanning the loop's dim took that loop's mask on the store)."""
         prog = self.lw.prog
         self.region.stmts.append(stmt)
-        dense = OrderedSet(d for d in prog.dims if d in self.lw.vector)
+        dense = OrderedSet(
+            d
+            for d in prog.dims
+            if d in self.lw.vector
+            and (not self.lw.is_loop(d) or any(d is l.dim for l in self.region.loops))
+        )
         for o, dt in zip(outs, dtypes):
             self.lw.define(o, dense, dt, self.region)
         return _one(outs)
@@ -1148,6 +1156,19 @@ class _Recorder(DefaultHandler):
         no callable reaches the IR). One Scan per (combine, operands) in the
         region chain, as TritonKernel's cse_multiple keys the scan line."""
         axis = self.along_axis("scan")
+        # a looped scan's carry takes the block's last lane along the
+        # innermost tensor axis (TritonKernel.scan_last_lane, dim=-1); a
+        # generalized layout may loop the scanned dim beside a lane tree
+        # (S5's one-program reduce-then-cumsum: the lane is the reduced
+        # columns, the scanned rows loop beside it)
+        from .realization import tensor_axes
+
+        axes = tensor_axes(self.lw.real)
+        last = max((a for a in axes.values() if a is not None), default=None)
+        if self.lw.is_loop(axis) and axes.get(axis.name) != last:
+            raise NotImplementedError(
+                f"schedule_tree: looped scan along {axis.name}, not the kernel's last axis"
+            )
         vals = tuple(vals)
         rtype = scan_rtype(combine_fn, len(vals))
         if rtype is None:

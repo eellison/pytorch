@@ -18,7 +18,6 @@ seed the planner refines the atom with.
 
 from __future__ import annotations
 
-import collections
 import dataclasses
 import logging
 import math
@@ -46,7 +45,7 @@ from .configs import (
     lane_floor,
     live_estimate,
     Nest,
-    PERSISTENT_STATE_BUDGET,
+    persistent_fits,
     SECTOR_LINE,
     step_live,
     store_floor_of,
@@ -656,8 +655,7 @@ def _inductor_shaped_configs(
     if lane_atom is not None and lane_atom in slots and slots[lane_atom][1] == 1:
         lane_prefix = slots[lane_atom][0]
     rtypes = [m.rtype for m in members if m.is_reduction]
-    reads = collections.Counter(b for m in members for b in m.read_bufs)
-    shared = sum(n >= 2 for n in reads.values())
+    shared = loaded_tiles(members)
     r_hints = {p: next_power_of_2(_hint(n)) for p, n in r_trees}
     loops = () if persistent else tuple(p for p, _ in r_trees)
     floor, lane_grid = 1, None
@@ -910,7 +908,7 @@ def _realize_generalized_levels(
     - tile or seq per reduce tree, outer to inner along its path: a tree is
       a tile iff its extent is static and the nest's per-program state (the
       lane rows a grid program holds, the tiles so far, the extent, the live
-      values per element) fits PERSISTENT_STATE_BUDGET; a seq tree adds
+      values per element) fits REGS_PER_THREAD (persistent_fits); a seq tree adds
       nothing to the state;
     - a single grid dim is scalar (Inductor's XBLOCK = 1 idiom) when some
       tree is a tile and the grid atom is not the lane; no grid atom is x
@@ -991,9 +989,8 @@ def _realize_generalized_levels(
         # the lane level first (the contiguous dim gets the budget, the
         # others what is left), then outer to inner
         under = [m for m, p in placed if p == path[: len(p)]]
-        reads = collections.Counter(b for m in under for b in m.read_bufs)
         rtypes = [m.rtype for m in under if m.is_reduction]
-        nest_live = live_estimate(rtypes, sum(n >= 2 for n in reads.values()))
+        nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the program's tile before any level is decided
         tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         rest = [a for a in path if a not in lo_atoms]
@@ -1006,8 +1003,9 @@ def _realize_generalized_levels(
             tile = (
                 config.triton.persistent_reductions
                 and extent.is_Integer
-                and grid_floor * tiles * next_power_of_2(int(extent)) * nest_live
-                <= PERSISTENT_STATE_BUDGET
+                and persistent_fits(
+                    grid_floor * tiles * next_power_of_2(int(extent)), nest_live
+                )
             )
             role = "tile" if tile else "seq"
             # a level two nests decide differently loops (a seq level is
@@ -1020,6 +1018,24 @@ def _realize_generalized_levels(
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
+    # a level a member iterates but does not reduce, nested inside a level
+    # it reduces, must be a tile for it: its carry across the outer loop
+    # has no slot for a dim the inner loop steps through in chunks (the
+    # catalog's visformer channel statistics: the per-(C, H, W) sum over N
+    # beside the per-channel sum over (N, H, W), the spatial level a loop
+    # under the N loop; notes_for_configs.md section 8). The lowering
+    # declines the shape by name; the structure declines it here first
+    for m, mpath in placed:
+        inner = [a for a in mpath if a not in lo_atoms]
+        for i, a in enumerate(inner):
+            if a not in m.reduced:
+                continue
+            for b in inner[i + 1 :]:
+                if b in m.parallel and roles_atom.get(b) == "seq":
+                    return None, (
+                        f"{m.name} reduces {a} across the nested loop {b} it iterates:"
+                        f" {b} must be a tile for it, and its tile does not fit"
+                    )
     if n_r > 2 and not any(m.is_reduction for m in members):
         # pointwise members on three or more sibling levels: no reduction
         # to scope, and no cost model for the levels' tiles and loops yet
@@ -1213,6 +1229,20 @@ def _realize_generalized_levels(
         if nxt_prefix is not None and nxt_prefix not in pinned and run < SECTOR_LINE:
             nb = f"{nxt_prefix.upper()}BLOCK"
             min_blocks[nb] = max(min_blocks.get(nb, 1), -(-SECTOR_LINE // run))
+    # no floor above its dim's extent: the runtime enforces min_blocks on
+    # Inductor's configs too, and check_config refuses a block over a dim of
+    # extent 1 (the peel move's one-program column norms, PEEL_rms_col_2049:
+    # "one program under pinned blocks", a decline the floors never earn)
+    for block_name in list(min_blocks):
+        prefix = block_name[: -len("BLOCK")].lower()
+        if prefix in numels:
+            cap = next_power_of_2(_hint(numels[prefix]))
+            min_blocks[block_name] = min(min_blocks[block_name], cap)
+    if lane_cfg is not None:
+        lane_cfg = (
+            lane_cfg[0],
+            min_blocks.get(f"{lane_cfg[0].upper()}BLOCK", lane_cfg[1]),
+        )
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -1289,44 +1319,69 @@ def _store_run(
     grid: list[str],
     slots: Slots,
 ) -> tuple[str, int, int] | None:
-    """The output lane (DIM1_TARGET.md): a store contiguous along an atom
-    other than the kernel lane writes, per program, the run its dense chain
-    of in-program atoms (tiles and chunks) spans; the first grid atom of the
+    """The output lane (DIM1_TARGET.md): the kernel's widest store (by
+    bytes; the output's bytes go where it goes, a scale store beside a data
+    store never sets the floor: the flat-grid dual cast's 1-byte scales asked
+    for 128 tiles per program), when it is contiguous along an atom other
+    than the kernel lane, writes per program the run its dense chain of
+    in-program atoms (tiles and chunks) spans; the first grid atom of the
     chain extends it when it is the innermost of its tree. Returns that
-    tree's block, the run in bytes and the element size for the widest such
-    store whose run is shorter than a line; None when every store's run
-    fills a line or no block extends it."""
+    tree's block, the run in bytes and the element size when the run is
+    shorter than a line; None when the widest store runs along the lane,
+    fills a line, or no block extends it."""
     sv = V.graph.sizevars
-    best: tuple[int, tuple[str, int, int]] | None = None
-    for m in members:
-        for acc in m.accesses:
-            if not acc.is_write or acc.opaque or acc.indirect or not acc.terms:
-                continue
-            c = contiguous_atom(m, acc)
-            if c is None or c == lane_atom:
-                continue
-            elem = V.graph.get_dtype(acc.buf).itemsize
-            run, extender = sympy.S.One, None
-            for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
-                a = m.split_atom.get((t.var, t.lo))
-                if a is None or not sv.statically_known_equals(t.stride, run):
-                    break
-                if a in grid and a not in lo_atoms:
-                    extender = a
-                    break
-                if roles_atom.get(a) == "seq":
-                    break
-                hi = t.hi if t.hi is not None else m.ranges[t.var]
-                run = sv.simplify(run * hi / t.lo)
-            if extender is None or slots[extender][1] != 1:
-                continue
-            run_bytes = _hint(run) * elem
-            if run_bytes >= SECTOR_LINE:
-                continue
-            block = f"{slots[extender][0].upper()}BLOCK"
-            key = (access_bytes(m, acc), (block, run_bytes, elem))
-            best = max(best, key) if best is not None else key
-    return best[1] if best is not None else None
+    stores = [
+        (access_bytes(m, acc), m, acc)
+        for m in members
+        for acc in m.accesses
+        if acc.is_write and not acc.opaque and not acc.indirect and acc.terms
+    ]
+    if not stores:
+        return None
+    top = max(b for b, _, _ in stores)
+    for size, m, acc in stores:
+        if size != top:
+            continue
+        c = contiguous_atom(m, acc)
+        if c is None or c == lane_atom:
+            continue
+        elem = V.graph.get_dtype(acc.buf).itemsize
+        run, extender = sympy.S.One, None
+        for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
+            a = m.split_atom.get((t.var, t.lo))
+            if a is None or not sv.statically_known_equals(t.stride, run):
+                break
+            if a in grid and a not in lo_atoms:
+                extender = a
+                break
+            if roles_atom.get(a) == "seq":
+                break
+            hi = t.hi if t.hi is not None else m.ranges[t.var]
+            run = sv.simplify(run * hi / t.lo)
+        if extender is None or slots[extender][1] != 1:
+            continue
+        run_bytes = _hint(run) * elem
+        if run_bytes >= SECTOR_LINE:
+            continue
+        return f"{slots[extender][0].upper()}BLOCK", run_bytes, elem
+    return None
+
+
+def loaded_tiles(members: list[Member]) -> int:
+    """The most tiles one member's body holds loaded at once: its reads that
+    span an atom (a broadcast scalar or a gathered row costs no tile per
+    element), each a live value until consumed."""
+    return max(
+        (
+            sum(
+                1
+                for acc in m.accesses
+                if not acc.is_write and not acc.opaque and len(acc.terms) > 0
+            )
+            for m in members
+        ),
+        default=0,
+    )
 
 
 def access_bytes(m: Member, acc: Any) -> int:

@@ -1015,15 +1015,36 @@ class Emitter:
             # a stream independent of the block). A tile whose offsets are
             # one contiguous run draws the same stream flattened, where
             # TritonOverrides.rand would fall back to one value per round
-            n = self.rand_tile(s)
-            if n is not None:
+            tile = self.rand_tile(s)
+            if tile is not None:
+                rows, lane, dense, base, addends = tile
                 seed, off = args[0], args[1]
-                helper = "rand4x" if s.name == "rand" else "randn4x"
                 shape = ", ".join(map(str, off.shape))
-                flat = f"tl.reshape({off}, [{n}])"
+                if dense:
+                    # adjacent rows: one run, Inductor's rand4x over the flat block
+                    helper = "rand4x" if s.name == "rand" else "randn4x"
+                    n = f"{rows}*{lane}" if rows != "1" else lane
+                    draw = f"triton_helpers.{helper}({seed}, tl.reshape({off}, [{n}]), {n})"
+                else:
+                    # strided rows: each row's draw from its first offset (the
+                    # offset with the lane index at 0, plus the stream offset)
+                    helper = "rand4x_rows" if s.name == "rand" else "randn4x_rows"
+                    inner_axis = self.k.axis[
+                        next(d for d in s.args[1].dims if self.block_name(d) == lane)
+                    ]
+                    bshape = [
+                        "1" if i == inner_axis else str(x)
+                        for i, x in enumerate(off.shape)
+                    ]
+                    first = " + ".join(
+                        [self.k.index_to_str(base.xreplace(self.sub))]
+                        + [str(self.arg(a)) for a in addends]
+                    )
+                    bases = f"tl.reshape(tl.broadcast_to({first}, [{', '.join(bshape)}]), [{rows}, 1])"
+                    draw = f"triton_helpers.{helper}({seed}, {bases}, {lane})"
                 self.val[s.out] = self.k.cse.generate(
                     self.k.compute,
-                    f"tl.reshape(triton_helpers.{helper}({seed}, {flat}, {n}), [{shape}])",
+                    f"tl.reshape({draw}, [{shape}])",
                     dtype=torch.float32,
                     shape=tuple(off.shape),
                 )
@@ -1101,18 +1122,25 @@ class Emitter:
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
 
-    def rand_tile(self, s: Op) -> str | None:
-        """The flat size of a random op's tile (a product of block names) when
-        its stream offsets are one contiguous run: the offset is a linear
-        index over the tile's dims whose strides, inner to outer, are those of
-        a row-major walk of whole dims, and every dim but the outermost is a
-        persistent power-of-two tile (its block is its extent). Else None."""
+    def rand_tile(self, s: Op) -> tuple[str, str, bool, sympy.Expr, list[Value]] | None:
+        """A random op's tile as (rows, lane, dense, base, addends): rows and
+        lane are products of block names, when each row of its stream offsets
+        is one contiguous run from a multiple of four: the offset is linear
+        in the tile's indices, the innermost tile dim (Triton's fastest axis)
+        is a whole power-of-two persistent tile at stride 1, and every other
+        coefficient and the constant are multiples of four. `dense`: the rows
+        are adjacent too (the coefficients, inner to outer, are those of a
+        row-major walk of whole persistent tiles), one run over the flat
+        block. `base` is the index with the lane index at 0 (a row's first
+        offset) and `addends` the scalar stream offsets added to it. Else
+        None."""
         off = s.args[1]
         if not isinstance(off, Value):
             return None
         if self.producer is None:
             self.producer = {v: st for st in walk(self.p.body) for v in defs(st)}
         expr, v = None, off
+        addends: list[Value] = []
         while expr is None:
             st = self.producer.get(v)
             if not isinstance(st, Op):
@@ -1127,6 +1155,7 @@ class Emitter:
                 ]
                 if len(spanned) != 1 or not isinstance(spanned[0], Value):
                     return None
+                addends += [a for a in st.args if isinstance(a, Value) and not a.dims]
                 v = spanned[0]
             elif st.name in ("index_expr", "value_expr"):
                 # value_expr: Inductor's pre-codegen rewrite of an index_expr
@@ -1140,27 +1169,59 @@ class Emitter:
         if not dims:
             return None
         sv = V.graph.sizevars
-        stride: sympy.Expr = sympy.S.One
-        for d in reversed(dims):
-            ixs = [ix for ix in self.p.indices if ix.dim is d and expr.has(ix.sym)]
-            if len(ixs) != 1 or ixs[0].divisor != 1 or ixs[0].length != d.extent:
+        inner = dims[-1]
+        e = inner.extent
+        if (
+            inner in self.p.grid_dims
+            or self.p.is_loop(inner)
+            or not (e.is_Integer and int(e) >= 4 and is_power_of_2(int(e)))
+        ):
+            return None
+        syms = [ix.sym for ix in self.p.indices if expr.has(ix.sym)]
+        const = expr.subs(dict.fromkeys(syms, 0))
+        if not sv.statically_known_multiple_of(const, 4):
+            return None
+        for ix in self.p.indices:
+            if ix.sym not in syms:
+                continue
+            c = expr.coeff(ix.sym)
+            if (expr - c * ix.sym).has(ix.sym):
                 return None
-            c = expr.coeff(ixs[0].sym)
-            if (expr - c * ixs[0].sym).has(
-                ixs[0].sym
-            ) or not sv.statically_known_equals(c, stride):
+            if ix.dim is inner:
+                if ix.divisor != 1 or ix.length != e or c != 1:
+                    return None
+            elif not sv.statically_known_multiple_of(c, 4):
                 return None
-            stride = stride * d.extent
+        if not any(ix.dim is inner for ix in self.p.indices if ix.sym in syms):
+            return None
         grid = self.p.grid_dims
-        for d in dims[1:]:
-            e = d.extent
+        dense, stride = True, e
+        for d in reversed(dims[:-1]):
+            ixs = [ix for ix in self.p.indices if ix.dim is d and ix.sym in syms]
+            whole = (
+                len(ixs) == 1
+                and ixs[0].divisor == 1
+                and ixs[0].length == d.extent
+                and sv.statically_known_equals(expr.coeff(ixs[0].sym), stride)
+            )
+            if not whole:
+                dense = False
+                break
+            x = d.extent
             if (
                 d in grid
                 or self.p.is_loop(d)
-                or not (e.is_Integer and is_power_of_2(int(e)))
+                or not (x.is_Integer and is_power_of_2(int(x)))
             ):
-                return None
-        return "*".join(self.block_name(d) for d in dims)
+                # the outermost dim may be a grid or loop block: its rows
+                # are adjacent whatever its block; an inner one must be whole
+                dense = d is dims[0]
+                break
+            stride = stride * x
+        rows = "*".join(self.block_name(d) for d in dims[:-1]) or "1"
+        inner_syms = [ix.sym for ix in self.p.indices if ix.dim is inner]
+        base = expr.subs(dict.fromkeys(inner_syms, 0))
+        return rows, self.block_name(inner), dense, base, addends
 
     @contextlib.contextmanager
     def active(self, prefixes: Iterable[str]) -> Iterator[None]:
@@ -1703,7 +1764,10 @@ class Emitter:
             if k._load_mask:
                 raise AssertionError("ops.scan not supported inside ops.masked")
             wide = [k.scan_broadcast(v, dt) for v, dt in zip(vals, dtypes)]
-            res = k.scan_partial(dtypes, combine, wide, masks)
+            # the scanned dim's own tensor axis: TritonKernel's default is
+            # its first reduction axis, which a tree kernel with two reduce
+            # trees scanning the second does not want
+            res = k.scan_partial(dtypes, combine, wide, masks, dim=k.axis[s.axis])
         else:
             res = k.sort(dtypes, vals, s.stable, s.descending)
         for o, r in zip(values(s.out), res):

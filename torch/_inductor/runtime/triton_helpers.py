@@ -575,6 +575,28 @@ def randn4x(seed, offsets, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def rand4x_rows(seed, bases, LANE: tl.constexpr):
+    """rand4x over each row of a [rows, LANE] block of offsets whose rows are
+    contiguous runs from `bases` ([rows, 1], each a multiple of four): the
+    stream of rand4x over the flattened block when the rows are adjacent,
+    and of any one row otherwise (the row's four-per-round draw)."""
+    bases = bases.to(tl.uint32)
+    seed = tl.min(tl.min(seed + bases * 0, axis=1), axis=0)
+    reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
+    r0, r1, r2, r3 = tl.rand4x(seed, reduced)
+    return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE])
+
+
+@triton.jit
+def randn4x_rows(seed, bases, LANE: tl.constexpr):
+    bases = bases.to(tl.uint32)
+    seed = tl.min(tl.min(seed + bases * 0, axis=1), axis=0)
+    reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
+    r0, r1, r2, r3 = tl.randn4x(seed, reduced)
+    return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE])
+
+
+@triton.jit
 def randint64(seed, offset, low, high):
     r0, r1, _r2, _r3 = tl.randint4x(seed, offset)
     r0 = r0.to(tl.uint64)

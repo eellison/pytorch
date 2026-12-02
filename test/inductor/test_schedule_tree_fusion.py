@@ -18,7 +18,14 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor import metrics
 from torch._inductor.codecache import _load_triton_kernel_from_source
-from torch._inductor.schedule_tree import cost, fusion, loopir, realization, structure
+from torch._inductor.schedule_tree import (
+    configs,
+    cost,
+    fusion,
+    loopir,
+    realization,
+    structure,
+)
 from torch._inductor.schedule_tree.legality import (
     check_edge,
     identity_map,
@@ -1436,7 +1443,21 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         w = torch.randn(4096, device=GPU_TYPE, dtype=torch.bfloat16)
         patch = {"triton.nested_reduction": False}
+        # st-configs' per-thread persistence budget admits the 8 KB row as a
+        # persistent tile: one nest, no re-read, taken on its bytes alone
         out, names, fused, _ = self._decision(fn, (x, w), patch=patch)
+        self.assertEqual(
+            (len(names), len(fused)), (1, 1), [r.why for r in fusion.shadow_log]
+        )
+        self.assertNotIn("re-reads", fused[0].estimate)
+        self._close(out, fn(x, w), dict(rtol=5e-2, atol=5e-1))
+        # the residency term's own case is the looped realization: under a
+        # smaller per-thread register budget the 32-wide lane tile still fits
+        # and the 128-wide row nest loops, re-reading the row (every level
+        # looped would store the amax lane by lane: an amplification decline)
+        no_room = mock.patch.object(configs, "REGS_PER_THREAD", 16)
+        with no_room:
+            out, names, fused, _ = self._decision(fn, (x, w), patch=patch)
         self.assertEqual(
             (len(names), len(fused)), (1, 1), [r.why for r in fusion.shadow_log]
         )
@@ -1447,7 +1468,7 @@ class TestScheduleTreeFusion(TestCase):
         def tiny(device):
             return dataclasses.replace(real(device), l2_bytes=1, regfile_bytes=1)
 
-        with mock.patch.object(cost, "device_constants", tiny):
+        with no_room, mock.patch.object(cost, "device_constants", tiny):
             _, names, fused, declined = self._decision(fn, (x, w), patch=patch)
         self.assertEqual((len(names), fused), (2, []))
         self.assertIn("re-reads 32.0 MB from DRAM", declined[0])
@@ -2459,6 +2480,40 @@ class TestScheduleTreeFusion(TestCase):
         for a, b in zip(out, ref):
             self.assertEqual(a.float(), b.float(), rtol=0.0, atol=0.0)
 
+    # the one-program plan is forced: schedule_tree_min_programs (st-configs'
+    # lever) is gone, and the fusion decision declines a one-program kernel
+    # by occupancy; the scan's own axis is what the plan exercises
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_scan_off_the_last_axis_declines(self):
+        # the census's S5_reduce_then_cumsum_minprog1: a row sum then a
+        # cumsum over the rows, offered as one program. The generalized
+        # layout puts the reduced columns (the lane) last and loops the
+        # scanned rows beside them; TritonKernel.scan scans the last axis,
+        # so the fused kernel scanned the columns (every output wrong,
+        # 4e5 off) or failed to compile. The Emitter now scans the dim's
+        # own axis; a looped scan off the last axis (its carry takes the
+        # last lane along the last axis) is declined by name. Either way
+        # the one-program plan is not taken wrong
+        def fn(x):
+            return torch.cumsum(x.sum(-1), 0)
+
+        x = torch.randn(4096, 512, device=GPU_TYPE)
+        fusion.shadow_log.clear()
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            out, codes = run_and_get_code(torch.compile(fn), x)
+        # the Emitter scans the dim's own axis and the scan's result spans
+        # no loop it sits outside of: the one-program plan is taken and
+        # right (a looped scan off the last axis would be declined by name)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        declined = any("scan along r" in m and "last axis" in m for m in cm.output)
+        self.assertTrue(
+            declined or fused,
+            [(r.status, str(r.why)[:120]) for r in fusion.shadow_log]
+            + [m[:200] for m in cm.output][:3],
+        )
+        self.assertEqual(out, fn(x), rtol=1e-4, atol=1e-2)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
         # the tree splits the row sum of a dropout and reduces across the grid;
@@ -2861,11 +2916,12 @@ class TestScheduleTreeFusion(TestCase):
             c.index_put_([idx], v, accumulate=True)
             return c, d
 
-        # 8192 elements: past the per-program state budget, so each sibling
-        # level is a loop, not a tile
+        # 32768 elements: past the per-thread register budget at eight warps
+        # (persistent_fits: 128 elements per thread), so each sibling level
+        # is a loop, not a tile
         args = (
-            torch.randn(8192, device=GPU_TYPE),
-            torch.randint(0, 16384, (64,), device=GPU_TYPE),
+            torch.randn(32768, device=GPU_TYPE),
+            torch.randint(0, 65536, (64,), device=GPU_TYPE),
             torch.randn(64, device=GPU_TYPE),
         )
         # the post-pass realizes the pair (the lowering crashed) and the hook
@@ -5437,6 +5493,41 @@ class TestLoopIR(TestCase):
         self.assertEqual((cfgs[0]["YBLOCK"], cfgs[0]["XBLOCK"]), (4, 64), cfgs)
         self.assertTrue(all(c["YBLOCK"] == 4 and c["XBLOCK"] >= 64 for c in cfgs), cfgs)
         self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8, 16], cfgs)
+        # the flat-grid MX dual cast (AO_dim0_dim1_mxfp8_floor): x indexes
+        # 32 x 32 tiles, the e8m0 scale store runs one byte per tile along x,
+        # so the store floor asks for 128 tiles (128 K elements) per program;
+        # at 19b4d21389c9 the 64-tile candidates spilled (724 -> 892 us). The
+        # floor is cut to MAX_PROGRAM_ELEMS of tile per program
+        flat = ConfigInputs(
+            grid=[("x", 262144, None)],
+            nests=[Nest(tile=1024, loops=(), live=2, floor=1)],
+            hints={},
+            lane=None,
+            persistent=True,
+            no_x_dim=False,
+            programs=262144,
+            sms=132,
+            elem_bytes=2,
+            store_floor=("x", 128),
+        )
+        cfgs = candidates(flat)
+        self.assertTrue(all(c["XBLOCK"] * 1024 <= 8192 for c in cfgs), cfgs)
+        self.assertEqual(cfgs[0]["XBLOCK"], 8, cfgs)
+        # the held tile (the catalog's _tiled_hold, notes section 7): a lane
+        # of rows on every var the member touches contiguously, the innermost
+        # doubled until about two waves of programs; a var with no
+        # contiguous access gets one row
+        from torch._inductor.schedule_tree.configs import held_tile, persistent_programs
+
+        dev = torch.device(GPU_TYPE)
+        rows = held_tile([4096, 4096], 4, dev)
+        self.assertEqual(rows[0], 32)
+        self.assertGreaterEqual(rows[1], 32)
+        programs = (4096 // rows[0]) * (4096 // rows[1])
+        self.assertLessEqual(programs, 2 * persistent_programs(dev))
+        self.assertGreater(programs * 2, 2 * persistent_programs(dev) // 2)
+        self.assertEqual(held_tile([4096, 2048, 16], 2, dev, [False, True, True])[0], 1)
+        self.assertEqual(held_tile([8, 8], 4, dev), [8, 8])
         self.assertLessEqual(len(cfgs), 8)
         self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
         # sibling nests do not add: the held move's replicated 1024-partial
@@ -5458,7 +5549,10 @@ class TestLoopIR(TestCase):
         cfgs = candidates(held)
         self.assertEqual((cfgs[0]["R0_BLOCK"], cfgs[0]["R1_BLOCK"]), (2048, 1024))
         self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs))
-        # a persistent kernel varies the grid block under the state budget
+        # a persistent kernel varies the grid block while the program fits
+        # REGS_PER_THREAD at the tile's warps (1024 x 3 live: 4 rows of
+        # 16 elements per thread at 8 warps are 48, 8 rows 96 are not), then
+        # the one-warp variant of a program of at most 1024 elements
         per = ConfigInputs(
             grid=[("x", 4096, None)],
             nests=[Nest(tile=1024, loops=(), live=3)],
@@ -5471,7 +5565,7 @@ class TestLoopIR(TestCase):
         )
         cfgs = candidates(per)
         self.assertTrue(all("R0_BLOCK" not in c for c in cfgs))
-        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 1])
+        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 4, 1])
         self.assertEqual(cfgs[-1]["num_warps"], 1)
         # three grid trees: every candidate names ZBLOCK (Inductor's reduction
         # generator never does, which left it None in a 3-D split-move kernel)

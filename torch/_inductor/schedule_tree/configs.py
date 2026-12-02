@@ -25,6 +25,13 @@ from ..runtime.triton_heuristics import _num_warps
 # fp32 values per program: 32 KB of registers, eight resident programs in an
 # H100's 256 KB register file (four at A100's 64 K regs per SM)
 PERSISTENT_STATE_BUDGET = 8192
+# live fp32 values per thread of a persistent program: a quarter of the
+# register file at the generator's eight warps, four such blocks per SM. The
+# per-program budget above admitted a 4096-element tile at live 2 and refused
+# a 1024-element one at live 10, while the thread count scales with the tile
+# up to eight warps: 16 elements per thread of the first (80 live at the
+# QK-norm + RoPE prologue's five, spilling) against four of the second (40)
+REGS_PER_THREAD = 64
 # a looped step streams its tile: the carries persist, the step's loads die
 # with it; 64 regs per thread at 512 threads (the sink backward's lane 256 at
 # 16 warps fits, 512 spills: agent_space/sink/run_cfgs.log)
@@ -57,10 +64,45 @@ def persistent_programs(device: Any) -> int:
     return PERSISTENT_WAVES * DeviceProperties.create(device).multi_processor_count
 
 
+def persistent_fits(elems: int, live: int) -> bool:
+    """Whether a persistent program of `elems` tile elements holding `live`
+    values per element fits REGS_PER_THREAD at the generator's warps for the
+    tile (one per 128 elements, one to eight)."""
+    warps = _num_warps(max(1, elems // 128), max_num_warps=8, min_num_warps=1)
+    return -(-elems // (32 * warps)) * live <= REGS_PER_THREAD
+
+
 def lane_floor(extent_hint: int, elem_bytes: int) -> int:
     """Elements per lane that fetch a full 128-byte line (a 32-lane warp at
     least), capped at the extent."""
     return min(next_power_of_2(extent_hint), max(32, 128 // elem_bytes))
+
+
+def held_tile(
+    ranges: list[int],
+    elem_bytes: int,
+    device: Any,
+    contiguous: list[bool] | None = None,
+) -> list[int]:
+    """Rows per var of a held member's tile (the held move, fusion's
+    _tiled_hold): the lane floor on every var some access runs along (a line
+    of the member's smallest element; a var nobody touches contiguously pays
+    for rows with nothing, so it gets one), then the innermost var doubled,
+    within its extent, until about two waves of programs remain
+    (persistent_programs). The var order is the member's, outer to inner;
+    programs are the product of ceil(extent / rows)."""
+    touched = contiguous if contiguous is not None else [True] * len(ranges)
+    rows = [lane_floor(n, elem_bytes) if c else 1 for n, c in zip(ranges, touched)]
+    if not rows:
+        return rows
+    waves = 2 * persistent_programs(device)
+
+    def programs() -> int:
+        return math.prod(-(-n // r) for n, r in zip(ranges, rows))
+
+    while rows[-1] * 2 <= next_power_of_2(ranges[-1]) and programs() > waves:
+        rows[-1] *= 2
+    return rows
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,6 +156,10 @@ def store_floor_of(store_lane: tuple[str, int, int] | None) -> tuple[str, int] |
 
 
 BYTES_IN_FLIGHT = 16384  # per program and step: Little's law against ~1 us of latency
+# elements of one program's tile that an output-lane floor may ask for: the
+# dim1 cast's [128 x 64] band (16 per thread at 16 warps); the flat-grid dual
+# cast's floor of 64 tiles of 1024 (64 K elements per program) spilled to 15 ms
+MAX_PROGRAM_ELEMS = 8192
 
 
 def _ladder(start: int, limit: int, n: int = 4) -> list[int]:
@@ -156,16 +202,31 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     else:
         varying = free[0][0]
     hint = hints[varying]
-    for p, _ in free:
-        if p != varying:
-            fixed[p] = store[1] if store is not None and p == store[0] else 1
+    # the output lane's floor costs a whole tile per row of its dim (a grid
+    # atom's row is the nest's tile): cut it while the program's tile, at the
+    # lane's floor, exceeds MAX_PROGRAM_ELEMS; a floor cut to 1 is none
+    unit = max((n.tile * (n.floor if n.loops else 1) for n in inp.nests), default=1)
+    unit *= inp.lane[1] if inp.lane is not None and varying == lane else 1
+    for p, h in free:
+        if p == varying:
+            continue
+        block = 1
+        if store is not None and p == store[0]:
+            block = min(store[1], h)
+            while block > 1 and block * unit > MAX_PROGRAM_ELEMS:
+                block //= 2
+        fixed[p] = block
     if inp.lane is not None and varying == lane:
         values = [inp.lane[1] * m for m in (1, 2, 4)]
     else:
         values = [1, 2, 4, 8, 16]
     if store is not None and store[0] == varying:
-        # the output lane floor: the store's run per program fills a line
-        values = [v for v in values if v >= store[1]] or [store[1]]
+        # the output lane floor: the store's run per program fills a line,
+        # cut to MAX_PROGRAM_ELEMS of tile per program
+        floor = store[1]
+        while floor > 1 and floor * unit > MAX_PROGRAM_ELEMS:
+            floor //= 2
+        values = [v for v in values if v >= floor] or [floor]
     kept = [v for v in values if v <= hint and (v <= waves or v == values[0])]
     # a floor above the dim's extent is the extent (the whole dim per program)
     return [{**fixed, varying: v} for v in kept or [hint]]
@@ -200,8 +261,7 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     if inp.persistent:
         for g in grids:
             ge = math.prod(g.values())
-            state = max((_nest_state(ge, n, {}, inp) for n in inp.nests), default=ge)
-            if out and state > budget:
+            if out and not all(persistent_fits(ge * n.tile, n.live) for n in inp.nests):
                 continue
             elems = ge * max((n.tile for n in inp.nests), default=1)
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
@@ -316,12 +376,16 @@ def _unique(configs: list[dict[str, int]]) -> list[dict[str, int]]:
     return out
 
 
-def live_estimate(reductions: list[str | None], shared_reads: int) -> int:
+def live_estimate(reductions: list[str | None], loaded: int) -> int:
     """Live fp32 values per tile element of one persistent loop nest: its
-    reductions' accumulators plus the loaded buffers two or more of its
-    members read (one CSE'd tile each); at least two (a load and a result)."""
+    reductions' accumulators plus the tiles one member's body holds loaded
+    at once (its reads: the QK-norm + RoPE prologue reads its row twice and
+    gathers cos and sin, four tiles, where counting only the buffers two
+    members share said none and the 32-head tile of 4096 elements sat at the
+    budget: 149 us against Inductor's 120, 128 with the heads looped); at
+    least two (a load and a result)."""
     acc = sum(ACC_WIDTH.get(r, 1) for r in reductions if r is not None)
-    return max(2, acc + shared_reads)
+    return max(2, acc + loaded)
 
 
 def step_live(reductions: list[str | None]) -> int:
@@ -332,12 +396,16 @@ def step_live(reductions: list[str | None]) -> int:
 
 __all__ = [
     "BYTES_IN_FLIGHT",
+    "MAX_PROGRAM_ELEMS",
     "SECTOR_LINE",
     "ConfigInputs",
     "Nest",
     "LOOP_STATE_BUDGET",
     "PERSISTENT_STATE_BUDGET",
+    "persistent_fits",
+    "REGS_PER_THREAD",
     "candidates",
+    "held_tile",
     "lane_floor",
     "live_estimate",
     "persistent_programs",
