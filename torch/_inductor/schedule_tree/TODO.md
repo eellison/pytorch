@@ -64,6 +64,26 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    a column-sum finalize producing wrong values, an illegal memory access,
    load-mask mismatches.
 
+## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
+
+Named declines the per-nest budgets do not replace; each goes when the
+arbiter (`eellison/st-arbiter`) prices the plan it holds back. No threshold
+is to be invented in their place.
+
+- `realization._realize_generalized_levels`: "N sibling levels of pointwise
+  members (no cost model)" (pointwise members on three or more sibling
+  levels). Lifted with per-nest scoping and the per-thread budget in place,
+  A_rope_packed_qkv went 106 -> 3985 us on the catalog's remote run
+  (st-cfg2 val1, 2026-12-02); no priced input explains it. The arbiter
+  prices a pointwise program over sibling tiles; the decline goes then.
+- The serial-steps cap (> 1024 dependent loop steps per program) retired
+  on the integration branch into the cost model's latency term
+  (cost.py `latency_bytes`, GUARDS "latency"); T4b_Q4_row_col_fp8_minprog1
+  stays declined there. Nothing of it remains in the realizer.
+- `realization.unconfigured`'s looped-tree arms are retired (every looped
+  tree has an owned block); its one-program pinned arm stays for plans of
+  another realizer's (this realizer caps every floor at the extent).
+
 ## Not started
 
 7. Delete the other planners the same way: combo kernels, split/sub-parent

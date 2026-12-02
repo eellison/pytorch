@@ -40,8 +40,8 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 
 from ..virtualized import V
-from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
-from .realization import tensor_axes, TILE_ELEMS
+from .configs import ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
+from .realization import autotune_candidates, tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
 
 
@@ -501,10 +501,14 @@ def kernel_cost(
             own = [a for a in m.parallel if a not in kernel.grid]
             cols += math.prod(hint(kernel.sizes[a]) for a in own) if own else 1
 
-    # the config generator's primary pick (configs.candidates: every nest at
-    # its widest block under the budget) when the realization is configured:
-    # the realized blocks and warps the terms read
-    primary = candidates(plan.configs)[0] if plan.configs is not None else {}
+    # the autotuner's list for a configured realization
+    # (realization.autotune_candidates: the structural candidates, which the
+    # runtime runs as given, then Inductor's configs under the floors); its
+    # first entry is the primary the terms read. The autotuner may pick any
+    # entry: a term that depends on the block prices the primary, the one
+    # the generator sized by the nests' budgets
+    pickable = autotune_candidates(real)
+    primary = pickable[0] if pickable else {}
 
     def known_block(prefix: str) -> int | None:
         """The block the realization owns along a dim: a persistent tile's

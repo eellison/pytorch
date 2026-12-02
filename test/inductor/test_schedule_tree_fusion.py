@@ -889,6 +889,55 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
             self._check(fn, (x,), 1, 1, dict(rtol=0, atol=0), ref=ref)
 
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_autotune_candidates_match_the_decorator(self):
+        # the cost model reads realization.autotune_candidates: the same
+        # union the decorator writes (the structural candidates, then
+        # Inductor's configs under the floors), so the primary it prices is
+        # the first config the autotuner receives. The three-nest LayerNorm
+        # (test_three_nest_looped) is a configured looped kernel
+        from torch._inductor.schedule_tree.realization import autotune_candidates
+
+        N, C = 64, 640
+        x = torch.randn(N, C, 9, 9, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(C, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (C,), w, b, 1e-6).to(torch.bfloat16)
+
+        reals = []
+        orig = fusion.realize_inductor
+
+        def hook(*a, **kw):
+            real, why = orig(*a, **kw)
+            if real is not None and getattr(real, "inductor", None) is not None:
+                if real.inductor.configs is not None:
+                    # under the graph (the hints read V.graph.sizevars)
+                    reals.append(autotune_candidates(real))
+            return real, why
+
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            with unittest.mock.patch.object(fusion, "realize_inductor", hook):
+                torch.compile(fn)(x, w, b)
+        recs = [
+            r
+            for r in fusion.shadow_log
+            if r.status != "fallback" and r.fingerprint and r.fingerprint.get("configs")
+        ]
+        self.assertTrue(recs and reals, (len(recs), len(reals)))
+        fp = recs[-1].fingerprint
+        own = list(fp["configs"])
+        seen = {tuple(sorted(c.items())) for c in own}
+        listed = own + [
+            c
+            for c in fp.get("inductor_configs") or []
+            if tuple(sorted(c.items())) not in seen
+        ]
+        self.assertEqual(reals[-1], listed)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_constant_store_under_lane_mask(self):
         # BB pointwise_9a63444680ea / pointwise_0e23e54703ef: a `full([1, 1])`
@@ -1478,13 +1527,16 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), len(fused)), (1, 1))
         self.assertIn("re-reads 2.9 MB on chip", fused[0].estimate)
         self._close(out, q2b_colgroups128(x), dict(rtol=0.5, atol=0.0))
-        real_candidates = cost.candidates
+        real_candidates = cost.autotune_candidates
 
-        def one_lane(inp):
-            first, *rest = real_candidates(inp)
+        def one_lane(real):
+            cands = real_candidates(real)
+            if not cands:
+                return cands
+            first, *rest = cands
             return [{**first, "XBLOCK": 1}, *rest]
 
-        with unittest.mock.patch.object(cost, "candidates", one_lane):
+        with unittest.mock.patch.object(cost, "autotune_candidates", one_lane):
             out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
         self.assertEqual((len(names), fused), (2, []))
         self.assertTrue(declined and "amplification (" in declined[0], declined)
@@ -1882,12 +1934,11 @@ class TestScheduleTreeFusion(TestCase):
         sinks.requires_grad_()
         args = (scores, sinks, dy)
         fusion.shadow_log.clear()
-        # the fusion decision's guards and margin lifted, and the realizer's loop-tree
-        # limit; its lane rule still declines the plain fuse, so the
-        # grid-reduce spelling (the chunked partial store this test pins) is
-        # the one taken
-        looped = mock.patch.object(realization, "MAX_LOOPED_TREES", 9)
-        with looped, mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
+        # the fusion decision's guards and margin lifted (the realizer's
+        # loop-tree limit is retired); its lane rule still declines the plain
+        # fuse, so the grid-reduce spelling (the chunked partial store this
+        # test pins) is the one taken
+        with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
             out, codes = run_and_get_code(torch.compile(fn), *args)
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
         self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
@@ -2230,7 +2281,6 @@ class TestScheduleTreeFusion(TestCase):
     def test_mix_order_policy_internal_error(self):
         # an error inside planning is a named decline, not a failed compile:
         # the pair stays the planner's kernel
-        from torch._inductor.schedule_tree import realization
 
         x = torch.randn(32768, 768, device=GPU_TYPE)
 
@@ -2579,6 +2629,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, fn(x), rtol=1e-4, atol=1e-2)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(
+        os.environ,
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
+    )
     def test_rng_retile_bitwise(self):
         # the tree splits the row sum of a dropout and reduces across the grid;
         # the stream offset is index-derived, so a re-tiled rand draws the same
@@ -2586,7 +2640,9 @@ class TestScheduleTreeFusion(TestCase):
         # compile's (the split sums differ by summation order only). The
         # emitted re-tile is this test's, not the decision (the fusion decision keeps
         # Inductor's kernels: the column sum's split leaves 32 programs under
-        # a wave), so the guards and margin are lifted.
+        # a wave), so the guards and margin are lifted and the split plan is
+        # preferred (the unsplit one-program plan is realizable since the
+        # looped-tree stopgap retired; the guards decline it in practice).
         def fn(x):
             t = torch.nn.functional.dropout(x, 0.5, training=True)
             return t, t.sum(-1), t.sum(0)
@@ -2598,9 +2654,11 @@ class TestScheduleTreeFusion(TestCase):
         torch._dynamo.reset()
         torch.manual_seed(0)
         # one tree kernel: the dropout and both sums, the column sum reduced
-        # across the row blocks, its finalize a graph node (MO2)
+        # across the row blocks, its finalize a wrapper graph node (MO2); with
+        # the looped-tree limit retired the kernel loops the rows and the
+        # column blocks (no finalize kernel), one kernel in all
         with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
-            cfn = self._check(fn, (x,), 2, 2, ref=ref)
+            cfn = self._check(fn, (x,), 1, 1, ref=ref)
         torch.manual_seed(0)
         self.assertTrue(torch.equal(cfn(x)[0], ref[0]))
         rec = next(r for r in fusion.shadow_log if r.realizer != "inductor")
@@ -2800,8 +2858,7 @@ class TestScheduleTreeFusion(TestCase):
 
         t = torch.randn(1000, 128, 169, device=GPU_TYPE)
         # the emitted accumulator is this test's, not the decision: forced
-        lanes = mock.patch.object(realization, "MIN_LANES", 1)
-        with lanes, mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
+        with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
             self._check(f, (t,), 1, 1, tol=dict(rtol=1e-3, atol=1e-1))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
@@ -3022,7 +3079,6 @@ class TestScheduleTreeFusion(TestCase):
         # coalescing analysis asserted (CantSplit 65 by 3 on static shapes),
         # an internal-error decline with a fallback; it is a named decline now
         from torch._inductor.codegen.simd import CantSplit
-        from torch._inductor.schedule_tree import realization
 
         def f(x):
             v = torch.relu(x)
@@ -5507,6 +5563,24 @@ class TestLoopIR(TestCase):
         self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
         self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
         self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs
+        # the split channel statistics (BB_SLOW_ROWS.md): a 16-row chunk
+        # pinned on y, a 32-channel lane on x, two spatial loops of 28 under
+        # them. The chunk is the grid's block, not the nest's tile: the
+        # innermost loop gets a real block (the 512-element slab per step was
+        # a 2 KB dependent load, 784 of them per CTA)
+        split = ConfigInputs(
+            grid=[("x", 2048, None), ("y", 16, 16)],
+            nests=[Nest(tile=1, loops=("r0_", "r1_"), live=3, floor=1)],
+            hints={"r0_": 32, "r1_": 32},
+            lane=("x", 32),
+            persistent=False,
+            no_x_dim=False,
+            programs=8192,
+            sms=132,
+            elem_bytes=4,
+        )
+        cfgs = candidates(split)
+        self.assertGreaterEqual(cfgs[0]["R1_BLOCK"], 8, cfgs)
         # mix-order's forced-mode BB rows: a chunk pinned on a grid dim of
         # extent 1 (one program). check_config refuses any block but 1 at
         # numel 1 (TritonKernel spells the index as a scalar): no candidate
@@ -5577,6 +5651,18 @@ class TestLoopIR(TestCase):
         cfgs = candidates(flat)
         self.assertTrue(all(c["XBLOCK"] * 1024 <= 8192 for c in cfgs), cfgs)
         self.assertEqual(cfgs[0]["XBLOCK"], 8, cfgs)
+        # a store run of 48 bytes asks for 2.67 rows: the floor is a power of
+        # two (the integration sweep's R1_BLOCK = 10 and R0_BLOCK = 3 crashed
+        # in Triton), and the generator's exit asserts every block is
+        from torch._inductor.schedule_tree.configs import store_floor_of
+
+        self.assertEqual(store_floor_of(("YBLOCK", 48, 1)), ("y", 4))
+        self.assertEqual(store_floor_of(("YBLOCK", 13, 1)), ("y", 16))
+        odd = dataclasses.replace(
+            inp, grid=[("x", 16, None), ("y", 64, None)], store_floor=("y", 10)
+        )
+        cfgs = candidates(odd)
+        self.assertTrue(all(c["YBLOCK"] in (16, 64) for c in cfgs), cfgs)
         # the held tile (the catalog's _tiled_hold, notes section 7): a lane
         # of rows on every var the member touches contiguously, the innermost
         # doubled until about two waves of programs; a var with no
@@ -5629,8 +5715,9 @@ class TestLoopIR(TestCase):
         )
         cfgs = candidates(per)
         self.assertTrue(all("R0_BLOCK" not in c for c in cfgs))
-        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 4, 1])
-        self.assertEqual(cfgs[-1]["num_warps"], 1)
+        # (no one-warp variant: 1024 x 3 live is 96 values per thread on one warp)
+        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 4])
+        self.assertTrue(all(c["num_warps"] == 8 for c in cfgs), cfgs)
         # three grid trees: every candidate names ZBLOCK (Inductor's reduction
         # generator never does, which left it None in a 3-D split-move kernel)
         three = dataclasses.replace(

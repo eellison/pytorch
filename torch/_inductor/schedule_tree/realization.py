@@ -18,6 +18,7 @@ seed the planner refines the atom with.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import math
@@ -35,12 +36,18 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
+from ..runtime.hints import (
+    DeviceProperties,
+    get_warp_size,
+    ReductionHint,
+    TRITON_MAX_BLOCK,
+)
 from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
+    candidates,
     ConfigInputs,
     lane_floor,
     live_estimate,
@@ -157,46 +164,21 @@ class Realization:
 
 
 TILE_ELEMS = 2048  # Inductor's reduction configs size a tile about this large
-# a looped generalized kernel with more looped trees than this has configs
-# nobody owns (the autotuner halves their blocks to fit its tile budget); the
-# realization-owned config generator retires this
-MAX_LOOPED_TREES = 1
-MIN_LANES = 16  # half a sector of 2-byte lanes
 
 
 def unconfigured(real: Realization) -> str | None:
-    """A looped generalized realization whose configs the realizer does not
-    own yet, by name: more looped trees than the autotuner's configs name,
-    or a looped tree with no pinned block left fewer lanes than MIN_LANES by
-    the pinned blocks under Inductor's tile budget (the autotuner halves the
-    unpinned block to fit: the GPT-OSS sink backward's 1025-lane row sum
-    beside a 1024-wide tile ran in 2-lane steps, 17x)."""
+    """A generalized realization the autotuner cannot run, by name: a pinned
+    block on a one-program grid (check_config: numel == 1 => BLOCK == 1; the
+    realizer caps every floor at its dim's extent, so this names a plan of
+    another realizer's). The looped-tree arms this held (more looped trees
+    than Inductor's configs name; a looped tree left too few lanes by the
+    pinned blocks) are retired: the realization names every looped tree's
+    block (configs.candidates: per-nest budgets, the lane floor)."""
     plan = real.inductor
-    # the autotuner refuses a block over a dim of extent 1 (check_config:
-    # numel == 1 => BLOCK == 1); a pinned block there is a plan it cannot run
     if math.prod(_hint(g.dim.extent) for g in real.grid) == 1:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
-    if not plan.generalized or plan.persistent:
-        return None
-    if plan.configs is not None:
-        # the realization generates this kernel's configs (per-nest budgets,
-        # the lane floor): every looped tree has an owned block
-        return None
-    if len(real.looped) > MAX_LOOPED_TREES:
-        return f"{len(real.looped)} looped trees in a generalized kernel are not configured yet"
-    for d in real.looped:
-        key = f"{d.name.upper()}BLOCK"
-        if key in plan.min_blocks:
-            continue
-        others = math.prod(int(b) for k, b in plan.min_blocks.items() if k != key)
-        lanes = max(1, TILE_ELEMS // max(1, others))
-        if lanes < MIN_LANES:
-            return (
-                f"looped {d.name} is left {lanes} lanes under the pinned blocks"
-                f" {dict(plan.min_blocks)}: not configured yet"
-            )
     return None
 
 
@@ -689,6 +671,94 @@ def _inductor_shaped_configs(
     return inputs, store_lane
 
 
+def inductor_list(
+    plan: InductorPlan,
+    size_hints: dict[str, int],
+    reduction_hint: Any,
+    triton_meta: Any,
+    inductor_meta: dict[str, Any],
+) -> list[dict[str, int]]:
+    """Inductor's generator on the hints the old path passed it (a
+    persistent kernel's one collapsed reduction hint), its configs put
+    through the old path's floors (chunk, lane, tiles); the tile kwargs go
+    (the tile is a body constant of that value); [] when the hints name
+    reduce trees Inductor's generator does not. The decorator unions this
+    list with the structural candidates (triton_emit.heuristics_decorator);
+    `autotune_candidates` offers the same union to the cost model."""
+    from ..runtime.triton_heuristics import (
+        _enforce_reduction_config_block_minimums,
+        _persistent_reduction_configs,
+        _reduction_configs,
+    )
+
+    hints = dict(size_hints)
+    if plan.persistent_hint is not None:
+        for p in [p for p in hints if prefix_is_reduction(p)]:
+            hints.pop(p)
+        hints["r0_"] = plan.persistent_hint
+    # Inductor's reduction generator names x and y blocks and r0_ / r1_
+    # (never ZBLOCK): with a z tree there is no list to be a superset of
+    if "z" in hints or any(
+        prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
+    ):
+        return []
+    meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
+    if meta.get("no_x_dim"):
+        hints["x"] = 1
+    cfgs: list[Any]
+    if plan.persistent:
+        cfgs = _persistent_reduction_configs(hints, reduction_hint, meta, triton_meta)
+    else:
+        num_dynamic = sum("ks" in k for k in triton_meta["signature"])
+        cfgs = _reduction_configs(
+            size_hints=hints,
+            inductor_meta=meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
+        )
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    floors = {**plan.min_blocks, **tiles}
+    enforced: list[Any] = _enforce_reduction_config_block_minimums(
+        copy.deepcopy(cfgs), hints, {"min_blocks": floors}
+    )
+    return [
+        {
+            **{k: v for k, v in c.kwargs.items() if k not in tiles},
+            "num_warps": c.num_warps,
+            "num_stages": c.num_stages,
+        }
+        for c in enforced
+    ]
+
+
+def autotune_candidates(real: Realization) -> list[dict[str, int]]:
+    """The configs the autotuner picks among for a configured generalized
+    kernel, as the decorator lists them: the structural candidates first
+    (explicit configs, which the runtime runs as given: no floor or tile
+    budget rewrites them), then Inductor's own configs under the floors,
+    deduplicated. Its first entry is the realized primary the cost terms
+    read. Hints are the dims' power-of-two extents (a dynamic kernel's
+    signature is approximated as static: num_dynamic 0)."""
+    plan = real.inductor
+    if plan.configs is None:
+        return []
+    own = candidates(plan.configs)
+    hints = {d.name: next_power_of_2(_hint(d.extent)) for d in real.dims}
+    features = plan.kernel_kwargs.get("features")
+    reduction_hint = (
+        features.get_reduction_hint() if features is not None else ReductionHint.DEFAULT
+    )
+    meta = {"min_blocks": dict(plan.min_blocks), "no_x_dim": plan.no_x_dim}
+    # the generator reads the device's properties off triton_meta, as the
+    # decorator's triton_meta carries them; the signature is the static one
+    nodes = list(features.scheduler_nodes()) if features is not None else []
+    device = nodes[0].get_device() if nodes else V.graph.get_current_device_or_throw()
+    triton_meta = {"signature": {}, "device": DeviceProperties.create(device)}
+    theirs = inductor_list(plan, hints, reduction_hint, triton_meta, meta)
+    seen = OrderedSet([tuple(sorted(c.items())) for c in own])
+    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+
+
 def _launch_axes(layout: list[Any]) -> list[tuple[int, str]]:
     """(launch axis, prefix) of the layout's grid trees: the realizer's launch."""
     return [(g, p) for p, _, g in layout if g is not None]
@@ -1013,11 +1083,36 @@ def _realize_generalized_levels(
             roles_atom[a] = role if roles_atom.get(a, role) == role else "seq"
             if roles_atom[a] == "tile":
                 tiles *= next_power_of_2(int(extent))
+    # the nests' specs from the final roles: a later path can turn a shared
+    # level from tile to seq (a seq level is always valid), and a spec built
+    # before that would keep the old tile product and miss the new loop
+    for path in paths:
+        under = [m for m, p in placed if p == path[: len(p)]]
+        rtypes = [m.rtype for m in under if m.is_reduction]
+        nest_live = live_estimate(rtypes, loaded_tiles(under))
+        # the chunk is the grid's block (the generator's pinned YBLOCK), not
+        # the nest's tile: counted in both, the split channel statistics'
+        # 16-row chunk entered the state as 256 and every reduce level got
+        # block 1 (BB_SLOW_ROWS.md: 784 dependent steps of a 2 KB slab per
+        # CTA, 100-330 GB/s)
+        tiles = 1
+        rest = [a for a in path if a not in lo_atoms]
+        for a in rest:
+            if roles_atom[a] == "tile":
+                tiles *= next_power_of_2(int(kernel.sizes[a]))
         seq = [a for a in rest if roles_atom[a] == "seq"]
         nest_specs.append((seq, tiles, step_live(rtypes), nest_live))
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
+    if n_r > 2 and not any(m.is_reduction for m in members):
+        # a stopgap (TODO.md, "Stopgaps still standing"): pointwise members
+        # on three or more sibling levels, which the per-nest budgets do not
+        # price (A_rope_packed_qkv: 106 us -> 3985 us with this lifted,
+        # per-nest scoping and the per-thread budget in place). Its
+        # replacement is the arbiter (eellison/st-arbiter); no threshold
+        # stands in for it here
+        return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # a level a member iterates but does not reduce, nested inside a level
     # it reduces, must be a tile for it: its carry across the outer loop
     # has no slot for a dim the inner loop steps through in chunks (the
@@ -1036,11 +1131,6 @@ def _realize_generalized_levels(
                         f"{m.name} reduces {a} across the nested loop {b} it iterates:"
                         f" {b} must be a tile for it, and its tile does not fit"
                     )
-    if n_r > 2 and not any(m.is_reduction for m in members):
-        # pointwise members on three or more sibling levels: no reduction
-        # to scope, and no cost model for the levels' tiles and loops yet
-        # (A_rope_packed_qkv: 106 us -> 4 ms on the weird catalog)
-        return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
     # the lane's group leads the levels, innermost first: a reduce atom that
