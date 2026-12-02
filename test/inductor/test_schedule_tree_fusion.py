@@ -27,6 +27,7 @@ from torch._inductor.schedule_tree.structure import (
     terms,
     WHOLE,
 )
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -725,6 +726,42 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(fused, [], [r.estimate for r in fused])
         self.assertTrue(declined and "under the margin" in declined[0], declined)
         self._close(out, f(x, s, m), dict(rtol=1e-5, atol=1e-5))
+
+    def test_mo2_split_reduction_in_scheduler(self):
+        # MO2 step 1: a column sum split in the scheduler into a [16, 768]
+        # fp32 partial node and the second stage in the original buffer;
+        # Inductor's own codegen then emits the pair (no tree), the numerics
+        # hold and the partial is an ordinary buffer
+        from torch._inductor.scheduler import Scheduler
+
+        x = torch.randn(4096, 768, device=GPU_TYPE)
+
+        def fn(x):
+            return (x * 2).sum(0)
+
+        orig = Scheduler.fuse_nodes
+        seen = []
+
+        def fuse_nodes(self, nodes):
+            for n in list(nodes):
+                if n.is_reduction() and isinstance(n, SchedulerNode):
+                    pnode = fusion.split_reduction_in_scheduler(self, n, 16)
+                    nodes.insert(nodes.index(n), pnode)
+                    seen.append((pnode.get_name(), n.get_name()))
+                    break
+            return orig(self, nodes)
+
+        with (
+            inductor_config.patch(
+                {"split_reductions": False, "triton.schedule_tree_fusion": False}
+            ),
+            mock.patch.object(Scheduler, "fuse_nodes", fuse_nodes),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(len(seen), 1, seen)
+        self._close(out, fn(x), dict(rtol=1e-4, atol=1e-3))
+        self.assertEqual(len(kernel_names(codes)), 2, kernel_names(codes))
+        self.assertIn("(16, 768)", codes[0])
 
     def test_hook_adds_no_guards(self):
         # the terms read hints: a dynamic-rows T6 has the same guard set

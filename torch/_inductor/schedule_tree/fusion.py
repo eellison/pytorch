@@ -15,21 +15,25 @@ import itertools
 import logging
 import os
 import traceback
+from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
+import torch
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from .. import config, ir, metrics
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
     MixOrderReduction,
+    NodeUser,
     Scheduler,
     SchedulerNode,
 )
-from ..utils import Placeholder
+from ..utils import Placeholder, sympy_product
 from ..virtualized import V
 from . import cost
 from .loopir import verify_combo
@@ -310,6 +314,119 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
         snode.node.get_default_sizes_body.clear_cache(snode.node)  # type: ignore[union-attr]
 
     return restore
+
+
+def split_reduction_in_scheduler(
+    scheduler: Scheduler, snode: SchedulerNode, parts: int
+) -> SchedulerNode:
+    """MO2: split a reduction node's reduction into `parts` chunks in the
+    scheduler, the inverse of cancel_reduction_split (MIXORDER_FP_PLAN.md
+    section 5). A new partial buffer `[parts, *ranges]` (fp32 for a half
+    dtype, each program's partial one contiguous row, the chunk's tail masked
+    by Inductor's multilayer loader) gets its own SchedulerNode, registered
+    with the graph and the scheduler and placed before `snode`; `snode`'s own
+    buffer becomes the second stage in place, the same name, layout and
+    consumers, a plain reduction over `parts` with Inductor's own
+    `create_multilayer` dtypes. No new node kind: the finalize fuses by the
+    scheduler's rules (siblings horizontally, their casts as epilogues). The
+    original form is kept on the buffer for a later re-split with another
+    `parts` (_tune_chunk). Returns the partial's node; the caller puts it in
+    its node list before `snode`."""
+    buf = snode.node
+    if not isinstance(buf, ir.ComputedBuffer) or not isinstance(buf.data, ir.Reduction):
+        raise AssertionError(f"{snode.get_name()}: not a reduction node")
+    red = buf.data
+    if buf._original_inner_fn is not None:
+        inner_fn = buf._original_inner_fn
+        ranges, rranges = (
+            list(buf._original_ranges),
+            list(buf._original_reduction_ranges),
+        )  # type: ignore[arg-type]
+    else:
+        inner_fn, ranges, rranges = (
+            red.inner_fn,
+            list(red.ranges),
+            list(red.reduction_ranges),
+        )
+    device, rtype, dst_dtype = red.device, red.reduction_type, red.dtype
+    numel = sympy_product(rranges)
+    block = FloorDiv(numel + (parts - 1), parts)
+    default = ir.Reduction.default_value(rtype, dst_dtype)
+    wrapper = ir.Reduction._multilayer_wrap_loader(
+        inner_fn, rranges, numel, parts, block, default
+    )
+
+    def partial_fn(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
+        # the partial's index is [part, *ranges]; the loader wants [*ranges, part]
+        return wrapper([*index[1:], index[0]], rindex)
+
+    inter_dtype = (
+        torch.float32 if dst_dtype in (torch.float16, torch.bfloat16) else dst_dtype
+    )
+    partial = ir.Reduction(
+        device=device,
+        dtype=inter_dtype,
+        inner_fn=partial_fn,
+        ranges=[parts, *ranges],
+        reduction_ranges=[block],
+        reduction_type=rtype,
+        src_dtype=red.src_dtype,
+        reduction_hint=red.reduction_hint,
+    )
+    pbuf = ir.ComputedBuffer(
+        name=None,
+        layout=ir.FixedLayout(device, inter_dtype, [parts, *ranges]),
+        data=partial,
+    )
+    pbuf.origins = OrderedSet(buf.origins)
+    pbuf.origin_node = buf.origin_node
+    name = V.graph.register_buffer(pbuf, set_name=True)
+    V.graph.register_operation(pbuf)
+    loader = pbuf.make_loader()
+
+    def second_fn(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
+        return loader([rindex[0], *index])
+
+    buf.data = ir.Reduction(
+        device=device,
+        dtype=dst_dtype,
+        inner_fn=second_fn,
+        ranges=ranges,
+        reduction_ranges=[parts],
+        reduction_type=rtype,
+        src_dtype=inter_dtype,
+        reduction_hint=ir.Reduction._multilayer_second_step_hint(
+            parts,
+            V.graph.sizevars.optimization_hint(sympy_product(ranges)),
+            red.reduction_hint,
+        ),
+    )
+    # the unsplit form, for a re-split; not Inductor's own split (no _split_size)
+    buf._split_size = None
+    buf._original_inner_fn, buf._original_ranges, buf._original_reduction_ranges = (
+        inner_fn,
+        ranges,
+        rranges,
+    )
+    buf.get_default_sizes_body.clear_cache(buf)
+    snode._compute_attrs()
+    snode.clear_read_writes_dependent_caches()
+    pnode = scheduler.create_scheduler_node(pbuf)
+    if not isinstance(pnode, SchedulerNode):
+        raise AssertionError(f"{name}: {type(pnode).__name__}")
+    scheduler.name_to_node[pnode.get_name()] = pnode
+    scheduler.name_to_fused_node[pnode.get_name()] = pnode
+    out = pnode.outputs[0]
+    out.users = [NodeUser(snode, can_inplace=False, is_weak=False)]
+    scheduler.name_to_buf[name] = out
+    pnode.ancestors = OrderedSet(snode.ancestors)
+    pnode.min_order = pnode.max_order = snode.min_order
+    for n in scheduler.nodes:
+        if n is snode or snode.get_name() in n.ancestors:
+            n.ancestors.add(pnode.get_name())
+    scheduler.node_to_stream[pnode] = scheduler.get_node_stream(snode)
+    scheduler.node_to_mempool[pnode] = scheduler.node_to_mempool.get(snode)
+    return pnode
 
 
 def _triton_backend(

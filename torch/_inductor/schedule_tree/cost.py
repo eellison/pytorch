@@ -18,7 +18,7 @@ is the partials written and read back and the finalizes' launches. The
 guards read the candidate alone: amplification (no access amplified by a
 launch's worth of sectors), occupancy (a wave of programs within the
 margin), latency (its dependent round trips within the margin of its
-bandwidth time), state (a program's registers within one SM's). Five
+bandwidth time), state (a program's registers within one SM's). Six
 measured constants, each set by a microbenchmark and by no case; everything reads
 size hints and the hook never guards on shapes.
 """
@@ -54,13 +54,11 @@ L2_BYTES: int | None = None  # overrides the device's L2 size (tests)
 # the bytes currency's rate: what a streaming kernel moves per second on an
 # H100 (T6's row kernel, 50 MB in 22.6 us; peak is 3.35 TB/s)
 BANDWIDTH = 2.4e12
-# one dependent global-memory round trip as a streaming kernel's programs
-# see it: between the idle latency (0.36 us, a pointer chase alone) and a
-# chase starved beside a bandwidth-bound kernel (10 us), both
-# agent_space/remote_bundle/latency_bench.py on an H100; a kernel's own
-# loads queue behind its own traffic, and T6 bf16's fused kernel (43.7 us
-# for 23.3 register-file rounds x 2 passes) and T1's (1.3 us a round) put
-# it at about 2 us. The one constant a kernel sets, not a microbenchmark.
+# one dependent global-memory round trip under a streaming load: a pointer
+# chase beside a bandwidth-bound kernel on another stream, 2.03 us on an
+# H100 (agent_space/remote_bundle/latency_bench.py; 0.16 us idle). The
+# kernels of the decision table imply the same round (T6 bf16's fused
+# kernel: 43.7 us for 23.3 register-file rounds), a check, not the source.
 ROUND_SECONDS = 2.0e-6
 # a kernel's fixed cost in a stream: latency_bench.py's one-store kernel is
 # 0.9 us of GPU time, and T7's three ~6 us kernels fused into one saved
@@ -72,7 +70,7 @@ LAUNCH_SECONDS = 3.0e-6
 # its own and retires this
 FINALIZE_SECONDS = 6.0e-6
 # the guards, by name; a test lifts one to show what it alone declines
-GUARDS = ("amplification", "occupancy", "latency", "state")  # latency: a cost in added
+GUARDS = ("amplification", "occupancy", "latency", "state")
 
 
 @dataclasses.dataclass(frozen=True)
