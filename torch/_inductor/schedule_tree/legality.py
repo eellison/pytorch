@@ -140,6 +140,11 @@ def strided_write(p: Member, windex: sympy.Expr, cmp: Cmp):
             return f"write depends on non-parallel atom {atom}"
         if not cmp.leq(1, coefs[s]):
             return f"non-positive write stride on {atom}"
+        if cmp.eq(size, 1):
+            # a size-1 split is identically 0: it addresses nothing and takes
+            # no part in the strides' disjointness (dynamic shapes spell such
+            # a digit at a place like (s//128)/Max(1, s//128))
+            continue
         slots.append((coefs[s], size, atom))
     strides = cmp.order([s for s, _, _ in slots])
     if strides is None:
@@ -241,6 +246,13 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         if lin is None:
             return f"{c.name} reads {buf} nonlinearly", maps
         r0, coefs = lin
+        # a size-1 consumer split is identically 0: its term addresses nothing
+        # (the producer's rule in strided_write, mirrored)
+        coefs = {
+            sym: coef
+            for sym, coef in coefs.items()
+            if not cmp.eq(cmp.div(dict(c.var_splits[csyms[sym][0]])[csyms[sym][1]], csyms[sym][1]), 1)
+        }
         off = cmp.sv.simplify(r0 - w0)
         if off.free_symbols & OrderedSet(csyms):
             return f"{c.name} reads {buf} at a non-static offset {off}", maps
