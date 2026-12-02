@@ -566,6 +566,7 @@ class NestedReduction:
         # R0_BLOCK and accumulation order.
         return (
             config.triton.nested_reduction
+            and not _nested_planner_retired()
             and _is_gpu_triton_backend(outer_node, grouped_node)
             and not outer_node.has_strict_reduction()
             and not grouped_node.has_strict_reduction()
@@ -5315,6 +5316,18 @@ class GroupedSchedulerNode(BaseSchedulerNode):
     def can_fuse(cls, producer: BaseSchedulerNode, consumer: BaseSchedulerNode) -> bool:
         # GroupedSchedulerNode cannot be fused with another node
         return False
+
+
+def _nested_planner_retired() -> bool:
+    """With the schedule tree's post-pass taking pairs ("take_all"), the
+    nested-reduction planner stands down: a dependent reduction pair reaches
+    the tree's split move and fusion decision instead of a
+    FusedNestedReductions the post-pass cannot see. "additive" and "replace"
+    keep the planner (the tree adds fusions, or re-emits the fuser's grouping)."""
+    return (
+        config.triton.schedule_tree_fusion
+        and config.triton.schedule_tree_mode == "take_all"
+    )
 
 
 def _is_schedule_tree_node(

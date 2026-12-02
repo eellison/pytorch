@@ -375,6 +375,37 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    @inductor_config.patch({"triton.nested_reduction": True})
+    def test_nested_planner_stands_down(self):
+        # rmsnorm + block amax is the nested planner's pair (small dim in r).
+        # With the tree's post-pass taking pairs the planner stands down and
+        # the tree's split move fuses the same two reductions into one
+        # kernel; in "additive" / "replace" and with the tree off the planner
+        # keeps the pair
+        mode = "take_all"
+        B, D, G = 256, 4096, 32
+
+        def fn(x):
+            y = x / torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
+            return y.view(B, D // G, G).abs().amax(dim=-1)
+
+        x = torch.randn(B, D, device=GPU_TYPE)
+        metrics.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+            self._check(fn, (x,), 1, 1)
+        self.assertEqual(metrics.codegen_nested_reduction, 0)
+        for flags in (
+            {"triton.schedule_tree_mode": "additive"},
+            {"triton.schedule_tree_mode": "replace"},
+            {"triton.schedule_tree_fusion": False},
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            with inductor_config.patch(flags):
+                out = torch.compile(fn)(x)
+            self.assertEqual(out, fn(x), rtol=1e-3, atol=1e-2)
+            self.assertEqual(metrics.codegen_nested_reduction, 1)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
