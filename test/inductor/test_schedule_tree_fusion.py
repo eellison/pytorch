@@ -684,8 +684,9 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_not_taken(self):
-        # two 1024 halves (looped either way) and 512 + 1 (persistent already):
-        # the hook leaves them to today's kernels
+        # two 1024 halves: a side piece of extent 1024 is not a constant, no
+        # cut; 512 + 1 is cut (512 lanes instead of 1024, persistent either
+        # way); 1536 + 1 is not (1536 and 1537 both take 2048 lanes)
         def halves(a, b):
             return torch.softmax(torch.cat([a, b], -1), -1)
 
@@ -693,14 +694,12 @@ class TestScheduleTreeFusion(TestCase):
             return torch.softmax(torch.cat([a, sink.expand(a.shape[0], 1)], -1), -1)
 
         a = torch.randn(512, 1024, device=GPU_TYPE)
+        tol = dict(rtol=1e-4, atol=1e-4)
+        self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
+        sink = torch.randn(1, device=GPU_TYPE)
+        self._peel_case(small, (torch.randn(512, 512, device=GPU_TYPE), sink), tol=tol)
         self._peel_case(
-            halves, (a, a.clone()), peeled=False, tol=dict(rtol=1e-4, atol=1e-4)
-        )
-        self._peel_case(
-            small,
-            (torch.randn(512, 512, device=GPU_TYPE), torch.randn(1, device=GPU_TYPE)),
-            peeled=False,
-            tol=dict(rtol=1e-4, atol=1e-4),
+            small, (torch.randn(512, 1536, device=GPU_TYPE), sink), peeled=False, tol=tol
         )
 
     def test_stacked_rmsnorm_bwd(self):

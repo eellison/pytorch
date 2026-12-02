@@ -19,7 +19,7 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
-from .. import config
+from ..runtime.runtime_utils import next_power_of_2
 from . import fusion
 from .structure import Partition
 
@@ -229,19 +229,20 @@ def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
     return Partition([sympy.Integer(c) for c in cuts], main, live)
 
 
-def _persistent(extent: int) -> bool:
-    # the generalized realizer's tile rule for the contiguous level
-    # (realization._realize_generalized_levels): a row that fits one tile
-    return bool(config.triton.persistent_reductions) and extent <= 1024
+def _fewer_lanes(main: int, n: int) -> bool:
+    """The cut pays when the main piece needs fewer lanes than the whole var:
+    a tile of next_pow2(main) lanes instead of next_pow2(n) (persistent or
+    not: a looped main piece takes one step fewer per pass, a persistent one
+    half the registers), the side pieces being per-row scalars."""
+    return next_power_of_2(main) < next_power_of_2(n)
 
 
 def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
-    """The peel of each member var the hook takes: a reduce var whose range
-    is looped but whose largest piece is persistent (the kernel's row is read
-    once instead of once per pass), and every other member's var of the same
-    range with the same pieces (a pointwise epilogue over the row). Empty
-    when no member flips, or when two members disagree on the pieces of one
-    range."""
+    """The peel of each member var the hook takes: a reduce var whose largest
+    piece needs fewer lanes than its range (_fewer_lanes), and every other
+    member's var of the same range with the same pieces (a pointwise epilogue
+    over the row). Empty when no reduce var qualifies, or when two members
+    disagree on the pieces of one range."""
     specs: dict[str, dict[sympy.Symbol, Partition]] = {}
     flips: OrderedSet[int] = OrderedSet()
     by_range: dict[int, list[sympy.Expr]] = {}
@@ -260,7 +261,7 @@ def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
             if by_range.setdefault(n, spec.cuts) != spec.cuts:
                 return {}
             specs.setdefault(s.get_name(), {})[v] = spec
-            if i >= n_iter and not _persistent(n) and _persistent(int(spec.extent)):
+            if i >= n_iter and _fewer_lanes(int(spec.extent), n):
                 flips.add(n)
     if not flips:
         return {}
