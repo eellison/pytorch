@@ -964,11 +964,12 @@ class TestScheduleTreeFusion(TestCase):
         out, names, fused, _ = self._decision(t6_softmax_col, (x,))
         self.assertEqual((len(names), len(fused)), (2, 1), [r.estimate for r in fused])
         split = fused[0].estimate.split("(split 16): ", 1)[1].split("|")[0]
-        # the looped split construction re-reads x from DRAM at its owned tile
-        # (24 KB per program at 2048 resident: past the L2 window): under the
-        # margin; the chunked node form (no re-read) is taken
-        self.assertIn("under the margin", split)
-        self.assertIn("re-reads 96.0 MB from DRAM", split)
+        # the looped split construction's re-read is priced at the realized
+        # pick (the generator's primary: XBLOCK 16 x R0_BLOCK 32 at 16 warps,
+        # 4 programs per SM, 528 resident, a 24.75 MB footprint on chip): ok;
+        # the chunked node form (no re-read) is the take either way
+        self.assertIn("ok saved", split)
+        self.assertIn("re-reads 8.7 MB on chip", split)
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
 
