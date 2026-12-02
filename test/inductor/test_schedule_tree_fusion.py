@@ -663,6 +663,70 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(out, inner_bias(x, b))
             self.assertIn("size_hints={'x': 8388608}", "\n".join(codes))
 
+    @mock.patch.dict(
+        os.environ,
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
+    )
+    def test_forwarded_value_rounds_under_emulate_precision_casts(self):
+        # BB's pytorch_unet row (sum_sum_sum_be6b9442c621): a pointwise writes
+        # a bf16 output that channel sums read; Inductor keeps them apart and
+        # rounds through memory, the tree fuses them and forwards the fp32
+        # value, so the sums see the unrounded one (nearer exact arithmetic,
+        # off the graph's own bf16 semantics). Inductor's own fusions forward
+        # the compute-dtype value too; under emulate_precision_casts the
+        # forward rounds as Inductor's lowering emulates eager's casts. The
+        # host here is the stacked rmsnorm backward (bf16 intermediates the
+        # tree's fused kernel forwards; Inductor's own fusion takes the
+        # unet's pair in a unit-sized graph)
+        bf = torch.bfloat16
+        args = tuple(
+            torch.randn(*shape, device=GPU_TYPE, dtype=bf)
+            for shape in ((8191, 96), (8191, 96), (96,), (96,), (8191, 96), (8191, 96))
+        )
+
+        def run(mode, emulate):
+            fusion.shadow_log.clear()
+            torch._dynamo.reset()
+            patch = {
+                "triton.schedule_tree_mode": mode,
+                "emulate_precision_casts": emulate,
+            }
+            with inductor_config.patch(patch):
+                out = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)(*args)
+            if mode == "off":
+                return out, None
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertTrue(fused, [(r.status, r.why) for r in fusion.shadow_log])
+            casts = [
+                st
+                for r in fused
+                for st in loopir.walk(r.program.body)
+                if isinstance(st, loopir.Op)
+                and st.name == "to_dtype"
+                and st.kwargs.get("use_compute_types") is False
+            ]
+            return out, casts
+
+        def gap(a, b):
+            return max(
+                (x.double() - y.double()).abs().max().item() for x, y in zip(a, b)
+            )
+
+        # the flag changes Inductor's own kernels too (its lowering emulates
+        # the casts): each tree output is held to Inductor's under the same
+        # flag. Without it both forward the compute-dtype value (the same
+        # numbers); with it the forwarded intermediates round as Inductor's do
+        off_plain, _ = run("off", False)
+        off_emulated, _ = run("off", True)
+        plain, casts = run("take_all", False)
+        self.assertEqual(casts, [])
+        self._close(plain, off_plain, dict(rtol=1e-2, atol=1e-2))
+        emulated, casts = run("take_all", True)
+        self.assertTrue(casts)
+        self.assertLessEqual(gap(emulated, off_emulated), gap(plain, off_emulated))
+        self._close(emulated, off_emulated, dict(rtol=1e-2, atol=1e-2))
+        self.assertGreater(gap(emulated, plain), 0.0)
+
     @parametrize("returned", [True, False])
     def test_held_replicated_scalar_finalize(self, returned):
         # tensorwise fp8: the global amax is a split reduction whose finalize

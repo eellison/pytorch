@@ -590,6 +590,26 @@ class _Recorder(DefaultHandler):
         # Emitter then drops from the result's mask_vars as TritonKernel does
         return self.lw.op(self.region, "where", (pred, result, other), {"full": True})
 
+    def forwarded(self, name: str, value: Any) -> Any:
+        """A buffer's value read inside the kernel that wrote it (or recomputed
+        at the read's coordinates): Inductor's semantics keep the compute-dtype
+        value (its store_cache / an inlined producer), so the graph's rounding
+        at a bf16 / fp16 buffer is not applied; under
+        config.emulate_precision_casts it is, as Inductor's lowering emulates
+        eager's casts: down to the buffer's dtype without the compute-type
+        upcast, then back (the unfused graph rounded through memory;
+        pytorch_unet's channel sums over a bf16 where-output)."""
+        if not config.emulate_precision_casts:
+            return value
+        try:
+            dtype = V.graph.get_dtype(name)
+        except KeyError:
+            return value
+        if dtype not in (torch.bfloat16, torch.float16):
+            return value
+        down = self._default("to_dtype", (value, dtype), {"use_compute_types": False})
+        return self._default("to_dtype", (down, dtype), {})
+
     def load(self, name: str, index: sympy.Expr) -> Any:
         """ops.load: a Load of an input (one per member spelling of an
         address, cached per region chain), a read of a value stored earlier
@@ -676,14 +696,14 @@ class _Recorder(DefaultHandler):
             return out
         value, store_index, _ = defined
         if V.graph.sizevars.statically_known_equals(store_index, index):
-            return value
+            return self.forwarded(name, value)
         key = (name, index)
         if key in lw.recomputed:
-            return lw.recomputed[key]
+            return self.forwarded(name, lw.recomputed[key])
         producer, exprs, identity, coords = lw.recompute_exprs(self.leaf, name, index)
         if identity:  # same coordinates on every write atom: the stored value itself
             lw.recomputed[key] = value
-            return value
+            return self.forwarded(name, value)
         if producer.member.is_reduction:
             raise NotImplementedError(
                 f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
@@ -713,7 +733,7 @@ class _Recorder(DefaultHandler):
                 f"schedule_tree: recompute of {producer.name} produced no value"
             )
         lw.recomputed[key] = value
-        return value
+        return self.forwarded(name, value)
 
     def store(
         self,
