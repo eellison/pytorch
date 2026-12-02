@@ -18,8 +18,11 @@ import traceback
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
+import sympy
+
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from .. import config, ir, metrics
 from ..runtime.hints import DeviceProperties
@@ -33,28 +36,43 @@ from ..scheduler import (
 from ..utils import Placeholder
 from ..virtualized import V
 from . import cost
-from .loopir import verify_combo
+from .configs import lane_floor, persistent_programs
+from .loopir import (
+    defs,
+    Fold,
+    Load,
+    Loop,
+    Masked,
+    Op,
+    Program,
+    reads,
+    Reduce,
+    Store,
+    verify_combo,
+)
 from .lower import lower
 from .realization import (
+    _lane_atom,
+    _lane_group,
+    access_bytes,
     inductor_shape_reason,
     Realization,
     realize_inductor,
     tensor_axes,
     unconfigured,
 )
-from .structure import Kernel, Member, Partition, splittable
+from .retile import group_gain
+from .structure import contiguous_atom, Kernel, Member, Partition, splittable
 from .triton_emit import Emitter, TreeComboKernel
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import sympy
-
     import torch
 
     from ..codegen.triton import TritonScheduling
-    from .cost import KernelCost
+    from .cost import Decision, KernelCost
 
 log = logging.getLogger(__name__)
 WINDOW = 4  # how far ahead in the schedule a partner may be
@@ -430,6 +448,8 @@ def realize_candidate(
     combo_mask: bool | None = None,
     held: dict[tuple[str, int], int] | None = None,
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
+    retile: bool = False,
+    generalized: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. One realizer: an Inductor-shaped kernel takes Inductor's
@@ -438,7 +458,8 @@ def realize_candidate(
     `inductor_only` (an Inductor-grouped node in replace mode) declines the
     generalized branch, so the node goes to Inductor's codegen; `chunked_only`
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
-    declines."""
+    declines. `retile`: a lone node may take the 2-D tiling its own accesses
+    pay for (retile.py); `generalized` skips the Inductor-shaped attempt."""
     backend = _triton_backend(scheduler, snodes[0])
     partition = partition or {}
     members = [
@@ -475,7 +496,14 @@ def realize_candidate(
             real: Realization | None = None
             for _ in range(4):
                 res, why = realize_inductor(
-                    kernel, snodes, backend, inductor_only, chunked_only, combo_mask
+                    kernel,
+                    snodes,
+                    backend,
+                    inductor_only,
+                    chunked_only,
+                    combo_mask,
+                    retile,
+                    generalized,
                 )
                 if not isinstance(res, dict):
                     real = res
@@ -515,6 +543,8 @@ def plan_kernel(
     realized: Realized | None = None,
     held: dict[tuple[str, int], int] | None = None,
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
+    retile: bool = False,
+    generalized: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -533,6 +563,8 @@ def plan_kernel(
             None if combo is None else combo.optimize_mask,
             held,
             partition,
+            retile,
+            generalized,
         )
         if realized is None:
             return None, why
@@ -606,7 +638,7 @@ def plan_or_decline(
 
 
 def _cost_alone(
-    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, Any]
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
 ) -> tuple[KernelCost | None, str]:
     """The estimate's inputs for a node as Inductor would emit it alone (a
     tree node: its plan), or the reason the tree cannot realize it."""
@@ -621,6 +653,52 @@ def _cost_alone(
             k, r = rz.kernel, rz.real
         cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
     return cache[id(node)]
+
+
+def _program_alone(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
+) -> Program | None:
+    """The node's lowered Program as it is (a tree node: its plan's), the
+    issue term's input; lowered on first use, cached beside its cost."""
+    key = ("program", id(node))
+    if key not in cache:
+        plan: Plan | None
+        if isinstance(node, ScheduleTreeFusedNode):
+            plan = node.plan
+        else:
+            plan, _ = plan_or_decline(scheduler, _members(node))
+        cache[key] = plan.emitter.p if plan is not None and plan.emitter else None
+    return cache[key]
+
+
+def issue_elements(prog: Program) -> int:
+    """Statement-elements a Program issues: every Op, Load, Store, Reduce and
+    Fold, times the extents of the dims it runs over (its value's own, the
+    loops enclosing it, and the grid: every program runs it)."""
+    sv = V.graph.sizevars
+    grid = OrderedSet(g.dim for g in prog.grid)
+
+    def span(dims: OrderedSet[Any]) -> int:
+        n = 1
+        for d in dims:
+            n *= sv.optimization_hint(d.extent)
+        return n
+
+    def count(stmts: list[Any], loops: OrderedSet[Any]) -> int:
+        total = 0
+        for st in stmts:
+            if isinstance(st, (Loop, Masked)):
+                inner = loops | OrderedSet([st.dim]) if isinstance(st, Loop) else loops
+                total += count(st.body, inner)
+                continue
+            if not isinstance(st, (Op, Load, Store, Reduce, Fold)):
+                continue
+            vals = defs(st) or reads(st)
+            dims = OrderedSet(d for v in vals for d in getattr(v, "dims", ()))
+            total += span(dims | loops | grid)
+        return total
+
+    return count(prog.body, OrderedSet())
 
 
 @dataclasses.dataclass
@@ -719,11 +797,13 @@ def _held_candidates(
 ) -> list[dict[tuple[str, int], int]]:
     """Held moves to try: a pointwise member whose atoms some other member
     does not iterate at all (today a loop, so the kernel has few programs)
-    keeps its inner vars inside the program as loops; the outer vars are the
-    grid and the members without their atoms are replicated along them. The
-    held vars are the shortest suffix leaving about a wave of programs; when
-    only the last var remains it is cut into (programs, rows). Candidates are
-    structural guesses: Kernel decides their legality."""
+    keeps rows of its vars inside the program; the quotients are the grid
+    and the members without its atoms are replicated along them. The hold is
+    a tile first (`_tiled_hold`: a lane of rows on every var, the innermost
+    grown to about a wave of programs), then the suffix holds behind it for
+    the members whose tile the realizer refuses. Candidates are structural
+    guesses: Kernel and the realization decide their legality; the hook
+    ranks them, and the tile wins a tie (it is proposed first)."""
     out: list[dict[tuple[str, int], int]] = []
     sv = V.graph.sizevars
     Kernel(members)  # unify, so atoms are comparable across members
@@ -742,9 +822,17 @@ def _held_candidates(
             if not (mine & OrderedSet(o.loop_atoms))
         ):
             continue
+        ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
+        tiled = _tiled_hold(m, ranges, persistent_programs(m.snode.get_device()))
+        if tiled is not None and tiled not in out:
+            out.append(tiled)
+        # the suffix holds behind the tile: the shortest suffix of whole vars
+        # leaving about a wave of programs, or the last var cut into
+        # (programs, rows). The realizer refuses the tile on some members (a
+        # three-var member's tile is five loop nests), and there the suffix
+        # hold is the fusion (Q_nvfp4_global's last step, 157 -> 47.5 us).
         sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
         target = max(min_programs, 4 * sms)
-        ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
         programs = 1
         for j, r in enumerate(ranges):
             programs *= r
@@ -759,8 +847,45 @@ def _held_candidates(
             if held not in out:
                 out.append(held)
             break
-        log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-1:] or None)
+        log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-2:])
     return out
+
+
+def _tiled_hold(
+    m: Member, ranges: list[int], wave: int
+) -> dict[tuple[str, int], int] | None:
+    """The hold as a tile: a lane of rows on every var of the member, since
+    the kernel's members may read or write contiguously along any of them (a
+    lane of 2 elements fetches a 32-byte sector for 4 bytes; a hold of the
+    outermost var alone gave the Float8Linear casts 8x the sectors), and the
+    innermost var grown until about a wave of programs remains. The rows are
+    the generator's lane floor (configs.lane_floor) applied to the held
+    member."""
+    if len(ranges) < 2:
+        return None
+    elem = min(
+        (V.graph.get_dtype(b).itemsize for b in m.read_bufs | m.write_bufs), default=4
+    )
+    rows = []
+    for r in ranges:
+        p = lane_floor(r, elem)
+        while p > 1 and r % p:
+            p //= 2
+        rows.append(p)
+    programs = 1
+    for r, p in zip(ranges, rows):
+        programs *= r // p
+    last = len(ranges) - 1
+    while (
+        programs > 2 * wave
+        and rows[last] * 2 <= ranges[last]
+        and ranges[last] % (rows[last] * 2) == 0
+    ):
+        rows[last] *= 2
+        programs //= 2
+    if all(p == 1 for p in rows):
+        return None
+    return {(m.name, i): p for i, p in enumerate(rows) if p > 1}
 
 
 # a move's partition proposal for a node's members: snodes -> {member name:
@@ -866,14 +991,57 @@ def select(
     return scored, text
 
 
+def _issue_decision(
+    scheduler: Scheduler,
+    base: list[KernelCost],
+    cand: Candidate,
+    rz: Realized,
+    plan: Plan,
+    side_programs: Callable[[], list[Program | None]] | None,
+    device: torch.device,
+) -> Decision | None:
+    """The hook's decision once more, with the issue term, for a plan that
+    recomputes a producer: the fused Program's statement-elements beyond the
+    sides' own (a recompute re-evaluates the producer's body at the
+    consumer's coordinates: torchao's mxfp4 pack ran a 67-statement body
+    twice per byte, compute-bound at 0.89x) at the issue rate, a cost the
+    bytes terms cannot see. Counted on the lowered Programs, after the
+    lowering's coordinate cache and ahead of Triton's CSE, so only once the
+    plan is lowered. A held plan's replicated members are priced as L2
+    re-reads by kernel_cost already and are not counted again. None when
+    the plan stands; the failed decision otherwise."""
+    if (
+        side_programs is None
+        or plan.emitter is None
+        or plan.kernel.held
+        or not any(m.startswith("recompute:") for m in plan.kernel.moves)
+    ):
+        return None
+    sides = side_programs()
+    if any(p is None for p in sides):
+        return None
+    fused = issue_elements(plan.emitter.p)
+    alone = sum(issue_elements(p) for p in sides if p is not None)
+    dev = cost.device_constants(device)
+    kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+    kc = dataclasses.replace(kc, issue=cost.issue_seconds(max(0, fused - alone), dev))
+    d = cost.decide(base, kc, dev)
+    log.debug("schedule_tree: %s lowered, with issue: %s", cand, d.text)
+    if d.taken or os.environ.get("ST_HOOK_BYPASS") == "1":
+        return None
+    return d
+
+
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     base: list[KernelCost],
     renames: dict[str, str],
+    side_programs: Callable[[], list[Program | None]] | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
-    lowers. The decline carries every candidate's reason or the estimate."""
+    lowers (and, lowered, still passes with the issue term). The decline
+    carries every candidate's reason or the estimate."""
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
@@ -918,10 +1086,15 @@ def fuse_candidates(
             chunked=cand.chunked,
             realized=rz,
         )
-        if plan is not None:
-            plan.estimate = text
-            return plan, ""
-        whys.append(f"{cand}: {why}")
+        if plan is None:
+            whys.append(f"{cand}: {why}")
+            continue
+        d = _issue_decision(scheduler, base, cand, rz, plan, side_programs, device)
+        if d is not None:
+            whys.append(f"{cand} lowered: {d.text}")
+            continue
+        plan.estimate = text
+        return plan, ""
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
 
@@ -947,7 +1120,7 @@ def try_fuse(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
     b: BaseSchedulerNode,
-    cache: dict[int, Any],
+    cache: dict[Any, Any],
     finalizes: dict[BaseSchedulerNode, SchedulerNode] | None = None,
 ) -> tuple[Plan, list[SchedulerNode]] | None:
     """Plan a + b against the estimate of a and b as they are. Members that
@@ -1026,19 +1199,23 @@ def try_fuse(
         next(iter(f.read_writes.reads)).name: f.get_outputs()[0].get_name()
         for f in absorbed
     }
+
+    def side_programs() -> list[Program | None]:
+        return [_program_alone(scheduler, n, cache) for n in (a, b)]
+
     why = ""
     if pending:
         restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
         trial = dict(renames)
         for s, f in pending:
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
-        plan, why = fuse_candidates(scheduler, members, costs, trial)
+        plan, why = fuse_candidates(scheduler, members, costs, trial, side_programs)
         if plan is not None:
             return plan, absorbed + [f for _, f in pending]
         for r in restores:
             r()
         why = f"unsplit: {why}; split: "
-    plan, why2 = fuse_candidates(scheduler, members, costs[:2], renames)
+    plan, why2 = fuse_candidates(scheduler, members, costs[:2], renames, side_programs)
     if plan is None:
         log.debug(
             "schedule_tree: %s + %s rejected: %s%s",
@@ -1072,7 +1249,7 @@ def _drop_from_container(
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
-    cache: dict[int, Any] = {}
+    cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     fused_any = False
@@ -1241,12 +1418,132 @@ def codegen_node_via_tree(
                     "schedule_tree: partition of %s declined: %s", names, why_part
                 )
     if why is None and plan is None:
-        plan, why = plan_or_decline(scheduler, snodes, codegen=True, inductor_only=True)
+        plan, why = plan_or_decline(
+            scheduler, snodes, codegen=True, inductor_only=True, retile=True
+        )
+        if plan is not None and not any(
+            m.startswith("retile:") for m in plan.kernel.moves
+        ):
+            plan = _retile_through_digit_split(scheduler, snodes, names, plan)
     if plan is None:
         shadow_log.append(ShadowRecord(names, "fallback", why or "no plan"))
         return False
     _emit(snodes, plan, backend)
     return True
+
+
+def _retile_through_digit_split(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], names: list[str], plan: Plan
+) -> Plan:
+    """A lone kernel whose own accesses carry x % C and x // C on one flat
+    var: the digit split x = C*a + b (the size default's algebra, seeded from
+    the member itself) gives the retile term the two atoms; failing that, the
+    generalized realizer tiles the lane group (a stride-1 digit and the
+    reduce atom that continues its run) innermost, taken when the roofline
+    over the split's atoms says it pays (retile.group_gain). A lone kernel's
+    tiling against Inductor's 1-D one, not a fusion: the hook has no part."""
+    for split in _digit_splits(plan.kernel.members):
+        cand, why2 = plan_or_decline(
+            scheduler,
+            snodes,
+            split=split,
+            refined=OrderedSet(split),
+            codegen=True,
+            inductor_only=True,
+            retile=True,
+        )
+        if cand is not None and any(m.startswith("retile:") for m in cand.kernel.moves):
+            log.debug(
+                "schedule_tree: %s re-tiled through the digit split %s", names, split
+            )
+            return cand
+        log.debug(
+            "schedule_tree: %s digit split %s: %s", names, split, why2 or "no retile"
+        )
+        gen, why3 = plan_or_decline(
+            scheduler,
+            snodes,
+            split=split,
+            refined=OrderedSet(split),
+            codegen=True,
+            inductor_only=False,
+            generalized=True,
+        )
+        lane = _lane_atom(gen.kernel.members) if gen is not None else None
+        if gen is not None and log.isEnabledFor(logging.DEBUG):
+            for m in gen.kernel.members:
+                for acc in m.accesses:
+                    log.debug(
+                        "schedule_tree: lane vote %s %s contiguous %s bytes %s terms %s",
+                        m.name,
+                        acc.buf,
+                        contiguous_atom(m, acc),
+                        access_bytes(m, acc),
+                        [
+                            (str(t.var), str(t.lo), str(t.hi), str(t.stride))
+                            for t in acc.terms
+                        ],
+                    )
+        group = (
+            _lane_group(gen.kernel.members, lane[0])
+            if gen is not None and lane is not None
+            else []
+        )
+        dims = (
+            [(d.name, str(d.extent)) for d in gen.real.dims]
+            if gen is not None
+            else None
+        )
+        if gen is None or len(group) < 2:
+            log.debug(
+                "schedule_tree: %s generalized on %s: %s (lane %s, group %s, dims %s)",
+                names,
+                split,
+                why3 or "no lane group",
+                lane,
+                group,
+                dims,
+            )
+            continue
+        gain, text = group_gain(gen, group)
+        log.debug("schedule_tree: %s %s; dims %s", names, text, dims)
+        if gain:
+            gen.kernel.moves.append(f"retile:lane{'x'.join(group)}")
+            return gen
+    return plan
+
+
+def _digit_splits(members: list[Member]) -> list[dict[tuple[str, int], Any]]:
+    """The digit splits a member's own accesses ask for: every
+    ModularIndexing(v, d, m) (places d and d*m) and FloorDiv(v, d) (place d)
+    on one of its vars, static and dividing the var's range, collected per var
+    into one split at all its places (the finest: the lane may be a middle
+    digit, as T5's size-8 head digit between 1024 and 8192)."""
+    sv = V.graph.sizevars
+    places: dict[tuple[str, int], OrderedSet[int]] = {}
+    for m in members:
+        for acc in m.accesses:
+            for f in acc.index.atoms(ModularIndexing, FloorDiv):
+                v = f.args[0]
+                if v not in m.vars:
+                    continue
+                cands = []
+                if isinstance(f, ModularIndexing):
+                    d, mod = f.args[1], f.args[2]
+                    if isinstance(d, (int, sympy.Integer)) and int(d) > 1:
+                        cands.append(int(d))
+                    if isinstance(d, (int, sympy.Integer)) and isinstance(
+                        mod, (int, sympy.Integer)
+                    ):
+                        cands.append(int(d) * int(mod))
+                elif isinstance(f.args[1], (int, sympy.Integer)):
+                    cands.append(int(f.args[1]))
+                r = sv.optimization_hint(m.ranges[v])
+                for c in cands:
+                    if 1 < c < r and r % c == 0:
+                        key = (m.name, m.vars.index(v))
+                        places.setdefault(key, OrderedSet()).add(c)
+    return [{key: tuple(sorted(ps))} for key, ps in places.items()]
 
 
 def _emit(

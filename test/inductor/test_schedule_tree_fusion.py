@@ -417,7 +417,7 @@ class TestScheduleTreeFusion(TestCase):
         # consumer's row var carries a size-1 split at the symbolic place
         # (s//128)/Max(1, s//128) that Inductor spells for dynamic sizes; a
         # size-1 split addresses nothing and takes no part in the write
-        # strides' disjointness, and Max(1, s//128) is s//128 once s//128 is
+        # strides' being disjoint, and Max(1, s//128) is s//128 once s//128 is
         # provably at least 1, so the pair is proven same-program and fuses
         def fn(x):
             B, D = x.shape
@@ -481,6 +481,110 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
 
+    def test_retile_keeps_inductor_2d(self):
+        # a transposed operand beside a contiguous one: Inductor's own
+        # heuristic tiles it 2-D, and the retile term never runs on a 2-D
+        # tiling (the controls of MOD_TILING.md)
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(4096, 2048, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x, w):
+            return x + w.t()
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+        self.assertEqual(out, fn(x, w))
+        self.assertIn("size_hints={'y': 2048, 'x': 4096}", "\n".join(codes))
+
+    def test_retile_keeps_inductor_tiled_reduction(self):
+        # a permuted view reshaped into a reduction's rows: Inductor's view
+        # lowering keeps the two digits apart and tiles y x x x r itself, and
+        # the retile term never runs on a 2-D tiling. The merged-var form (T5's
+        # amax_sum in the BB corpus) is seeded as a digit split and declined
+        # there: a tiled reduction's configs keep YBLOCK at 1, so the outer
+        # digit is no lane (MOD_TILING.md 5c)
+        A, R, B = 64, 1024, 1024
+        t = torch.randn(B, R, A, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(t):
+            return t.permute(2, 0, 1).reshape(A * B, R).amax(-1)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), t)
+        self.assertEqual(out, fn(t))
+        self.assertIn("size_hints={'y': 64, 'x': 1024, 'r0_': 1024}", "\n".join(codes))
+
+    def test_retile_lane_group_across_reduction(self):
+        # T5's amax_sum (MOD_TILING.md 5c, 5d, 6): the node stores the big
+        # contiguous bf16 output, so Inductor merges the pointwise dims into
+        # one flat var (x 65536, r 1024) and reads the permuted fp32 operand,
+        # strides (8388608, 1, 8192, 8), as 8*r + 8192*(x % 1024) + ...: its
+        # stride-1 run is the size-8 head digit h and r continues it at
+        # stride 8, which no y/x split of the pointwise dims coalesces. The
+        # digit split seeded from the member's own terms exposes h, the lane
+        # group (h, r) is tiled innermost by the generalized realizer, and the
+        # roofline over the atoms takes it (648.7 -> 536.6 us on the repro)
+        a = torch.randn(64, 1024, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(8, 1024, 1024, 8, device=GPU_TYPE).permute(0, 3, 1, 2)
+
+        def fn(a, b):
+            y = (a.view(8, 8, 1024, 1024) + b).to(torch.bfloat16)
+            return y.view(64, 1024, 1024), y.float().amax(-1)
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        self.assertIn("size_hints={'x': 65536, 'r0_': 1024}", "\n".join(codes))
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        self.assertEqual(out, ref)
+        code = "\n".join(codes)
+        self.assertIn("R0_BLOCK", code)
+        self.assertNotIn("% 1024", code)
+        self.assertTrue(
+            any("retile:lane" in (r.tree or "") for r in fusion.shadow_log),
+            [r.tree for r in fusion.shadow_log],
+        )
+
+    def test_retile_row_scale_stays_1d(self):
+        # a per-row scale read as x // C per element costs nothing under a
+        # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:
+        # the broadcast load and its derivation hide under the DRAM time), so
+        # the roofline keeps Inductor's 1-D tiling
+        x = torch.randn(1024, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        s = torch.randn(1024, device=GPU_TYPE)
+
+        def fn(x, s):
+            return (x.float() * s[:, None]).to(torch.bfloat16)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
+        self.assertEqual(out, fn(x, s))
+        self.assertIn("size_hints={'x': 4194304}", "\n".join(codes))
+
+    def test_retile_leaves_inductor_2d_and_inner_bias(self):
+        # Inductor's own 2-D tiling (a transposed copy) is left alone, and a
+        # bias along the inner dim (coalesced under 1-D) does not retile
+        x = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def transposed(x):
+            return x.t().contiguous() + 1
+
+        def inner_bias(x, b):
+            return x + b[None, :]
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(transposed, fullgraph=True), x)
+            self.assertEqual(out, transposed(x))
+            self.assertIn("size_hints={'y': 4096, 'x': 2048}", "\n".join(codes))
+            out, codes = run_and_get_code(
+                torch.compile(inner_bias, fullgraph=True), x, b
+            )
+            self.assertEqual(out, inner_bias(x, b))
+            self.assertIn("size_hints={'x': 8388608}", "\n".join(codes))
+
     @parametrize("returned", [True, False])
     def test_held_replicated_scalar_finalize(self, returned):
         # tensorwise fp8: the global amax is a split reduction whose finalize
@@ -496,23 +600,21 @@ class TestScheduleTreeFusion(TestCase):
             return (q, s) if returned else q
 
         # the hook prices the replicated reads of the partials per program
-        # (L2 re-reads): over the finalize's launch they save, the held
-        # candidate stays under the margin and Inductor's three kernels stand
-        # (st-configs' local traffic term took it: a decision the one hook
-        # changes)
+        # (L2 re-reads): the suffix holds (2048 programs of whole rows) stay
+        # under the margin, the tiled hold (a lane of rows on both vars, a
+        # few hundred programs) is over it: two kernels, the partials and the
+        # fused finalize + cast, bit-identical to Inductor's
         with (
             self._declines() as declines,
             inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
         ):
-            ref = fn(x)
-            fusion.shadow_log.clear()
-            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        self.assertEqual(len(kernel_names(codes)), 3, kernel_names(codes))
-        self.assertFalse([r for r in fusion.shadow_log if r.status == "tree_fused"])
-        self.assertTrue(
-            any("held" in m and "under the margin" in m for m in declines), declines
-        )
-        self._close(out, ref, dict(rtol=0, atol=0))
+            try:
+                self._check(fn, (x,), 2, 2, dict(rtol=0, atol=0))
+            except AssertionError as e:
+                raise AssertionError(f"{e}; declines: {declines}") from None
+        rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
+        self.assertIn("replicated=", rec.tree, rec.tree)
+        self.assertGreaterEqual(rec.programs, 64, rec.tree)
 
     def test_held_replicated_declines_on_traffic(self):
         # negative control for the held move: the member without the cast's
@@ -2039,6 +2141,39 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(loopir.verify(recs[0].program, parity=True), [])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_one_program_serial_plan_declines(self):
+        # the census's T4b_Q4_row_col_fp8_minprog1: fp8 row and column
+        # scaling of one 4096 x 4096 matrix. With min_programs = 1 the
+        # column amax and the row-scaled store plan as one program (no grid
+        # atom) looping 4096 x 32 x 4096 with blocks of 1 along the two
+        # non-lane trees: 25.7 ms against Inductor's 74 us. The hook's
+        # occupancy guard declines it by name; Inductor's three kernels stay
+        def fn(x):
+            xf = x.float()
+            sr = xf.abs().amax(1, keepdim=True) / 448
+            sc = xf.abs().amax(0, keepdim=True) / 448
+            e4 = torch.float8_e4m3fn
+            return (xf / sr).to(e4), (xf / sc).to(e4).t().contiguous()
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertTrue(
+            any("fails" in m and "occupancy (1 programs" in m for m in cm.output),
+            [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
+        )
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertFalse(
+            [(r.kernel_name, r.programs) for r in fused if r.programs < 64]
+        )
+        self.assertEqual(len(codes), 1)
+        self.assertEqual(codes[0].count("@triton.jit"), 3)
+        ref = fn(x)
+        for a, b in zip(out, ref):
+            self.assertEqual(a.float(), b.float(), rtol=0.0, atol=0.0)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
         # the tree splits the row sum of a dropout and reduces across the grid;
         # the stream offset is index-derived, so a re-tiled rand draws the same
@@ -2068,6 +2203,42 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(
             any(m.startswith(("split:", "blocked:")) for m in rec.moves), rec.moves
         )
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_rand_over_a_dense_tile_keeps_inductor_stream(self):
+        # the weird catalog's Q_fp8_tensorwise_sr: a tensorwise scale (a
+        # two-stage amax) and a stochastic-rounding cast drawing one random
+        # per element. Inductor's cast kernel is 1-D and draws four values per
+        # Philox round (rand4x); the tree fuses the second amax stage with the
+        # cast as a 3-D tile, where TritonOverrides.rand falls back to one
+        # value per round (77 vs 51 us for the fused kernel at 4096 x 4096).
+        # The cast's offsets over the tile are one contiguous run, so the tree
+        # draws rand4x over the flattened tile: the same stream, and the
+        # output is bitwise the flag-off compile's
+        def fn(x):
+            amax = x.abs().amax()
+            s = 448.0 / amax.clamp(min=1e-12)
+            q = x * s
+            ulp = torch.exp2(torch.floor(torch.log2(q.abs().clamp(min=2.0**-9))) - 3)
+            r = torch.rand_like(q)
+            return (q + (r - 0.5) * ulp).to(torch.float8_e4m3fn), s
+
+        x = torch.randn(1024, 1024, device=GPU_TYPE)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch.manual_seed(0)
+            ref, off_codes = run_and_get_code(torch.compile(fn), x)
+        self.assertIn("rand4x(", "\n".join(off_codes))
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.status, r.why) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        self.assertIn("rand4x(", src)
+        self.assertNotIn("tl.rand(", src)
+        self.assertTrue(torch.equal(out[0].view(torch.uint8), ref[0].view(torch.uint8)))
+        self.assertEqual(out[1], ref[1])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_scan_fused_with_consumer(self):
@@ -4910,6 +5081,56 @@ class TestLoopIR(TestCase):
         self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
         self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
         self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs
+        # mix-order's forced-mode BB rows: a chunk pinned on a grid dim of
+        # extent 1 (one program). check_config refuses any block but 1 at
+        # numel 1 (TritonKernel spells the index as a scalar): no candidate
+        # offers a block above the dim's extent, pinned or not
+        one = dataclasses.replace(
+            inp,
+            grid=[("x", 1, 32)],
+            hints={"r0_": 64, "r1_": 64},
+            programs=1,
+            nests=[
+                Nest(tile=1, loops=("r0_",), live=2, floor=1),
+                Nest(tile=1, loops=("r1_",), live=2, floor=1),
+            ],
+        )
+        cfgs = candidates(one)
+        self.assertTrue(cfgs)
+        self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs), cfgs)
+        # the GPT-OSS sink backward's split plan: the lane grid dim is H = 16
+        # with a 64-row floor (and the sink-grad store's floor above it):
+        # the block is the whole dim, never an empty candidate list
+        short = dataclasses.replace(
+            inp,
+            grid=[("x", 16, None), ("y", 16, 16)],
+            lane=("x", 64),
+            store_floor=("x", 128),
+        )
+        cfgs = candidates(short)
+        self.assertTrue(cfgs)
+        self.assertTrue(all(c["XBLOCK"] == 16 for c in cfgs), cfgs)
+        # the dim1 mxfp8 cast (DIM1_TARGET.md): grid y = 512 row groups,
+        # x = 16384 columns (the lane, 64 bf16 per line), a persistent tile
+        # of 32 rows; the transposed fp8 store runs 32 B per row group, so
+        # the output lane floors YBLOCK at 4. Both floors hold in one
+        # program: the [128 x 64] band, with 4 and 16 warps beside the 8
+        band = ConfigInputs(
+            grid=[("y", 512, None), ("x", 16384, None)],
+            nests=[Nest(tile=32, loops=(), live=2, floor=1)],
+            hints={},
+            lane=("x", 64),
+            persistent=True,
+            no_x_dim=False,
+            programs=32768,
+            sms=132,
+            elem_bytes=2,
+            store_floor=("y", 4),
+        )
+        cfgs = candidates(band)
+        self.assertEqual((cfgs[0]["YBLOCK"], cfgs[0]["XBLOCK"]), (4, 64), cfgs)
+        self.assertTrue(all(c["YBLOCK"] == 4 and c["XBLOCK"] >= 64 for c in cfgs), cfgs)
+        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8, 16], cfgs)
         self.assertLessEqual(len(cfgs), 8)
         self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
         # sibling nests do not add: the held move's replicated 1024-partial

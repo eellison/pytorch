@@ -163,16 +163,23 @@ def normalized_read_writes(
     pw_atoms: list[str],
     red_atoms: list[str],
     members: list[Member] | None = None,
+    per_atom: bool = False,
 ) -> FusedNormalizedReadsWrites | None:
     """`extract_normalized_read_writes` of the members (in Inductor's node
     order when given), with the accesses rewritten from the structure; None
-    when Inductor's split does not cut at the atoms."""
+    when Inductor's split does not cut at the atoms. `per_atom`: one var per
+    atom instead of Inductor's grouping (the retile term reads a digit
+    split's two atoms as two vars)."""
     members = members or kernel.members
     numel = sympy_product(kernel.sizes[a] for a in pw_atoms)
     rnumel = sympy_product(kernel.sizes[a] for a in red_atoms)
-    pw_split, red_split = _node_split(members, numel, rnumel)
-    pw_groups = _groups(pw_atoms, kernel.sizes, pw_split)
-    red_groups = _groups(red_atoms, kernel.sizes, red_split)
+    if per_atom:
+        pw_groups: Groups | None = [[a] for a in pw_atoms]
+        red_groups: Groups | None = [[a] for a in red_atoms]
+    else:
+        pw_split, red_split = _node_split(members, numel, rnumel)
+        pw_groups = _groups(pw_atoms, kernel.sizes, pw_split)
+        red_groups = _groups(red_atoms, kernel.sizes, red_split)
     if pw_groups is None or red_groups is None:
         return None
     sv = V.graph.sizevars

@@ -1040,13 +1040,16 @@ def unify(
         # symbolic (the chain then gets a ceil top and a bound). The var is
         # named by its position in the member's own var order, which is the
         # same across the planning and codegen bodies (their symbols are not)
-        chunk = cmp.sv.simplify(cmp.norm(chunk))
-        if not chunk.is_Integer:
+        places = [
+            cmp.sv.simplify(cmp.norm(c))
+            for c in (chunk if isinstance(chunk, tuple) else (chunk,))
+        ]
+        if any(not p.is_Integer for p in places):
             # a symbolic split place cannot seed the chain (it came from a size
             # ratio the facts could not reduce): the member is inexpressible
             by_name[name].bad = f"symbolic split chunk {chunk}"
             continue
-        pts[(name, by_name[name].vars[pos])].splits.add(chunk)
+        pts[(name, by_name[name].vars[pos])].splits.update(places)
     acc = [
         (m, a)
         for m in members

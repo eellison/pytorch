@@ -38,7 +38,7 @@ from ..codegen.simd_kernel_features import (
 )
 from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import next_power_of_2
-from ..tiling_utils import analyze_memory_coalescing_for_nodes
+from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
@@ -47,12 +47,23 @@ from .configs import (
     live_estimate,
     Nest,
     PERSISTENT_STATE_BUDGET,
+    SECTOR_LINE,
     step_live,
     store_floor_of,
 )
 from .loopir import Dim, GridDim, Index
-from .structure import Cmp, contiguous_atom, Kernel, Leaf, Loop, Member, min_strides
-from .tiling import select_tiling
+from .retile import retile as retile_tiling
+from .structure import (
+    Cmp,
+    contiguous_atom,
+    Kernel,
+    Leaf,
+    Loop,
+    Member,
+    min_strides,
+    WHOLE,
+)
+from .tiling import normalized_read_writes, select_tiling
 
 
 log = logging.getLogger(__name__)
@@ -60,6 +71,9 @@ log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..codegen.triton import TritonScheduling
+
+
+log = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +88,10 @@ class LaneInfo:
     floor: int
     elem_bytes: int
     aligned: bool
+    # the lane's contiguity group, innermost first: the atoms whose run
+    # continues the lane's (each next atom's stride is the product of the
+    # extents before it), across the pointwise / reduction boundary
+    group: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass
@@ -344,6 +362,8 @@ def realize_inductor(
     inductor_only: bool = True,
     chunked_only: bool = False,
     combo_mask: bool | None = None,
+    retile: bool = False,
+    generalized: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -353,11 +373,11 @@ def realize_inductor(
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
     shape, _ = _inductor_shape(kernel)
-    if shape is None or kernel.pieces:
+    if shape is None or kernel.pieces or generalized:
         # a partitioned kernel's extents are the pieces', not the nodes' features
         return _realize_generalized(kernel, snodes, chunked_only)
     res, why = _realize_inductor_shaped(
-        kernel, shape, snodes, backend, chunked_only, combo_mask
+        kernel, shape, snodes, backend, chunked_only, combo_mask, retile
     )
     if res is None and not inductor_only:
         return _realize_generalized(kernel, snodes, chunked_only)
@@ -388,9 +408,12 @@ def _realize_inductor_shaped(
     backend: TritonScheduling,
     chunked_only: bool,
     combo_mask: bool | None = None,
+    retile: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """`combo_mask`: a ComboKernel sub-kernel, with the optimize_mask Inductor
-    gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise."""
+    gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise.
+    `retile`: a lone node may take a 2-D tiling its own accesses pay for
+    (retile.py) where Inductor's heuristic tiled it 1-D."""
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
@@ -439,6 +462,39 @@ def _realize_inductor_shaped(
         if selected is None:
             return None, "Inductor's var split does not cut at the atoms"
         (tiling, scores), _ = selected
+    if retile:
+        # the accesses over the tree's atoms (a digit split's two atoms are
+        # two vars here where Inductor's normalized view has one flat var)
+        nrw = normalized_read_writes(kernel, grid, red, per_atom=True)
+        analysis = analyze_normalized(nrw) if nrw is not None else coalesce
+        if analysis is None:
+            try:
+                analysis = analyze_memory_coalescing_for_nodes(snodes)
+            except (CantSplit, AssertionError):
+                analysis = None
+        if analysis is not None:
+            ops = sum(
+                1
+                for sn in snodes
+                for n in sn._body.get_nodes()
+                if n.op == "call_method"
+                and n.target
+                not in (
+                    "load",
+                    "store",
+                    "store_reduction",
+                    "index_expr",
+                    "get_index",
+                    "constant",
+                )
+            )
+            alt, note = retile_tiling(analysis, tiling, snodes[0].get_device(), ops)
+            log.debug(
+                "schedule_tree retile %s: %s", [s.get_name() for s in snodes], note
+            )
+            if alt is not None:
+                tiling, scores = backend.create_tiling(*alt), None
+                kernel.moves.append(f"retile:y{alt[0][0]}x{alt[0][1]}")
     features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
@@ -541,6 +597,13 @@ def _realize_inductor_shaped(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
     )
+    configs, store_lane = None, None
+    if inside and red and config.triton.schedule_tree_mode != "replace":
+        shaped = _inductor_shaped_configs(
+            kernel, grid, red, pw_trees, r_trees, slots, persistent, programs
+        )
+        if shaped is not None:
+            configs, store_lane = shaped
     plan = InductorPlan(
         tiling,
         kwargs,
@@ -549,12 +612,83 @@ def _realize_inductor_shaped(
         cooperative=bool(cooperative),
         scalar_accumulators=scalar,
         combo=combo_mask is not None,
+        store_lane=store_lane,
+        configs=configs,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
     index_dtype = features.select_index_dtype()
     args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
     real = Realization(*args, index_dtype)
     return real, ""
+
+
+def _inductor_shaped_configs(
+    kernel: Kernel,
+    grid: list[str],
+    red: list[str],
+    pw_trees: list[tuple[str, sympy.Expr]],
+    r_trees: list[tuple[str, sympy.Expr]],
+    slots: Slots,
+    persistent: bool,
+    programs: int,
+) -> tuple[ConfigInputs, tuple[str, int, int]] | None:
+    """The structural candidates of an Inductor-shaped reduction kernel, for
+    the one shape Inductor's generator has no term for: a store that runs
+    across the kernel lane (the output lane, DIM1_TARGET.md: the dim1 mxfp8
+    cast writes 32 fp8 rows per column, Inductor's blocks leave it at that,
+    the floors make the [128 x 64] band). One nest over Inductor's reduce
+    trees (a tile when persistent, a loop otherwise), the lane's floor on its
+    tree. None when no store needs the floor: Inductor's own list stands,
+    nothing to autotune over. Replace mode keeps Inductor's generator alone
+    (the caller's gate); in additive and take_all the decorator adds these to
+    Inductor's list."""
+    members = kernel.members
+    lane = _lane_atom(members)
+    lane_atom, lane_elem, _ = lane if lane is not None else (None, 0, True)
+    roles_atom = dict.fromkeys(red, "tile" if persistent else "seq")
+    store_lane = _store_run(
+        members, kernel, lane_atom, roles_atom, OrderedSet(), grid, slots
+    )
+    store_floor = store_floor_of(store_lane)
+    if store_lane is None or store_floor is None:
+        return None
+    lane_prefix = None
+    if lane_atom is not None and lane_atom in slots and slots[lane_atom][1] == 1:
+        lane_prefix = slots[lane_atom][0]
+    rtypes = [m.rtype for m in members if m.is_reduction]
+    reads = collections.Counter(b for m in members for b in m.read_bufs)
+    shared = sum(n >= 2 for n in reads.values())
+    r_hints = {p: next_power_of_2(_hint(n)) for p, n in r_trees}
+    loops = () if persistent else tuple(p for p, _ in r_trees)
+    floor, lane_grid = 1, None
+    if lane_prefix is not None and lane_atom is not None:
+        lf = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
+        if not prefix_is_reduction(lane_prefix):
+            lane_grid = (lane_prefix, lf)
+        elif loops and loops[-1] == lane_prefix:
+            floor = lf
+    device = V.graph.get_current_device_or_throw()
+    inputs = ConfigInputs(
+        grid=[(p, next_power_of_2(_hint(n)), None) for p, n in pw_trees],
+        nests=[
+            Nest(
+                tile=math.prod(r_hints.values()) if persistent else 1,
+                loops=loops,
+                live=live_estimate(rtypes, shared) if persistent else step_live(rtypes),
+                floor=floor,
+            )
+        ],
+        hints={} if persistent else r_hints,
+        lane=lane_grid,
+        persistent=persistent,
+        no_x_dim=False,
+        programs=programs,
+        sms=DeviceProperties.create(device).multi_processor_count,
+        max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
+        elem_bytes=lane_elem or 4,
+        store_floor=store_floor,
+    )
+    return inputs, store_lane
 
 
 def _launch_axes(layout: list[Any]) -> list[tuple[int, str]]:
@@ -813,6 +947,20 @@ def _realize_generalized_levels(
     device = V.graph.get_current_device_or_throw()
     lane = _lane_atom(members)
     lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
+    group = _lane_group(members, lane_atom) if lane_atom is not None else []
+    if len(group) > 1 and group[0] != lane_atom:
+        # the group's first atom is the lane (the access that made the group
+        # is contiguous along it); its element size is that access's
+        lane_atom = group[0]
+        lane_elem = min(
+            (
+                V.graph.get_dtype(acc.buf).itemsize
+                for m in members
+                for acc in _lane_accesses(m)
+                if contiguous_atom(m, acc) == lane_atom
+            ),
+            default=lane_elem,
+        )
     # the lane in the grid: the program holds that many rows for its loads
     # to fill a line, and every nest's state multiplies by them
     grid_floor = 1
@@ -868,9 +1016,12 @@ def _realize_generalized_levels(
         return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # the lane tree is r0_ (the block the runtime's features index as the
     # reduction block); the others keep path order
-    if lane_atom is not None and lane_atom in levels:
-        levels.remove(lane_atom)
-        levels.insert(0, lane_atom)
+    # the lane's group leads the levels, innermost first: a reduce atom that
+    # continues a grid lane's run is the r0_ tree (its block fills the line
+    # the lane's extent could not)
+    for a in reversed([a for a in group if a in levels]):
+        levels.remove(a)
+        levels.insert(0, a)
     r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
     slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
     numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}
@@ -950,7 +1101,10 @@ def _realize_generalized_levels(
         )
         for i, (p, a) in enumerate(zip(("x", "y", "z"), grid)):
             if a in chunked:
-                lo, rows, pinned[p] = chunked[a]
+                lo, rows, chunk = chunked[a]
+                # a chunk over fewer rows than itself is the rows (one
+                # program; at one row the block must be 1, check_config)
+                pinned[p] = min(chunk, next_power_of_2(_hint(rows)))
                 pw_trees[i], slots[a] = (
                     (p, rows),
                     (p, sympy.Integer(pinned[p]), kernel.sizes[a]),
@@ -1031,8 +1185,23 @@ def _realize_generalized_levels(
         lane_cfg = (lane_prefix, min_blocks[block])
         if not persistent and lane_atom is not None:
             lane_info = LaneInfo(
-                lane_atom, block, min_blocks[block], lane_elem, lane_aligned
+                lane_atom,
+                block,
+                min_blocks[block],
+                lane_elem,
+                lane_aligned,
+                tuple(group),
             )
+    if lane_atom is not None and len(group) > 1 and lane_prefix is not None:
+        # the line floor on the group's second atom: what the lane's own
+        # extent leaves of a 128-byte line (T5's head digit: 8 bf16 = 16
+        # bytes, so R0_BLOCK >= 8)
+        run = _hint(kernel.sizes[lane_atom]) * lane_elem
+        nxt = group[1]
+        nxt_prefix = r_prefix.get(nxt) or (slots[nxt][0] if nxt in slots else None)
+        if nxt_prefix is not None and nxt_prefix not in pinned and run < SECTOR_LINE:
+            nb = f"{nxt_prefix.upper()}BLOCK"
+            min_blocks[nb] = max(min_blocks.get(nb, 1), -(-SECTOR_LINE // run))
     persistent_hint = None
     if persistent:
         persistent_hint = max(
@@ -1043,9 +1212,9 @@ def _realize_generalized_levels(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
     )
-    # the output lane: set by the realizer's store-run rule when a store's
-    # contiguous run is shorter than a line (None until that rule lands)
-    store_lane: tuple[str, int, int] | None = None
+    store_lane = _store_run(
+        members, kernel, lane_atom, roles_atom, lo_atoms, grid, slots
+    )
     configs = None
     if n_r:
         lane_grid = None
@@ -1100,6 +1269,55 @@ def _realize_generalized_levels(
     return real, ""
 
 
+def _store_run(
+    members: list[Member],
+    kernel: Kernel,
+    lane_atom: str | None,
+    roles_atom: dict[str, str],
+    lo_atoms: OrderedSet[str],
+    grid: list[str],
+    slots: Slots,
+) -> tuple[str, int, int] | None:
+    """The output lane (DIM1_TARGET.md): a store contiguous along an atom
+    other than the kernel lane writes, per program, the run its dense chain
+    of in-program atoms (tiles and chunks) spans; the first grid atom of the
+    chain extends it when it is the innermost of its tree. Returns that
+    tree's block, the run in bytes and the element size for the widest such
+    store whose run is shorter than a line; None when every store's run
+    fills a line or no block extends it."""
+    sv = V.graph.sizevars
+    best: tuple[int, tuple[str, int, int]] | None = None
+    for m in members:
+        for acc in m.accesses:
+            if not acc.is_write or acc.opaque or acc.indirect or not acc.terms:
+                continue
+            c = contiguous_atom(m, acc)
+            if c is None or c == lane_atom:
+                continue
+            elem = V.graph.get_dtype(acc.buf).itemsize
+            run, extender = sympy.S.One, None
+            for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
+                a = m.split_atom.get((t.var, t.lo))
+                if a is None or not sv.statically_known_equals(t.stride, run):
+                    break
+                if a in grid and a not in lo_atoms:
+                    extender = a
+                    break
+                if roles_atom.get(a) == "seq":
+                    break
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                run = sv.simplify(run * hi / t.lo)
+            if extender is None or slots[extender][1] != 1:
+                continue
+            run_bytes = _hint(run) * elem
+            if run_bytes >= SECTOR_LINE:
+                continue
+            block = f"{slots[extender][0].upper()}BLOCK"
+            key = (access_bytes(m, acc), (block, run_bytes, elem))
+            best = max(best, key) if best is not None else key
+    return best[1] if best is not None else None
+
+
 def access_bytes(m: Member, acc: Any) -> int:
     """The access's own footprint in bytes: the span of each of its terms."""
     try:
@@ -1144,6 +1362,28 @@ def _dominant_strides(members: list[Member]) -> dict[str, sympy.Expr]:
     return {a: st for a, (_, st) in best.items()}
 
 
+def _lane_accesses(m: Member) -> list[Any]:
+    """The member's accesses with its opaque input reads parsed too: the
+    structure parses only the reads that link members (Member.link), but a
+    lone kernel's inputs are what its lane is made of (T5's transposed
+    operand). Parsed here for the lane analysis alone; legality and unify
+    keep their view."""
+    out = []
+    for acc in m.accesses:
+        if (
+            acc.opaque
+            and not acc.indirect
+            and acc.index is not WHOLE
+            and not acc.is_write
+        ):
+            try:
+                acc = m._parse(acc.buf, acc.index, False)
+            except Exception:
+                pass
+        out.append(acc)
+    return out
+
+
 def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     """The stride-1 atom of the kernel's largest accesses (bytes, over every
     member's reads and writes), the element size of the largest access on it
@@ -1152,7 +1392,7 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     weight: dict[str, int] = {}
     widest: dict[str, tuple[int, int, bool]] = {}  # atom -> (bytes, elem, aligned)
     for m in members:
-        for acc in m.accesses:
+        for acc in _lane_accesses(m):
             atom = contiguous_atom(m, acc)
             if atom is None:
                 continue
@@ -1167,6 +1407,64 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
         return None
     atom = max(weight, key=lambda a: weight[a])
     return atom, widest[atom][1], widest[atom][2]
+
+
+def _lane_group(members: list[Member], lane_atom: str) -> list[str]:
+    """The lane's contiguity group, innermost first. Every parsed access has
+    a chain: its stride-1 atom, then the atoms whose stride on it is the
+    product of the extents already in the chain (a size-8 digit at stride 1
+    and a reduce atom at stride 8 are one run of 8 x R), grid and reduce
+    atoms alike; a term that does not span its atom whole ends the chain
+    inside that atom. The group is the two-atom chain prefix that coalesces
+    the most bytes (an access is coalesced when its stride-1 atom is in the
+    group), the lane atom's own chain on a tie; [lane_atom] when no chain
+    has two atoms."""
+    sv = V.graph.sizevars
+    chains: list[tuple[int, str, list[str]]] = []  # (bytes, stride-1 atom, chain)
+    for m in members:
+        for acc in _lane_accesses(m):
+            if acc.opaque or acc.indirect or not acc.terms:
+                continue
+            first = contiguous_atom(m, acc)
+            size = access_bytes(m, acc)
+            if first is None or not size:
+                continue
+            chain: list[str] = []
+            run = sympy.S.One
+            for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
+                atom = m.split_atom.get((t.var, t.lo))
+                if atom is None or not sv.statically_known_equals(t.stride, run):
+                    break
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                extent = sv.simplify(hi / t.lo)
+                chain.append(atom)
+                if not sv.statically_known_equals(extent, _atom_extent(m, t.var, t.lo)):
+                    break
+                run = sv.simplify(run * extent)
+            chains.append((size, first, chain))
+    best: tuple[int, int, list[str]] | None = None
+    for _, _, chain in chains:
+        if len(chain) < 2:
+            continue
+        group = chain[:2]
+        score = sum(size for size, first, _ in chains if first in group)
+        key = (score, 1 if group[0] == lane_atom else 0, group)
+        if best is None or key[:2] > best[:2]:
+            best = key
+    if best is None:
+        return [lane_atom]
+    return best[2]
+
+
+def _atom_extent(m: Member, v: Any, lo: Any) -> Any:
+    """The extent of the member's atom at split place `lo` of var `v`: the
+    next place over `lo`, or the var's range over it."""
+    places = sorted((p for p, _ in m.var_splits.get(v, [])), key=_hint)
+    for i, p in enumerate(places):
+        if p == lo:
+            top = places[i + 1] if i + 1 < len(places) else m.ranges[v]
+            return V.graph.sizevars.simplify(top / lo)
+    return m.ranges[v]
 
 
 def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:

@@ -27,10 +27,10 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
-from .. import ir
+from .. import config, ir
 from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
-from ..utils import sympy_index_symbol_with_prefix, sympy_subs
+from ..utils import prefix_is_reduction, sympy_index_symbol_with_prefix, sympy_subs
 from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
@@ -75,6 +75,23 @@ from .structure import (
 
 if TYPE_CHECKING:
     from .realization import Realization
+
+
+def inductor_draws_4x(member: Member) -> bool:
+    """Whether Inductor's kernel for `member` (the scheduler node the
+    post-pass offered, Inductor's own fusion of it) draws its randoms four
+    per Philox round: TritonOverrides._can_use_4x_random, which asks for a
+    1-D kernel on CUDA; the node's tiling is Inductor's."""
+    from ..codegen.triton import TritonScheduling
+
+    snode = member.snode
+    if snode is None or snode.is_reduction() or config.align_random_eager:
+        return False
+    if V.graph.get_current_device_or_throw().type != "cuda":
+        return False
+    numel, rnumel = snode.group[1]
+    tiling = TritonScheduling.select_tiling(list(snode.get_nodes()), numel, rnumel)
+    return sum(not prefix_is_reduction(p) for p in tiling) == 1
 
 
 @dataclasses.dataclass
@@ -323,12 +340,19 @@ class _Recorder(DefaultHandler):
 
     def _rand(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         """ops.rand / randn / randint64: the stream position is the offset
-        value, which must come from indices alone (`index_derived`)."""
+        value, which must come from indices alone (`index_derived`). `draws4x`:
+        Inductor's own kernel for the member draws four values per Philox
+        round (TritonOverrides.rand in a 1-D kernel); the Emitter keeps that
+        stream when the tile's offsets are one contiguous run."""
         off = args[1]
         if not (isinstance(off, Value) and off in index_derived(self.lw.prog)):
             raise NotImplementedError(
                 f"schedule_tree: data-dependent random offset in ops.{name}"
             )
+        if name in ("rand", "randn") and self.lw.real.inductor.generalized:
+            # an Inductor-shaped kernel has Inductor's own trees, where
+            # TritonOverrides.rand already decides as Inductor does
+            kwargs = {**kwargs, "draws4x": inductor_draws_4x(self.leaf.member)}
         return self.lw.op(self.region, name, args, kwargs)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:

@@ -48,13 +48,14 @@ from ..codegen.triton import (
 from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..runtime.hints import AutotuneHint
-from ..runtime.runtime_utils import next_power_of_2
+from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
 from .configs import candidates
 from .loopir import (
     active_dims,
     Barrier,
+    defs,
     Dim,
     Fold,
     gathered,
@@ -491,6 +492,7 @@ class Emitter:
         self.entry: dict[Index, Any] = {}  # program slot -> range-tree entry
         # Loads of a buffer the program loads again later (the eviction rule)
         self.loaded_later: OrderedSet[int] = OrderedSet()
+        self.producer: dict[Value, Any] | None = None  # value -> defining statement
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -1007,6 +1009,25 @@ class Emitter:
                     self.sub[body_sym] = sym
             self.val[s.out] = sym
             return
+        if s.kwargs.get("draws4x") and len(getattr(args[1], "shape", ()) or ()) > 1:
+            # Inductor's kernel for the member is 1-D and draws four randoms
+            # per Philox round (rand4x: lane offset % 4 of round offset // 4,
+            # a stream independent of the block). A tile whose offsets are
+            # one contiguous run draws the same stream flattened, where
+            # TritonOverrides.rand would fall back to one value per round
+            n = self.rand_tile(s)
+            if n is not None:
+                seed, off = args[0], args[1]
+                helper = "rand4x" if s.name == "rand" else "randn4x"
+                shape = ", ".join(map(str, off.shape))
+                flat = f"tl.reshape({off}, [{n}])"
+                self.val[s.out] = self.k.cse.generate(
+                    self.k.compute,
+                    f"tl.reshape(triton_helpers.{helper}({seed}, {flat}, {n}), [{shape}])",
+                    dtype=torch.float32,
+                    shape=tuple(off.shape),
+                )
+                return
         if s.kwargs.get("full"):
             # ops.masked's other (a constant), as TritonKernel.masked
             v = args[1]
@@ -1079,6 +1100,67 @@ class Emitter:
             # it: a gathered store's or a bounds check's mask)
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
+
+    def rand_tile(self, s: Op) -> str | None:
+        """The flat size of a random op's tile (a product of block names) when
+        its stream offsets are one contiguous run: the offset is a linear
+        index over the tile's dims whose strides, inner to outer, are those of
+        a row-major walk of whole dims, and every dim but the outermost is a
+        persistent power-of-two tile (its block is its extent). Else None."""
+        off = s.args[1]
+        if not isinstance(off, Value):
+            return None
+        if self.producer is None:
+            self.producer = {v: st for st in walk(self.p.body) for v in defs(st)}
+        expr, v = None, off
+        while expr is None:
+            st = self.producer.get(v)
+            if not isinstance(st, Op):
+                return None
+            if st.name == "to_dtype":
+                v = st.args[0]
+            elif st.name == "add":
+                # Inductor's rand offset: the element's position plus a
+                # scalar stream offset
+                spanned = [
+                    a for a in st.args if not (isinstance(a, Value) and not a.dims)
+                ]
+                if len(spanned) != 1 or not isinstance(spanned[0], Value):
+                    return None
+                v = spanned[0]
+            elif st.name in ("index_expr", "value_expr"):
+                # value_expr: Inductor's pre-codegen rewrite of an index_expr
+                # whose value reaches data (convert_index_expr_to_value_expr)
+                expr = sympy.expand(sympy.sympify(st.args[0]))
+            else:
+                return None
+        axis = self.k.axis
+        order = {d: a for d in off.dims if (a := axis[d]) is not None}
+        dims = sorted(order, key=order.__getitem__)
+        if not dims:
+            return None
+        sv = V.graph.sizevars
+        stride: sympy.Expr = sympy.S.One
+        for d in reversed(dims):
+            ixs = [ix for ix in self.p.indices if ix.dim is d and expr.has(ix.sym)]
+            if len(ixs) != 1 or ixs[0].divisor != 1 or ixs[0].length != d.extent:
+                return None
+            c = expr.coeff(ixs[0].sym)
+            if (expr - c * ixs[0].sym).has(
+                ixs[0].sym
+            ) or not sv.statically_known_equals(c, stride):
+                return None
+            stride = stride * d.extent
+        grid = self.p.grid_dims
+        for d in dims[1:]:
+            e = d.extent
+            if (
+                d in grid
+                or self.p.is_loop(d)
+                or not (e.is_Integer and is_power_of_2(int(e)))
+            ):
+                return None
+        return "*".join(self.block_name(d) for d in dims)
 
     @contextlib.contextmanager
     def active(self, prefixes: Iterable[str]) -> Iterator[None]:

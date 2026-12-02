@@ -35,6 +35,7 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 
 from ..virtualized import V
+from .configs import ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
 from .realization import tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom
 
@@ -112,6 +113,13 @@ def launch_bytes() -> float:
     return LAUNCH_SECONDS * BANDWIDTH
 
 
+def issue_seconds(elements: int, dev: Device) -> float:
+    """Statement-elements at a streaming program's issue rate (the SMs' fp32
+    lanes at the clock; configs.ISSUE_*), the issue term's currency before
+    `decide` prices it in bytes at BANDWIDTH."""
+    return elements / (dev.sms * ISSUE_LANES_PER_SM * ISSUE_CLOCK_HZ)
+
+
 @dataclasses.dataclass
 class KernelCost:
     """What the decision needs of one realized kernel."""
@@ -130,6 +138,9 @@ class KernelCost:
     phases: int = 1  # dependent passes over the elements (loop nests)
     tile: int = 1  # elements one program holds at a time (owned blocks)
     epilogue: bool = False  # a side's finalize whose epilogue outlives the fusion
+    # seconds of issue beyond the sides' own (the recompute move's re-run
+    # producer body), set once the plan is lowered (fusion._issue_decision)
+    issue: float = 0.0
 
     @property
     def bytes(self) -> float:
@@ -308,6 +319,7 @@ def decide(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
     saved = bytes_base - cand.bytes + launches * launch_bytes()
     added = 2 * cand.partial_bytes + cand.finalize_out_bytes
     added += cand.finalizes * FINALIZE_SECONDS * BANDWIDTH
+    added += cand.issue * BANDWIDTH
     lines = [
         f"{cand.name}: {cand.bytes / 2**20:.1f} MB ({len(cand.loads)} loads,"
         f" {len(cand.stores)} stores), {cand.programs} programs"
@@ -318,6 +330,7 @@ def decide(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
         )
         + f", {launches:+d} launches"
         + (f", {cand.finalizes} finalizes" if cand.finalizes else "")
+        + (f", issue {cand.issue * 1e6:.0f} us beyond the sides" if cand.issue else "")
     ]
     return Decision(saved, added, guards(cand, dev), lines, cand.bytes)
 
@@ -491,20 +504,28 @@ def kernel_cost(
     # the iteration space and per-program tile of the widest member, over
     # its own atoms (op4's 192 columns beside op0's 256 are not a 192 x 256
     # space); the tile is the blocks the realization owns (persistent
-    # extents, pinned blocks), unowned dims count 1
+    # extents, pinned blocks), unowned dims count 1. A block is a dim's: two
+    # atoms of one member merged into one dim (a digit split's quotient and
+    # remainder) share it, so the tile along a dim is the block against the
+    # member's span on that dim, once (the mxfp4 pack's x of 4096 x 128
+    # under XBLOCK 128 is a tile of 128, not 128 x 128)
     numel = 1
     tile = 1
     for m in members:
         m_numel = 1
-        m_tile = 1
+        spans: dict[str, int] = {}  # dim -> the member's elements along it
         for atom in m.loop_atoms:
             if atom not in kernel.sizes:
                 continue
             n = hint(kernel.sizes[atom])
             m_numel *= n
             ix = real.member_indices.get((m.name, atom)) or real.indices.get(atom)
-            b = known_block(ix.dim.name) if ix is not None else None
-            m_tile *= min(n, b) if b is not None else 1
+            if ix is not None:
+                spans[ix.dim.name] = spans.get(ix.dim.name, 1) * n
+        m_tile = 1
+        for dim, span in spans.items():
+            b = known_block(dim)
+            m_tile *= min(span, b) if b is not None else 1
         numel = max(numel, m_numel)
         tile = max(tile, m_tile)
     if os.environ.get("ST_COST_DEBUG"):
@@ -512,6 +533,7 @@ def kernel_cost(
             f"cost {name}: numel={numel} extents={extents}"
             f" live={len(loads) + n_red} phases={phases} red={n_red} tile={tile}"
             f" persistent={plan.persistent} generalized={plan.generalized} chunk={chunk}"
+            f" min_blocks={plan.min_blocks}"
         )
     return KernelCost(
         name,
@@ -538,6 +560,7 @@ __all__ = [
     "decide",
     "device_constants",
     "guards",
+    "issue_seconds",
     "kernel_cost",
     "latency_bytes",
     "saving_bound",
