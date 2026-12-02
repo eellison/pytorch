@@ -18,8 +18,6 @@ import traceback
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
-import sympy
-
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
@@ -34,6 +32,7 @@ from ..scheduler import (
 )
 from ..utils import get_gpu_dram_gbps, Placeholder, sympy_product
 from ..virtualized import V
+from . import cost
 from .loopir import verify_combo
 from .lower import lower
 from .realization import (
@@ -42,7 +41,6 @@ from .realization import (
     inductor_shape_reason,
     Realization,
     realize_inductor,
-    split_chunk,
     tensor_axes,
 )
 from .structure import contiguous_atom, Kernel, Member, splittable
@@ -52,9 +50,12 @@ from .triton_emit import Emitter, TreeComboKernel
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import sympy
+
     import torch
 
     from ..codegen.triton import TritonScheduling
+    from .cost import KernelCost
 
 log = logging.getLogger(__name__)
 WINDOW = 4  # how far ahead in the schedule a partner may be
@@ -64,12 +65,23 @@ WINDOW = 4  # how far ahead in the schedule a partner may be
 class Plan:
     kernel: Kernel
     real: Realization
-    min_programs: int = 1
     # lowering-split partial buffer -> its finalize's output, which the tree's
     # own finalize produces instead (the partial buffer is never materialized)
     renames: dict[str, str] = dataclasses.field(default_factory=dict)
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
+    estimate: str = ""  # the hook's decision text (post-pass plans)
+
+
+@dataclasses.dataclass
+class Realized:
+    """A candidate through structure, legality and realization; what the
+    hook estimates and the lowering takes."""
+
+    kernel: Kernel
+    real: Realization
+    members: list[Member]
+    backend: TritonScheduling | None
 
 
 @dataclasses.dataclass
@@ -104,6 +116,7 @@ class ShadowRecord:
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
+    estimate: str = ""  # the hook's decision text, when the post-pass chose
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -204,6 +217,7 @@ def _shadow_tree_record(
         ),
         gathers=sum(a.indirect for m in plan.kernel.members for a in m.accesses),
         moves=list(plan.kernel.moves),
+        estimate=plan.estimate,
         tails=dict(real.tails),
         dims=[
             {
@@ -405,31 +419,26 @@ def _why(reason: str, members: list[Member], kind: str) -> Decline:
     return Decline(f"{reason} [{', '.join(tags)}]" if tags else reason, kind)
 
 
-def plan_kernel(
+def realize_candidate(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     split: dict[tuple[str, int], Any] | None = None,
     grid_reduced: dict[str, sympy.Symbol] | None = None,
-    min_programs: int = 1,
-    renames: dict[str, str] | None = None,
-    codegen: bool = False,
-    inductor_only: bool = False,
     refined: OrderedSet[tuple[str, int]] | None = None,
-    chunked_only: bool = False,
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
-    combo: ComboSeam | None = None,
+    inductor_only: bool = False,
+    chunked_only: bool = False,
+    combo_mask: bool | None = None,
     held: dict[tuple[str, int], int] | None = None,
-) -> tuple[Plan | None, str]:
-    """Structure -> legality -> realization -> lowering + emission (kept for
-    codegen). One realizer: an Inductor-shaped kernel takes Inductor's own
-    realization (refining atoms its tiling splits), any other tree shape
+) -> tuple[Realized | None, str]:
+    """Structure -> legality -> realization, without a lowering: what the
+    hook estimates. One realizer: an Inductor-shaped kernel takes Inductor's
+    own realization (refining atoms its tiling splits), any other tree shape
     Inductor's rules per loop path (`realize_inductor`'s generalized branch).
     `inductor_only` (an Inductor-grouped node in replace mode) declines the
     generalized branch, so the node goes to Inductor's codegen; `chunked_only`
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
-    declines; `min_programs` is the post-pass's policy, recorded on the Plan;
-    `combo` (a ComboKernel sub-kernel, stage 1) realizes with Inductor's
-    combo kwargs and emits the body alone onto the combo's shared args."""
+    declines."""
     backend = _triton_backend(scheduler, snodes[0])
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
@@ -448,6 +457,83 @@ def plan_kernel(
         kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
+    if backend is None:
+        return None, _why(
+            "inductor realization: no triton backend", members, "unsupported"
+        )
+    device = snodes[0].get_device()
+    if device is None:
+        raise AssertionError(f"{snodes[0].get_name()}: no device")
+    try:
+        with V.graph.set_current_device(device):
+            real: Realization | None = None
+            for _ in range(4):
+                res, why = realize_inductor(
+                    kernel, snodes, backend, inductor_only, chunked_only, combo_mask
+                )
+                if not isinstance(res, dict):
+                    real = res
+                    break
+                split.update(res)
+                kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
+                if kernel.error:
+                    return None, _why(kernel.error, members, "illegal")
+            else:
+                why = "tiling boundaries did not settle after 4 refinements"
+            if inductor_only and real is not None and real.inductor.generalized:
+                # replace mode emits Inductor-shaped kernels only; the
+                # generalized branch is the post-pass's
+                real, why = (
+                    None,
+                    f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
+                )
+    except NotImplementedError as e:
+        return None, _why(str(e), members, "unsupported")
+    if real is None:
+        return None, _why(f"inductor realization: {why}", members, "unsupported")
+    return Realized(kernel, real, members, backend), ""
+
+
+def plan_kernel(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    split: dict[tuple[str, int], Any] | None = None,
+    grid_reduced: dict[str, sympy.Symbol] | None = None,
+    renames: dict[str, str] | None = None,
+    codegen: bool = False,
+    inductor_only: bool = False,
+    refined: OrderedSet[tuple[str, int]] | None = None,
+    chunked_only: bool = False,
+    chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
+    combo: ComboSeam | None = None,
+    realized: Realized | None = None,
+    held: dict[tuple[str, int], int] | None = None,
+) -> tuple[Plan | None, str]:
+    """realize_candidate (unless `realized` is given) then lowering +
+    emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
+    realizes with Inductor's combo kwargs and emits the body alone onto the
+    combo's shared args."""
+    if realized is None:
+        realized, why = realize_candidate(
+            scheduler,
+            snodes,
+            split,
+            grid_reduced,
+            refined,
+            chunked,
+            inductor_only,
+            chunked_only,
+            None if combo is None else combo.optimize_mask,
+            held,
+        )
+        if realized is None:
+            return None, why
+    kernel, real, members, backend = (
+        realized.kernel,
+        realized.real,
+        realized.members,
+        realized.backend,
+    )
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
@@ -463,40 +549,6 @@ def plan_kernel(
         if device is None:
             raise AssertionError(f"{snodes[0].get_name()}: no device")
         with V.graph.set_current_device(device):
-            real: Realization | None = None
-            why = "no triton backend"
-            if backend is not None:
-                for _ in range(4):
-                    res, why = realize_inductor(
-                        kernel,
-                        snodes,
-                        backend,
-                        inductor_only,
-                        chunked_only,
-                        None if combo is None else combo.optimize_mask,
-                    )
-                    if not isinstance(res, dict):
-                        real = res
-                        break
-                    split.update(res)
-                    kernel = Kernel(
-                        members, split, grid_reduced, refined, chunked, held
-                    )
-                    if kernel.error:
-                        return None, _why(kernel.error, members, "illegal")
-                else:
-                    why = "tiling boundaries did not settle after 4 refinements"
-            if inductor_only and real is not None and real.inductor.generalized:
-                # replace mode emits Inductor-shaped kernels only; the
-                # generalized branch is the post-pass's
-                real, why = (
-                    None,
-                    f"not Inductor-shaped: {inductor_shape_reason(kernel)}",
-                )
-            if real is None:
-                return None, _why(
-                    f"inductor realization: {why}", members, "unsupported"
-                )
             # Inductor rewrites the body right before its codegen (int32
             # strength reduction, index_expr -> value_expr where the value
             # reaches data) and after its kernel's index-dtype guard
@@ -524,7 +576,7 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
-    plan = Plan(kernel, real, min_programs, renames, emitter, src)
+    plan = Plan(kernel, real, renames, emitter, src)
     return plan, ""
 
 
@@ -542,142 +594,116 @@ def plan_or_decline(
     except Exception as e:
         names = [s.get_name() for s in snodes]
         log.warning("schedule_tree: internal error planning %s", names, exc_info=True)
-        site = ""
-        for frame in reversed(traceback.extract_tb(e.__traceback__)):
-            if "schedule_tree" in frame.filename:
-                site = f" @ {os.path.basename(frame.filename)}:{frame.lineno}"
-                break
-        return None, Decline(
-            f"internal error: {type(e).__name__}: {e}{site}", "internal"
-        )
+        return None, Decline(_internal_text(e), "internal")
 
 
-def _programs_alone(
-    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, int]
-) -> int:
+def _cost_alone(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[int, Any]
+) -> tuple[KernelCost | None, str]:
+    """The estimate's inputs for a node as Inductor would emit it alone (a
+    tree node: its plan), or the reason the tree cannot realize it."""
     if id(node) not in cache:
         if isinstance(node, ScheduleTreeFusedNode):
-            cache[id(node)] = node.plan.real.programs
+            k, r, why = node.plan.kernel, node.plan.real, ""
         else:
-            plan, _ = plan_or_decline(scheduler, _members(node))
-            cache[id(node)] = plan.real.programs if plan else 1 << 30
+            rz, why = realize_or_decline(scheduler, _members(node))
+            if rz is None:
+                cache[id(node)] = (None, why)
+                return cache[id(node)]
+            k, r = rz.kernel, rz.real
+        cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
     return cache[id(node)]
 
 
-def _split_candidates(
-    members: list[Member], min_programs: int = 1
-) -> list[tuple[dict[tuple[str, int], int], dict[str, sympy.Symbol]]]:
-    """Split moves to try: a reduction member's reduce var, chunked by
-    Inductor's rsplit rule (fewer rows if that would not give min_programs
-    chunks), becomes (chunks, rows) with the chunks a grid-reduced level
-    finalized outside the kernel. Every reduction member
-    that reduces over the same atoms grid-reduces the chunk atom too. The
-    chunk size is a structural input chosen here, before unify, and searched
-    by the driver (one candidate per reduce var)."""
-    out = []
-    sv = V.graph.sizevars
+@dataclasses.dataclass
+class Candidate:
+    """One tree the move proposes: plain fusion, or `group` grid-reduced
+    across the blocked atoms `rows` in `chunks` rows per program, spelled as
+    the IR's `chunked` fact (the persistent realization) or as a split of the
+    rows var with the chunk level grid-reduced (the looped one)."""
+
+    kind: str  # "fuse" | "grid_reduce" | "held"
+    group: tuple[str, ...] = ()
+    rows: tuple[str, ...] = ()
+    chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None
+    split: dict[tuple[str, int], int] | None = None
+    grid_reduced: dict[str, sympy.Symbol] | None = None
+    # the held move: (member, var position) -> rows kept inside the program
+    held: dict[tuple[str, int], int] | None = None
+
+    @property
+    def chunk(self) -> int:
+        if self.chunked is not None:
+            return self.chunked[1]
+        return next(iter(self.split.values())) if self.split else 0
+
+    def with_chunk(self, k: int) -> Candidate:
+        chunked = (self.chunked[0], k) if self.chunked is not None else None
+        split = dict.fromkeys(self.split, k) if self.split else None
+        return dataclasses.replace(self, chunked=chunked, split=split)
+
+    def __str__(self) -> str:
+        if self.kind == "fuse":
+            return "fuse"
+        if self.kind == "held":
+            return f"held {self.held}"
+        form = "chunked" if self.chunked is not None else "split"
+        return f"grid_reduce {list(self.group)} across {list(self.rows)} ({form} {self.chunk})"
+
+
+def propose(members: list[Member]) -> list[Candidate]:
+    """The move's candidates on unified members (MIXORDER_FP_PLAN.md
+    section 1): plain fusion, and for every set of splittable reductions
+    over one atom set R that some other member is parallel along, R blocked
+    across programs with those members grid-reduced (their partials
+    finalized after the kernel), in both constructions the IR has: the
+    `chunked` fact and, when one var spans R, the split of that var. The
+    chunk is a placeholder the hook replaces."""
     Kernel(members)  # unify, so atoms are comparable across members
+    out = [Candidate("fuse")]
+    groups: dict[tuple[str, ...], list[Member]] = {}
     for m in members:
-        if not splittable(m.rtype) or m.snode is None:
+        if m.is_reduction and m.snode is not None and splittable(m.rtype):
+            groups.setdefault(tuple(m.reduced), []).append(m)
+    for rows, group in groups.items():
+        row_set = OrderedSet(rows)
+        others = [m for m in members if m not in group]
+        if not rows or not all(any(a in o.parallel for o in others) for a in rows):
             continue
-        parallel_elsewhere = OrderedSet(
-            a for o in members if o is not m for a in o.parallel
-        )
-        for v in m.reduce_vars:
-            atoms = OrderedSet(m.atoms_of(v)) if v in m.var_splits else OrderedSet()
-            if not atoms & parallel_elsewhere:
-                continue
-            rows = sv.optimization_hint(m.ranges[v])
-            chunk = split_chunk(rows, m.snode.get_device(), min_programs)
-            if rows < 2 * chunk:
-                continue
-            levels = {
-                o.name: u
-                for o in members
-                if o.is_reduction
-                for u in o.reduce_vars
-                if u in o.var_splits and atoms & OrderedSet(o.atoms_of(u))
-            }
-            if (
-                all(splittable(o.rtype) for o in members if o.name in levels)
-                and (({(m.name, m.vars.index(v)): chunk}, levels)) not in out
-            ):
-                out.append(({(m.name, m.vars.index(v)): chunk}, levels))
+        col_vars: dict[str, list[sympy.Symbol]] = {}
+        for m in group:
+            vs = [
+                v
+                for v in m.reduce_vars
+                if v in m.var_splits and OrderedSet(m.atoms_of(v)) <= row_set
+            ]
+            if OrderedSet(a for v in vs for a in m.atoms_of(v)) != row_set:
+                break
+            col_vars[m.name] = vs
+        else:
+            k = cost.CHUNKS[0]
+            for construction in ("chunked", "split"):
+                if construction == "chunked":
+                    cand = Candidate(
+                        "grid_reduce", tuple(col_vars), rows, (col_vars, k)
+                    )
+                else:
+                    spanning = {
+                        m.name: v
+                        for m in group
+                        for v in col_vars[m.name]
+                        if OrderedSet(m.atoms_of(v)) == row_set
+                    }
+                    if len(spanning) != len(group):
+                        continue
+                    m0 = group[0]
+                    split = {(m0.name, m0.vars.index(spanning[m0.name])): k}
+                    cand = Candidate(
+                        "grid_reduce", tuple(col_vars), rows, None, split, spanning
+                    )
+                out.append(cand)
+    out += [Candidate("held", held=h) for h in _held_candidates(members)]
     return out
-
-
-def _chunk_candidate(
-    members: list[Member], min_programs: int = 1
-) -> tuple[dict[str, list[sympy.Symbol]], int] | None:
-    """The chunked-rows fact (CHUNKED_ROWS.md) when the members are
-    Inductor's mix-order shape: reductions over one atom k that are parallel
-    along the rest (the row stats) next to sum / prod reductions over all
-    of the rest that are parallel along k (the column sums), pointwise
-    members along everything. The chunk is Inductor's rsplit rule on the
-    flat rows (fewer if that would not give min_programs programs)."""
-    sv = V.graph.sizevars
-    reds = [m for m in members if m.is_reduction]
-    for k in OrderedSet(a for m in reds for a in m.reduced):
-        rows_m = [m for m in reds if OrderedSet(m.reduced) == OrderedSet([k])]
-        cols = [
-            m
-            for m in reds
-            if m not in rows_m and OrderedSet(m.parallel) == OrderedSet([k])
-        ]
-        if not rows_m or not cols:
-            continue
-        rows = OrderedSet(cols[0].reduced)
-        if any(OrderedSet(c.reduced) != rows for c in cols):
-            continue
-        if any(not splittable(c.rtype) or c.snode is None for c in cols):
-            continue
-        if any(OrderedSet(m.parallel) != rows for m in rows_m):
-            continue
-        if any(
-            OrderedSet(m.loop_atoms) != rows | OrderedSet([k])
-            for m in members
-            if not m.is_reduction
-        ):
-            continue
-        if _mix_order_declined(rows_m, cols, k):
-            continue
-        nrow = sv.optimization_hint(
-            sympy.Mul(*[c.ranges[v] for c in cols[:1] for v in c.reduce_vars])
-        )
-        chunk = split_chunk(nrow, cols[0].snode.get_device(), min_programs)
-        if nrow < 2 * chunk:
-            return None
-        return ({c.name: list(c.reduce_vars) for c in cols}, chunk)
-    return None
-
-
-def _mix_order_declined(rows_m: list[Member], cols: list[Member], k: str) -> bool:
-    """MixOrderReduction.can_fuse's size and contiguity gates and the TMA
-    spelling, on the tree's members (the realizer keeps only the spelling's
-    structural gates). On hints: the policy adds no guards, as the planner
-    adds none."""
-    sv = V.graph.sizevars
-    if config.triton.use_tensor_descriptor:
-        return True
-    nrow = sv.optimization_hint(
-        sympy.Mul(*[cols[0].ranges[v] for v in cols[0].reduce_vars])
-    )
-    ncol = sympy.Mul(*[rows_m[0].ranges[v] for v in rows_m[0].reduce_vars])
-    if not config.triton.mix_order_reduction_non_strict_mode and (
-        nrow * sv.optimization_hint(ncol) < 5 * 2**20 or nrow < 4096
-    ):
-        return True
-    if not sv.statically_known_leq(ncol, 1024 * 16):
-        return True
-    # is_contiguous_node: every read of a row member along its reduction is
-    # contiguous along it
-    for m in rows_m:
-        for acc in m.accesses:
-            if acc.is_write or not any(t.var in m.reduce_vars for t in acc.terms):
-                continue
-            if contiguous_atom(m, acc) != k:
-                return True
-    return False
 
 
 SECTOR = 32  # bytes
@@ -909,82 +935,182 @@ def _held_declined(plan: Plan, scheduler: Scheduler) -> Decline | None:
     return None if t.added <= t.saved else Decline(t.text, "unsupported")
 
 
-def _plan_with_split(
-    scheduler: Scheduler,
-    snodes: list[BaseSchedulerNode],
-    min_programs: int,
-    renames: dict[str, str],
-) -> tuple[Plan | None, str]:
-    """The unsplit kernel first (a kernel with no grid atom plans as one
-    program, never a decline); when it has fewer than `min_programs` programs
-    the split candidates are tried in order and the first that plans with
-    enough programs is taken. `min_programs` is the post-pass's one policy
-    input, not a realizer's: a kernel short of it after the split move is
-    the post-pass's decline."""
-    plan, why = plan_or_decline(
-        scheduler, snodes, min_programs=min_programs, renames=renames
-    )
-    enough = plan is not None and plan.real.programs >= min_programs
-    if enough:
-        amp = _lane_amp(plan)
-        if amp is None:
-            return plan, why
-        why = amp
-    short = None if enough else plan
-    members = [Member.from_scheduler_node(s) for s in snodes]
-    Kernel(members)  # unify, so atoms are comparable across members
-    chunked = _chunk_candidate(members, min_programs)
-    if chunked is not None:
-        cand, why2 = plan_kernel(
+def realize_or_decline(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], cand: Candidate | None = None
+) -> tuple[Realized | None, str]:
+    """realize_candidate for a candidate, a Python error a named `internal`
+    decline (as plan_or_decline)."""
+    try:
+        if cand is None:
+            return realize_candidate(scheduler, snodes)
+        return realize_candidate(
             scheduler,
             snodes,
-            min_programs=min_programs,
+            cand.split,
+            cand.grid_reduced,
+            chunked=cand.chunked,
+            held=cand.held,
+        )
+    except Exception as e:
+        names = [s.get_name() for s in snodes]
+        log.warning("schedule_tree: internal error realizing %s", names, exc_info=True)
+        return None, Decline(_internal_text(e), "internal")
+
+
+def _internal_text(e: Exception) -> str:
+    site = ""
+    for frame in reversed(traceback.extract_tb(e.__traceback__)):
+        if "schedule_tree" in frame.filename:
+            site = f" @ {os.path.basename(frame.filename)}:{frame.lineno}"
+            break
+    return f"internal error: {type(e).__name__}: {e}{site}"
+
+
+def select(
+    scheduler: Scheduler,
+    base: list[KernelCost],
+    realized: list[tuple[Candidate, Realized]],
+    device: torch.device,
+) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
+    """The hook (MIXORDER_FP_PLAN.md section 3): each realized candidate
+    against Inductor's choice (`base`, the sides as Inductor emits them, in
+    schedule order) through the named terms of `cost.Terms`; a grid-reduce
+    candidate takes the smallest chunk (the most programs) that passes. The
+    passing candidates, least traffic first, each with the candidate it was
+    realized as, and the decision text."""
+    dev = cost.device_constants(device)
+    bytes_base, base_lines = cost.traffic(base, dev)
+    alone = max((k.programs for k in base), default=1)
+    scored: list[tuple[Candidate, Candidate, Realized, float]] = []
+    notes = []
+    chunks: tuple[int, ...] = cost.CHUNKS
+    if config.triton.mix_order_reduction_split_size is not None:
+        chunks = (config.triton.mix_order_reduction_split_size,)
+    for cand, rz in realized:
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
+        if cand.kind != "grid_reduce" or not kc.rows:
+            options = [kc]
+        # chunks ascending: a larger chunk (fewer programs, fewer partials)
+        # is taken only while every term holds and it moves PARTIAL_STEP less
+        # (a difference below the model's resolution goes to parallelism)
+        failed: list[str] = []
+        taken = None
+        for option in options:
+            nbytes, lines = cost.traffic([option], dev)
+            terms = cost.Terms(
+                option.programs, alone, nbytes, bytes_base, option.partial_bytes
+            )
+            failed = terms.failing(dev)
+            if failed:
+                if taken is not None:
+                    break
+                continue
+            if taken is not None and nbytes > (1 - cost.PARTIAL_STEP) * taken[1]:
+                break
+            taken = (
+                cand.with_chunk(option.chunk) if option.chunk else cand,
+                nbytes,
+                lines,
+            )
+        if taken is None:
+            notes.append(f"{cand}: {', '.join(failed)} [{'; '.join(lines)}]")
+            continue
+        chosen, nbytes, lines = taken
+        notes.append(f"{chosen}: ok [{'; '.join(lines)}]")
+        scored.append((chosen, cand, rz, nbytes))
+    scored.sort(key=lambda x: x[3])
+    text = f"unfused {bytes_base / 2**20:.1f} MB [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
+    return scored, text
+
+
+def fuse_candidates(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    base: list[KernelCost],
+    renames: dict[str, str],
+) -> tuple[Plan | None, str]:
+    """propose -> realize each candidate -> select -> lower the best that
+    lowers. The decline carries every candidate's reason or the estimate."""
+    members = [Member.from_scheduler_node(s) for s in snodes]
+    for m in members:
+        if m.bad:
+            return None, Decline(f"{m.name}: {m.bad}")
+    device = snodes[0].get_device()
+    if device is None:
+        raise AssertionError(f"{snodes[0].get_name()}: no device")
+    realized: list[tuple[Candidate, Realized]] = []
+    whys: list[str] = []
+    for cand in propose(members):
+        rz, why = realize_or_decline(scheduler, snodes, cand)
+        if rz is None:
+            whys.append(f"{cand}: {why}")
+            if kind_of(why) == "internal":
+                return None, Decline("; ".join(whys), "internal")
+            continue
+        realized.append((cand, rz))
+    if not realized:
+        return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
+    scored, text = select(scheduler, base, realized, device)
+    if not scored:
+        return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
+    for cand, realized_as, rz, _ in scored:
+        if cand.chunk != realized_as.chunk:
+            rz, why = realize_or_decline(scheduler, snodes, cand)
+            if rz is None:
+                whys.append(f"{cand}: {why}")
+                continue
+        plan, why = plan_or_decline(
+            scheduler,
+            snodes,
+            cand.split,
+            cand.grid_reduced,
             renames=renames,
-            chunked=chunked,
+            chunked=cand.chunked,
+            realized=rz,
         )
-        if cand is not None and cand.real.programs >= min_programs:
-            why2 = _lane_amp(cand) or why2
-            if not isinstance(why2, Decline):
-                return cand, why2
-        programs = f"{cand.real.programs} programs" if cand is not None else ""
-        why = Decline(f"{why}; chunked {chunked[1]}: {why2 or programs}", kind_of(why))
-    for split, levels in _split_candidates(members, min_programs):
-        cand, why2 = plan_or_decline(
-            scheduler, snodes, split, levels, min_programs, renames
-        )
-        if cand is not None and cand.real.programs >= min_programs:
-            why2 = _lane_amp(cand) or why2
-            if not isinstance(why2, Decline):
-                return cand, why2
-        programs = f"{cand.real.programs} programs" if cand is not None else ""
-        why = Decline(f"{why}; split {split}: {why2 or programs}", kind_of(why))
-    for held in _held_candidates(members, min_programs):
-        cand, why2 = plan_or_decline(
-            scheduler, snodes, min_programs=min_programs, renames=renames, held=held
-        )
-        if cand is not None and cand.real.programs >= min_programs:
-            why2 = _held_declined(cand, scheduler) or why2
-            if not isinstance(why2, Decline):
-                return cand, why2
-        programs = f"{cand.real.programs} programs" if cand is not None else ""
-        why = Decline(f"{why}; held {held}: {why2 or programs}", kind_of(why))
-    if short is not None:
-        text = f"{short.real.programs} programs after the split move (< {min_programs}); {why}"
-        return None, Decline(text, kind_of(why))
-    return None, why
+        if plan is not None:
+            gate = _lane_amp(plan)
+            if gate is None and cand.kind == "held":
+                gate = _held_declined(plan, scheduler)
+            if gate is None:
+                plan.estimate = text
+                return plan, ""
+            why = gate
+        whys.append(f"{cand}: {why}")
+    return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
+
+
+def _dep_bytes(node: BaseSchedulerNode) -> tuple[dict[str, int], dict[str, int]]:
+    """buffer -> bytes for a node's reads and its writes (hints)."""
+    sv = V.graph.sizevars
+
+    def size(name: str) -> int:
+        try:
+            return (
+                sv.optimization_hint(V.graph.get_numel(name))
+                * V.graph.get_dtype(name).itemsize
+            )
+        except KeyError:
+            return 0
+
+    reads = {d.name: size(d.name) for d in node.read_writes.reads}
+    writes = {d.name: size(d.name) for d in node.read_writes.writes}
+    return reads, writes
 
 
 def try_fuse(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
     b: BaseSchedulerNode,
-    cache: dict[int, int],
+    cache: dict[int, Any],
     finalizes: dict[BaseSchedulerNode, SchedulerNode] | None = None,
 ) -> tuple[Plan, list[SchedulerNode]] | None:
-    """Plan a + b. Members that lowering split are first tried as their
-    original unsplit reductions (their finalizes absorbed, the tree's split
-    move re-splitting them); if that fails they are restored and tried as-is.
-    A split partial never fuses with its own finalize."""
+    """Plan a + b against the estimate of a and b as they are. Members that
+    lowering split are first tried as their original unsplit reductions
+    (their finalizes absorbed, the move re-splitting them); if that fails
+    they are restored and tried as-is. A split partial never fuses with its
+    own finalize."""
     members = _members(a) + _members(b)
     absorbed = _absorbed(a) + _absorbed(b)
     finalizes = finalizes or {}
@@ -1015,10 +1141,31 @@ def try_fuse(
         if any(f.get_name() in m.ancestors for m in members):
             return None
         pending.append((s, f))
-    min_programs = min(
-        config.triton.schedule_tree_min_programs,
-        max(_programs_alone(scheduler, a, cache), _programs_alone(scheduler, b, cache)),
-    )
+    # a pair whose saving bound (shared reads, intermediates, launches of
+    # tiny sides) cannot reach the margin is not realized at all
+    bound, smaller = cost.saving_bound(*_dep_bytes(a), *_dep_bytes(b))
+    if bound < (cost.MARGIN - 1) * smaller:
+        log.debug(
+            "schedule_tree: %s + %s: saving bound %.1f MB below the margin",
+            a.get_name(),
+            b.get_name(),
+            bound / 2**20,
+        )
+        return None
+    # Inductor's choice, costed before any body changes: the two sides as
+    # they are, then the finalizes the unsplit attempt would absorb
+    base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
+    base += [_cost_alone(scheduler, f, cache) for _, f in pending]
+    costs = [c for c, _ in base if c is not None]
+    if len(costs) < len(base):
+        why = "; ".join(w for c, w in base if c is None)
+        log.debug(
+            "schedule_tree: %s + %s: no realization alone: %s",
+            a.get_name(),
+            b.get_name(),
+            why,
+        )
+        return None
     renames = {
         next(iter(f.read_writes.reads)).name: f.get_outputs()[0].get_name()
         for f in absorbed
@@ -1029,13 +1176,13 @@ def try_fuse(
         trial = dict(renames)
         for s, f in pending:
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
-        plan, why = _plan_with_split(scheduler, members, min_programs, trial)
+        plan, why = fuse_candidates(scheduler, members, costs, trial)
         if plan is not None:
             return plan, absorbed + [f for _, f in pending]
         for r in restores:
             r()
         why = f"unsplit: {why}; split: "
-    plan, why2 = _plan_with_split(scheduler, members, min_programs, renames)
+    plan, why2 = fuse_candidates(scheduler, members, costs[:2], renames)
     if plan is None:
         log.debug(
             "schedule_tree: %s + %s rejected: %s%s",
@@ -1069,7 +1216,7 @@ def _drop_from_container(
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
-    cache: dict[int, int] = {}
+    cache: dict[int, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     fused_any = False
@@ -1142,7 +1289,6 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     snodes = list(node.members)
     chunked = node.plan.kernel.chunked_vars
     if chunked is not None:
-        chunked = (chunked[0], _tune_chunk(node.scheduler, snodes, node.plan, backend))
         # the planner's codegen count: one per emitted mix-order kernel
         metrics.codegen_mix_order_reduction += 1
     # realization is a pure function of the tree; recompute it on the current bodies
@@ -1151,7 +1297,6 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         snodes,
         node.plan.kernel.split,
         _grid_reduced_vars(node.plan),
-        node.plan.min_programs,
         node.plan.renames,
         codegen=True,
         refined=node.plan.kernel.refined,
@@ -1160,6 +1305,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
+    plan.estimate = node.plan.estimate
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)
@@ -1194,7 +1340,6 @@ def _tune_chunk(
                 snodes,
                 plan.kernel.split,
                 _grid_reduced_vars(plan),
-                plan.min_programs,
                 plan.renames,
                 refined=plan.kernel.refined,
                 chunked=(chunk_vars, candidate),
@@ -1384,7 +1529,9 @@ def combo_via_tree(
 
 
 __all__ = [
+    "Candidate",
     "Plan",
+    "Realized",
     "ScheduleTreeFusedNode",
     "Decline",
     "kind_of",
@@ -1393,5 +1540,8 @@ __all__ = [
     "codegen_tree_node",
     "fuse_post_pass",
     "plan_kernel",
+    "propose",
+    "realize_candidate",
+    "select",
     "try_fuse",
 ]

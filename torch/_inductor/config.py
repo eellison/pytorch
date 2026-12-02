@@ -2479,10 +2479,6 @@ class triton:
     schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
         "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
     )
-    # Reject a tree kernel whose grid has fewer programs than this, unless one
-    # of the inputs already had fewer.
-    schedule_tree_min_programs: int = 64
-
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}
