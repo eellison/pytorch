@@ -15,6 +15,7 @@ import itertools
 import logging
 import os
 import traceback
+from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
@@ -1143,6 +1144,7 @@ def select(
     base: list[KernelCost],
     realized: list[tuple[Candidate, Realized]],
     device: torch.device,
+    prune: bool = True,
 ) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
     """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
@@ -1158,9 +1160,9 @@ def select(
     chunks: tuple[int, ...] = CHUNKS
     if config.triton.mix_order_reduction_split_size is not None:
         chunks = (config.triton.mix_order_reduction_split_size,)
-    bypass = (
-        os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
-    )  # the gate's forced mode
+    # the gate's forced mode; under the arbiter (prune=False) the model only
+    # orders the candidates, the measurement decides
+    bypass = not prune or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
     for cand, rz in realized:
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
@@ -1239,7 +1241,8 @@ def _take_node_form(
     base: list[KernelCost],
     renames: dict[str, str],
     pending: dict[BaseSchedulerNode, SchedulerNode],
-) -> tuple[Plan | None, str]:
+    gate: bool = True,
+) -> tuple[Plan | None, str, Callable[[], None]]:
     """MO2: a taken grid-reduce candidate as the node form. Its column
     members, lowering-split pairs restored to their unsplit form for this
     attempt, are re-split in place to the chunk's parts (the partial a
@@ -1248,16 +1251,28 @@ def _take_node_form(
     row members and the partials (`Kernel.finalize['chunk'] == 'node'`).
     Limits: every column member is such a pair, the rows are static and a
     multiple of the chunk (the partial's loader has no tail); otherwise the
-    wrapper form stands. Undone on any decline."""
+    wrapper form stands. Undone on any decline; a plan comes with the undo
+    of its re-splits (the arbiter captures a form, then undoes it). `gate`:
+    the model's profitability check; off under the arbiter."""
+    none = lambda: None  # noqa: E731
     chunked = next(g for g in rz.real.grid if g.chunk is not None)
     extent = V.graph.sizevars.simplify(chunked.dim.extent)
     if not extent.is_number or int(extent) % cand.chunk:
-        return None, f"node form: {extent} rows are not a multiple of {cand.chunk}"
+        return (
+            None,
+            f"node form: {extent} rows are not a multiple of {cand.chunk}",
+            none,
+        )
     by = {s.get_name(): s for s in snodes}
     pairs = [(by[n], pending.get(by[n])) for n in cand.group]
     if any(f is None for _, f in pairs):
-        return None, "node form: a column member is not a lowering-split pair"
+        return None, "node form: a column member is not a lowering-split pair", none
     undos = [resplit_lowering_pair(s, f, int(extent) // cand.chunk) for s, f in pairs]  # type: ignore[arg-type]
+
+    def undo() -> None:
+        for u in undos:
+            u()
+
     members = [Member.from_scheduler_node(s) for s in snodes]
     col_vars = {m.name: list(m.reduce_vars) for m in members if m.name in cand.group}
     node_cand = Candidate("grid_reduce", cand.group, cand.rows, (col_vars, cand.chunk))
@@ -1269,19 +1284,467 @@ def _take_node_form(
         device = snodes[0].get_device()
         kc = cost.kernel_cost(str(node_cand), rz2.kernel, rz2.real, scheduler)
         d = cost.fusion_decision(base, kc, cost.device_constants(device))  # type: ignore[arg-type]
-        if d.profitable or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
+        if (
+            not gate
+            or d.profitable
+            or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+        ):
             plan, why = plan_or_decline(
                 scheduler, snodes, renames=kept, chunked=node_cand.chunked, realized=rz2
             )
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
                 plan.node_finalized = OrderedSet(cand.group)
-                return plan, ""
+                return plan, "", undo
         else:
             why = d.text
-    for undo in undos:
-        undo()
-    return None, f"node form: {why}"
+    undo()
+    return None, f"node form: {why}", none
+
+
+# ---------------------------------------------------------------- the arbiter (MIXORDER_FP_PLAN.md 4b')
+#
+# The boundary every timing-dependent acceptance is to pass through: today
+# the fusion decision (fusion_alternatives); the peel (peel.py) and the lane
+# group's retile (retile.py) still accept by their own rules and are to
+# bring their Alternatives here (a Launch sequence each) in a later change.
+
+
+@dataclasses.dataclass
+class Launch:
+    """One kernel of a sequence: its source as the codegen emits it (the
+    KERNEL_NAME placeholder, no harness), its call arguments by graph name
+    (KernelArgs.python_argdefs order), through which a sequence's kernels
+    share buffers, each with the harness expression that makes it (a
+    buffer at the hint sizes it has when the launch is captured: a node
+    form's re-split partial is one shape inside the attempt and another
+    after its undo), and `extra`, the literal trailing arguments some
+    kernels take (numels)."""
+
+    src: str
+    args: list[str]
+    values: list[str]
+    extra: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Alternative:
+    """One way to run a region: the complete sequence of kernels it needs
+    (Inductor's kernels for the region with its finalizes and epilogues, or
+    a tree kernel plus whatever it leaves to the graph), timed as a
+    sequence over shared buffers, never as a sum of kernels; `predicted` is
+    the model's cost (lower first), the order the budget admits candidates
+    in; `payload` is what the caller gets back (None: the default)."""
+
+    name: str
+    launches: list[Launch]
+    predicted: float
+    payload: Any = None
+
+
+@dataclasses.dataclass
+class Arbitration:
+    chosen: Alternative | None
+    times_ms: dict[str, float]
+    spills: dict[str, int]
+    why: str
+
+
+ARBITER_NOISE = 0.03  # two times within this of the fastest are a tie
+
+
+def _arbiter_state() -> dict[str, Any]:
+    """Per-compile (per graph) state on V.graph: the timings by sequence
+    (source hashes, argument names and device: one compile has one
+    compiler and config) and the budget spent. An alternative timed once
+    serves every region it recurs in (a side against several partners, a
+    pair the post-pass retries); the next compile starts afresh (the
+    choice depends on this graph's hints)."""
+    st = getattr(V.graph, "_schedule_tree_arbiter", None)
+    if st is None:
+        st = {"cache": {}, "spent": 0}
+        V.graph._schedule_tree_arbiter = st
+    return st
+
+
+def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, str]:
+    from ..codecache import code_hash
+
+    text = "\n".join(
+        f"{l.src}|{','.join(l.args)}|{','.join(l.extra)}" for l in launches
+    )
+    return (str(device), code_hash(text))
+
+
+def _harness_value(name: str, sig: Any, device: torch.device) -> str:
+    """The expression TritonKernel's benchmark harness makes an argument
+    with: a buffer or constant as random data at hint sizes, a size its
+    hint, a workspace zeroed."""
+    from ..codegen.common import SizeArg, WorkspaceArg
+
+    sv = V.graph.sizevars
+    buf = V.graph.try_get_buffer(name)
+    if buf is not None:
+        size = [sv.optimization_hint(x) for x in buf.get_size()]
+        stride = [sv.optimization_hint(x) for x in buf.get_stride()]
+        return f"rand_strided({size}, {stride}, device='{buf.get_device()}', dtype={buf.get_dtype()})"
+    if name in V.graph.constants:
+        t = V.graph.constants[name]
+        return f"rand_strided({list(t.size())}, {list(t.stride())}, device='{t.device}', dtype={t.dtype})"
+    if isinstance(sig, SizeArg):
+        return "0" if "seed_offset" in name else str(sv.optimization_hint(sig.expr))
+    if isinstance(sig, WorkspaceArg):
+        return f"torch.zeros({sv.optimization_hint(sig.count)}, device='{device}', dtype={sig.dtype})"
+    raise NotImplementedError(
+        f"arbiter: no harness value for {name} ({type(sig).__name__})"
+    )
+
+
+def _sequence_source(launches: list[Launch], device: torch.device) -> str:
+    """One benchmark module for a sequence of kernels: each kernel's own
+    text (renamed triton_<i>; the function's text is the codegen's, so
+    Triton's compile cache serves the final compile of a winner),
+    `get_args` making every argument the sequence names once (random data
+    at hint sizes), and `call` launching the kernels in order on one
+    stream, each with its own arguments. The sequence runs as the region
+    will: a finalize reads the partial its producer wrote, an epilogue its
+    input, from the L2 state the previous kernel left."""
+    ops = V.graph.device_ops
+    head = [
+        "from torch._dynamo.testing import rand_strided",
+        ops.import_get_raw_stream_as("get_raw_stream"),
+        "import torch",
+    ]
+    for i, l in enumerate(launches):
+        head.append(l.src.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"))
+    slots: dict[str, int] = {}
+    defs: list[str] = []
+    for l in launches:
+        for name, value in zip(l.args, l.values):
+            if name not in slots:
+                slots[name] = len(slots)
+                defs.append(value)
+    body = ["", "", "def get_args():"]
+    body += [f"    a{i} = {d}" for i, d in enumerate(defs)]
+    body.append(f"    return [{', '.join(f'a{i}' for i in range(len(defs)))}]")
+    body += ["", "", "def call(args):", f"    with {ops.device_guard(device.index)}:"]
+    body += [
+        f"        {ops.set_device(device.index)}",
+        f"        stream = get_raw_stream({device.index})",
+    ]
+    for i, l in enumerate(launches):
+        call_args = [f"args[{slots[n]}]" for n in l.args] + list(l.extra)
+        body.append(f"        triton_{i}.run({', '.join(call_args)}, stream=stream)")
+    return "\n".join(head + body) + "\n"
+
+
+def _time_sequence(
+    scheduler: Scheduler, launches: list[Launch], device: torch.device
+) -> tuple[float, int]:
+    """GPU time of a sequence (its module's `call`, do_bench over the whole
+    sequence; the first call compiles and autotunes each kernel) and the
+    most registers any of its kernels spills. Each kernel's autotuned
+    config is pinned in config.autotune_lookup_table under Inductor's
+    name-agnostic key (size hints + function text), so the final codegen of
+    the same kernel, in this process or its compile workers, runs the
+    config that was measured instead of autotuning again. A sequence that
+    fails to compile or run times infinite."""
+    from ..codecache import PyCodeCache
+    from ..runtime.benchmarking import benchmarker
+    from ..runtime.triton_heuristics import generate_lookup_hash_from_source_code
+
+    with V.graph.set_current_device(device):
+        mod = PyCodeCache.load(_sequence_source(launches, device))
+        args = mod.get_args()
+        try:
+            mod.call(args)
+        except Exception as e:
+            log.debug("schedule_tree: arbiter: a sequence does not run: %s", e)
+            return float("inf"), 0
+        ms = benchmarker.benchmark(lambda: mod.call(args), device=device)
+    spills = 0
+    for i in range(len(launches)):
+        autotuner = getattr(mod, f"triton_{i}")
+        launchers = getattr(autotuner, "launchers", None) or []
+        if launchers:
+            spills = max(spills, int(getattr(launchers[0], "n_spills", 0) or 0))
+            cfg = launchers[0].config
+            key = generate_lookup_hash_from_source_code(
+                str(autotuner.size_hints), autotuner.fn.src
+            )
+            config.autotune_lookup_table.setdefault(
+                key,
+                {
+                    **cfg.kwargs,
+                    "num_warps": cfg.num_warps,
+                    "num_stages": cfg.num_stages,
+                },
+            )
+    return ms, spills
+
+
+def arbitrate(
+    scheduler: Scheduler,
+    alternatives: list[Alternative],
+    reason: str = "",
+    device: torch.device | None = None,
+) -> Arbitration:
+    """Pick among alternatives by measuring them, the first being the
+    caller's default. Under config.triton.schedule_tree_arbiter and the
+    per-graph budget (schedule_tree_arbiter_budget sequences timed), each
+    alternative is timed once per compile (a cached one costs no budget);
+    an alternative that spills registers while another does not is
+    dropped; of the rest the fastest wins, and times within ARBITER_NOISE
+    of it are a tie the earliest in position takes, so an inconclusive
+    measurement keeps the default and the choice is a function of the
+    timings alone. The budget admits the default and then the best
+    predicted. `chosen` is None, with the reason, when the arbiter is off,
+    in deterministic mode (no timing-dependent decision), when the budget
+    leaves nothing to compare the default with, or when nothing timed
+    finite."""
+    if not config.triton.schedule_tree_arbiter:
+        return Arbitration(None, {}, {}, "arbiter off")
+    if len(alternatives) < 2:
+        return Arbitration(
+            alternatives[0] if alternatives else None, {}, {}, "one alternative"
+        )
+    if config.deterministic:
+        return Arbitration(
+            None, {}, {}, f"arbiter: deterministic mode, {alternatives[0].name} stands"
+        )
+    st = _arbiter_state()
+    device = device or scheduler.current_device or V.graph.get_current_device_or_throw()
+    keys = {a.name: _sequence_key(a.launches, device) for a in alternatives}
+    budget = config.triton.schedule_tree_arbiter_budget
+    room = budget - st["spent"]
+    order = alternatives[:1] + sorted(
+        alternatives[1:], key=lambda a: (a.predicted, alternatives.index(a))
+    )
+    admitted = []
+    for a in order:
+        if keys[a.name] not in st["cache"]:
+            if room < 1:
+                continue
+            room -= 1
+        admitted.append(a)
+    if len(admitted) < 2:
+        why = f"arbiter: budget of {budget} timed sequences spent ({st['spent']} used): {alternatives[0].name} stands"
+        log.debug("schedule_tree: %s", why)
+        return Arbitration(None, {}, {}, why)
+    times: dict[str, float] = {}
+    spills: dict[str, int] = {}
+    for a in admitted:
+        if keys[a.name] not in st["cache"]:
+            st["cache"][keys[a.name]] = _time_sequence(scheduler, a.launches, device)
+            st["spent"] += 1
+        times[a.name], spills[a.name] = st["cache"][keys[a.name]]
+    pool = [a for a in alternatives if a in admitted]
+    finite = [a for a in pool if times[a.name] != float("inf")]
+    if not finite:
+        return Arbitration(None, times, spills, "arbiter: no alternative ran")
+    clean = [a for a in finite if spills[a.name] == 0]
+    finite = clean or finite  # spilling alternatives count only when all spill
+    best = min(times[a.name] for a in finite)
+    chosen = next(a for a in finite if times[a.name] <= best * (1 + ARBITER_NOISE))
+    text = ", ".join(
+        f"{a.name} {times[a.name] * 1e3:.1f} us"
+        + (f" ({spills[a.name]} spills)" if spills[a.name] else "")
+        for a in pool
+    )
+    if skipped := [a.name for a in alternatives if a not in admitted]:
+        text += f"; not timed (budget): {', '.join(skipped)}"
+    why = f"arbiter{(' (' + reason + ')') if reason else ''}: {text} -> {chosen.name}"
+    log.debug("schedule_tree: %s", why)
+    return Arbitration(chosen, times, spills, why)
+
+
+def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
+    _, call_args, signature, _ = kernel.args.python_argdefs()
+    values = [_harness_value(n, sig, device) for n, sig in zip(call_args, signature)]
+    return Launch(
+        src, list(call_args), values, list(kernel.kernel_benchmark_extra_args())
+    )
+
+
+def _inductor_launch(scheduler: Scheduler, node: BaseSchedulerNode) -> Launch:
+    """A node as Inductor emits it (one kernel for a fused node)."""
+    backend = _triton_backend(scheduler, node)
+    nodes = node.get_nodes()
+    if backend is None or any(n.is_template() for n in nodes):
+        raise NotImplementedError(f"arbiter: {node.get_name()} is not a Triton kernel")
+    device = node.get_device()
+    if device is None:
+        raise AssertionError(f"{node.get_name()}: no device")
+    count = metrics.generated_kernel_count
+    try:
+        with V.graph.set_current_device(device):
+            kernel, _, patches = backend.kernel_from_nodes(nodes)
+            with config.patch(**patches), V.set_kernel_handler(kernel):
+                return _launch_of(kernel, kernel.codegen_kernel(), device)
+    finally:
+        metrics.generated_kernel_count = count
+
+
+def _plan_launch(plan: Plan, device: torch.device) -> Launch:
+    """A plan's kernel, from the planning emission (no second lowering)."""
+    if plan.emitter is None:
+        raise AssertionError("arbiter: a plan without its emission")
+    with V.graph.set_current_device(device):
+        return _launch_of(plan.emitter.k, plan.src, device)
+
+
+class Sides:
+    """Inductor's kernels for a pair: the two nodes and the finalizes an
+    unsplit attempt would absorb (in the containers the regular fuser put
+    them in). Emitted on first use and kept, so try_fuse captures them
+    before the attempt changes a body (`_cancel_split`); lazy when nothing
+    changes."""
+
+    def __init__(self, scheduler: Scheduler, nodes: list[BaseSchedulerNode]) -> None:
+        self.scheduler = scheduler
+        self.nodes = nodes
+        self._launches: list[Launch] | None = None
+
+    def launches(self) -> list[Launch]:
+        if self._launches is None:
+            self._launches = [_inductor_launch(self.scheduler, n) for n in self.nodes]
+        return self._launches
+
+
+def fusion_alternatives(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    base: list[KernelCost],
+    renames: dict[str, str],
+    pending: dict[BaseSchedulerNode, SchedulerNode] | None,
+    sides: Sides,
+    scored: list[tuple[Candidate, Candidate, Realized, float]],
+    device: torch.device,
+) -> tuple[list[Alternative], list[str]]:
+    """The fusion decision's alternatives for the arbiter: Inductor's kernels
+    first (the default), then each candidate that plans, in the model's
+    order; a grid-reduce candidate with lowering-split members as its node
+    form (the tree kernel plus the re-split finalizes as Inductor emits
+    them) and as its wrapper form. A node form is undone once its launches
+    are captured (one re-split at a time); the winner's is re-made. The
+    payload is (form, cand, rz, plan). Also the declines of the candidates
+    that did not plan."""
+    alts = [Alternative("inductor", sides.launches(), 0.0, None)]
+    whys: list[str] = []
+    wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
+    by = {s.get_name(): s for s in snodes}
+    for cand, realized_as, rz, predicted in scored:
+        if cand.chunk != realized_as.chunk:
+            rz, why = realize_or_decline(scheduler, snodes, cand)
+            if rz is None:
+                whys.append(f"{cand}: {why}")
+                continue
+        if cand.kind == "grid_reduce" and pending and not wrapper:
+            plan, why, undo = _take_node_form(
+                scheduler, snodes, cand, rz, base, renames, pending, gate=False
+            )
+            if plan is not None:
+                try:
+                    finalizes = [pending[by[n]] for n in cand.group]
+                    launches = [_plan_launch(plan, device)] + [
+                        _inductor_launch(
+                            scheduler, scheduler.name_to_fused_node[f.get_name()]
+                        )
+                        for f in finalizes
+                    ]
+                finally:
+                    undo()
+                alts.append(
+                    Alternative(
+                        f"{cand} node form",
+                        launches,
+                        predicted,
+                        ("node", cand, rz, None),
+                    )
+                )
+            else:
+                whys.append(f"{cand}: {why}")
+        plan, why = plan_or_decline(
+            scheduler,
+            snodes,
+            cand.split,
+            cand.grid_reduced,
+            renames=renames,
+            chunked=cand.chunked,
+            realized=rz,
+        )
+        if plan is None:
+            whys.append(f"{cand}: {why}")
+            continue
+        alts.append(
+            Alternative(
+                str(cand),
+                [_plan_launch(plan, device)],
+                predicted,
+                ("wrapper", cand, rz, plan),
+            )
+        )
+    return alts, whys
+
+
+# the supplier of a fusion decision's alternatives; the decision's owner may rebind it
+FUSION_ALTERNATIVES = fusion_alternatives
+
+
+def _arbitrated(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    base: list[KernelCost],
+    renames: dict[str, str],
+    pending: dict[BaseSchedulerNode, SchedulerNode] | None,
+    sides: Sides,
+    scored: list[tuple[Candidate, Candidate, Realized, float]],
+    text: str,
+    whys: list[str],
+    device: torch.device,
+) -> tuple[Plan | None, str]:
+    """The fusion decision by measurement (MIXORDER_FP_PLAN.md 4b'): one
+    finalist per region, the model's first candidate that plans, against
+    Inductor's kernels for the region; the model only shortlisted.
+    Inductor's kernels stand when the budget is spent, the decline naming
+    it, and when a side is no Triton kernel the arbiter can run."""
+    try:
+        alts, more = FUSION_ALTERNATIVES(
+            scheduler, snodes, base, renames, pending, sides, scored, device
+        )
+    except NotImplementedError as e:
+        return None, Decline(f"{e}; estimate: {text}; {'; '.join(whys)}", "policy")
+    whys = whys + more
+    if len(alts) < 2:
+        return None, Decline(
+            f"estimate: {text}; {'; '.join(whys)}", kind_of(whys and whys[0])
+        )
+    if len(alts) > 2:
+        whys.append(f"shortlisted out: {', '.join(a.name for a in alts[2:])}")
+        alts = alts[:2]
+    arb = arbitrate(scheduler, alts, "fusion decision", device)
+    if arb.chosen is None or arb.chosen.payload is None:
+        return None, Decline(
+            f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
+        )
+    form, cand, rz, plan = arb.chosen.payload
+    if form == "node":
+        plan, why, _ = _take_node_form(
+            scheduler,
+            snodes,
+            cand,
+            rz,
+            base,
+            renames,
+            pending,
+            gate=False,  # type: ignore[arg-type]
+        )
+        if plan is None:
+            raise AssertionError(f"arbiter: {cand} node form does not re-plan: {why}")
+        plan.estimate = f"{arb.why}; {text}; {plan.estimate}"
+    else:
+        plan.estimate = f"{arb.why}; {text}"
+    return plan, ""
 
 
 def fuse_candidates(
@@ -1291,12 +1754,15 @@ def fuse_candidates(
     renames: dict[str, str],
     pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
     side_programs: Callable[[], list[Program | None]] | None = None,
+    sides: Sides | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
     carries every candidate's reason or the estimate. `pending` (a
     lowering-split member -> its finalize) lets a grid-reduce take be the
-    node form (`_take_node_form`); the wrapper form otherwise."""
+    node form (`_take_node_form`); the wrapper form otherwise. With `sides`
+    (Inductor's kernels for the pair) under the arbiter, the measurement
+    decides among every candidate that plans (`_arbitrated`)."""
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
@@ -1316,9 +1782,23 @@ def fuse_candidates(
         realized.append((cand, rz))
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
-    scored, text = select(scheduler, base, realized, device)
+    arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
+    scored, text = select(scheduler, base, realized, device, prune=not arbiter_on)
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
+    if arbiter_on:
+        return _arbitrated(
+            scheduler,
+            snodes,
+            base,
+            renames,
+            pending,
+            sides,
+            scored,
+            text,
+            whys,
+            device,  # type: ignore[arg-type]
+        )
     for cand, realized_as, rz, _ in scored:
         if cand.chunk != realized_as.chunk:
             # the chunk was decided on another chunk's realization: realized
@@ -1334,7 +1814,7 @@ def fuse_candidates(
                 continue
         wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
         if cand.kind == "grid_reduce" and pending and not wrapper:
-            plan, why = _take_node_form(
+            plan, why, _ = _take_node_form(
                 scheduler, snodes, cand, rz, base, renames, pending
             )
             if plan is not None:
@@ -1469,12 +1949,20 @@ def try_fuse(
 
     why = ""
     if pending:
+        containers = [scheduler.name_to_fused_node[f.get_name()] for _, f in pending]
+        sides = Sides(scheduler, [a, b] + containers)
+        if config.triton.schedule_tree_arbiter:
+            try:
+                sides.launches()  # Inductor's kernels, before the bodies change
+            except NotImplementedError as e:
+                log.debug("schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), e)
+                return None
         restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
         trial = dict(renames)
         for s, f in pending:
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
         plan, why = fuse_candidates(
-            scheduler, members, costs, trial, dict(pending), side_programs
+            scheduler, members, costs, trial, dict(pending), side_programs, sides=sides
         )
         if plan is not None:
             # a node-form member's finalize stays a graph node, and the pair
@@ -1488,7 +1976,12 @@ def try_fuse(
             r()
         why = f"unsplit: {why}; split: "
     plan, why2 = fuse_candidates(
-        scheduler, members, costs[:2], renames, side_programs=side_programs
+        scheduler,
+        members,
+        costs[:2],
+        renames,
+        side_programs=side_programs,
+        sides=Sides(scheduler, [a, b]),
     )
     if plan is None:
         log.debug(
