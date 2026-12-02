@@ -1462,6 +1462,47 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("xnumel = 1", codes[0])
         self.assertEqual(loopir.verify(recs[0].program, parity=True), [])
 
+    @inductor_config.patch(
+        {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_min_programs": 1,
+        }
+    )
+    def test_one_program_serial_plan_declines(self):
+        # the census's T4b_Q4_row_col_fp8_minprog1: fp8 row and column
+        # scaling of one 4096 x 4096 matrix. With min_programs = 1 the
+        # column amax and the row-scaled store plan as one program (no grid
+        # atom) looping 4096 x 32 x 4096 with blocks of 1 along the two
+        # non-lane trees: 25.7 ms against Inductor's 74 us. The serial-steps
+        # guard declines it by name; Inductor's three kernels stay
+        def fn(x):
+            xf = x.float()
+            sr = xf.abs().amax(1, keepdim=True) / 448
+            sc = xf.abs().amax(0, keepdim=True) / 448
+            e4 = torch.float8_e4m3fn
+            return (xf / sr).to(e4), (xf / sc).to(e4).t().contiguous()
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        fusion.shadow_log.clear()
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertTrue(
+            any(
+                "latency: " in m and "serial loop steps per program" in m
+                for m in cm.output
+            ),
+            [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
+        )
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertFalse(
+            [(r.kernel_name, r.programs) for r in fused if r.programs < 64]
+        )
+        self.assertEqual(len(codes), 1)
+        self.assertEqual(codes[0].count("@triton.jit"), 3)
+        ref = fn(x)
+        for a, b in zip(out, ref):
+            self.assertEqual(a.float(), b.float(), rtol=0.0, atol=0.0)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
         # the tree splits the row sum of a dropout and reduces across the grid;
