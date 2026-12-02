@@ -463,7 +463,7 @@ class TestScheduleTreeFusion(TestCase):
     def _decision(
         self, fn, args, mode="take_all", attrs=None, patch=None, fullgraph=True
     ):
-        """Compile in `mode` with the hook's constants patched: the kernel
+        """Compile in `mode` with the fusion decision's constants patched: the kernel
         names, the post-pass's fused records and its estimate declines."""
         torch._dynamo.reset()
         fusion.shadow_log.clear()
@@ -503,7 +503,7 @@ class TestScheduleTreeFusion(TestCase):
         ]
         return out, kernel_names(codes), fused, declined
 
-    def test_hook_q5(self):
+    def test_guard_occupancy_q5(self):
         # Q5 (CENSUS_CATALOG 0.35x): fusing the grouped amax into the row sum
         # saves the amax's 16 KB re-read of the sums and nothing else, and
         # runs 64 programs where the sum had 4096: at 64 / 132 of the SMs the
@@ -522,7 +522,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), len(fused)), (1, 1))
         self.assertEqual(fused[0].programs, 64)
 
-    def test_hook_occupancy(self):
+    def test_guard_occupancy_wave(self):
         # a row stat over 262144 columns and the column sum of the normalized
         # rows, 64 rows: the column sum grid-reduced across the 64 rows gives
         # 4 programs (the row stat cannot be grid-reduced: the column sum
@@ -550,13 +550,13 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertLess(fused[0].programs, 64)
 
-    def test_hook_q2b_coalescing(self):
+    def test_guard_amplification_q2b(self):
         # Q2b (0.80x before the realizer's lane floor): the fused kernel
         # stores the fp8 cast in strips along the program axis. With the
         # floor (realization._lane_atom) the 128-row loop is pinned to 64
         # lanes, the strip is a full sector and the traffic term fuses
         # (48.0 us against Inductor's 47.4 on this tree); without the floor
-        # the store is charged amp 2 and the hook keeps Inductor's kernels.
+        # the store is charged amp 2 and the fusion decision keeps Inductor's kernels.
         # The control is the realization's block, which the term reads.
         from torch._inductor.schedule_tree import realization
 
@@ -569,11 +569,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), fused), (2, []))
         self.assertTrue(declined and "amplification (" in declined[0], declined)
 
-    def test_hook_ln_bwd_below_the_planners_threshold(self):
+    def test_profitability_ln_bwd_below_the_planners_threshold(self):
         # LN bwd 4096x1024 fp32 (4.2M elements): the planner declines on its
         # 5M-element rule; the terms fuse, and the fused kernel measured
         # 56.4 us against Inductor's 62.5 (agent_space/mo/floor_sweep.log).
-        # The planner's threshold is not a rule of the hook.
+        # The planner's threshold is not a rule of the fusion decision.
         fn = layer_norm_fwd_bwd(4096, 1024, torch.float32)
         patch = {"triton.mix_order_reduction": False}
         _, names, fused, _ = self._decision(
@@ -584,7 +584,7 @@ class TestScheduleTreeFusion(TestCase):
             any(m.startswith("blocked:") for m in fused[0].moves), fused[0].moves
         )
 
-    def test_hook_l2_credit(self):
+    def test_profitability_l2_credit(self):
         # the term's accounting on hand-built kernels: a re-read within half
         # the L2 of traffic since the touch is discounted by L2_REREAD (the
         # device microbenchmark, agent_space/mo/l2_bench.py); a producer that
@@ -619,7 +619,7 @@ class TestScheduleTreeFusion(TestCase):
             )
         self.assertEqual(total_none - base_none, 16 * mb)
 
-    def test_hook_margin_and_chunk(self):
+    def test_profitability_margin_and_chunk(self):
         # T6 fp32 fuses (1.5x measured) with the smallest chunk whose partials
         # the saving carries at the margin; a margin no candidate clears keeps
         # Inductor's kernels
@@ -641,7 +641,7 @@ class TestScheduleTreeFusion(TestCase):
         # the saving bound cannot reach a 10x margin: pruned before planning
         self.assertTrue(declined and "saving bound" in declined[0], declined)
 
-    def test_hook_latency(self):
+    def test_guard_latency_t6_bf16(self):
         # T6 in bf16 (32768 x 768): the chunked kernel's bytes halve against
         # fp32 but its dependent round trips do not (probe2: the fused kernel
         # 43.7 us in bf16, 56 in fp32; Inductor's kernels 53 and 107), so the
@@ -649,7 +649,7 @@ class TestScheduleTreeFusion(TestCase):
         # bandwidth. The latency guard (Little's law over the register state
         # the elements hold, against the bytes) declines it; in fp32 the
         # round trips are under the bytes and T6 fuses
-        # (test_hook_margin_and_chunk). Control: the guard lifted, it fuses.
+        # (test_profitability_margin_and_chunk). Control: the guard lifted, it fuses.
         args = (
             torch.randn(32768, 768, device=GPU_TYPE, dtype=torch.bfloat16),
             torch.randn(768, device=GPU_TYPE, dtype=torch.bfloat16),
@@ -663,7 +663,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), len(fused)), (1, 1))
 
     @unittest.skipUnless(IS_H100, "the sink backward's timings are H100's")
-    def test_hook_sink_backward_declines(self):
+    def test_guard_state_sink_backward(self):
         # the GPT-OSS attention-sink softmax backward (B 2, H 16, S 1024,
         # D 64, bf16). With the realizer's lane floor the row sum over S+1
         # (32768 programs) beside the dS pointwise realizes as a 64-lane loop
@@ -709,7 +709,7 @@ class TestScheduleTreeFusion(TestCase):
             )
         self.assertTrue(fused, "the control did not fuse")
 
-    def test_hook_tiny_member_into_huge_pointwise(self):
+    def test_profitability_tiny_member_into_huge_pointwise(self):
         # BB_unet_bn_upsample_cat (catalog agent, Dec 1: 11 -> 5 kernels,
         # 0.31x): a 958-element per-channel update beside a 958 x 64 x 640
         # pointwise that reads it; fused, 958 programs each loop 64 x 640
@@ -763,7 +763,42 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(kernel_names(codes)), 2, kernel_names(codes))
         self.assertIn("(16, 768)", codes[0])
 
-    def test_hook_adds_no_guards(self):
+    def test_mo2_resplit_lowering_pair(self):
+        # MO2 step 1b: Inductor's own lowering-split pair (a column sum's
+        # partial and its second stage) re-split in place to 512 parts at
+        # fuse_nodes time; Inductor's codegen then emits the pair, the
+        # numerics hold, and the partial is a [512, 768] fp32 buffer
+        from torch._inductor.scheduler import Scheduler
+
+        x = torch.randn(8192, 768, device=GPU_TYPE)
+
+        def fn(x):
+            return (x * 2).sum(0)
+
+        orig = Scheduler.fuse_nodes
+        seen = []
+
+        def fuse_nodes(self, nodes):
+            for n in list(nodes):
+                if (
+                    isinstance(n, SchedulerNode)
+                    and (f := fusion.split_finalize(n)) is not None
+                ):
+                    fusion.resplit_lowering_pair(n, f, 512)
+                    seen.append((n.get_name(), f.get_name()))
+            return orig(self, nodes)
+
+        with (
+            inductor_config.patch({"triton.schedule_tree_fusion": False}),
+            mock.patch.object(Scheduler, "fuse_nodes", fuse_nodes),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(len(seen), 1, seen)
+        self._close(out, fn(x), dict(rtol=1e-4, atol=1e-2))
+        self.assertEqual(len(kernel_names(codes)), 2, kernel_names(codes))
+        self.assertIn("(512, 768)", codes[0])
+
+    def test_fusion_decision_adds_no_shape_guards(self):
         # the terms read hints: a dynamic-rows T6 has the same guard set
         # with the post-pass as without. Control: an evaluate_expr planted in
         # the traffic term adds one.
@@ -823,7 +858,7 @@ class TestScheduleTreeFusion(TestCase):
         sinks.requires_grad_()
         args = (scores, sinks, dy)
         fusion.shadow_log.clear()
-        # the hook's guards and margin lifted, and the realizer's loop-tree
+        # the fusion decision's guards and margin lifted, and the realizer's loop-tree
         # limit; its lane rule still declines the plain fuse, so the
         # grid-reduce spelling (the chunked partial store this test pins) is
         # the one taken
@@ -1272,7 +1307,7 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_q1_mxfp4_pack(self):
         # one kernel (the base's 43.4 us against Inductor's 53.8); the input's
-        # 32-lane group is split 16 x 2 by the realizer and the hook's sector
+        # 32-lane group is split 16 x 2 by the realizer and the fusion decision's sector
         # run must cross the digit, else the load is charged 8x and the pair
         # declines (cost.run_block)
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -1290,13 +1325,13 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_q2b_colgroups128(self):
         # one kernel at Inductor's time with the realizer's lane floor (the
-        # strip store is a full sector); see test_hook_q2b_coalescing
+        # strip store is a full sector); see test_guard_amplification_q2b
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(q2b_colgroups128, (x,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
 
     def test_q5_sum_group_amax(self):
         # 64 programs for 32 MB and nothing saved (CENSUS_CATALOG: 0.35x); the
-        # hook keeps Inductor's two kernels (test_hook_q5)
+        # hook keeps Inductor's two kernels (test_guard_occupancy_q5)
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(q5_sum_group_amax, (x,), 0, 2)
 
@@ -1331,7 +1366,7 @@ class TestScheduleTreeFusion(TestCase):
         # with its pointwise consumer has no grid atom; the generalized
         # realizer plans it as Inductor's xnumel = 1 (one program), never a
         # decline, where the tree's own realizer once failed _get_grid_type
-        # (the hook declines the one program on utilization and the fusion
+        # (the fusion decision declines the one program on utilization and the fusion
         # on traffic, it saves nothing; both are off here)
         def fn(x):
             t = torch.exp(x)
@@ -1353,7 +1388,7 @@ class TestScheduleTreeFusion(TestCase):
         # the stream offset is index-derived, so a re-tiled rand draws the same
         # seed at the same offset: the dropout output is bitwise the unfused
         # compile's (the split sums differ by summation order only). The
-        # emitted re-tile is this test's, not the decision (the hook keeps
+        # emitted re-tile is this test's, not the decision (the fusion decision keeps
         # Inductor's kernels: the column sum's split leaves 32 programs under
         # a wave), so the guards and margin are lifted.
         def fn(x):

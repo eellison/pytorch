@@ -72,7 +72,7 @@ class Plan:
     renames: dict[str, str] = dataclasses.field(default_factory=dict)
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
-    estimate: str = ""  # the hook's decision text (post-pass plans)
+    estimate: str = ""  # the fusion decision's decision text (post-pass plans)
 
 
 @dataclasses.dataclass
@@ -118,7 +118,7 @@ class ShadowRecord:
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
-    estimate: str = ""  # the hook's decision text, when the post-pass chose
+    estimate: str = ""  # the fusion decision's decision text, when the post-pass chose
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -316,26 +316,26 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
     return restore
 
 
-def split_reduction_in_scheduler(
-    scheduler: Scheduler, snode: SchedulerNode, parts: int
-) -> SchedulerNode:
-    """MO2: split a reduction node's reduction into `parts` chunks in the
-    scheduler, the inverse of cancel_reduction_split (MIXORDER_FP_PLAN.md
-    section 5). A new partial buffer `[parts, *ranges]` (fp32 for a half
-    dtype, each program's partial one contiguous row, the chunk's tail masked
-    by Inductor's multilayer loader) gets its own SchedulerNode, registered
-    with the graph and the scheduler and placed before `snode`; `snode`'s own
-    buffer becomes the second stage in place, the same name, layout and
-    consumers, a plain reduction over `parts` with Inductor's own
-    `create_multilayer` dtypes. No new node kind: the finalize fuses by the
-    scheduler's rules (siblings horizontally, their casts as epilogues). The
-    original form is kept on the buffer for a later re-split with another
-    `parts` (_tune_chunk). Returns the partial's node; the caller puts it in
-    its node list before `snode`."""
-    buf = snode.node
-    if not isinstance(buf, ir.ComputedBuffer) or not isinstance(buf.data, ir.Reduction):
-        raise AssertionError(f"{snode.get_name()}: not a reduction node")
+def _two_stage(
+    buf: ir.ComputedBuffer, parts: int
+) -> tuple[
+    ir.Reduction,
+    ir.FixedLayout,
+    Callable[[ir.ComputedBuffer], ir.Reduction],
+    torch.dtype,
+]:
+    """The two stages of `buf`'s reduction split into `parts` chunks: the
+    partial Reduction over `[parts, *ranges]` (fp32 for a half dtype; each
+    program's partial one contiguous row; the chunk's tail masked by
+    Inductor's own multilayer loader) with its layout, and a builder of the
+    second stage (a plain reduction over `parts` with create_multilayer's
+    dtypes and hint) over the buffer that holds the partials. A buffer
+    already split by the lowering is split from its unsplit form."""
     red = buf.data
+    if not isinstance(red, ir.Reduction):
+        raise AssertionError(
+            f"{buf.get_name()}: {type(red).__name__} is not a reduction"
+        )
     if buf._original_inner_fn is not None:
         inner_fn = buf._original_inner_fn
         ranges, rranges = (
@@ -373,44 +373,65 @@ def split_reduction_in_scheduler(
         src_dtype=red.src_dtype,
         reduction_hint=red.reduction_hint,
     )
-    pbuf = ir.ComputedBuffer(
-        name=None,
-        layout=ir.FixedLayout(device, inter_dtype, [parts, *ranges]),
-        data=partial,
+    layout = ir.FixedLayout(device, inter_dtype, [parts, *ranges])
+    hint = ir.Reduction._multilayer_second_step_hint(
+        parts,
+        V.graph.sizevars.optimization_hint(sympy_product(ranges)),
+        red.reduction_hint,
     )
-    pbuf.origins = OrderedSet(buf.origins)
-    pbuf.origin_node = buf.origin_node
-    name = V.graph.register_buffer(pbuf, set_name=True)
-    V.graph.register_operation(pbuf)
-    loader = pbuf.make_loader()
 
-    def second_fn(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
-        return loader([rindex[0], *index])
+    def second(pbuf: ir.ComputedBuffer) -> ir.Reduction:
+        loader = pbuf.make_loader()
+        return ir.Reduction(
+            device=device,
+            dtype=dst_dtype,
+            inner_fn=lambda index, rindex: loader([rindex[0], *index]),
+            ranges=ranges,
+            reduction_ranges=[parts],
+            reduction_type=rtype,
+            src_dtype=inter_dtype,
+            reduction_hint=hint,
+        )
 
-    buf.data = ir.Reduction(
-        device=device,
-        dtype=dst_dtype,
-        inner_fn=second_fn,
-        ranges=ranges,
-        reduction_ranges=[parts],
-        reduction_type=rtype,
-        src_dtype=inter_dtype,
-        reduction_hint=ir.Reduction._multilayer_second_step_hint(
-            parts,
-            V.graph.sizevars.optimization_hint(sympy_product(ranges)),
-            red.reduction_hint,
-        ),
-    )
-    # the unsplit form, for a re-split; not Inductor's own split (no _split_size)
-    buf._split_size = None
+    # the unsplit form stays on the buffer for a re-split with another `parts`
     buf._original_inner_fn, buf._original_ranges, buf._original_reduction_ranges = (
         inner_fn,
         ranges,
         rranges,
     )
-    buf.get_default_sizes_body.clear_cache(buf)
+    return partial, layout, second, inter_dtype
+
+
+def _recompute(snode: SchedulerNode) -> None:
+    buf = snode.node
+    buf.get_default_sizes_body.clear_cache(buf)  # type: ignore[union-attr]
     snode._compute_attrs()
     snode.clear_read_writes_dependent_caches()
+
+
+def split_reduction_in_scheduler(
+    scheduler: Scheduler, snode: SchedulerNode, parts: int
+) -> SchedulerNode:
+    """MO2: split a reduction node's reduction into `parts` chunks in the
+    scheduler, the inverse of cancel_reduction_split (MIXORDER_FP_PLAN.md
+    section 5). A new partial buffer gets its own SchedulerNode, registered
+    with the graph and the scheduler and placed before `snode`; `snode`'s own
+    buffer becomes the second stage in place, the same name, layout and
+    consumers. No new node kind: the finalize fuses by the scheduler's rules
+    (siblings horizontally, their casts as epilogues). Returns the partial's
+    node; the caller puts it in its node list before `snode`."""
+    buf = snode.node
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise AssertionError(f"{snode.get_name()}: not a ComputedBuffer")
+    partial, layout, second, _ = _two_stage(buf, parts)
+    pbuf = ir.ComputedBuffer(name=None, layout=layout, data=partial)
+    pbuf.origins = OrderedSet(buf.origins)
+    pbuf.origin_node = buf.origin_node
+    name = V.graph.register_buffer(pbuf, set_name=True)
+    V.graph.register_operation(pbuf)
+    buf.data = second(pbuf)
+    buf._split_size = None
+    _recompute(snode)
     pnode = scheduler.create_scheduler_node(pbuf)
     if not isinstance(pnode, SchedulerNode):
         raise AssertionError(f"{name}: {type(pnode).__name__}")
@@ -427,6 +448,29 @@ def split_reduction_in_scheduler(
     scheduler.node_to_stream[pnode] = scheduler.get_node_stream(snode)
     scheduler.node_to_mempool[pnode] = scheduler.node_to_mempool.get(snode)
     return pnode
+
+
+def resplit_lowering_pair(
+    partial: SchedulerNode, finalize: SchedulerNode, parts: int
+) -> None:
+    """MO2: a reduction the lowering split (its partial `partial`, its second
+    stage `finalize`, as split_finalize pairs them) re-split into `parts`
+    chunks in place: the partial's buffer becomes the `[parts, *ranges]`
+    partial (its only consumer is the finalize), the finalize's buffer the
+    second stage over it; names, consumers and the schedule unchanged."""
+    pbuf, fbuf = partial.node, finalize.node
+    if not isinstance(pbuf, ir.ComputedBuffer) or not isinstance(
+        fbuf, ir.ComputedBuffer
+    ):
+        raise AssertionError(
+            f"{partial.get_name()} + {finalize.get_name()}: not ComputedBuffers"
+        )
+    data, layout, second, _ = _two_stage(pbuf, parts)
+    pbuf.data, pbuf.layout = data, layout
+    pbuf._split_size = parts
+    fbuf.data = second(pbuf)
+    _recompute(partial)
+    _recompute(finalize)
 
 
 def _triton_backend(
@@ -763,7 +807,7 @@ def propose(members: list[Member]) -> list[Candidate]:
     across programs with those members grid-reduced (their partials
     finalized after the kernel), in both constructions the IR has: the
     `chunked` fact and, when one var spans R, the split of that var. The
-    chunk is a placeholder the hook replaces."""
+    chunk is a placeholder the fusion decision replaces."""
     Kernel(members)  # unify, so atoms are comparable across members
     out = [Candidate("fuse")]
     groups: dict[tuple[str, ...], list[Member]] = {}
@@ -849,7 +893,7 @@ def select(
     realized: list[tuple[Candidate, Realized]],
     device: torch.device,
 ) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
-    """The hook (MIXORDER_FP_PLAN.md section 3): each realized candidate
+    """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
     them and the split finalizes it absorbs) through `cost.decide`; a
     grid-reduce candidate takes the smallest chunk (the most programs) whose
@@ -863,7 +907,9 @@ def select(
     chunks: tuple[int, ...] = CHUNKS
     if config.triton.mix_order_reduction_split_size is not None:
         chunks = (config.triton.mix_order_reduction_split_size,)
-    bypass = os.environ.get("ST_HOOK_BYPASS") == "1"  # the gate's forced mode
+    bypass = (
+        os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    )  # the gate's forced mode
     for cand, rz in realized:
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
@@ -873,16 +919,16 @@ def select(
         if cand.kind == "grid_reduce" and kc.rows:
             options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
         # chunks ascending: the first whose partials the saving carries
-        decisions = [(o, cost.decide(base, o, dev)) for o in options]
+        decisions = [(o, cost.fusion_decision(base, o, dev)) for o in options]
         option, decision = next(
-            ((o, d) for o, d in decisions if d.taken or bypass), decisions[0]
+            ((o, d) for o, d in decisions if d.profitable or bypass), decisions[0]
         )
-        if not (decision.taken or bypass):
+        if not (decision.profitable or bypass):
             notes.append(f"{cand}: {decision.text}")
             continue
         chosen = cand.with_chunk(option.chunk) if option.chunk else cand
         notes.append(
-            f"{chosen}: {'forced' if bypass and not decision.taken else 'ok'} {decision.text}"
+            f"{chosen}: {'forced' if bypass and not decision.profitable else 'ok'} {decision.text}"
         )
         scored.append((chosen, cand, rz, -decision.net))
     scored.sort(key=lambda x: x[3])
@@ -929,8 +975,8 @@ def fuse_candidates(
                 whys.append(f"{cand}: {why}")
                 continue
             kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
-            d = cost.decide(base, kc, cost.device_constants(device))
-            if not d.taken and os.environ.get("ST_HOOK_BYPASS") != "1":
+            d = cost.fusion_decision(base, kc, cost.device_constants(device))
+            if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
                 whys.append(f"{cand} realized: {d.text}")
                 continue
         plan, why = plan_or_decline(

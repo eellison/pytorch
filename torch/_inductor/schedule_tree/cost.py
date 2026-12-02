@@ -1,4 +1,4 @@
-"""The hook's inputs and its decision (MIXORDER_FP_PLAN.md section 3,
+"""The fusion decision (MIXORDER_FP_PLAN.md section 3,
 FABLE_CONSULT_3).
 
 `kernel_cost` reads one realized kernel into a `KernelCost`: each access's
@@ -19,8 +19,9 @@ guards read the candidate alone: amplification (no access amplified by a
 launch's worth of sectors), occupancy (a wave of programs within the
 margin), latency (its dependent round trips within the margin of its
 bandwidth time), state (a program's registers within one SM's). Six
-measured constants, each set by a microbenchmark and by no case; everything reads
-size hints and the hook never guards on shapes.
+constants: five set by a microbenchmark or a device property, the round trip by
+the table's kernels within the microbenchmark's bounds; everything reads size
+hints and the decision never guards on shapes.
 """
 
 from __future__ import annotations
@@ -54,11 +55,14 @@ L2_BYTES: int | None = None  # overrides the device's L2 size (tests)
 # the bytes currency's rate: what a streaming kernel moves per second on an
 # H100 (T6's row kernel, 50 MB in 22.6 us; peak is 3.35 TB/s)
 BANDWIDTH = 2.4e12
-# one dependent global-memory round trip under a streaming load: a pointer
-# chase beside a bandwidth-bound kernel on another stream, 2.03 us on an
-# H100 (agent_space/remote_bundle/latency_bench.py; 0.16 us idle). The
-# kernels of the decision table imply the same round (T6 bf16's fused
-# kernel: 43.7 us for 23.3 register-file rounds), a check, not the source.
+# one dependent global-memory round trip as a streaming kernel's programs
+# see it. agent_space/remote_bundle/latency_bench.py bounds it on an H100: a
+# pointer chase alone is 0.16-0.36 us a hop, a chase starved beside a
+# bandwidth-bound kernel on another stream 2-10 us depending on the overlap;
+# a kernel's own loads queue behind its own traffic, and the table's kernels
+# put that at about 2 us (T6 bf16's fused kernel: 43.7 us for 23.3
+# register-file rounds x 2 passes; the LN bwd row kernel, the stacked
+# rmsnorm). The one constant the kernels set within the bench's bounds.
 ROUND_SECONDS = 2.0e-6
 # a kernel's fixed cost in a stream: latency_bench.py's one-store kernel is
 # 0.9 us of GPU time, and T7's three ~6 us kernels fused into one saved
@@ -78,6 +82,8 @@ class Device:
     sms: int
     l2_bytes: int
     regfile_bytes: int = 256 * 2**10  # one SM's register file
+    warp_slots: int = 64  # resident warps an SM holds
+    blocks: int = 32  # resident programs an SM holds
 
 
 @functools.cache
@@ -85,7 +91,8 @@ def _device(index: int) -> Device:
     props = torch.cuda.get_device_properties(index)
     l2 = getattr(props, "L2_cache_size", None) or 50 * 2**20
     regs = getattr(props, "regs_per_multiprocessor", None) or 64 * 2**10
-    return Device(props.multi_processor_count, l2, regs * 4)
+    threads = getattr(props, "max_threads_per_multi_processor", None) or 2048
+    return Device(props.multi_processor_count, l2, regs * 4, threads // 32)
 
 
 def device_constants(device: torch.device) -> Device:
@@ -128,6 +135,9 @@ class KernelCost:
     phases: int = 1  # dependent passes over the elements (loop nests)
     tile: int = 1  # elements one program holds at a time (owned blocks)
     epilogue: bool = False  # a side's finalize whose epilogue outlives the fusion
+    tile_est: int = 1  # the tile with Inductor's table for the unowned blocks
+    reductions: int = 0
+    persistent: bool = False
 
     @property
     def bytes(self) -> float:
@@ -266,7 +276,7 @@ class Decision:
     bytes: float = 0.0  # the candidate's own bytes
 
     @property
-    def taken(self) -> bool:
+    def profitable(self) -> bool:
         """The sides, structurally the candidate's bytes plus the saving,
         exceed the candidate, its bytes plus the cost, by the margin:
         bytes + saved >= MARGIN x (bytes + added). The candidate's bytes
@@ -287,14 +297,14 @@ class Decision:
             + (f", fails {', '.join(self.failed)}" if self.failed else "")
             + (
                 f", under the margin of its {self.bytes / 2**20:.0f} MB"
-                if not self.failed and not self.taken
+                if not self.failed and not self.profitable
                 else ""
             )
             + f" [{'; '.join(self.lines)}]"
         )
 
 
-def decide(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
+def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
     """The candidate against the kernels it replaces (the sides as Inductor
     emits them and the split finalizes it absorbs)."""
     bytes_base, _ = base_bytes(base, dev)
@@ -479,9 +489,11 @@ def kernel_cost(
     # extents, pinned blocks), unowned dims count 1
     numel = 1
     tile = 1
+    tile_est = 1
     for m in members:
         m_numel = 1
         m_tile = 1
+        m_tile_est = 1
         for atom in m.loop_atoms:
             if atom not in kernel.sizes:
                 continue
@@ -490,8 +502,10 @@ def kernel_cost(
             ix = real.member_indices.get((m.name, atom)) or real.indices.get(atom)
             b = known_block(ix.dim.name) if ix is not None else None
             m_tile *= min(n, b) if b is not None else 1
+            m_tile_est *= min(n, block(ix.dim.name)) if ix is not None else 1
         numel = max(numel, m_numel)
         tile = max(tile, m_tile)
+        tile_est = max(tile_est, m_tile_est)
     if os.environ.get("ST_COST_DEBUG"):
         print(
             f"cost {name}: numel={numel} extents={extents}"
@@ -512,6 +526,9 @@ def kernel_cost(
         len(loads) + n_red,
         max(1, phases),
         tile,
+        tile_est=tile_est,
+        reductions=n_red,
+        persistent=bool(plan.persistent),
     )
 
 
@@ -520,7 +537,7 @@ __all__ = [
     "Device",
     "KernelCost",
     "base_bytes",
-    "decide",
+    "fusion_decision",
     "device_constants",
     "guards",
     "kernel_cost",
