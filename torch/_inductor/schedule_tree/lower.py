@@ -1564,9 +1564,21 @@ class Lowering:
             body(leaf.syms[:n], leaf.syms[n:])
 
     def atom_value(self, leaf: Leaf, atom: str) -> sympy.Expr:
-        """The leaf's coordinate on an atom: the program index, or under a
-        recompute the value the read gave it."""
-        return self.coords.get(id(leaf), {}).get(atom, self.real.indices[atom].sym)
+        """The leaf's coordinate on an atom: under a recompute the value the
+        read gave it; else the atom's slot index, or, when that slot was
+        merged into its dim's entry (a var spanning a chunked grid dim: the
+        split pair (l1[32], l0[16]) is one index i_y), the atom as that
+        entry's digit, (i_y // divisor) % length."""
+        value = self.coords.get(id(leaf), {}).get(atom)
+        if value is not None:
+            return value
+        ix = self.real.indices[atom]
+        if ix in self.prog.indices or ix.length is None:
+            return ix.sym
+        entry = self.real.indices[ix.dim.name]
+        if entry not in self.prog.indices:
+            self.prog.indices.append(entry)
+        return ModularIndexing(entry.sym, ix.divisor, ix.length)
 
     def var_values(self, leaf: Leaf) -> list[sympy.Expr]:
         """The leaf's var values: its own slots (a chunked kernel's member slot
@@ -1621,16 +1633,24 @@ class Lowering:
 
         identity = identity_map(read_map) and id(consumer) not in self.coords
         coords = {a: slot(a) for a in OrderedSet(producer.split_atom.values())}
+        # a var over a dim entry's digits folds back to the entry
+        # (672*(i_y % 16) + 10752*(i_y // 16) is 672*i_y)
+        sv = V.graph.sizevars
+        ranges = {
+            ix.sym: ix.length if ix.length is not None else ix.dim.extent
+            for ix in self.prog.indices
+        }
         exprs = []
         for v in producer.vars:
+            e = sum(
+                (
+                    p * coords[producer.split_atom[(v, p)]]
+                    for p, _ in producer.var_splits[v]
+                ),
+                sympy.S.Zero,
+            )
             exprs.append(
-                sum(
-                    (
-                        p * coords[producer.split_atom[(v, p)]]
-                        for p, _ in producer.var_splits[v]
-                    ),
-                    sympy.S.Zero,
-                )
+                sv.simplify_with_ranges(sv.combine_modular_indexing_pairs(e), ranges)
             )
         return self.leaf(producer), exprs, identity, coords
 

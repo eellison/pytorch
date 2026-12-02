@@ -399,6 +399,50 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
 
+    def test_recompute_through_a_chunked_grid_slot(self):
+        # ghostnet's channel sums (MOD_TILING.md 5b): a channels-last pointwise
+        # producer that is also an output (so it is materialized), a split
+        # reduction over (N, H, W) whose chunked rows fold the split pair
+        # (l1, l0) into one grid index i_y, and a consumer reading the
+        # producer at a channel offset, so the producer's body is recomputed
+        # at the read's coordinates. Its split var's value was rebuilt from
+        # the pair's slot symbols, which the Program never bound
+        # (NameError('i_l0 is not defined') in Triton); an atom whose slot was
+        # merged into its dim's entry is that entry's digit. Compared with
+        # Inductor's own compile: y is bit-identical; z and total read y's
+        # unrounded fp32 value inside the fused kernel where Inductor's
+        # unfused kernels read the stored bf16 (the latitude Inductor's own
+        # fusions take with emulate_precision_casts off), so z is within one
+        # bf16 ulp and the channel sums within that rounding's band
+        N, C, H, W = 128, 672, 14, 14
+        x = torch.randn(N, C, H, W, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        s = torch.randn(1, C, 1, 1, device=GPU_TYPE)
+        b = torch.randn(1, C, 1, 1, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x, s, b):
+            y = (x * ((s + 3).clamp(0, 6) / 6).to(torch.bfloat16) + b * 0.005).to(
+                torch.bfloat16
+            )
+            total = y.float().sum(dim=(0, 2, 3))
+            z = y[:, : C // 2] + y[:, C // 2 :]
+            return y, total, z
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(x, s, b)
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, s, b)
+        self.assertEqual(out[0], ref[0], atol=0, rtol=0)
+        self.assertEqual(out[2], ref[2], atol=2**-5, rtol=0)
+        self.assertEqual(out[1], ref[1], atol=16, rtol=5e-2)
+        self.assertNotIn("i_l", "\n".join(codes))
+        trees = [r.tree or "" for r in fusion.shadow_log]
+        self.assertTrue(
+            any("recompute:" in t and "grid_reduce:" in t for t in trees), trees
+        )
+
     def test_retile_keeps_inductor_2d(self):
         # a transposed operand beside a contiguous one: Inductor's own
         # heuristic tiles it 2-D, and the retile term never runs on a 2-D
