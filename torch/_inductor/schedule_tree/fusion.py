@@ -1749,7 +1749,7 @@ def _retile_through_digit_split(
             inductor_only=False,
             generalized=True,
         )
-        lane = _lane_atom(gen.kernel.members) if gen is not None else None
+        lane = _lane_atom(gen.kernel.members, inputs=True) if gen is not None else None
         if gen is not None and log.isEnabledFor(logging.DEBUG):
             for m in gen.kernel.members:
                 for acc in m.accesses:
@@ -1765,7 +1765,7 @@ def _retile_through_digit_split(
                         ],
                     )
         group = (
-            _lane_group(gen.kernel.members, lane[0])
+            _lane_group(gen.kernel.members, lane[0], inputs=True)
             if gen is not None and lane is not None
             else []
         )
