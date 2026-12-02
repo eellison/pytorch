@@ -39,6 +39,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 from torch.utils._ordered_set import OrderedSet
 
+from ..runtime.runtime_utils import next_power_of_2
 from ..virtualized import V
 from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
 from .realization import tensor_axes, TILE_ELEMS
@@ -91,6 +92,20 @@ BANDWIDTH = 2.2e12
 # register-file rounds x 2 passes; the LN bwd row kernel, the stacked
 # rmsnorm). The one constant the kernels set within the bench's bounds.
 ROUND_SECONDS = 2.0e-6
+# one load's round trip as a streaming program sees it, and what a warp
+# keeps on the way: agent_space/remote_bundle/persm_bench.py (an H100, 1 GB
+# read once; 448 rows of programs x warps x block x stages, none of which
+# spills by Triton's n_spills: persm_spills.py) fits
+# rate = min(BANDWIDTH, resident x min(step, warps x W) / L0) at L0 0.44 us
+# and W 1 KB (32 B a thread): median error 5%, mean 14%; the step alone (no
+# per-warp cap) is wrong by 13x at its worst, and num_stages changes no row
+# (the loop is not pipelined). The 2x misses are the 1-2 warp rows at 256 B
+# a thread (80 registers, the loads serialized under the budget): register
+# pressure is the realizer's per-thread budget and the state guard's, not
+# this term's. L0 holds from 14% to 100% of the bandwidth: the full rate
+# needs 0.95 MB in flight, 7 KB an SM.
+STREAM_ROUND_SECONDS = 0.44e-6
+WARP_OUTSTANDING_BYTES = 1024
 # a kernel's fixed cost in a stream: latency_bench.py's one-store kernel is
 # 0.9 us of GPU time, and T7's three ~6 us kernels fused into one saved
 # 6.7 us (25.6 -> 18.9), about 3 us a kernel
@@ -177,6 +192,12 @@ class KernelCost:
     # the in-flight terms read, the owned `tile` being the plan's lower bound
     realized_tile: int = 1
     realized_warps: int = 0  # the primary pick's num_warps (0: Inductor's rule)
+    # the bytes one program's step (the realized tile) loads, 0 when no step
+    # is recorded (hand-built costs keep the register-state estimate)
+    step_bytes: float = 0.0
+    # the realized step's in-bounds fraction (tile quantization): masked
+    # lanes move no DRAM bytes but hold registers and issue slots
+    fill: float = 1.0
     reductions: int = 0
     persistent: bool = False
     # MO2's node form: finalize kernels, one per partial (the scheduler pairs
@@ -206,7 +227,10 @@ class KernelCost:
 
     @property
     def state_bytes(self) -> int:
-        return self.tile * self.live * 4
+        # the larger of the owned tile's state and the realized step's (a
+        # step the register file cannot hold spills: the catalog's
+        # f2eb6784cabb, 8192 elements x 10 live values per program)
+        return max(self.tile, self.realized_tile) * self.live * 4
 
     @property
     def realized_state(self) -> int:
@@ -249,23 +273,52 @@ def reread_cost(k: KernelCost, dev: Device) -> tuple[float, int]:
     if not k.reread_bytes:
         return 0.0, 1
     per_program = k.reread_bytes / k.programs
-    # resident programs per SM: the register file, the block slots, and the
-    # warp slots at Inductor's warps for the tile (triton_config's rule, one
-    # element per thread, 1 to 8 warps: the config generator's estimate)
-    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
-    per_sm = min(
-        dev.blocks,
-        dev.warp_slots // warps,
-        max(1, dev.regfile_bytes // max(1, k.realized_state)),
-    )
-    resident = min(k.programs, dev.sms * per_sm)
+    per_sm = resident_per_sm(k, dev)
     on_chip = (
         per_program * per_sm <= dev.regfile_bytes
-        or per_program * resident <= dev.l2_bytes
+        or per_program * resident_programs(k, dev) <= dev.l2_bytes
     )
     if on_chip:
         return (k.reread_bytes / L2_REREAD if REREAD_CHARGE else 0.0), 1
     return k.reread_bytes, k.phases
+
+
+def resident_per_sm(k: KernelCost, dev: Device) -> int:
+    """Programs an SM holds at once: the fewest of the block slots, the warp
+    slots at the realized warps (Inductor's rule for the tile where the
+    primary pick names none: one element per thread, 1 to 8 warps), and the
+    register file over the realized step's state."""
+    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
+    return min(
+        dev.blocks,
+        max(1, dev.warp_slots // warps),
+        max(1, dev.regfile_bytes // max(1, k.realized_state)),
+    )
+
+
+def resident_programs(k: KernelCost, dev: Device) -> int:
+    """Programs resident at once across the device, no more than the grid."""
+    return min(k.programs, dev.sms * resident_per_sm(k, dev))
+
+
+def in_flight_bytes(k: KernelCost, dev: Device) -> float:
+    """Bytes the resident programs have on the way at once: each program's
+    step loads, no more than its warps keep outstanding (persm_bench: 1 KB a
+    warp), the in-bounds lanes of it, times the programs resident."""
+    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
+    per_program = min(k.step_bytes, warps * WARP_OUTSTANDING_BYTES)
+    return resident_programs(k, dev) * per_program * k.fill
+
+
+def starvation(k: KernelCost, dev: Device) -> float:
+    """How far a kernel's stream falls short of the bandwidth: the
+    bandwidth-delay product (at the streaming round trip) over the bytes its
+    resident programs keep in flight, 1 when they cover it (or no step is
+    recorded)."""
+    if not k.step_bytes:
+        return 1.0
+    needed = BANDWIDTH * STREAM_ROUND_SECONDS
+    return max(1.0, needed / max(in_flight_bytes(k, dev), 1.0))
 
 
 def total_bytes(k: KernelCost, dev: Device) -> float:
@@ -274,26 +327,34 @@ def total_bytes(k: KernelCost, dev: Device) -> float:
 
 
 def latency_bytes(k: KernelCost, dev: Device) -> float:
-    """Little's law per kernel, in bytes: the state its elements hold in
-    registers (4 B per loaded operand and accumulator) passes through the
-    SMs' register files in rounds, each a dependent memory round trip the
-    bandwidth cannot hide, once per pass over the elements from DRAM (a pass
-    over an on-chip row adds none: `reread_cost`). Blocks cancel: a wider
-    tile makes fewer programs resident (the config generator's resident
-    estimate refines this)."""
+    """The larger of two Little's-law readings of a kernel's dependent
+    latency, in bytes. By state: the state its elements hold in registers
+    (4 B per loaded operand and accumulator) passes through the SMs'
+    register files in rounds, each a dependent round trip the bandwidth
+    cannot hide, once per pass over the elements from DRAM (a pass over an
+    on-chip row adds none: `reread_cost`; bf16 halves the bytes and not the
+    rounds: T6 bf16's looped kernel loses where fp32 wins). By bytes in
+    flight: a stream runs at the bandwidth only while the bytes its resident
+    programs keep in flight cover the bandwidth-delay product (BANDWIDTH x
+    STREAM_ROUND_SECONDS); fewer or smaller steps (Q5's 64 programs) stream
+    at that fraction (`starvation`). The step is the emitted configuration's primary
+    pick (kernel_cost)."""
     rounds = k.numel * 4 * k.live / (dev.sms * dev.regfile_bytes)
     phases = reread_cost(k, dev)[1] if k.reread_bytes else k.phases
-    return rounds * phases * ROUND_SECONDS * BANDWIDTH
+    by_state = rounds * phases * ROUND_SECONDS * BANDWIDTH
+    return max(by_state, total_bytes(k, dev) * starvation(k, dev))
 
 
 def wave(k: KernelCost, dev: Device) -> float:
-    """What a kernel under a wave pays: idle SMs move nothing, so its bytes
-    cost sms / programs times their bandwidth time (Q5's 64 programs of 132
-    double its bytes). The term of the occupancy guard, on both sides of the
-    decision (relative: the sides under a wave pay the same); off with it."""
-    if "occupancy" not in GUARDS:
+    """Wave quantization: programs go to the SMs round robin, so the kernel
+    takes ceil(programs / SMs) program-times where the ideal is programs /
+    SMs (a 1.06-wave kernel pays 2, 128 programs on 132 SMs pay 1.03); under
+    one wave the idle SMs move nothing (Q5's 64 programs pay 2.06). The term
+    of the occupancy guard, on both sides of the decision (relative: sides as
+    quantized lose nothing by fusing); off with it."""
+    if "occupancy" not in GUARDS or k.programs <= 0:
         return 1.0
-    return max(1.0, dev.sms / max(1, k.programs))
+    return math.ceil(k.programs / dev.sms) * dev.sms / k.programs
 
 
 def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]]:
@@ -328,7 +389,7 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
             f"{k.name}: {nbytes * w / 2**20:.1f} MB ({len(k.loads)} loads, {len(k.stores)} stores"
             + (f", amp {' '.join(amped)}" if amped else "")
             + f"), {k.programs} programs"
-            + (f" (x{w:.1f} under a wave)" if w > 1 else "")
+            + (f" (x{w:.2f} waves)" if w > 1.005 else "")
         )
     return total, lines
 
@@ -352,7 +413,14 @@ def guards(k: KernelCost, dev: Device) -> list[str]:
         # its bytes is a measured 1.5x win, T6 bf16's at 2.2x a loss
         "latency": (
             latency_bytes(k, dev) > MARGIN * total_bytes(k, dev),
-            f"latency ({latency_bytes(k, dev) / 2**20:.0f} MB of round trips over {total_bytes(k, dev) / 2**20:.0f} MB of bytes)",
+            f"latency ({latency_bytes(k, dev) / 2**20:.0f} MB of round trips over {total_bytes(k, dev) / 2**20:.0f} MB of bytes"
+            + (
+                f"; x{starvation(k, dev):.1f} starved: {in_flight_bytes(k, dev) / 2**20:.1f} MB in flight"
+                f" of the {BANDWIDTH * STREAM_ROUND_SECONDS / 2**20:.1f} the bandwidth needs,"
+                f" {resident_programs(k, dev)} resident programs x {k.step_bytes / 2**10:.1f} KB steps)"
+                if starvation(k, dev) > 1
+                else ")"
+            ),
         ),
         "state": (
             k.state_bytes > dev.regfile_bytes,
@@ -421,7 +489,8 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     saved = bytes_base - nbytes + launches * launch_bytes()
     added = 2 * cand.partial_bytes + cand.finalize_out_bytes
     added += cand.finalizes * FINALIZE_SECONDS * BANDWIDTH
-    added += cand.issue * BANDWIDTH
+    # the issue beyond the sides is per lane, masked lanes included
+    added += cand.issue * BANDWIDTH / max(cand.fill, 1e-6)
     added += cand.finalize_launches * launch_bytes()
     lines = [
         f"{cand.name}: {nbytes / 2**20:.1f} MB ({len(cand.loads)} loads,"
@@ -434,7 +503,8 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
             else ""
         )
         + f", {launches:+d} launches"
-        + (f" (x{w:.1f} under a wave)" if w > 1 else "")
+        + (f" (x{w:.2f} waves)" if w > 1.005 else "")
+        + (f", fill {cand.fill:.2f}" if cand.fill < 0.995 else "")
         + (f", {cand.finalizes} finalizes" if cand.finalizes else "")
         + (f", issue {cand.issue * 1e6:.0f} us beyond the sides" if cand.issue else "")
         + (
@@ -444,17 +514,18 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
         )
     ]
     decision = Decision(saved, added, guards(cand, dev), lines, nbytes)
-    # the occupancy guard, relative: a candidate under a wave with fewer
-    # programs than any side, when that drop costs more than the saving
-    # (the wave factor is in both sides' bytes); sides under a wave too
-    # lose no occupancy by fusing, and keep the launch and the intermediate
-    fewest = min((k.programs for k in base), default=cand.programs)
-    under = cand.programs * MARGIN < dev.sms and cand.programs < fewest
-    if "occupancy" in GUARDS and under and not decision.profitable:
+    # the occupancy guard, relative: a candidate paying more wave
+    # quantization than the margin and than every side, when the priced
+    # check fails (the wave factor is in both sides' bytes); sides as
+    # quantized lose nothing by fusing, and keep the launch and the
+    # intermediate
+    worst = max((wave(k, dev) for k in base), default=1.0)
+    short = decision.bytes + decision.saved < MARGIN * (decision.bytes + decision.added)
+    if "occupancy" in GUARDS and w > MARGIN and w > worst and short:
         decision.failed.insert(
             0,
-            f"occupancy ({cand.programs} programs under a wave of {dev.sms} SMs,"
-            f" the sides' fewest {fewest})",
+            f"occupancy ({cand.programs} programs: x{w:.2f} waves of {dev.sms} SMs,"
+            f" the sides' worst x{worst:.2f})",
         )
     return decision
 
@@ -501,10 +572,11 @@ def kernel_cost(
             own = [a for a in m.parallel if a not in kernel.grid]
             cols += math.prod(hint(kernel.sizes[a]) for a in own) if own else 1
 
-    # the config generator's primary pick (configs.candidates: every nest at
-    # its widest block under the budget) when the realization is configured:
-    # the realized blocks and warps the terms read
-    primary = candidates(plan.configs)[0] if plan.configs is not None else {}
+    # the emitted configuration's primary pick (configs.candidates: every
+    # nest at its widest block under the budget; Inductor's own first config
+    # for an Inductor-shaped kernel): the realized blocks and warps the
+    # terms read
+    primary = _emitted_configs(real, plan, extents, kernel)[0]
 
     def known_block(prefix: str) -> int | None:
         """The block the realization owns along a dim: a persistent tile's
@@ -538,6 +610,21 @@ def kernel_cost(
             if d.name.startswith("r"):
                 r_elems *= known_block(d.name) or min(extents[d.name], 128)
         return max(1, min(128, TILE_ELEMS // r_elems))
+
+    def step_block(prefix: str) -> int:
+        """The realized block as a program's step holds it: the generator
+        blocks a nest's innermost seq tree only, so an outer seq tree it
+        does not name steps one lane at a time (var_mean_d1c3f1a57d33's
+        9 x 9 outer loops over a 128-wide tile: 81 serial steps, not an
+        81 x 128 step)."""
+        if (
+            plan.configs is not None
+            and prefix in looped
+            and primary.get(f"{prefix.upper()}BLOCK") is None
+            and known_block(prefix) is None
+        ):
+            return 1
+        return block(prefix)
 
     def prefix_of(m: Member, atom: str) -> str | None:
         ix = real.member_indices.get((m.name, atom)) or real.indices.get(atom)
@@ -688,6 +775,7 @@ def kernel_cost(
     numel = 1
     tile = 1
     realized_tile = 1
+    fill = 1.0
     for m in members:
         m_numel = 1
         spans: dict[str, int] = {}  # dim -> the member's elements along it
@@ -704,16 +792,48 @@ def kernel_cost(
         for dim, span in spans.items():
             b = known_block(dim)
             m_tile *= min(span, b) if b is not None else 1
-            m_realized *= min(span, block(dim))
+            m_realized *= min(span, step_block(dim))
         numel = max(numel, m_numel)
         tile = max(tile, m_tile)
-        realized_tile = max(realized_tile, m_realized)
+        if m_realized > realized_tile:
+            realized_tile = m_realized
+            # tile quantization of the step: a persistent tree's lanes are
+            # the next power of two of its extent, a blocked dim's the last
+            # block's padding
+            fill = 1.0
+            for dim, span in spans.items():
+                b = step_block(dim)
+                n = min(span, extents[dim])
+                padded = (
+                    next_power_of_2(n)
+                    if dim.startswith("r") and dim not in looped
+                    else -(-n // b) * b
+                )
+                fill *= n / max(padded, 1)
+    live = len(loads) + n_red
+    step_bytes = float(
+        realized_tile * sum(V.graph.get_dtype(b).itemsize for b in loads)
+    )
+    # the programs a configured kernel launches: each grid dim's extent over
+    # the primary's block (the realization's count is lanes where it owns no
+    # block: a 4500-lane x under the primary's XBLOCK 64 is 71 programs,
+    # half a wave). Printed, not priced: under one wave the wave factor and
+    # the starvation name one effect twice and the sides are priced at full
+    # occupancy, so reading it declines Q2a (32 programs, a measured 1.25x
+    # win at 1.3 TB/s); pricing both sides' starvation as time is the model
+    # change it waits on (the plan's 3i)
+    realized_programs = 1
+    for g in real.grid:
+        n = extents[g.dim.name]
+        b = hint(g.chunk) if g.chunk is not None else step_block(g.dim.name)
+        realized_programs *= -(-n // max(1, min(n, b)))
     if os.environ.get("ST_COST_DEBUG"):
         print(
             f"cost {name}: numel={numel} extents={extents}"
             f" live={len(loads) + n_red} phases={phases} red={n_red} tile={tile}"
             f" persistent={plan.persistent} generalized={plan.generalized} chunk={chunk}"
-            f" min_blocks={plan.min_blocks} primary={primary} realized_tile={realized_tile} reread={reread / 2**20:.1f}MB"
+            f" min_blocks={plan.min_blocks} primary={primary} realized_tile={realized_tile} fill={fill:.2f}"
+            f" step_bytes={step_bytes} programs={real.programs} (realized {realized_programs}) reread={reread / 2**20:.1f}MB"
         )
     return KernelCost(
         name,
@@ -726,16 +846,75 @@ def kernel_cost(
         out_bytes,
         0 if node else len(partial_bufs),
         numel,
-        len(loads) + n_red,
+        live,
         max(1, phases),
         tile,
         realized_tile=realized_tile,
         realized_warps=int(primary.get("num_warps", 0)),
+        step_bytes=step_bytes,
+        fill=fill,
         reductions=n_red,
         persistent=bool(plan.persistent),
         finalize_launches=len(partial_bufs) if node else 0,
         reread_bytes=reread,
     )
+
+
+def _emitted_configs(
+    real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel
+) -> list[dict[str, int]]:
+    """The configurations the kernel is emitted with (block kwargs with
+    num_warps), the primary first: the config generator's list
+    (configs.candidates) when the realization built config inputs, whose
+    primary names every grid dim; else an estimate of the autotuner's pick
+    for an Inductor-shaped kernel: the reduction heuristic's list for a
+    looped reduction, the 1024-element pointwise block; the empty config
+    for a persistent one (the realization's blocks and the table estimate
+    stand). Inductor's own lists are autotuned at run time and their first
+    entry is not the pick (the outer config of a row kernel: XBLOCK 32 where
+    the contiguous XBLOCK 1 wins), so their blocks are an estimate and their
+    program counts are not read (kernel_cost keeps the lane count)."""
+    if plan.configs is not None:
+        return candidates(plan.configs)
+    members = kernel.members
+    n_red = sum(1 for m in members if m.is_reduction)
+    try:
+        if n_red and not plan.persistent:
+            from ..heuristics.registry import get_codegen_heuristic
+            from ..runtime.hints import DeviceProperties
+
+            bufs = [acc.buf for m in members for acc in m.accesses]
+            device = V.graph.get_buffer(bufs[0]).get_device() if bufs else None
+            device = device or torch.device("cuda")
+            features = plan.kernel_kwargs.get("features")
+            loads = OrderedSet(
+                [a.buf for m in members for a in m.accesses if not a.is_write]
+            )
+            size_hints = {d.name: next_power_of_2(extents[d.name]) for d in real.dims}
+            inductor_meta = {
+                "reduction_hint": features.get_reduction_hint() if features else None,
+                "num_load": len(loads),
+                "num_reduction": n_red,
+                "autotune_hints": OrderedSet(),
+            }
+            triton_meta = {"device": DeviceProperties.create(device)}
+            cfgs = get_codegen_heuristic("reduction", device.type).get_configs(
+                size_hints=size_hints,
+                inductor_meta=inductor_meta,
+                triton_meta=triton_meta,
+            )
+            if cfgs:
+                return [{**c.kwargs, "num_warps": c.num_warps} for c in cfgs]
+        if not n_red:
+            # Inductor's pointwise block: up to 1024 elements per program
+            grid = [d.name for d in real.dims if not d.name.startswith("r")]
+            return [{f"{grid[-1].upper()}BLOCK": 1024, "num_warps": 4} if grid else {}]
+    except Exception:  # the realization's blocks and the table estimate stand
+        if os.environ.get("ST_COST_DEBUG"):
+            import traceback
+
+            traceback.print_exc()
+    return [{}]
 
 
 __all__ = [
@@ -746,9 +925,12 @@ __all__ = [
     "fusion_decision",
     "device_constants",
     "guards",
+    "in_flight_bytes",
     "issue_seconds",
     "kernel_cost",
     "latency_bytes",
+    "resident_programs",
+    "starvation",
     "reread_cost",
     "saving_bound",
     "total_bytes",

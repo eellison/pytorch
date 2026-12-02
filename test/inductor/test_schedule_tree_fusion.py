@@ -1340,11 +1340,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), fused), (2, []))
         # the amax side runs 64 programs too, so occupancy is not the
         # difference (the guard is relative, section 3g): the wave factor
-        # prices the fused kernel's 32 MB at x2.1 against the sides' 32 MB
-        # at full occupancy, a negative saving, and its round trips fail
-        # the latency guard
-        self.assertTrue(declined and "x2.1 under a wave" in declined[0], declined)
-        self.assertIn("saved -27", declined[0].split("vs ")[1])
+        # prices the fused kernel's 32 MB at x2.06 against the sum side's
+        # 32 MB at x1.03 (4096 programs, 32 waves of 132 SMs), a negative
+        # saving, and its round trips fail the latency guard
+        self.assertTrue(declined and "x2.06 waves" in declined[0], declined)
+        self.assertIn("saved -26.7", declined[0].split("vs ")[1])
         self.assertIn("fails latency (", declined[0])
         self._close(out, q5_sum_group_amax(x), dict(rtol=1e-3, atol=1e-2))
         out, names, fused, _ = self._decision(
@@ -1478,11 +1478,12 @@ class TestScheduleTreeFusion(TestCase):
         dev = cost.Device(132, 60 * mb)  # window 16 MB
 
         def kernel(name, loads, stores):
+            # 8 whole waves of 132 SMs: no wave quantization in the bytes
             return cost.KernelCost(
                 name,
                 {b: (n * mb, 1.0) for b, n in loads.items()},
                 {b: (n * mb, 1.0) for b, n in stores.items()},
-                1024,
+                1056,
             )
 
         def extra(kernels):
@@ -1532,6 +1533,71 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(fused, [])
         # the saving bound cannot reach a 10x margin: pruned before planning
         self.assertTrue(declined and "saving bound" in declined[0], declined)
+
+    def test_guard_latency_in_flight(self):
+        # Little's law in bytes on hand-built costs: a kernel whose resident
+        # programs keep less in flight than the bandwidth-delay product
+        # (BANDWIDTH x STREAM_ROUND_SECONDS, 0.95 MB) streams at that
+        # fraction. 64 programs of 4 KB steps (Q5's shape) have 256 KB in
+        # flight, a 3.7x factor, and fail the guard; 1056 programs of 8 KB
+        # steps at 4 warps keep 4 KB each (1 KB a warp outstanding) and
+        # cover it; a cost with no step recorded keeps the register-state
+        # estimate
+        dev = cost.Device(132, 60 * 2**20)
+        mb = 2**20
+
+        def kernel(programs, step_kb, warps=4):
+            # two fp32 live values per element: the step's state is 2 x bytes
+            return cost.KernelCost(
+                "k",
+                {"x": (32 * mb, 1.0)},
+                {"y": (2 * mb, 1.0)},
+                programs,
+                numel=16 * mb,
+                live=2,
+                realized_tile=step_kb * 256,
+                realized_warps=warps,
+                step_bytes=step_kb * 1024,
+            )
+
+        starved = kernel(64, 4)
+        self.assertEqual(cost.resident_programs(starved, dev), 64)
+        self.assertAlmostEqual(cost.in_flight_bytes(starved, dev) / 1024, 256)
+        self.assertGreater(cost.starvation(starved, dev), 3)
+        self.assertGreater(cost.latency_bytes(starved, dev), 3 * starved.bytes)
+        fed = kernel(1056, 8)
+        self.assertEqual(cost.resident_programs(fed, dev), 1056)
+        self.assertAlmostEqual(cost.in_flight_bytes(fed, dev) / 2**20, 1056 * 4 / 1024)
+        self.assertEqual(cost.starvation(fed, dev), 1.0)
+        # a warp keeps 1 KB on the way: one warp's 8 KB step is 1 KB in flight
+        self.assertAlmostEqual(
+            cost.in_flight_bytes(kernel(1056, 8, warps=1), dev) / 2**20, 1056 / 1024
+        )
+        self.assertEqual(cost.latency_bytes(fed, dev), fed.bytes)
+        self.assertIn(" starved: ", " ".join(cost.guards(starved, dev)))
+        # tile quantization: half the lanes masked halves the bytes in flight
+        half = kernel(1056, 8)
+        half.fill = 0.5
+        self.assertAlmostEqual(
+            cost.in_flight_bytes(half, dev), cost.in_flight_bytes(fed, dev) / 2
+        )
+        # wave quantization on SMs: 128 programs pay 1.03, 140 pay 2 waves
+        # (1.89), 64 under a wave pay 2.06; the occupancy guard is relative
+        self.assertAlmostEqual(cost.wave(kernel(128, 8), dev), 132 / 128)
+        self.assertAlmostEqual(cost.wave(kernel(140, 8), dev), 264 / 140)
+        self.assertAlmostEqual(cost.wave(kernel(64, 8), dev), 132 / 64)
+        d = cost.fusion_decision([kernel(4096, 8)], kernel(64, 8), dev)
+        self.assertTrue(
+            d.failed and d.failed[0].startswith("occupancy (64 programs: x2.06"),
+            d.failed,
+        )
+        d = cost.fusion_decision([kernel(64, 8), kernel(64, 8)], kernel(64, 8), dev)
+        self.assertFalse(any(g.startswith("occupancy") for g in d.failed), d.failed)
+        self.assertFalse(any(g.startswith("latency") for g in cost.guards(fed, dev)))
+        # the step's state bounds residency: a 64 KB state leaves 4 per SM
+        heavy = kernel(4096, 8)
+        heavy.realized_tile = 64 * 1024 // 8
+        self.assertEqual(cost.resident_programs(heavy, dev), 4 * 132)
 
     def test_guard_latency_t6_bf16(self):
         # T6 in bf16 (32768 x 768): the looped split construction's bytes
