@@ -1545,6 +1545,11 @@ class Lowering:
         return self.coords.get(id(leaf), {}).get(atom, self.real.indices[atom].sym)
 
     def var_values(self, leaf: Leaf) -> list[sympy.Expr]:
+        """The leaf's var values: its own slots (a chunked kernel's member slot
+        is not the atom's index) unless it is under a recompute, where its
+        atoms hold the read's coordinates."""
+        if id(leaf) not in self.coords:
+            return leaf.exprs()
         m = leaf.member
         return [
             sum(
