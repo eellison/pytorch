@@ -881,7 +881,10 @@ def _realize_generalized_levels(
         )
         for i, (p, a) in enumerate(zip(("x", "y", "z"), grid)):
             if a in chunked:
-                lo, rows, pinned[p] = chunked[a]
+                lo, rows, chunk = chunked[a]
+                # a chunk over fewer rows than itself is the rows (one
+                # program; at one row the block must be 1, check_config)
+                pinned[p] = min(chunk, next_power_of_2(_hint(rows)))
                 pw_trees[i], slots[a] = (
                     (p, rows),
                     (p, sympy.Integer(pinned[p]), kernel.sizes[a]),

@@ -126,8 +126,10 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     fixed: dict[str, int] = {}
     free: list[tuple[str, int]] = []
     for prefix, hint, pinned in inp.grid:
+        # never a block above the dim's extent: at extent 1 TritonKernel
+        # spells the index as a scalar and check_config refuses any other
         if pinned is not None:
-            fixed[prefix] = pinned
+            fixed[prefix] = min(pinned, hint)
         elif inp.no_x_dim or hint == 1:
             fixed[prefix] = 1
         else:

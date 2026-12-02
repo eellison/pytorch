@@ -4260,6 +4260,23 @@ class TestLoopIR(TestCase):
         self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (1, 256))
         self.assertEqual(cfgs[1], {**cfgs[0], "num_stages": 2})
         self.assertTrue(all(c["XBLOCK"] <= 2 for c in cfgs))  # two waves of programs
+        # mix-order's forced-mode BB rows: a chunk pinned on a grid dim of
+        # extent 1 (one program). check_config refuses any block but 1 at
+        # numel 1 (TritonKernel spells the index as a scalar): no candidate
+        # offers a block above the dim's extent, pinned or not
+        one = dataclasses.replace(
+            inp,
+            grid=[("x", 1, 32)],
+            hints={"r0_": 64, "r1_": 64},
+            programs=1,
+            nests=[
+                Nest(tile=1, loops=("r0_",), live=2, floor=1),
+                Nest(tile=1, loops=("r1_",), live=2, floor=1),
+            ],
+        )
+        cfgs = candidates(one)
+        self.assertTrue(cfgs)
+        self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs), cfgs)
         self.assertLessEqual(len(cfgs), 8)
         self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
         # sibling nests do not add: the held move's replicated 1024-partial
