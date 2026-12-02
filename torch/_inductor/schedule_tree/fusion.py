@@ -1692,11 +1692,17 @@ def codegen_node_via_tree(
                     "schedule_tree: partition of %s declined: %s", names, why_part
                 )
     if why is None and plan is None:
+        # the retile and the lane group change the kernel from Inductor's
+        # text, which only take_all may do; replace mode keeps the lone kernel
+        # Inductor-shaped (parity: realizer "inductor")
+        take_all = config.triton.schedule_tree_mode == "take_all"
         plan, why = plan_or_decline(
-            scheduler, snodes, codegen=True, inductor_only=True, retile=True
+            scheduler, snodes, codegen=True, inductor_only=True, retile=take_all
         )
-        if plan is not None and not any(
-            m.startswith("retile:") for m in plan.kernel.moves
+        if (
+            take_all
+            and plan is not None
+            and not any(m.startswith("retile:") for m in plan.kernel.moves)
         ):
             plan = _retile_through_digit_split(scheduler, snodes, names, plan)
     if plan is None:
