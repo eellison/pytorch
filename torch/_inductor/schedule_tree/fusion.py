@@ -15,7 +15,6 @@ import itertools
 import logging
 import os
 import traceback
-from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
@@ -50,11 +49,9 @@ from .triton_emit import Emitter, TreeComboKernel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     import sympy
-
-    import torch
 
     from ..codegen.triton import TritonScheduling
     from .cost import KernelCost
@@ -73,6 +70,9 @@ class Plan:
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
     estimate: str = ""  # the fusion decision's decision text (post-pass plans)
+    # MO2's node form: the lowering-split members re-split in the scheduler to
+    # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
+    node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
 
 
 @dataclasses.dataclass
@@ -298,22 +298,9 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
     """cancel_reduction_split() in place; returns the exact undo (the body is
     reverted, and the body cache on the buffer is cleared so a later recompute
     sees the split data again)."""
-    saved = (
-        snode._body,
-        snode._sizes,
-        snode.group,
-        snode.read_writes,
-        snode.unmet_dependencies,
-    )
+    saved = _node_state(snode)
     snode.cancel_reduction_split()
-
-    def restore() -> None:
-        snode._body, snode._sizes, snode.group = saved[:3]
-        snode.read_writes, snode.unmet_dependencies = saved[3:]
-        snode.clear_read_writes_dependent_caches()
-        snode.node.get_default_sizes_body.clear_cache(snode.node)  # type: ignore[union-attr]
-
-    return restore
+    return lambda: _restore_node_state(snode, saved)
 
 
 def _two_stage(
@@ -452,12 +439,13 @@ def split_reduction_in_scheduler(
 
 def resplit_lowering_pair(
     partial: SchedulerNode, finalize: SchedulerNode, parts: int
-) -> None:
+) -> Callable[[], None]:
     """MO2: a reduction the lowering split (its partial `partial`, its second
     stage `finalize`, as split_finalize pairs them) re-split into `parts`
     chunks in place: the partial's buffer becomes the `[parts, *ranges]`
     partial (its only consumer is the finalize), the finalize's buffer the
-    second stage over it; names, consumers and the schedule unchanged."""
+    second stage over it; names, consumers and the schedule unchanged.
+    Returns the exact undo."""
     pbuf, fbuf = partial.node, finalize.node
     if not isinstance(pbuf, ir.ComputedBuffer) or not isinstance(
         fbuf, ir.ComputedBuffer
@@ -465,12 +453,40 @@ def resplit_lowering_pair(
         raise AssertionError(
             f"{partial.get_name()} + {finalize.get_name()}: not ComputedBuffers"
         )
+    saved = (pbuf.data, pbuf.layout, pbuf._split_size, fbuf.data)
+    # the nodes' own state too: a partial restored by _cancel_split has the
+    # unsplit body over the lowering-split buffer data
+    states = [_node_state(partial), _node_state(finalize)]
     data, layout, second, _ = _two_stage(pbuf, parts)
     pbuf.data, pbuf.layout = data, layout
     pbuf._split_size = parts
     fbuf.data = second(pbuf)
     _recompute(partial)
     _recompute(finalize)
+
+    def undo() -> None:
+        pbuf.data, pbuf.layout, pbuf._split_size, fbuf.data = saved
+        for snode, state in zip((partial, finalize), states):
+            _restore_node_state(snode, state)
+
+    return undo
+
+
+def _node_state(snode: SchedulerNode) -> tuple[Any, ...]:
+    return (
+        snode._body,
+        snode._sizes,
+        snode.group,
+        snode.read_writes,
+        snode.unmet_dependencies,
+    )
+
+
+def _restore_node_state(snode: SchedulerNode, state: tuple[Any, ...]) -> None:
+    snode._body, snode._sizes, snode.group = state[:3]
+    snode.read_writes, snode.unmet_dependencies = state[3:]
+    snode.clear_read_writes_dependent_caches()
+    snode.node.get_default_sizes_body.clear_cache(snode.node)  # type: ignore[union-attr]
 
 
 def _triton_backend(
@@ -936,14 +952,70 @@ def select(
     return scored, text
 
 
+def _take_node_form(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    cand: Candidate,
+    rz: Realized,
+    base: list[KernelCost],
+    renames: dict[str, str],
+    pending: dict[BaseSchedulerNode, SchedulerNode],
+) -> tuple[Plan | None, str]:
+    """MO2: a taken grid-reduce candidate as the node form. Its column
+    members, lowering-split pairs restored to their unsplit form for this
+    attempt, are re-split in place to the chunk's parts (the partial a
+    `[parts, cols]` buffer, the finalize an ordinary node the regular fuser
+    takes with its epilogue), and the kernel is the chunked plan over the
+    row members and the partials (`Kernel.finalize['chunk'] == 'node'`).
+    Limits: every column member is such a pair, the rows are static and a
+    multiple of the chunk (the partial's loader has no tail); otherwise the
+    wrapper form stands. Undone on any decline."""
+    chunked = next(g for g in rz.real.grid if g.chunk is not None)
+    extent = V.graph.sizevars.simplify(chunked.dim.extent)
+    if not extent.is_number or int(extent) % cand.chunk:
+        return None, f"node form: {extent} rows are not a multiple of {cand.chunk}"
+    by = {s.get_name(): s for s in snodes}
+    pairs = [(by[n], pending.get(by[n])) for n in cand.group]
+    if any(f is None for _, f in pairs):
+        return None, "node form: a column member is not a lowering-split pair"
+    undos = [resplit_lowering_pair(s, f, int(extent) // cand.chunk) for s, f in pairs]  # type: ignore[arg-type]
+    members = [Member.from_scheduler_node(s) for s in snodes]
+    col_vars = {m.name: list(m.reduce_vars) for m in members if m.name in cand.group}
+    node_cand = Candidate("grid_reduce", cand.group, cand.rows, (col_vars, cand.chunk))
+    outs = OrderedSet(o.get_name() for s, _ in pairs for o in s.get_outputs())
+    kept = {k: v for k, v in renames.items() if k not in outs}
+    rz2, why = realize_or_decline(scheduler, snodes, node_cand)
+    plan = None
+    if rz2 is not None:
+        device = snodes[0].get_device()
+        kc = cost.kernel_cost(str(node_cand), rz2.kernel, rz2.real, scheduler)
+        d = cost.fusion_decision(base, kc, cost.device_constants(device))  # type: ignore[arg-type]
+        if d.profitable or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
+            plan, why = plan_or_decline(
+                scheduler, snodes, renames=kept, chunked=node_cand.chunked, realized=rz2
+            )
+            if plan is not None:
+                plan.estimate = f"node form: {d.text}"
+                plan.node_finalized = OrderedSet(cand.group)
+                return plan, ""
+        else:
+            why = d.text
+    for undo in undos:
+        undo()
+    return None, f"node form: {why}"
+
+
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     base: list[KernelCost],
     renames: dict[str, str],
+    pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
-    lowers. The decline carries every candidate's reason or the estimate."""
+    lowers. The decline carries every candidate's reason or the estimate.
+    `pending` (a lowering-split member -> its finalize) lets a grid-reduce
+    take be the node form (`_take_node_form`); the wrapper form otherwise."""
     members = [Member.from_scheduler_node(s) for s in snodes]
     for m in members:
         if m.bad:
@@ -979,6 +1051,15 @@ def fuse_candidates(
             if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
                 whys.append(f"{cand} realized: {d.text}")
                 continue
+        wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
+        if cand.kind == "grid_reduce" and pending and not wrapper:
+            plan, why = _take_node_form(
+                scheduler, snodes, cand, rz, base, renames, pending
+            )
+            if plan is not None:
+                plan.estimate = f"{text}; {plan.estimate}"
+                return plan, ""
+            whys.append(f"{cand}: {why}")
         plan, why = plan_or_decline(
             scheduler,
             snodes,
@@ -1089,9 +1170,15 @@ def try_fuse(
         trial = dict(renames)
         for s, f in pending:
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
-        plan, why = fuse_candidates(scheduler, members, costs, trial)
+        plan, why = fuse_candidates(scheduler, members, costs, trial, dict(pending))
         if plan is not None:
-            return plan, absorbed + [f for _, f in pending]
+            # a node-form member's finalize stays a graph node, and the pair
+            # is no longer a lowering split the next round would restore
+            for s, _ in pending:
+                if s.get_name() in plan.node_finalized:
+                    finalizes.pop(s, None)
+            kept = plan.node_finalized
+            return plan, absorbed + [f for s, f in pending if s.get_name() not in kept]
         for r in restores:
             r()
         why = f"unsplit: {why}; split: "

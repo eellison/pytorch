@@ -586,28 +586,7 @@ class _Recorder(DefaultHandler):
             # memory holds the sum, not the value); a later load is a Load
             lw.defs[name] = (value, index, self.region)
         if (hi := self.leaf.partial_over) is not None:
-            ivars = self.leaf.vars[: self.leaf.member.n_iter]
-            numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
-            rtype = lw.rtype_of[value]
-            if not splittable(rtype):
-                raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
-            out = lw.renames.get(name, name)
-            dtype = V.graph.get_dtype(out)
-            ws_dtype = (
-                torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-            )
-            # one slice per program: the chunk slot of the chunked grid dim
-            chunk = lw.prog.chunk_of(hi.dim)
-            if chunk is None:
-                raise NotImplementedError(
-                    f"schedule_tree: partial over unchunked {hi.dim}"
-                )
-            parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
-            ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
-            lw.prog.params.append(ws)
-            lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
-            part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
-            buf, index, spelled = ws, index + numel * part, None
+            buf, index, spelled = self.partial_target(name, index, value, hi)
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index, spelled)
@@ -638,6 +617,41 @@ class _Recorder(DefaultHandler):
             spelled=spelled,
         )
         self.region.stmts.append(st)
+
+    def partial_target(
+        self, name: str, index: sympy.Expr, value: Any, hi: Index
+    ) -> tuple[Param, sympy.Expr, None]:
+        """Where a grid-reduced member's once-per-program store goes, at the
+        program's chunk slot of the chunked grid dim: the member's own
+        [P, cols] buffer when the finalize is a graph node (MO2; the slot
+        replaces the chunk-index digit of its address), else a workspace
+        slice the wrapper finalizes (`Partial`). The emitter spells the slot
+        as the program id either way."""
+        lw = self.lw
+        ivars = self.leaf.vars[: self.leaf.member.n_iter]
+        rtype = lw.rtype_of[value]
+        if not splittable(rtype):
+            raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
+        chunk = lw.prog.chunk_of(hi.dim)
+        if chunk is None:
+            raise NotImplementedError(f"schedule_tree: partial over unchunked {hi.dim}")
+        part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
+        if lw.kernel.finalize.get("chunk") == "node":
+            digits = [ix.sym for _, _, ixs in ivars for ix in ixs if ix.dim is hi.dim]
+            return (
+                lw.param(name, "out"),
+                index.xreplace(dict.fromkeys(digits, part)),
+                None,
+            )
+        numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
+        out = lw.renames.get(name, name)
+        dtype = V.graph.get_dtype(out)
+        ws_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
+        ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
+        lw.prog.params.append(ws)
+        lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
+        return ws, index + numel * part, None
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value, reduction=True)

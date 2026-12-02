@@ -554,12 +554,18 @@ def _chunked_shape(
     rows R are the chunked atoms, one other atom k; the column members
     (grid_reduced == R) reduce exactly R and are parallel along k, the
     other reductions (row stats) reduce exactly k and are parallel along R,
-    pointwise members along R + k; every member sits under all of R and k;
-    no grid atom. Returns (R, k, column members)."""
-    if kernel.chunked is None or kernel.grid:
+    pointwise members along R + k; every member sits under all of R and k.
+    No grid atom (the wrapper finalize), or one grid atom p every member is
+    parallel along (MO2's node form: R is one program's chunk, p the chunk
+    index the column members' own [P, cols] buffers are indexed by).
+    Returns (R, k, column members)."""
+    if kernel.chunked is None or len(kernel.grid) > 1:
         return None
+    if kernel.grid and kernel.finalize.get("chunk") != "node":
+        return None  # a grid atom beside rows that are not one chunk: not the shape
     rows, _ = kernel.chunked
-    others = [a for a in kernel.sizes if a not in rows]
+    grid = OrderedSet(kernel.grid)
+    others = [a for a in kernel.sizes if a not in rows and a not in grid]
     if len(others) != 1:
         return None
     k = others[0]
@@ -569,7 +575,7 @@ def _chunked_shape(
         return None
     cols = []
     for m in kernel.members:
-        par, red = OrderedSet(m.parallel), OrderedSet(m.reduced)
+        par, red = OrderedSet(m.parallel) - grid, OrderedSet(m.reduced)
         if m.grid_reduced:
             if red != row_set or par != OrderedSet([k]):
                 return None
@@ -601,12 +607,16 @@ def _realize_chunked(
     sv = V.graph.sizevars
     sizes = kernel.sizes
     chunk, ncol = sympy.Integer(kernel.chunked[1]), sizes[k]  # type: ignore[index]
+    # the node form's chunk index is the outer digit of the flat rows
+    node = kernel.finalize.get("chunk") == "node"
+    rows = [*kernel.grid, *rows] if node else rows
     nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
     for m in cols:
         if m.rtype not in ("sum", "prod"):
             return None, f"chunked grid: column reduction {m.rtype}"
-        # the partials are accumulated in an fp32 workspace
-        if any(
+        # the wrapper's partials are accumulated in an fp32 workspace; the
+        # node form's in the member's own buffer, whatever its dtype
+        if not node and any(
             V.graph.get_dtype(b) not in (torch.float16, torch.bfloat16, torch.float32)
             for b in m.write_bufs
         ):
@@ -667,8 +677,9 @@ def _realize_chunked(
     # a column member holding the rows in its own order flattens them that
     # way (the planner's node2 entries are div / mod of its own var order)
     for m in cols:
-        if m.grid_reduced != rows:
-            for a, ix in slots(m.grid_reduced, f"@{m.name}").items():
+        held = [*kernel.grid, *m.grid_reduced] if node else m.grid_reduced
+        if held != rows:
+            for a, ix in slots(held, f"@{m.name}").items():
                 real.member_indices[(m.name, a)] = ix
     return real, ""
 
