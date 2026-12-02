@@ -985,10 +985,14 @@ class _Recorder(DefaultHandler):
         levels: list[Any] = [tile] if tile else []
         for lp in seq:
             levels += [[lp.dim], lp] if per_step else [lp]
+        joined: list[Dim] = []
         if rtype == "welford_reduce" and len(levels) > 1:
-            raise NotImplementedError(
-                "schedule_tree: welford across tile and loop levels"
-            )
+            # TritonKernel's _welford_loop: one running triple per lane over
+            # every reduced dim, the tile's and the loop's, folded across the
+            # loop and combined once after it (no per-tile reduce first)
+            if len(seq) != 1:
+                raise NotImplementedError("schedule_tree: welford across several loops")
+            levels, joined = [seq[0]], tile
         if per_step and rtype == "online_softmax_reduce":
             # each lane's partial is (x, 1): the step's (max, sum) is the
             # pair's reduce, masked to the identity (-inf, 0)
@@ -1086,8 +1090,11 @@ class _Recorder(DefaultHandler):
                 vals = outs
                 done.extend(level)
             else:
-                vals = self.fold_across(level, lrt, src_dtype, ldt, vals, done, axes)
+                vals = self.fold_across(
+                    level, lrt, src_dtype, ldt, vals, done, axes, joined
+                )
                 done.append(level.dim)
+                done.extend(joined)
         for o in vals:
             self.lw.rtype_of[o] = rtype
         return _one(vals)
@@ -1274,6 +1281,7 @@ class _Recorder(DefaultHandler):
         vals: tuple[Any, ...],
         done: list[Dim],
         axes: OrderedSet[Dim],
+        joined: list[Dim] | None = None,
     ) -> tuple[Any, ...]:
         """Accumulate `vals` across `lp` as explicit iter args, one per carried
         component: identity splats before the loop over the dims the values
@@ -1283,9 +1291,10 @@ class _Recorder(DefaultHandler):
         sibling nest's tile is a size-1 axis of it, not a factor of every
         step's work. A carry spanning the loop dim is
         tail-guarded (the Fold is masked) and reduced over the loop axis after
-        the loop; one that does not (the loop dim is `done`: a per-step
-        chunk was reduced in the body) is unmasked and final. Recording
-        continues in the loop's parent region."""
+        the loop, together with the `joined` tile dims (welford: one combine
+        over every reduced lane); one that does not (the loop dim is `done`:
+        a per-step chunk was reduced in the body) is unmasked and final.
+        Recording continues in the loop's parent region."""
         from ..codegen.triton import ARG_REDUCTION_TYPES
 
         prog, rt = self.lw.prog, RTYPES[rtype]
@@ -1354,9 +1363,10 @@ class _Recorder(DefaultHandler):
         self.region = parent
         if not carried:
             return ress
+        reduced = [lp.dim, *(joined or [])]
         for red, dt in zip(reds, out_dtypes):
-            self.lw.define(red, span[ress[0]] - OrderedSet([lp.dim]), dt, parent)
-        parent.stmts.append(Reduce(rtype, _one(ress), [lp.dim], _one(reds)))
+            self.lw.define(red, span[ress[0]] - OrderedSet(reduced), dt, parent)
+        parent.stmts.append(Reduce(rtype, _one(ress), reduced, _one(reds)))
         return reds
 
 

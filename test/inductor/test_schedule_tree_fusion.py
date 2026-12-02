@@ -964,8 +964,11 @@ class TestScheduleTreeFusion(TestCase):
         out, names, fused, _ = self._decision(t6_softmax_col, (x,))
         self.assertEqual((len(names), len(fused)), (2, 1), [r.estimate for r in fused])
         split = fused[0].estimate.split("(split 16): ", 1)[1].split("|")[0]
-        self.assertIn("ok saved", split)
-        self.assertIn("re-reads 8.7 MB on chip", split)
+        # the looped split construction re-reads x from DRAM at its owned tile
+        # (24 KB per program at 2048 resident: past the L2 window): under the
+        # margin; the chunked node form (no re-read) is taken
+        self.assertIn("under the margin", split)
+        self.assertIn("re-reads 96.0 MB from DRAM", split)
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
 
@@ -2571,6 +2574,26 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(6144, device=GPU_TYPE),
         )
         self._check(f, (x, w), 1, 1)
+
+    def test_welford_across_tile_and_loop(self):
+        # the ideal agent's N_layernorm_block_amax: layernorm stats (mean and
+        # var: a welford) + block amax over 4096x4096 fp32, G=32. The fused
+        # kernel loops the columns under a tile of rows, so the welford
+        # reduces a tile dim and a loop dim at once: one running triple per
+        # lane folded across the loop and combined once after it
+        # (TritonKernel's _welford_loop). Taken at the measured constants
+        # (MIXORDER_FP_PLAN.md 3h); the planner's own kernel is 46 us
+        # against Inductor's two at 72 (NESTED_RETIRE.md section 2).
+        def fn(x, G=32):
+            B, D = x.shape
+            mean = x.mean(dim=-1, keepdim=True)
+            var = x.var(dim=-1, keepdim=True, correction=0)
+            y = (x - mean) / torch.sqrt(var + 1e-6)
+            return y.view(B, D // G, G).abs().amax(dim=-1)
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE)
+        with inductor_config.patch({"triton.nested_reduction": False}):
+            self._check(fn, (x,), 1, 1, tol=dict(rtol=1e-3, atol=1e-2))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @parametrize("cols", [512, 5408])
