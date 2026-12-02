@@ -50,6 +50,7 @@ from ..virtualized import V
 from .loopir import (
     active_dims,
     Barrier,
+    defs,
     Dim,
     Fold,
     gathered,
@@ -90,22 +91,13 @@ if TYPE_CHECKING:
 @dataclasses.dataclass(eq=False)
 class Env:
     """One nesting level of the kernel body: the top level or a loop body.
-    Owns the code of that level, TritonKernel's per-body buffers (combine:
-    the finals of a loop just closed, its post_loop_combine; header: index
-    entries, masks, reduction stores and whatever precedes a loop; then
-    loads, compute, stores, post), the CSE scope over the parent's, and the
-    dims bound here. A value is defined in one env and used from it or its
-    ancestors."""
+    Owns the code of that level (one buffer, statements in program order),
+    the CSE scope over the parent's, and the dims bound here. A value is
+    defined in one env and used from it or its ancestors."""
 
     parent: Env | None
     loop: Loop | None = None  # the loop this env is the body of
     code: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    combine: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    header: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    loads: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    compute: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    stores: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
-    post: IndentedBuffer = dataclasses.field(default_factory=IndentedBuffer)
     scope: Any = None  # CSE cache, scoped over the parent's
     masks: dict[Dim, Any] = dataclasses.field(default_factory=dict)  # bound here
     emitted: OrderedSet[Any] = dataclasses.field(default_factory=OrderedSet)  # entries
@@ -113,11 +105,6 @@ class Env:
     def __post_init__(self) -> None:
         if self.scope is None:
             self.scope = {} if self.parent is None else ScopedDict(self.parent.scope)
-
-    def buffers(self) -> tuple[IndentedBuffer, ...]:
-        """The env's own sections, the ones the Emitter splices."""
-        sections = (self.header, self.loads, self.compute, self.stores)
-        return (*sections, self.combine, self.post, self.code)
 
     def chain(self) -> Iterator[Env]:
         """This env and its ancestors, innermost first."""
@@ -136,19 +123,6 @@ class Env:
         return v is not None and all(
             n in self.mask_names() for n in str(v).split(" & ")
         )
-
-    def flush(self) -> None:
-        bufs = (
-            self.combine,
-            self.header,
-            self.loads,
-            self.compute,
-            self.stores,
-            self.post,
-        )
-        for b in bufs:
-            self.code.splice(b)
-            b.clear()
 
 
 class Adapter(TritonKernel):
@@ -248,14 +222,10 @@ class Adapter(TritonKernel):
         return OrderedSet(d.name for d in self.prog.loop_dims())
 
     def get_load_buffer(self, indexing: Any) -> IndentedBuffer:
-        """TritonKernel's section for a load or a bounds check: after the mask
-        or index value it depends on (compute), else with the loads. Hoisting
-        out of a loop is the program's decision (the Lowering's anchor), not
-        a buffer's: TritonKernel's `body` stays unbound here, and the Emitter
-        checks it empty."""
-        if indexing.has_indirect() or indexing.has_tmpmask():
-            return self.compute
-        return self.loads
+        """A load or bounds check goes where the Emitter is writing (one
+        buffer per env); TritonKernel's own rule would hoist a loop-invariant
+        one into its body buffer, which the Emitter does not bind."""
+        return self.compute
 
     def create_constant_mask(self, entry: Any) -> str:
         """A scalar grid dim's all-true mask as a broadcastable [1, ..., 1]
@@ -320,7 +290,7 @@ class Adapter(TritonKernel):
         if entry in env.emitted:
             return
         env.emitted.add(entry)
-        env.header.writeline(
+        env.code.writeline(
             f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
         )
 
@@ -346,10 +316,6 @@ class Emitter:
         self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
     ) -> None:
         self.p = prog
-        # TritonKernel's outside_loop_vars: the CSE entries a loop close keeps
-        # (every load's final var, a store's value outside the reduction, a
-        # reduction's results); close_loop_cse drops every other entry
-        self.outside: OrderedSet[Any] = OrderedSet()
         self.nodes = list(nodes)
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
@@ -359,8 +325,6 @@ class Emitter:
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
         # loop, carries and partial stores take codegen_body's spellings
         self.chunked = next((g.dim for g in prog.grid if g.chunk is not None), None)
-        self.posts: OrderedSet[Any] = OrderedSet()  # statements of chunk_posts()
-        self.step_tail: tuple[Env, str] | None = None  # chunk step's increment
         # Inductor's flattened reduction index (rbase, roffset, rindex) is
         # part of its kernels; nothing here reads it, and the tree's tiles
         # may exceed Triton's tensor numel, so the tree's kernels omit it
@@ -432,7 +396,6 @@ class Emitter:
             for prm in sorted(p.params, key=lambda q: q.role != "in"):
                 self.declare(prm)
             self.plan_loops(p.body, uses(p.body))
-            self.posts = self.chunk_posts()
             # Inductor's value ranges, replayed over the IR once, here, under
             # the kernel's guards (TritonKernel.__init__ has picked the index
             # dtype, as before BoundVars in Inductor): what CSEProxy's
@@ -465,6 +428,7 @@ class Emitter:
             k.root = k.tree_env = root
             self.prologue(root)
             self.region(root, p.body)
+            self.check_unbound()
             k.tree_env = None
             # the per-step carries the lowering built (the hint is read off
             # them) against the decision TritonKernel takes on the same
@@ -488,22 +452,22 @@ class Emitter:
         the flattened reduction index."""
         k = self.k
         if self.inner:
-            TritonKernel.codegen_reduction_numels(k, env.header)
+            TritonKernel.codegen_reduction_numels(k, env.code)
         for d in self.p.dims:
             tree = self.tree_of[d]
             if self.p.is_loop(d):
                 base = k.iteration_ranges_ranges_code(tree)
-                env.header.writeline(f"{d.name}base = {base}")
+                env.code.writeline(f"{d.name}base = {base}")
             else:
-                k.iteration_ranges_codegen_header(tree, env.header)
+                k.iteration_ranges_codegen_header(tree, env.code)
         if not self.rflat:
             return
         if any(self.p.is_loop(d) for d in self.p.dims):
             bases = k._get_reduction_symbols("base", integer=True, nonnegative=True)
             rbase = k.index_to_str(k._flatten_reduction_indices(bases))
-            env.header.splice(f"rbase = {rbase}")
+            env.code.splice(f"rbase = {rbase}")
         else:
-            k.codegen_reduction_indices(env.header)
+            k.codegen_reduction_indices(env.code)
 
     def declare(self, prm: Param) -> None:
         # the argument a param is spelled with is fixed here: a read of a
@@ -573,40 +537,6 @@ class Emitter:
                     ]
                     if not any(arg in reads(u) for u in later):
                         self.inplace_yields[y] = arg
-
-    def chunk_posts(self) -> OrderedSet[Any]:
-        """The statements codegen_body's mix-order branch writes after a
-        step's stores: a chunked grid loop's per-step chunk reduce, the
-        identity guard feeding it and the fold into the carry."""
-        from .loopir import defs, reads
-
-        out: OrderedSet[Any] = OrderedSet()
-        for lp in walk(self.p.body):
-            if not isinstance(lp, Loop) or self.p.chunk_of(lp.dim) is None:
-                continue
-            by_out = {o: s for s in lp.body for o in defs(s)}
-            users: dict[Any, list[Any]] = {}
-            for s in walk(lp.body):
-                for v in reads(s):
-                    users.setdefault(v, []).append(s)
-            carried = OrderedSet(lp.iter_args)
-            guards = []
-            for s in lp.body:
-                if isinstance(s, Reduce) and any(d is lp.dim for d in s.axes):
-                    out.add(s)
-                    guards += [by_out.get(v) for v in values(s.value)]
-                elif isinstance(s, Fold) and any(a in carried for a in values(s.acc)):
-                    out.add(s)
-            # the identity guard goes with its chunk reduce unless a row
-            # reduce shares it (one CSE'd where feeding both)
-            for g in guards:
-                if (
-                    isinstance(g, Op)
-                    and g.name == "where"
-                    and all(u in out for u in users.get(g.out, []))
-                ):
-                    out.add(g)
-        return out
 
     def call_kernel(self, name: str) -> None:
         self.k.call_kernel(name, deallocate_ws=False)
@@ -688,133 +618,130 @@ class Emitter:
             return a.xreplace(self.sub)
         return self.val.get(a, a)
 
-    def bind(self, env: Env, ordered: bool = False) -> None:
-        """Point the kernel's buffers and CSE scope at `env`. `ordered`: every
-        statement goes to the header in program order (what precedes a loop at
-        the top level is written straight to TritonKernel's body)."""
+    def bind(self, env: Env) -> None:
+        """Point the kernel's buffers and CSE scope at `env`: its one buffer,
+        statements in program order."""
         k = self.k
         k.tree_env = env
         k.cse._cache = env.scope
-        if ordered:
-            k.loads = k.compute = k.stores = env.header
-        else:
-            k.loads, k.compute, k.stores = env.loads, env.compute, env.stores
+        k.loads = k.compute = k.stores = env.code
+
+    def layout(self, env: Env, stmts: list[Any]) -> list[Any]:
+        """The emitter's layout policy for a body, over the IR: the dims'
+        masks first, then the loads that read only through them (not gathered,
+        not behind a read-after-write barrier on their buffer), then the rest
+        in program order with the stores last (a store a later statement of
+        the body reads back through a barrier stays in place). Loads issued
+        early and stores issued late is what Inductor's sections give the
+        compiler (memory-level parallelism, no aliasing fence between loads);
+        measured against program order: 717 of 5802 kernels slower, 88 with
+        more spills, on the per-commit sets (Dec 1)."""
+        # segments are Inductor's node groups, read off the IR: a loop ends
+        # one, and so does a reduce that collapses a loop's carry (the
+        # post-loop combine: the epilogue's loads follow it); a persistent
+        # body and a mix-order step are each one group, every node's loads
+        # ahead of the first reduce (codegen_body writes one loads section
+        # per step). Nothing moves across a boundary, loads early and stores
+        # late within
+        out: list[Any] = []
+        segment: list[Any] = []
+        for st in stmts:
+            if isinstance(st, Loop) or (
+                isinstance(st, Reduce) and self.collapses(env, st)
+            ):
+                out += self.layout_segment(segment) + [st]
+                segment = []
+            else:
+                segment.append(st)
+        return out + self.layout_segment(segment)
+
+    def layout_segment(self, stmts: list[Any]) -> list[Any]:
+        later_mem: dict[int, OrderedSet[Any]] = {}
+        seen: OrderedSet[Any] = OrderedSet()
+        for st in reversed(stmts):
+            later_mem[id(st)] = OrderedSet(seen)
+            for x in [st, *walk(getattr(st, "body", []))]:
+                if isinstance(x, (Load, Barrier)):
+                    seen.add(x.buf)
+        fenced: OrderedSet[Any] = OrderedSet()
+        # a load goes early only once what it reads is there: a mask, or a
+        # conjunction of masks (an Op), defined before this body or placed
+        # early itself
+        early_defs: OrderedSet[Any] = OrderedSet(self.val)
+        early, rest, stores = [], [], []
+        for st in stmts:
+            if isinstance(st, Barrier):
+                fenced.add(st.buf)
+            ready = all(v in early_defs for v in reads(st))
+            if isinstance(st, Mask) or (
+                isinstance(st, Op) and st.name == "and_" and ready
+            ):
+                early.append(st)
+                early_defs.update(defs(st))
+            elif (
+                isinstance(st, Load)
+                and ready
+                and st.buf not in fenced
+                and not gathered(st.index, self.p)
+            ):
+                early.append(st)
+                early_defs.update(defs(st))
+            elif isinstance(st, Store) and st.buf not in later_mem[id(st)]:
+                stores.append(st)
+            else:
+                rest.append(st)
+        return early + rest + stores
 
     def region(self, env: Env, stmts: list[Any]) -> None:
-        """TritonKernel's layout per body: index entries and masks, then loads,
-        compute, stores, post; a nested loop flushes what precedes it. A load
-        under a computed predicate stays in compute order."""
-        looped = bool(self.p.loop_dims())
-        ordered = env.parent is None and looped  # until the first loop
-        nxt: Loop | None = None  # the next loop of this region, if any
-        for i, s in enumerate(stmts):
+        for s in self.layout(env, stmts):
             if isinstance(s, Loop):
-                self.flush(env)
                 self.loop(env, s)
-                ordered, nxt = False, None
-                continue
-            if nxt is None:
-                nxt = next((x for x in stmts[i:] if isinstance(x, Loop)), None)
-            if nxt is not None and s.loc > nxt.loc:
-                # recorded after the next loop opened and placed ahead of it
-                # (a hoisted load or check, an accumulator splat, a mask
-                # conjunction): the loop's section, in record order, after
-                # the segment's own loads / compute / stores (TritonKernel's
-                # body writes while walking the loop's section)
-                if (
-                    i == 0
-                    or stmts[i - 1].loc < nxt.loc
-                    or isinstance(stmts[i - 1], Loop)
-                ):
-                    self.flush(env)
-                self.bind(env, True)
+            else:
+                self.bind(env)
                 self._stmt(env, s)
-                continue
-            self.bind(env, ordered)
-            self._stmt(env, s)
-        self.flush(env)
 
-    def flush(self, env: Env) -> None:
-        """Flush the env's sections, having checked that TritonKernel wrote
-        nothing into a buffer the Emitter does not splice: every
-        IndentedBuffer of the kernel's Env that is not one of this env's own
-        (by identity), and the kernel's prologue, must be empty. A non-empty
-        one is text already lost, an error."""
-        if self.step_tail is not None and self.step_tail[0] is env:
-            env.header.writeline(self.step_tail[1])
-            self.step_tail = None
+    def check_unbound(self) -> None:
+        """TritonKernel must have written nothing into a buffer the Emitter
+        does not bind (its body, indexing code, post-loop buffers and
+        prologue): a non-empty one is text already lost, an error."""
         k = self.k
-        own = OrderedSet(id(b) for b in env.buffers())
-        unbound = [(f.name, getattr(k.env, f.name)) for f in dataclasses.fields(k.env)]
+        unbound = [
+            (f.name, getattr(k.env, f.name))
+            for f in dataclasses.fields(k.env)
+            if f.name not in ("loads", "compute", "stores")
+        ]
         unbound.append(("prologue", k.prologue))
         for name, buf in unbound:
-            if (
-                isinstance(buf, IndentedBuffer)
-                and id(buf) not in own
-                and buf.getvalue()
-            ):
+            if isinstance(buf, IndentedBuffer) and buf.getvalue():
                 raise AssertionError(
                     f"schedule_tree: TritonKernel wrote to its unbound {name} buffer: "
                     f"{buf.getvalue()[:200]!r}"
                 )
-        env.flush()
-
-    def load_section(self, env: Env, index: Any, mask: Any) -> IndentedBuffer:
-        """TritonKernel.get_load_buffer: a read under a computed mask or an
-        ops.masked predicate follows the mask (the tmpmask case), a gather
-        its index value (indirect_load); `loads` otherwise. A hoisted read
-        is placed ahead of its loop by the lowering and bound to the env's
-        header, where the three sections are one."""
-        k = self.k
-        pure = mask is None or env.is_tree_mask(self.val[mask])
-        pure = pure and k._load_mask is None
-        return k.loads if pure and not gathered(index, self.p) else k.compute
 
     def _stmt(self, env: Env, s: Any) -> None:
         self._emit(env, s)
 
     def _emit(self, env: Env, s: Any) -> None:
-        k = self.k
-        if s in self.posts and k.compute is not env.post:
-            # after the step's stores (codegen_body's accumulate block)
-            saved = k.compute
-            k.compute = env.post
-            try:
-                self._emit(env, s)
-            finally:
-                k.compute = saved
-            return
+        code = env.code
         if isinstance(s, Op):
             self.op(s)
         elif isinstance(s, Load):
-            self.load(self.load_section(env, s.index, s.mask), s)
+            self.load(code, s)
         elif isinstance(s, Barrier):
-            # TritonKernel's read-after-write fence, in the section of the
-            # read it guards (TritonKernel.load writes it to load_buffer)
-            code = self.load_section(env, s.index, s.mask)
+            # TritonKernel's read-after-write fence ahead of the read it guards
             code.writeline(DeferredLine(s.buf.name, "tl.debug_barrier()"))
         elif isinstance(s, Masked):
             self.masked(env, s)
         elif isinstance(s, Store):
-            # TritonKernel's post_loop_store: a reduction node's store comes
-            # last in a persistent kernel and right after the post-loop
-            # reduces (before the outside nodes) in a looped one
-            buf = k.stores
-            if s.reduction and k.parity:
-                buf = env.post if k.persistent_reduction else env.header
-            self.store(buf, s)
+            self.store(code, s)
         elif isinstance(s, Mask):
             self.mask(env, s)
         elif isinstance(s, Splat):
-            self.splat(k.compute, s)
+            self.splat(code, s)
         elif isinstance(s, Reduce):
-            # a loop's results are reduced right after the loop (TritonKernel's
-            # post_loop_combine), before the reduction stores and this
-            # region's loads; a whole tile (a persistent row, a per-step
-            # chunk inside the loop over its dim) with the compute
             self.reduce(env, s)
         elif isinstance(s, Fold):
-            self.fold(env, k.compute, s)
+            self.fold(env, code, s)
         elif isinstance(s, (Scan, Sort)):
             self.along(s)
         elif isinstance(s, LastLane):
@@ -1078,7 +1005,6 @@ class Emitter:
                 shape = k._broadcast_shape_with_masks(v.shape, indexing.mask_vars)
                 v = k.cse.generate(code, line, dtype=dtype, shape=shape)
         self.val[s.out] = v
-        self.outside.add(v)  # TritonKernel.load's result_var (5425-5426)
         k.trace_ptr[name] = ptr
         k.record_op_trace("load", (name, index), {}, v)  # as CSEProxy.load
 
@@ -1100,8 +1026,6 @@ class Emitter:
         active trees per Inductor's rules, a workspace store by element
         offset (by program id and count in a chunked-grid kernel)."""
         k, v = self.k, self.val[s.value]
-        if k.tree_env is not None and k.tree_env.loop is None:
-            self.outside.add(v)  # TritonKernel.store's outside value (5528-5529)
         # A store is as dense as its value: hide dims the value does not vary
         # along so indexing() does not broadcast the pointer to the tile.
         spans = OrderedSet(
@@ -1241,7 +1165,7 @@ class Emitter:
 
         k = self.k
         whole = not self.collapses(env, s)
-        code = k.compute if whole else env.combine
+        code = env.code
         vals = [self._upcast(self.val[v]) for v in values(s.value)]
         outs = values(s.out)
         step = env.loop is not None and env.loop.dim is self.chunked
@@ -1308,7 +1232,6 @@ class Emitter:
             if dt is None:
                 raise AssertionError(f"reduce result {o} has no dtype")
             self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
-            self.outside.add(self.val[o])  # TritonKernel.reduction's results (6504)
             # a reduce result is never re-broadcast (a per-step chunk enters
             # its Fold as is, TritonKernel folds the chunk unbroadcast)
             self.entered.add(self.val[o])
@@ -1435,27 +1358,12 @@ class Emitter:
             f"{offset} > 0", ValueRanges.unknown(), torch.bool, ()
         )
 
-    def close_loop_cse(self, env: Env) -> None:
-        """TritonKernel's loop close: cse.invalidate(outside_loop_vars) keeps
-        the entries whose variable is a load's result, a store's value outside
-        the reduction or a reduction's result, and drops every other one (a
-        constant, a hoisted check_bounds assert, an outside member's op), so
-        a later segment spells them again. The lowering already records such
-        statements again per segment; here their text leaves every enclosing
-        scope's CSE so the Emitter spells them again rather than hitting the
-        first. A scalar load's raw tl.load var is not its final var and goes;
-        its broadcast stays, inert (its key names the dropped var)."""
-        e: Env | None = env
-        while e is not None:
-            d = e.scope.new_items if isinstance(e.scope, ScopedDict) else e.scope
-            for key in [key for key, v in d.items() if v not in self.outside]:
-                del d[key]
-            e = e.parent
-
     def loop(self, env: Env, lp: Loop) -> None:
-        """The loop body is built in a child env and spliced after the parent
-        flushes, so anything the body defines in the parent (an entry of a
-        top-level dim, as TritonKernel writes to its body) precedes the loop."""
+        """The loop body is built in a child env and spliced into the parent
+        afterwards, so anything the body defines in the parent (an entry of a
+        top-level dim first used in the body) precedes the loop. The body's
+        CSE scope goes with its env: the parent's entries stay valid after
+        the loop, the body's are never read from outside (the IR's regions)."""
         k, d = self.k, lp.dim
         p, block, tree = d.name, self.block_name(d), self.tree_of[d]
         inits = IndentedBuffer()
@@ -1471,16 +1379,14 @@ class Emitter:
         child = Env(env, lp)
         k.active.add(p)
         self.bind(child)
-        k.iteration_ranges_codegen_header(tree, child.header)
+        k.iteration_ranges_codegen_header(tree, child.code)
         if self.rflat and d is self.inner[-1]:
-            k.codegen_reduction_indices(child.header)
+            k.codegen_reduction_indices(child.code)
         self.region(child, lp.body)
-        self.close_loop_cse(env)
         for arg, y in zip(lp.iter_args, lp.yields):
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
         k.active.discard(p)
-        self.flush(env)
         env.code.splice(inits)
         stages = ""
         if torch.version.hip and get_triton_version() > (3, 2):
@@ -1500,7 +1406,7 @@ class Emitter:
                 # scan's carry is read by nothing and hints nothing); a
                 # full-tile carry feeds its Reduce by name
                 out = k.cse.newvar(dtype=v.dtype, shape=v.shape)
-                env.combine.writeline(f"{out} = {v}")
+                env.code.writeline(f"{out} = {v}")
                 if r in self.reduction_carries:
                     k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
                 v = out
@@ -1508,8 +1414,8 @@ class Emitter:
 
     def chunk_loop(self, env: Env, lp: Loop, inits: IndentedBuffer) -> None:
         """The loop over the program's chunk of a chunked grid dim, as
-        codegen_body's mix-order branch spells it: the dim's tail mask, its
-        entries (at first use) and `xindex += XBLOCK` open each step; the
+        codegen_body's mix-order branch spells it: the dim's tail mask and the
+        next step's index open each step, its entries come at first use; the
         carries are final after the loop (no post-loop combine, no
         scalar-accumulator hint)."""
         d = lp.dim
@@ -1517,19 +1423,19 @@ class Emitter:
         child = Env(env, lp)
         self.bind(child)
         if self.real.tails[d.name]:
-            child.header.writeline(f"{tree.mask_name()} = {tree.name} < {p}numel")
-        # the dim's entries are written at first use by codegen_indexing
-        # (emit_entry), as Inductor's chunk loop writes them; the increment
-        # closes the step's header when it is first flushed
-        self.step_tail = (child, f"{tree.name} += {block}")
+            child.code.writeline(f"{tree.mask_name()} = {tree.name} < {p}numel")
+        # the next step's index is computed at the top of the step, as
+        # codegen_body's mix-order branch advances it ahead of the loads (the
+        # pipeliner sees the next addresses early), but into its own name:
+        # every entry of the step, including one the kernel derives while
+        # spelling a statement, reads this step's index
+        nxt = f"{tree.name}_next"
+        child.code.writeline(f"{nxt} = {tree.name} + {block}")
         self.region(child, lp.body)
-        # codegen_body's mix-order branch never invalidates the CSE at the
-        # chunk loop's close (triton.py 7093-7183), unlike the reduction
-        # branch; nothing is recorded ahead of this loop, so nothing to keep
         for arg, y in zip(lp.iter_args, lp.yields):
             if str(self.val[y]) != str(self.val[arg]):
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
-        self.flush(env)
+        child.code.writeline(f"{tree.name} = {nxt}")
         env.code.splice(inits)
         env.code.writeline(f"split_size = min(RSPLIT_SIZE, {p}numel - {p}offset)")
         env.code.writeline(

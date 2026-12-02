@@ -29,9 +29,9 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 
 1. Phase 3: delete parity-forced code (branch `eellison/schedule-tree`).
    Done: G0, G1a, G4, G1c, G2b, G2a (eviction hint from the IR, Inductor's
-   rule), G1b (addresses print in the program's slots). Next: G2c (emitter
-   body from LoopIR), G3 (delete lowering emulation), then a full milestone
-   run.
+   rule), G1b (addresses print in the program's slots), G2c-1 (the body in
+   program order, one buffer per env). Next: G2c-2 (values named from the
+   IR), G3 (delete lowering emulation), then a full milestone run.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to
@@ -96,3 +96,28 @@ Branches below are on github.com/eellison/pytorch; side branches start from
     together (T4b: re-partitioning via the partition primitive).
 14. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
     Inductor bug fixes in that stack (commits 2-5) need review on their own.
+15. Emit through Helion (eventually): the Inductor-to-Helion backend lives
+    in pytorch/helion#4488 (hook #204025, InductorChoices.use_native_matmul),
+    and Helion itself can target Triton or CuteDSL. The realization
+    corresponds to Helion's tile strategy, so LoopIR could be emitted as
+    Helion and reuse its autotuning and, through its CuteDSL backend,
+    Blackwell features (TMA, warp specialization). It is also a performance
+    yardstick: the same structure in Helion shows whether a gap is structure
+    or codegen.
+16. Layout-independent, vectorized RNG. Today rand4x (4 values per Philox
+    round) applies only to 1-D blocks (TritonOverrides._can_use_4x_random
+    requires triton_tensor_ndim() == 1); other block shapes fall back to
+    per-element tl.rand, and the random stream depends on the kernel's
+    spelling, so the tree copies Inductor's tiling for RNG members (lower.py
+    rng tiling query). Wanted: each value a pure function of (seed, global
+    element index), with the Philox round shared across 4 consecutive lane
+    elements for any block shape, so RNG ops can be re-tiled and fused freely
+    and still run fast (ideally matching eager's stream, cf.
+    align_random_eager).
+17. In-kernel top-k for short rows. DeepSeek-V3's grouped top-k router
+    (8192 x 256, k=8) spends 300 of 326 us in aten::topk (130x off the
+    bound); a hand kernel doing iterated argmax in registers with a carried
+    mask runs at 20.1 us (16x). In the tree: top-k as k reductions with a
+    carried mask (no extern), so it fuses with the router's softmax/grouping.
+    Reference: /data/users/eellison/st-ideal/kernels/c9_grouped_topk.py. Not
+    immediate.

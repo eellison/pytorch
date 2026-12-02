@@ -519,7 +519,8 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(dict(res["rules"]), {})
         self.assertEqual(res["semantic"], [])
         self.assertIn(f"'num_store': {n_store},", k1)
-        self.assertEqual(entry_lines(k1), entry_lines(k0))
+        # the same entries; their order is the emitter's layout (G2c), not Inductor's
+        self.assertEqual(sorted(entry_lines(k1)), sorted(entry_lines(k0)))
         recs = [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
         self.assertEqual(len(recs), n_chunked, [r.why for r in fusion.shadow_log])
         rec = recs[0]
