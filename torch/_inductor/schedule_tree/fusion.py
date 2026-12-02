@@ -844,7 +844,10 @@ def select(
             f"{chosen}: {'forced' if bypass and not decision.taken else 'ok'} {decision.text}"
         )
         scored.append((chosen, cand, rz, -decision.net))
-    scored.sort(key=lambda x: x[3])
+    # the forced mode's test seam: candidates whose text names ST_HOOK_PREFER
+    # (a kind, or a spelling such as "split") rank first
+    prefer = os.environ.get("ST_HOOK_PREFER") if bypass else None
+    scored.sort(key=lambda x: (prefer is not None and prefer not in str(x[0]), x[3]))
     text = f"sides {bytes_base / 2**20:.1f} MB in {len(base)} kernels [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
     return scored, text
 

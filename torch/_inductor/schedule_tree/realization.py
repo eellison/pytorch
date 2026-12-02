@@ -159,6 +159,10 @@ def unconfigured(real: Realization) -> str | None:
             return f"one program under pinned blocks {pinned}: not configured"
     if not plan.generalized or plan.persistent:
         return None
+    if plan.configs is not None:
+        # the realization generates this kernel's configs (per-nest budgets,
+        # the lane floor): every looped tree has an owned block
+        return None
     if len(real.looped) > MAX_LOOPED_TREES:
         return f"{len(real.looped)} looped trees in a generalized kernel are not configured yet"
     for d in real.looped:

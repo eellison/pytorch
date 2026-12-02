@@ -396,7 +396,15 @@ def kernel_cost(
             # a broadcast along the lanes is resident; a strided lane access
             # touches one sector per element
             return 1.0 if lane not in touched else max(1.0, SECTOR / elem)
-        return max(1.0, SECTOR / (elem * run_block(m, acc)))
+        lanes = run_block(m, acc)
+        amp = max(1.0, SECTOR / (elem * lanes))
+        # a segment of lanes on a row stride that is not a whole number of
+        # sectors straddles one extra sector (the sink backward's 1025-column
+        # rows: +1/16 at bf16 and lane 256, a measured 7% behind Inductor)
+        rows = [hint(t.stride) for t in acc.terms if hint(t.stride) > 1]
+        if rows and (min(rows) * elem) % SECTOR:
+            amp += SECTOR / (elem * lanes)
+        return amp
 
     def run_block(m: Member, acc: Any) -> int:
         """The lanes one sector-run covers: from the stride-1 var, its digits
@@ -459,8 +467,9 @@ def kernel_cost(
             a = amp_of(m, acc)
             if m.replicated and not acc.is_write:
                 # the held move: a member replicated along the grid reads its
-                # inputs once per program (st-configs' held_traffic term)
-                a *= max(1, real.programs)
+                # inputs once per program, every read after the first an L2
+                # re-read of the same buffer
+                nbytes = int(nbytes * (1 + (max(1, real.programs) - 1) / L2_REREAD))
             if os.environ.get("ST_COST_DEBUG"):
                 atom = contiguous_atom(m, acc)
                 p = prefix_of(m, atom) if atom else None
