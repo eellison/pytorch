@@ -4277,6 +4277,39 @@ class TestLoopIR(TestCase):
         cfgs = candidates(one)
         self.assertTrue(cfgs)
         self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs), cfgs)
+        # the GPT-OSS sink backward's split plan: the lane grid dim is H = 16
+        # with a 64-row floor (and the sink-grad store's floor above it):
+        # the block is the whole dim, never an empty candidate list
+        short = dataclasses.replace(
+            inp,
+            grid=[("x", 16, None), ("y", 16, 16)],
+            lane=("x", 64),
+            store_floor=("x", 128),
+        )
+        cfgs = candidates(short)
+        self.assertTrue(cfgs)
+        self.assertTrue(all(c["XBLOCK"] == 16 for c in cfgs), cfgs)
+        # the dim1 mxfp8 cast (DIM1_TARGET.md): grid y = 512 row groups,
+        # x = 16384 columns (the lane, 64 bf16 per line), a persistent tile
+        # of 32 rows; the transposed fp8 store runs 32 B per row group, so
+        # the output lane floors YBLOCK at 4. Both floors hold in one
+        # program: the [128 x 64] band, with 4 and 16 warps beside the 8
+        band = ConfigInputs(
+            grid=[("y", 512, None), ("x", 16384, None)],
+            nests=[Nest(tile=32, loops=(), live=2, floor=1)],
+            hints={},
+            lane=("x", 64),
+            persistent=True,
+            no_x_dim=False,
+            programs=32768,
+            sms=132,
+            elem_bytes=2,
+            store_floor=("y", 4),
+        )
+        cfgs = candidates(band)
+        self.assertEqual((cfgs[0]["YBLOCK"], cfgs[0]["XBLOCK"]), (4, 64), cfgs)
+        self.assertTrue(all(c["YBLOCK"] == 4 and c["XBLOCK"] >= 64 for c in cfgs), cfgs)
+        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8, 16], cfgs)
         self.assertLessEqual(len(cfgs), 8)
         self.assertEqual(len({tuple(sorted(c.items())) for c in cfgs}), len(cfgs))
         # sibling nests do not add: the held move's replicated 1024-partial

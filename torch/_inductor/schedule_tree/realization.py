@@ -46,6 +46,7 @@ from .configs import (
     live_estimate,
     Nest,
     PERSISTENT_STATE_BUDGET,
+    SECTOR_LINE,
     step_live,
     store_floor_of,
 )
@@ -487,6 +488,13 @@ def _realize_inductor_shaped(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
     )
+    configs, store_lane = None, None
+    if inside and red and config.triton.schedule_tree_mode != "replace":
+        shaped = _inductor_shaped_configs(
+            kernel, grid, red, pw_trees, r_trees, slots, persistent, programs
+        )
+        if shaped is not None:
+            configs, store_lane = shaped
     plan = InductorPlan(
         tiling,
         kwargs,
@@ -495,12 +503,83 @@ def _realize_inductor_shaped(
         cooperative=bool(cooperative),
         scalar_accumulators=scalar,
         combo=combo_mask is not None,
+        store_lane=store_lane,
+        configs=configs,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
     index_dtype = features.select_index_dtype()
     args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
     real = Realization(*args, index_dtype)
     return real, ""
+
+
+def _inductor_shaped_configs(
+    kernel: Kernel,
+    grid: list[str],
+    red: list[str],
+    pw_trees: list[tuple[str, sympy.Expr]],
+    r_trees: list[tuple[str, sympy.Expr]],
+    slots: Slots,
+    persistent: bool,
+    programs: int,
+) -> tuple[ConfigInputs, tuple[str, int, int]] | None:
+    """The structural candidates of an Inductor-shaped reduction kernel, for
+    the one shape Inductor's generator has no term for: a store that runs
+    across the kernel lane (the output lane, DIM1_TARGET.md: the dim1 mxfp8
+    cast writes 32 fp8 rows per column, Inductor's blocks leave it at that,
+    the floors make the [128 x 64] band). One nest over Inductor's reduce
+    trees (a tile when persistent, a loop otherwise), the lane's floor on its
+    tree. None when no store needs the floor: Inductor's own list stands,
+    nothing to autotune over. Replace mode keeps Inductor's generator alone
+    (the caller's gate); in additive and take_all the decorator adds these to
+    Inductor's list."""
+    members = kernel.members
+    lane = _lane_atom(members)
+    lane_atom, lane_elem, _ = lane if lane is not None else (None, 0, True)
+    roles_atom = dict.fromkeys(red, "tile" if persistent else "seq")
+    store_lane = _store_run(
+        members, kernel, lane_atom, roles_atom, OrderedSet(), grid, slots
+    )
+    store_floor = store_floor_of(store_lane)
+    if store_lane is None or store_floor is None:
+        return None
+    lane_prefix = None
+    if lane_atom is not None and lane_atom in slots and slots[lane_atom][1] == 1:
+        lane_prefix = slots[lane_atom][0]
+    rtypes = [m.rtype for m in members if m.is_reduction]
+    reads = collections.Counter(b for m in members for b in m.read_bufs)
+    shared = sum(n >= 2 for n in reads.values())
+    r_hints = {p: next_power_of_2(_hint(n)) for p, n in r_trees}
+    loops = () if persistent else tuple(p for p, _ in r_trees)
+    floor, lane_grid = 1, None
+    if lane_prefix is not None and lane_atom is not None:
+        lf = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
+        if not prefix_is_reduction(lane_prefix):
+            lane_grid = (lane_prefix, lf)
+        elif loops and loops[-1] == lane_prefix:
+            floor = lf
+    device = V.graph.get_current_device_or_throw()
+    inputs = ConfigInputs(
+        grid=[(p, next_power_of_2(_hint(n)), None) for p, n in pw_trees],
+        nests=[
+            Nest(
+                tile=math.prod(r_hints.values()) if persistent else 1,
+                loops=loops,
+                live=live_estimate(rtypes, shared) if persistent else step_live(rtypes),
+                floor=floor,
+            )
+        ],
+        hints={} if persistent else r_hints,
+        lane=lane_grid,
+        persistent=persistent,
+        no_x_dim=False,
+        programs=programs,
+        sms=DeviceProperties.create(device).multi_processor_count,
+        max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
+        elem_bytes=lane_elem or 4,
+        store_floor=store_floor,
+    )
+    return inputs, store_lane
 
 
 def _launch_axes(layout: list[Any]) -> list[tuple[int, str]]:
@@ -977,9 +1056,9 @@ def _realize_generalized_levels(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
     )
-    # the output lane: set by the realizer's store-run rule when a store's
-    # contiguous run is shorter than a line (None until that rule lands)
-    store_lane: tuple[str, int, int] | None = None
+    store_lane = _store_run(
+        members, kernel, lane_atom, roles_atom, lo_atoms, grid, slots
+    )
     configs = None
     if n_r:
         lane_grid = None
@@ -1032,6 +1111,55 @@ def _realize_generalized_levels(
     args = (list(dims.values()), indices, programs, tails, plan, grid, looped)
     real = Realization(*args, index_dtype)
     return real, ""
+
+
+def _store_run(
+    members: list[Member],
+    kernel: Kernel,
+    lane_atom: str | None,
+    roles_atom: dict[str, str],
+    lo_atoms: OrderedSet[str],
+    grid: list[str],
+    slots: Slots,
+) -> tuple[str, int, int] | None:
+    """The output lane (DIM1_TARGET.md): a store contiguous along an atom
+    other than the kernel lane writes, per program, the run its dense chain
+    of in-program atoms (tiles and chunks) spans; the first grid atom of the
+    chain extends it when it is the innermost of its tree. Returns that
+    tree's block, the run in bytes and the element size for the widest such
+    store whose run is shorter than a line; None when every store's run
+    fills a line or no block extends it."""
+    sv = V.graph.sizevars
+    best: tuple[int, tuple[str, int, int]] | None = None
+    for m in members:
+        for acc in m.accesses:
+            if not acc.is_write or acc.opaque or acc.indirect or not acc.terms:
+                continue
+            c = contiguous_atom(m, acc)
+            if c is None or c == lane_atom:
+                continue
+            elem = V.graph.get_dtype(acc.buf).itemsize
+            run, extender = sympy.S.One, None
+            for t in sorted(acc.terms, key=lambda t: _hint(t.stride)):
+                a = m.split_atom.get((t.var, t.lo))
+                if a is None or not sv.statically_known_equals(t.stride, run):
+                    break
+                if a in grid and a not in lo_atoms:
+                    extender = a
+                    break
+                if roles_atom.get(a) == "seq":
+                    break
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                run = sv.simplify(run * hi / t.lo)
+            if extender is None or slots[extender][1] != 1:
+                continue
+            run_bytes = _hint(run) * elem
+            if run_bytes >= SECTOR_LINE:
+                continue
+            block = f"{slots[extender][0].upper()}BLOCK"
+            key = (access_bytes(m, acc), (block, run_bytes, elem))
+            best = max(best, key) if best is not None else key
+    return best[1] if best is not None else None
 
 
 def access_bytes(m: Member, acc: Any) -> int:

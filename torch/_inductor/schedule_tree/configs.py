@@ -119,10 +119,14 @@ def _ladder(start: int, limit: int, n: int = 4) -> list[int]:
 
 def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     """The grid block tuples: a pinned chunk is fixed, the lane grid dim takes
-    its floor and up, one other unpinned grid dim varies while two waves of
-    programs remain; the rest are 1."""
+    its floor and up, the output lane's dim (a store whose run is shorter
+    than a line) its floor, one other unpinned grid dim varies while two
+    waves of programs remain; the rest are 1. The floors hold together: the
+    band of the dim1 mxfp8 cast is the lane's 64 columns by the store's 4
+    row groups in one program."""
     waves = max(1, inp.programs // (2 * inp.sms))
     lane = inp.lane[0] if inp.lane is not None else None
+    store = inp.store_floor
     fixed: dict[str, int] = {}
     free: list[tuple[str, int]] = []
     for prefix, hint, pinned in inp.grid:
@@ -134,13 +138,19 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
             fixed[prefix] = 1
         else:
             free.append((prefix, hint))
-    store = inp.store_floor
     if not free:
         return [fixed]
-    varying, hint = next(((p, h) for p, h in free if p == lane), free[0])
-    if store is not None and store[0] in dict(free) and varying != store[0]:
-        varying, hint = store[0], dict(free)[store[0]]
-    fixed.update({p: 1 for p, _ in free if p != varying})
+    hints = dict(free)
+    if lane in hints:
+        varying = lane
+    elif store is not None and store[0] in hints:
+        varying = store[0]
+    else:
+        varying = free[0][0]
+    hint = hints[varying]
+    for p, _ in free:
+        if p != varying:
+            fixed[p] = store[1] if store is not None and p == store[0] else 1
     if inp.lane is not None and varying == lane:
         values = [inp.lane[1] * m for m in (1, 2, 4)]
     else:
@@ -148,8 +158,9 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     if store is not None and store[0] == varying:
         # the output lane floor: the store's run per program fills a line
         values = [v for v in values if v >= store[1]] or [store[1]]
-    values = [v for v in values if v <= hint and (v <= waves or v == values[0])]
-    return [{**fixed, varying: v} for v in values]
+    kept = [v for v in values if v <= hint and (v <= waves or v == values[0])]
+    # a floor above the dim's extent is the extent (the whole dim per program)
+    return [{**fixed, varying: v} for v in kept or [hint]]
 
 
 def _nest_state(g: int, nest: Nest, blocks: dict[str, int], inp: ConfigInputs) -> int:
@@ -188,14 +199,16 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
         tile = max((n.tile for n in inp.nests), default=1)
-        if tile <= 1024:
+        elems = math.prod(grids[0].values()) * tile
+        if elems <= 1024:
             # one warp reduces its tile in registers (no shared memory), as
             # Inductor's persistent INNER pick
             out.append({**out[0], "num_warps": 1})
-        if tile >= 2048:
+        if elems >= 2048:
             # a wide persistent tile with per-element work (the held move's
             # stochastic-rounding cast: tl.rand per element at 8 warps was the
-            # only candidate) also offers half and double the warps
+            # only candidate; the dim1 band, best at 4 warps where the
+            # element count says 8) also offers half and double the warps
             for w in (out[0]["num_warps"] // 2, out[0]["num_warps"] * 2):
                 if 1 <= w <= 16:
                     out.append({**out[0], "num_warps": w})
@@ -311,6 +324,7 @@ def step_live(reductions: list[str | None]) -> int:
 
 __all__ = [
     "BYTES_IN_FLIGHT",
+    "SECTOR_LINE",
     "ConfigInputs",
     "Nest",
     "LOOP_STATE_BUDGET",

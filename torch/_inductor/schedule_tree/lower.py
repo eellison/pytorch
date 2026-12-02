@@ -78,9 +78,10 @@ if TYPE_CHECKING:
 
 
 def inductor_draws_4x(member: Member) -> bool:
-    """Whether Inductor's kernel for `member` (its own scheduler node) draws
-    its randoms four per Philox round: TritonOverrides._can_use_4x_random,
-    which asks for a 1-D kernel on CUDA; the node's tiling is Inductor's."""
+    """Whether Inductor's kernel for `member` (the scheduler node the
+    post-pass offered, Inductor's own fusion of it) draws its randoms four
+    per Philox round: TritonOverrides._can_use_4x_random, which asks for a
+    1-D kernel on CUDA; the node's tiling is Inductor's."""
     from ..codegen.triton import TritonScheduling
 
     snode = member.snode
@@ -339,7 +340,9 @@ class _Recorder(DefaultHandler):
             raise NotImplementedError(
                 f"schedule_tree: data-dependent random offset in ops.{name}"
             )
-        if name in ("rand", "randn"):
+        if name in ("rand", "randn") and self.lw.real.inductor.generalized:
+            # an Inductor-shaped kernel has Inductor's own trees, where
+            # TritonOverrides.rand already decides as Inductor does
             kwargs = {**kwargs, "draws4x": inductor_draws_4x(self.leaf.member)}
         return self.lw.op(self.region, name, args, kwargs)
 
