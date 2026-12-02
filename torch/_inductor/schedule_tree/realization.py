@@ -1062,6 +1062,20 @@ def _realize_generalized_levels(
             lane_info = LaneInfo(
                 lane_atom, block, min_blocks[block], lane_elem, lane_aligned
             )
+    # no floor above its dim's extent: the runtime enforces min_blocks on
+    # Inductor's configs too, and check_config refuses a block over a dim of
+    # extent 1 (the peel move's one-program column norms, PEEL_rms_col_2049:
+    # "one program under pinned blocks", a decline the floors never earn)
+    for block_name in list(min_blocks):
+        prefix = block_name[: -len("BLOCK")].lower()
+        if prefix in numels:
+            cap = next_power_of_2(_hint(numels[prefix]))
+            min_blocks[block_name] = min(min_blocks[block_name], cap)
+    if lane_cfg is not None:
+        lane_cfg = (
+            lane_cfg[0],
+            min_blocks.get(f"{lane_cfg[0].upper()}BLOCK", lane_cfg[1]),
+        )
     persistent_hint = None
     if persistent:
         persistent_hint = max(
