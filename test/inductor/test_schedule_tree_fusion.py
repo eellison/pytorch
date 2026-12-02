@@ -1527,6 +1527,42 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(m.startswith("split:") for m in rec.moves), rec.moves)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_rand_over_a_dense_tile_keeps_inductor_stream(self):
+        # the weird catalog's Q_fp8_tensorwise_sr: a tensorwise scale (a
+        # two-stage amax) and a stochastic-rounding cast drawing one random
+        # per element. Inductor's cast kernel is 1-D and draws four values per
+        # Philox round (rand4x); the tree fuses the second amax stage with the
+        # cast as a 3-D tile, where TritonOverrides.rand falls back to one
+        # value per round (77 vs 51 us for the fused kernel at 4096 x 4096).
+        # The cast's offsets over the tile are one contiguous run, so the tree
+        # draws rand4x over the flattened tile: the same stream, and the
+        # output is bitwise the flag-off compile's
+        def fn(x):
+            amax = x.abs().amax()
+            s = 448.0 / amax.clamp(min=1e-12)
+            q = x * s
+            ulp = torch.exp2(torch.floor(torch.log2(q.abs().clamp(min=2.0**-9))) - 3)
+            r = torch.rand_like(q)
+            return (q + (r - 0.5) * ulp).to(torch.float8_e4m3fn), s
+
+        x = torch.randn(1024, 1024, device=GPU_TYPE)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch.manual_seed(0)
+            ref, off_codes = run_and_get_code(torch.compile(fn), x)
+        self.assertIn("rand4x(", "\n".join(off_codes))
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.status, r.why) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        self.assertIn("rand4x(", src)
+        self.assertNotIn("tl.rand(", src)
+        self.assertTrue(torch.equal(out[0].view(torch.uint8), ref[0].view(torch.uint8)))
+        self.assertEqual(out[1], ref[1])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_scan_fused_with_consumer(self):
         # the tree fuses a scan with the pointwise reading its output at the
         # same lane (the legality admission of a write along the reduced

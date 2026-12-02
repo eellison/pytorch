@@ -436,7 +436,7 @@ def _softmax(dtype: torch.dtype) -> tuple[torch.dtype, ...]:
 
 
 # Op kwargs that are the IR's own markers, not operands of the op
-IR_KWARGS = ("full", "identity_dtype")
+IR_KWARGS = ("full", "identity_dtype", "draws4x")
 # the random stream ops (their offset is index-derived, their value unknown)
 RANDOM_OPS = ("rand", "randn", "randint64")
 
