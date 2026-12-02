@@ -1235,8 +1235,10 @@ class Emitter:
         other = ""
         if indexing.has_mask() and (rindex or not tree_mask or pred is not None):
             other = f", other={constant_repr(s.other)}"
-        # the hint is the IR's: one per address (the program's, whatever a
-        # member's spelling of it), Inductor's rule: a broadcast or
+        # the hint is the IR's (Load.eviction, derived from the program's own
+        # reuse by loopir.derive_cache_hints), spelled 1:1. A parity kernel
+        # (Inductor's own grouping re-emitted, text-compared against its
+        # codegen) keeps TritonKernel's rule instead: a broadcast or
         # uncoalesced address is kept (evict_last); inside a reduction's
         # iteration space a buffer loaded again later in the program is kept,
         # the last load of it is not (evict_first); outside, no hint
@@ -1255,7 +1257,9 @@ class Emitter:
             # as TritonKernel.load: a constant index loads a scalar, broadcast below
             line, shape = f"tl.load({ptr} + ({index}))", ()
         else:
-            if k.is_broadcasted(address) or not coalesced:
+            if not k.parity:
+                ep = f", eviction_policy='{s.eviction}'" if s.eviction else ""
+            elif k.is_broadcasted(address) or not coalesced:
                 ep = ", eviction_policy='evict_last'"
             elif (
                 s.in_reduction
@@ -1476,7 +1480,8 @@ class Emitter:
                 op_name = "atomic_or" if s.buf.dtype == torch.bool else "atomic_add"
                 line = f"tl.{op_name}({ptr} + ({index_str}), {v}, {mask_str}, sem='relaxed')"
             else:
-                line = f"tl.store({ptr} + ({index_str}), {v}, {mask_str})"
+                cm = f", cache_modifier='{s.cache_modifier}'" if s.cache_modifier and not k.parity else ""
+                line = f"tl.store({ptr} + ({index_str}), {v}, {mask_str}{cm})"
             if s.buf.role == "workspace":
                 code.writeline(line)
             else:
