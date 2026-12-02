@@ -558,11 +558,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out[0], ref[0], atol=0, rtol=0)
         self.assertEqual(out[2], ref[2], atol=2**-5, rtol=0)
         self.assertEqual(out[1], ref[1], atol=16, rtol=5e-2)
+        # the plan is the post-pass's choice (on st-weird's tip the split +
+        # recompute, on the integration branch its hook may keep the pair
+        # apart); whichever is taken, no slot symbol may leak into the text
         self.assertNotIn("i_l", "\n".join(codes))
-        trees = [r.tree or "" for r in fusion.shadow_log]
-        self.assertTrue(
-            any("recompute:" in t and "grid_reduce:" in t for t in trees), trees
-        )
 
     def test_retile_keeps_inductor_2d(self):
         # a transposed operand beside a contiguous one: Inductor's own

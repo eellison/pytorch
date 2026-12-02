@@ -374,7 +374,12 @@ def realize_inductor(
     shape, _ = _inductor_shape(kernel)
     if shape is None or kernel.pieces or generalized:
         # a partitioned kernel's extents are the pieces', not the nodes' features
-        return _realize_generalized(kernel, snodes, chunked_only)
+        # the single-node path's generalized candidate (a digit split's lane
+        # group) votes its lane over the inputs too; a tree-shaped fused
+        # kernel keeps the linked vote
+        return _realize_generalized(
+            kernel, snodes, chunked_only, lane_inputs=generalized
+        )
     res, why = _realize_inductor_shaped(
         kernel, shape, snodes, backend, chunked_only, combo_mask, retile
     )
@@ -869,7 +874,10 @@ def _realize_chunked(
 
 
 def _realize_generalized(
-    kernel: Kernel, snodes: list[Any], chunked_only: bool = False
+    kernel: Kernel,
+    snodes: list[Any],
+    chunked_only: bool = False,
+    lane_inputs: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """A chunked kernel (CHUNKED_ROWS.md) takes the chunked-grid plan or
     declines, never the per-level rules (which would read its grid-reduced
@@ -882,11 +890,11 @@ def _realize_generalized(
         return _realize_chunked(kernel, snodes, *shape)
     if chunked_only:
         return None, "chunked grid: not a chunked kernel"
-    return _realize_generalized_levels(kernel, snodes)
+    return _realize_generalized_levels(kernel, snodes, lane_inputs)
 
 
 def _realize_generalized_levels(
-    kernel: Kernel, snodes: list[Any]
+    kernel: Kernel, snodes: list[Any], lane_inputs: bool = False
 ) -> tuple[Realization | Split | None, str]:
     """A kernel Inductor has no node schedule for (sibling loops, a
     grid-reduced level, a member reducing part of a loop path, no grid
@@ -954,9 +962,11 @@ def _realize_generalized_levels(
     runion = sympy_product(kernel.sizes[a] for a in union if a not in lo_atoms)
     nodes = [m.snode for m in members]
     device = V.graph.get_current_device_or_throw()
-    lane = _lane_atom(members)
+    lane = _lane_atom(members, lane_inputs)
     lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
-    group = _lane_group(members, lane_atom) if lane_atom is not None else []
+    group = (
+        _lane_group(members, lane_atom, lane_inputs) if lane_atom is not None else []
+    )
     if len(group) > 1 and group[0] != lane_atom:
         # the group's first atom is the lane (the access that made the group
         # is contiguous along it); its element size is that access's
@@ -965,7 +975,7 @@ def _realize_generalized_levels(
             (
                 V.graph.get_dtype(acc.buf).itemsize
                 for m in members
-                for acc in _lane_accesses(m)
+                for acc in _lane_accesses(m, lane_inputs)
                 if contiguous_atom(m, acc) == lane_atom
             ),
             default=lane_elem,
@@ -1428,12 +1438,16 @@ def _dominant_strides(members: list[Member]) -> dict[str, sympy.Expr]:
     return {a: st for a, (_, st) in best.items()}
 
 
-def _lane_accesses(m: Member) -> list[Any]:
-    """The member's accesses with its opaque input reads parsed too: the
-    structure parses only the reads that link members (Member.link), but a
-    lone kernel's inputs are what its lane is made of (T5's transposed
-    operand). Parsed here for the lane analysis alone; legality and unify
-    keep their view."""
+def _lane_accesses(m: Member, inputs: bool = False) -> list[Any]:
+    """The member's accesses; with `inputs`, its opaque input reads parsed
+    too: the structure parses only the reads that link members (Member.link),
+    but a lone kernel's inputs are what its lane is made of (T5's transposed
+    operand). Parsed here for the lane analysis of a lone kernel's digit
+    split alone (the generalized realization the single-node path asks for);
+    a fused kernel's lane keeps the linked vote (an input-aware vote moved
+    the lane of fused kernels onto the other reduce atom: MOD_TILING.md 5d)."""
+    if not inputs:
+        return list(m.accesses)
     out = []
     for acc in m.accesses:
         if (
@@ -1450,7 +1464,9 @@ def _lane_accesses(m: Member) -> list[Any]:
     return out
 
 
-def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
+def _lane_atom(
+    members: list[Member], inputs: bool = False
+) -> tuple[str, int, bool] | None:
     """The stride-1 atom of the kernel's largest accesses (bytes, over every
     member's reads and writes), the element size of the largest access on it
     and whether that access's row (its next stride) is a whole number of
@@ -1458,7 +1474,7 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     weight: dict[str, int] = {}
     widest: dict[str, tuple[int, int, bool]] = {}  # atom -> (bytes, elem, aligned)
     for m in members:
-        for acc in _lane_accesses(m):
+        for acc in _lane_accesses(m, inputs):
             atom = contiguous_atom(m, acc)
             if atom is None:
                 continue
@@ -1475,7 +1491,9 @@ def _lane_atom(members: list[Member]) -> tuple[str, int, bool] | None:
     return atom, widest[atom][1], widest[atom][2]
 
 
-def _lane_group(members: list[Member], lane_atom: str) -> list[str]:
+def _lane_group(
+    members: list[Member], lane_atom: str, inputs: bool = False
+) -> list[str]:
     """The lane's contiguity group, innermost first. Every parsed access has
     a chain: its stride-1 atom, then the atoms whose stride on it is the
     product of the extents already in the chain (a size-8 digit at stride 1
@@ -1488,7 +1506,7 @@ def _lane_group(members: list[Member], lane_atom: str) -> list[str]:
     sv = V.graph.sizevars
     chains: list[tuple[int, str, list[str]]] = []  # (bytes, stride-1 atom, chain)
     for m in members:
-        for acc in _lane_accesses(m):
+        for acc in _lane_accesses(m, inputs):
             if acc.opaque or acc.indirect or not acc.terms:
                 continue
             first = contiguous_atom(m, acc)
