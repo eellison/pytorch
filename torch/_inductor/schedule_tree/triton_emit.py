@@ -46,6 +46,7 @@ from ..codegen.triton import (
 )
 from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import should_unwrap_unspec_arg
+from ..dependencies import MemoryDep, ReadWrites
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
@@ -486,6 +487,42 @@ class Emitter:
         """The address in the program's indices, indirect symbols bound."""
         return s.index.xreplace(self.sub)
 
+    @contextlib.contextmanager
+    def _ir_reads(self) -> Iterator[None]:
+        """The in-place decision sees the lowered reads: a member's deps are
+        the input addresses its body loads (Program.reads, in program slots,
+        so two members' reads of one address compare equal), and a member
+        that loads none of a buffer is not one of its pending users. The
+        scheduler's deps would also count the loads the lowering decided
+        dead (a partition piece outside its predicate: the pad column of a
+        padded row), and a dead read of another address is what keeps a
+        buffer from being overwritten in place by the row it covers."""
+        saved = {n: n.read_writes for n in self.nodes}
+        users: dict[Any, list[Any]] = {}
+        sched = self.nodes[0].scheduler
+        for n, rw in saved.items():
+            live = OrderedSet(
+                MemoryDep(name, index, (), ())
+                for name, index in self.p.reads.get(n.get_name(), ())
+            )
+            n.read_writes = ReadWrites(
+                live, rw.writes, rw.index_exprs, rw.range_vars, rw.var_ranges
+            )
+            live_names = OrderedSet(d.name for d in live)
+            for d in rw.reads:
+                buf = sched.name_to_buf.get(d.name)
+                if buf is None or d.name in live_names:
+                    continue
+                users.setdefault(buf, buf.users)
+                buf.users = [u for u in buf.users if u.node is not n]
+        try:
+            yield
+        finally:
+            for n, rw in saved.items():
+                n.read_writes = rw
+            for buf, us in users.items():
+                buf.users = us
+
     def source(self, body_only: bool = False) -> str:
         """The kernel's text; `body_only`: a combo sub-kernel, whose root
         buffer the ComboKernel assembler takes (TreeComboKernel), the
@@ -493,8 +530,10 @@ class Emitter:
         k, p = self.k, self.p
         with k:
             if self.inplace:
-                for n in self.nodes:
-                    n.decide_inplace_update()
+                # a parity kernel takes Inductor's decisions on Inductor's deps
+                with self._ir_reads() if not k.parity else contextlib.nullcontext():
+                    for n in self.nodes:
+                        n.decide_inplace_update()
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
