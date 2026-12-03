@@ -10,6 +10,7 @@ A mismatch is a wrong input of the decision, named.
 
 from __future__ import annotations
 
+import base64
 import glob
 import itertools
 import math
@@ -106,6 +107,11 @@ def _ints(text: str) -> list[int]:
     return [int(t) for t in text.split(",") if t.strip()]
 
 
+def _text(path: str) -> str:
+    with open(path) as fh:
+        return fh.read()
+
+
 def ttgir_text(autotuner: Any, launcher: Any) -> str:
     """The compiled kernel's TTGIR for the launcher's config: Inductor's
     compile result keeps the asm; else Triton's cache directory does."""
@@ -117,7 +123,47 @@ def ttgir_text(autotuner: Any, launcher: Any) -> str:
     name = autotuner.fn.__name__
     root = os.path.expanduser(os.environ.get("TRITON_CACHE_DIR", "~/.triton/cache"))
     files = glob.glob(os.path.join(root, "*", name + ".ttgir"))
-    return open(max(files, key=os.path.getmtime)).read() if files else ""
+    if not files:
+        return ""
+    # the artifact of the launcher's own compiled kernel: the cache keeps
+    # one directory per compiled config, named by the base32 of the
+    # kernel's sha256 (Inductor's launcher carries it as cache_hash, the
+    # compile result's kernel as hash); the newest file is some config's
+    # (Q2b's losing R0_BLOCK 2048 candidate read as the winner, x16 on a
+    # 2.5 TB/s kernel)
+    digests = [getattr(launcher, "cache_hash", None)]
+    for r in autotuner.compile_results:
+        if getattr(r, "config", None) is launcher.config:
+            digests.append(getattr(getattr(r, "kernel", None), "hash", None))
+    for digest in digests:
+        if not isinstance(digest, str) or len(digest) != 64:
+            continue
+        try:
+            folder = base64.b32encode(bytes.fromhex(digest)).decode().rstrip("=")
+        except ValueError:
+            continue
+        hit = [f for f in files if os.path.basename(os.path.dirname(f)) == folder]
+        if hit:
+            return _text(hit[0])
+    # else the config's blocks: every tl.arange(0, BLOCK) is a make_range
+    # whose end is that block, so an artifact with every block the config
+    # names, and no other make_range end beyond them, is the config's
+    blocks = OrderedSet(
+        [int(v) for k, v in launcher.config.kwargs.items() if k.endswith("BLOCK")]
+    )
+    matched = []
+    for f in files:
+        text = _text(f)
+        ends = OrderedSet(
+            [int(e) for e in re.findall(r"tt\.make_range \{end = (\d+)", text)]
+        )
+        if (
+            blocks
+            and blocks <= ends | OrderedSet([1])
+            and ends <= blocks | OrderedSet([1])
+        ):
+            matched.append(text)
+    return matched[0] if len(matched) == 1 else ""
 
 
 def ttgir_accesses(text: str) -> list[dict[str, Any]]:
@@ -185,7 +231,7 @@ def ttgir_accesses(text: str) -> list[dict[str, Any]]:
 
 def warp_sectors(
     index: Any, syms: dict[int, list[Any]], access: dict[str, Any]
-) -> float:
+) -> float | None:
     """The sector amplification of one warp's issued instructions for an
     access under its blocked layout: lane l of warp 0 holds, along each
     tensor axis a, sizePerThread[a] consecutive elements at thread
@@ -197,12 +243,52 @@ def warp_sectors(
     lay = access["layout"]
     spt, tpw, order = lay["sizePerThread"], lay["threadsPerWarp"], lay["order"]
     n = len(spt)
-    if not order or len(tpw) != n:
-        return 1.0
-    itemsize = _ITEMSIZE.get(access["dtype"], 4)
-    zero = dict.fromkeys(index.free_symbols, 0)
-    vec = spt[order[0]]
-    regs = [range(spt[a]) if a != order[0] else range(1) for a in range(n)]
+    if not order or len(tpw) != n or any(a >= n for a in syms):
+        access["unbound"] = [f"layout rank {n} for axes {sorted(syms)}"]
+        return None
+    itemsize = _ITEMSIZE.get(access["dtype"])
+    if itemsize is None:
+        return None
+    known = OrderedSet([ix.sym for axis in syms.values() for ix in axis])
+    uniform = access.get("uniform", OrderedSet())
+    unbound = [
+        sym for sym in index.free_symbols if sym not in known and sym not in uniform
+    ]
+    symbolic = [
+        f"{ix.sym}: {ix.divisor} % {ix.length}"
+        for axis in syms.values()
+        for ix in axis
+        if not (ix.divisor.is_number and ix.length.is_number)
+    ]
+    access["unbound"] = unbound + symbolic
+    if unbound or symbolic:
+        # a size symbol the layout does not bind: no reading (the zero that
+        # stood in for it read i * stride as one sector); a loop dim's or a
+        # scalar grid dim's index is one value for the whole instruction and
+        # reads as 0
+        return None
+    index = index.subs(dict.fromkeys(uniform, 0))
+    fast = order[0]
+
+    def address(point: dict[int, int]) -> Any:
+        elem = {}
+        for a in range(n):
+            for ix in syms.get(a, []):
+                elem[ix.sym] = (point.get(a, 0) // int(ix.divisor)) % int(ix.length)
+        return index.subs(elem)
+
+    # a thread's sizePerThread along the fastest axis is one vector
+    # instruction only when the address runs contiguous along that axis
+    # (the backend vectorizes on pointer contiguity, Astra); along a strided
+    # axis each register element is its own instruction (Q2b: 8 rows a
+    # thread along r0_ at 8 KB apart read as one 16-sector vector, x16)
+    a0, a1 = address({}), address({fast: 1})
+    if not (a0.is_number and a1.is_number):
+        return None
+    vec = spt[fast] if int(a1 - a0) == 1 else 1
+    regs = [
+        range(spt[a]) if not (a == fast and vec > 1) else range(1) for a in range(n)
+    ]
     total_sectors = 0.0
     total_bytes = 0.0
     for reg in itertools.product(*regs):
@@ -214,14 +300,13 @@ def warp_sectors(
                 coord[a] = rem % tpw[a]
                 rem //= tpw[a]
             for v in range(vec):
-                elem = {}
-                for a in range(n):
-                    e = coord[a] * spt[a] + (v if a == order[0] else reg[a])
-                    for ix in syms.get(a, []):
-                        elem[ix.sym] = (e // int(ix.divisor)) % int(ix.length)
-                addr = index.subs({**zero, **elem})
+                point = {
+                    a: coord[a] * spt[a] + (v if (a == fast and vec > 1) else reg[a])
+                    for a in range(n)
+                }
+                addr = address(point)
                 if not addr.is_number:
-                    return 1.0
+                    return None
                 sectors.add(int(addr) * itemsize // 32)
         total_sectors += len(sectors)
         total_bytes += 32 * vec * itemsize
@@ -254,24 +339,51 @@ def emitted_amps(record: Any, autotuner: Any, launcher: Any) -> dict[str, float]
             return positional[n] if n < len(positional) else None
         return arg
 
-    axis_of = {d[0]: int(d[3]) for d in dims}
-    syms: dict[int, list[Any]] = {}
-    for ix in prog.indices:
-        a = axis_of.get(ix.dim.name)
-        if a is not None:
-            syms.setdefault(a, []).append(ix)
+    # the tensor axes as the realization numbers them; a dim the launcher's
+    # config blocks at 1 (YBLOCK 1) Triton may keep as a size-1 axis (Q2b's
+    # winner: tensor<1x64x32>) or fold away (a candidate of the same kernel
+    # compiled rank 2): the layout's rank says which, per access
+    kwargs = getattr(getattr(launcher, "config", None), "kwargs", {}) or {}
+    full = sorted(dims, key=lambda d: int(d[3]))
+    kept = [d for d in full if kwargs.get(f"{d[0].upper()}BLOCK", 2) != 1]
+
+    def bind(order: list[Any]) -> tuple[dict[int, list[Any]], OrderedSet[Any]]:
+        axis_of = {d[0]: i for i, d in enumerate(order)}
+        syms: dict[int, list[Any]] = {}
+        uniform: OrderedSet[Any] = OrderedSet()  # loops, a scalar grid, a folded axis
+        for ix in prog.indices:
+            a = axis_of.get(ix.dim.name)
+            if a is not None:
+                syms.setdefault(a, []).append(ix)
+            else:
+                uniform.add(ix.sym)
+        return syms, uniform
+
+    by_rank = {len(full): bind(full), len(kept): bind(kept)}
     spelling: dict[str, Any] = {}
     for stmt in walk(prog.body):
         if isinstance(stmt, (Load, Store)) and stmt.buf.name not in spelling:
             spelling[stmt.buf.name] = stmt.index
     out: dict[str, float] = {}
+    unbound_of: dict[str, list[Any]] = {}
     for acc in ttgir_accesses(text):
         name = param(acc["arg"])
         buf = record.args.get(name) if name else None
         if buf is None or buf not in spelling:
             continue
-        amp = warp_sectors(spelling[buf], syms, acc)
-        out[buf] = min(out.get(buf, amp), amp)
+        rank = len(acc["layout"]["sizePerThread"])
+        syms, uniform = by_rank.get(rank, by_rank[len(full)])
+        probe = {**acc, "uniform": uniform}
+        amp = warp_sectors(spelling[buf], syms, probe)
+        if amp is None:
+            # an address the layout cannot be read on: the check names the
+            # buffer as unread rather than counting it as one sector
+            out.setdefault(buf, None)
+            unbound_of[buf] = probe.get("unbound", [])
+            continue
+        prev = out.get(buf)
+        out[buf] = amp if prev is None else min(prev, amp)
+    record.blind_symbols = unbound_of
     return out
 
 
@@ -323,6 +435,13 @@ def compare(records: list[Any], facts: dict[str, dict[str, Any]]) -> list[str]:
             # the decision sees; its sectors are not an input
             if m.get("bytes", {}).get(buf, 0) < 2**20:
                 continue
+            if buf in emitted and e is None:
+                syms_ = getattr(rec, "blind_symbols", {}).get(buf, [])
+                out.append(
+                    f"{rec.kernel_name}: no compiled layout read for {buf} (an address"
+                    f" with symbols the layout does not bind: {syms_}; the check is blind here)"
+                )
+                continue
             # the compiled count is sectors per warp instruction, the model's
             # the sectors a tile step needs: a half-used sector completed by
             # the next instruction (a 16 x 2 digit split) reads 2 against 1
@@ -335,14 +454,79 @@ def compare(records: list[Any], facts: dict[str, dict[str, Any]]) -> list[str]:
         spills = f["n_spills"] or 0
         from . import cost
 
-        regfile = cost.device_constants(
-            __import__("torch").device("cuda")
-        ).regfile_bytes
+        dev = cost.device_constants(__import__("torch").device("cuda"))
+        regfile = dev.regfile_bytes
         if spills and m["state_bytes"] <= regfile:
             out.append(
                 f"{rec.kernel_name}: {spills} spills, the model's state {m['state_bytes'] // 1024} KB"
                 f" under the register file"
             )
+        # the interpreter's unique bytes beside the model's priced bytes
+        # (plan 3w, shadow): a disagreement beyond 2x on a buffer of a
+        # megabyte or more is a note for the residual table, not a verdict
+        interp = (
+            rec.interp[rec.model.index(m)] if rec.interp and m in rec.model else None
+        )
+        if interp:
+            for buf, nbytes in m.get("bytes", {}).items():
+                fact = interp["accesses"].get(buf)
+                if fact is None or nbytes < 2**20 or not fact["unique_bytes"]:
+                    continue
+                ratio = nbytes / fact["unique_bytes"]
+                if not (0.5 <= ratio <= 2.0):
+                    out.append(
+                        f"note: {rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB,"
+                        f" the interpreter's unique {fact['unique_bytes'] / 2**20:.1f} MB"
+                        f" ({fact['provenance']}; {fact['bytes'] / 2**20:.1f} MB executed,"
+                        f" {fact['sectors'] * 32 / 2**20:.1f} MB of sectors requested)"
+                    )
+        # the byte bound per access (the coordinator, Dec 3): a buffer's
+        # priced bytes within its accesses' index domains (a gather of 8192
+        # lanes from a 4 GB buffer is 8192 elements, not 4 GB), and a dense
+        # access's within a small factor of its domain; the re-read factor
+        # of a replicated member stays under the L2 rate (1 / 11 a copy)
+        for buf, nbytes in m.get("bytes", {}).items():
+            d = m.get("domains", {}).get(buf)
+            if d is None or not d["bound"]:
+                continue
+            if nbytes > 1.1 * d["bound"] + nbytes / 11:
+                out.append(
+                    f"{rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB beyond its"
+                    f" index domain of {d['bound'] / 2**20:.1f} MB"
+                    + (" (the whole buffer)" if nbytes >= d["buffer"] else "")
+                )
+            elif d["dense"] and nbytes < d["bound"] / 4:
+                out.append(
+                    f"{rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB, a dense"
+                    f" access of {d['bound'] / 2**20:.1f} MB"
+                )
+        # the programs an SM holds: the model's (its state against the
+        # register file, its warps against the warp slots) against the
+        # compiled kernel's (its registers per thread times its threads
+        # against the register file): the in-flight term's input
+        regs = f.get("n_regs") or 0
+        warps = cfg.get("num_warps") or m["realized_warps"] or 1
+        if regs and m["state_bytes"]:
+            compiled = min(
+                dev.blocks,
+                max(1, dev.warp_slots // warps),
+                max(1, (regfile // 4) // (regs * warps * 32)),
+            )
+            modeled = min(
+                dev.blocks,
+                max(1, dev.warp_slots // warps),
+                max(1, regfile // m["state_bytes"]),
+            )
+            if not (0.5 <= modeled / compiled <= 2.0):
+                # more programs than the registers hold hides starvation (a
+                # mismatch); fewer is the state estimate's pessimism (a note:
+                # SSA liveness, the IR migration)
+                kind = "" if modeled > compiled else "note: "
+                out.append(
+                    f"{kind}{rec.kernel_name}: {modeled} programs per SM (model, state"
+                    f" {m['state_bytes'] // 1024} KB) vs {compiled} (compiled: {regs} regs x"
+                    f" {warps} warps)"
+                )
     return out
 
 
