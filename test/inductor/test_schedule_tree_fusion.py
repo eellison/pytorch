@@ -718,7 +718,9 @@ class TestScheduleTreeFusion(TestCase):
             return torch.autograd.grad((p @ v).float().sum(), (q, k, v, sinks))
 
         def mk(*shape):
-            return torch.randn(*shape, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+            return torch.randn(
+                *shape, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
+            )
 
         args = (mk(B, H, S, D), mk(B, H, S, D), mk(B, H, S, D), mk(H))
         fusion.shadow_log.clear()
@@ -732,7 +734,50 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
         self.assertEqual(sum(m.startswith("grid_reduce:") for m in moves), 2, moves)
         self.assertIn(".sum(dim=0)", src)
+        # dS is written in place over dP (as Inductor's lone dS kernel does):
+        # the row kernel's only reads of dP are the elements it overwrites;
+        # the sink grad's read of dP's pad column is dead
+        wrapper = next(c for c in codes if "softmax_backward" in c and "def call" in c)
+        self.assertEqual(wrapper.count("# reuse"), 1, wrapper)
+        self.assertIn("in_out_ptr0", src)
         self._close(out, fn(*args), dict(rtol=2e-2, atol=2e-2))
+
+    def _padded_row_backward(self, sink_reads_live_column):
+        # the sink backward's shape without the attention: dp_pad is
+        # slice_backward's zero column past N (the sink's dp), the row sum over
+        # N+1 is cut to N and shares its domain with the ds pointwise, the
+        # sink grad grid-reduces the rows. ds overwrites dp when the sink
+        # grad's only read of dp is the pad column (a dead load of the next
+        # row's first element); the control reads dp's first column live
+        H, R, N = 4, 256, 1024
+
+        def fn(a, b, p):
+            dp = a @ b
+            dp_pad = torch.ops.aten.slice_backward(dp, [H, R, N + 1], 2, 0, N, 1)
+            delta = (p * dp_pad).sum(-1, keepdim=True)
+            ds = p[..., :N] * (dp - delta)
+            col = dp[..., 0] if sink_reads_live_column else dp_pad[..., N]
+            return ds, (p[..., N] * (col - delta[..., 0])).sum(1)
+
+        args = (
+            torch.randn(H, R, 64, device=GPU_TYPE),
+            torch.randn(64, N, device=GPU_TYPE),
+            torch.randn(H, R, N + 1, device=GPU_TYPE),
+        )
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+        wrapper = next(c for c in codes if "def call" in c)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        return wrapper.count("# reuse")
+
+    def test_inplace_over_dead_pad_read(self):
+        fusion.shadow_log.clear()
+        self.assertEqual(self._padded_row_backward(False), 1)
+
+    def test_no_inplace_over_live_column_read(self):
+        fusion.shadow_log.clear()
+        self.assertEqual(self._padded_row_backward(True), 0)
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows: every row chunk split is ragged. One tree kernel: grid over

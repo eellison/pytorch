@@ -568,6 +568,14 @@ class Program:
     indirect: dict[sympy.Symbol, Value] = dataclasses.field(default_factory=dict)
     # the launch, in axis order; every other dim is covered inside a program
     grid: list[GridDim] = dataclasses.field(default_factory=list)
+    # per member: the (buffer, address in program slots) of every ops.load
+    # its body makes, a value forwarded from this kernel's own store included.
+    # A load the lowering decided dead (a partition piece outside its
+    # predicate) is not here: these, not the scheduler's deps, are a member's
+    # reads for the in-place decision
+    reads: dict[str, OrderedSet[tuple[str, sympy.Expr]]] = dataclasses.field(
+        default_factory=dict
+    )
     _n: int = 0
 
     def tick(self) -> int:

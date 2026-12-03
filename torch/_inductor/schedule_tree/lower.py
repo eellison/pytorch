@@ -186,6 +186,13 @@ class _Recorder(DefaultHandler):
     def partitioned(self) -> bool:
         return bool(self.leaf.member.partition) and not self.recomputing
 
+    @property
+    def folding(self) -> bool:
+        """Predicates decided by the vars' ranges are recorded as constants:
+        under a partition's replays, and anywhere in a generalized kernel. A
+        parity kernel keeps Inductor's spelling, its dead loads included."""
+        return self.partitioned or self.lw.real.inductor.generalized
+
     def begin_piece(self, sym: sympy.Symbol, c: sympy.Expr) -> None:
         c = sympy.sympify(c)
         self.piece, self.calls = (sym, c), 0
@@ -356,7 +363,7 @@ class _Recorder(DefaultHandler):
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         args = tuple(self.canon(a) for a in args)
-        if self.partitioned:
+        if self.folding:
             folded = self._fold_predicate(name, args)
             if folded is not None:
                 return folded
@@ -396,10 +403,10 @@ class _Recorder(DefaultHandler):
         return bound_sympy(expr, ranges)
 
     def _fold_predicate(self, name: str, args: tuple[Any, ...]) -> Any:
-        """Under a partition's replays: a comparison of an index expression
-        with a constant decided by the piece's range, and the logic and
-        selects on it, record as constants (the piece's loads lose their
-        predicate; a dead arm is never emitted). Undecided ones stay."""
+        """A comparison of an index expression with a constant decided by
+        the vars' ranges (a piece's range under a partition's replays), and
+        the logic and selects on it, record as constants (the loads lose
+        their predicate; a dead arm is never emitted). Undecided ones stay."""
         lw = self.lw
         if name in ("index_expr", "value_expr"):
             out = lw.op(self.region, name, args, {})
@@ -553,14 +560,19 @@ class _Recorder(DefaultHandler):
                     or should_unwrap_unspec_arg(arg.args[1])
                 ):
                     direct = False
-        if self.partitioned and isinstance(self.lw.expr_of.get(mask), bool):
+        if self.folding and isinstance(self.lw.expr_of.get(mask), bool):
             if self.lw.expr_of[mask]:
                 return body()  # the piece is inside the mask: no predicate
+            # outside it: the body never runs (its loads are not reads of this
+            # kernel), the value is `other`: a direct body's load dtype, else
+            # the dtype `other` spells (TritonKernel's full(other) tile)
             if direct:
-                # outside it: the body's load never happens, the value is `other`
                 (node,) = outs
                 dtype = V.graph.get_dtype(node.args[0].args[1])
-                return self._default("constant", (other, dtype), {})
+            else:
+                of_other = {bool: torch.bool, int: torch.int64}
+                dtype = of_other.get(type(other), torch.float32)
+            return self._default("constant", (other, dtype), {})
         pred = self.conj([mask, self.pred])
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
@@ -592,6 +604,7 @@ class _Recorder(DefaultHandler):
         lw = self.lw
         spelled, index = self.spelled(index)
         name = self.leaf.member.renamed_reads.get(name, name)
+        lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
         defined = lw.defs.get(name)
         reload = False
         if defined is not None and defined[2] not in self.region.chain():
