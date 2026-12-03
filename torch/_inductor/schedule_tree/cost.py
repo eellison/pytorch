@@ -686,17 +686,17 @@ def run_lanes(
     return max(1, lanes)
 
 
-def kernel_cost(
+def kernel_costs(
     name: str, kernel: Kernel, real: Realization, scheduler: Any
-) -> KernelCost:
+) -> list[KernelCost]:
     """The terms' inputs for a realized kernel: each access's bytes and
     amplification from the realization's layout, the partials of
     grid-reduced members. A buffer written and read only inside the kernel
     (not a graph output) is never moved unless the lowering reads it back
     from a sibling nest. The kernel is priced under every candidate of its
     autotune list (`_emitted_configs`: blocks, warps, and with them its
-    launch, tile, step and amplification) and costs as the fastest
-    (`time_bytes`), as the autotuner runs it."""
+    launch, tile, step and amplification), one cost per candidate in the
+    list's order; `kernel_cost` takes the fastest."""
     hint = V.graph.sizevars.optimization_hint
     axes = tensor_axes(real)
     tensor_dims = [d.name for d in real.dims if axes[d.name] is not None]
@@ -787,15 +787,7 @@ def kernel_cost(
         vs = [v for v in m.vars if v in acc.index.free_symbols]
         return min(numel, math.prod(hint(m.ranges[v]) for v in vs) if vs else 1)
 
-    def device_of() -> torch.device:
-        for m in members:
-            for acc in m.accesses:
-                buf = V.graph.try_get_buffer(acc.buf)
-                if buf is not None:
-                    return buf.get_device()
-        return torch.device("cuda")
-
-    dev = device_constants(device_of())
+    dev = device_constants(_device_of(kernel))
     configs = _emitted_configs(real, plan, extents, kernel)
     # the buffers the lowering keeps because a sibling nest reads them back
     materialized: dict[str, bool] = {}
@@ -1099,14 +1091,32 @@ def kernel_cost(
         )
 
     costs = [cost_under(c) for c in configs]
-    best = min(costs, key=lambda k: time_bytes(k, dev))
     if os.environ.get("ST_COST_DEBUG") and len(costs) > 1:
         ranked = sorted(costs, key=lambda k: time_bytes(k, dev))
         print(
             f"cost {name}: candidates by time (MB): "
             f"{[(round(time_bytes(k, dev) / 2**20, 1), k.programs, k.config) for k in ranked]}"
         )
-    return best
+    return costs
+
+
+def kernel_cost(
+    name: str, kernel: Kernel, real: Realization, scheduler: Any
+) -> KernelCost:
+    """The kernel's cost: its fastest autotune candidate's (`kernel_costs`,
+    `time_bytes`), as the autotuner runs it."""
+    costs = kernel_costs(name, kernel, real, scheduler)
+    dev = device_constants(_device_of(kernel))
+    return min(costs, key=lambda k: time_bytes(k, dev))
+
+
+def _device_of(kernel: Kernel) -> torch.device:
+    for m in kernel.members:
+        for acc in m.accesses:
+            buf = V.graph.try_get_buffer(acc.buf)
+            if buf is not None:
+                return buf.get_device()
+    return torch.device("cuda")
 
 
 def _emitted_configs(
@@ -1169,10 +1179,25 @@ def _inductor_list(
             "no_x_dim": bool(plan.generalized and plan.no_x_dim),
             "persistent_reduction": bool(n_red and plan.persistent),
         }
+        if plan.chunk is not None and plan.kernel_kwargs.get("mix_order_reduction"):
+            # the chunked spelling is TritonKernel's mix-order kernel: its
+            # list carries RSPLIT_SIZE and NUM_STAGES (apply_rsplit_size)
+            meta["RSPLIT_SIZE"] = int(plan.chunk)
         if meta["no_x_dim"]:
             hints["x"] = 1
         triton_meta = {"device": DeviceProperties.create(device), "signature": {}}
-        if n_red and plan.persistent:
+        if plan.configs is not None and n_red:
+            # the generator's kernel: Inductor's raw lists, as the emitter
+            # unions them (triton_emit._inductor_configs)
+            if plan.persistent:
+                cfgs = th._persistent_reduction_configs(
+                    hints, reduction_hint, meta, triton_meta
+                )
+            else:
+                cfgs = th._reduction_configs(
+                    size_hints=hints, inductor_meta=meta, triton_meta=triton_meta
+                )
+        elif n_red and plan.persistent:
             cfgs = th.persistent_reduction(
                 hints, reduction_hint, triton_meta, None, meta, return_configs=True
             )
@@ -1216,6 +1241,7 @@ __all__ = [
     "in_flight_bytes",
     "issue_seconds",
     "kernel_cost",
+    "kernel_costs",
     "latency_bytes",
     "resident_programs",
     "run_lanes",
