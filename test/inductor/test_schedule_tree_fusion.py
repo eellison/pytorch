@@ -1121,6 +1121,55 @@ class TestScheduleTreeFusion(TestCase):
             [r.tree for r in fusion.shadow_log],
         )
 
+    @parametrize(
+        "shape,dtype",
+        [((100, 14, 7, 7), torch.bfloat16), ((129, 33, 3, 5), torch.float32)],
+        name_fn=lambda shape, dtype: f"{'x'.join(map(str, shape))}_{str(dtype)[6:]}",
+    )
+    def test_lane_group_line_floor_is_a_power_of_two(self, shape, dtype):
+        # the fuzzer's seeds 1002 / 1008 (test_schedule_tree_fuzz.py): a
+        # whole-tensor amax fused with the pointwise that reads it, the lane
+        # group's second atom floored to a 128-byte line from a 14- or 20-byte
+        # lane run: ceil(128 / 14) = 10 and ceil(128 / 20) = 7 reached
+        # Inductor's configs as XBLOCK and its check_config refused them
+        # ("XBLOCK=10 ... assumes XBLOCK divides max_block"); the floor is a
+        # power of two
+        a = torch.randn(shape, device=GPU_TYPE, dtype=dtype)
+
+        def fn(a):
+            m = a.amax(dim=[0, 1, 2, 3], keepdim=True)
+            return a * m, a - m
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(a)
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a)
+        self.assertEqual(out, ref)
+        for block in re.findall(r"min_blocks': \{([^}]*)\}", "\n".join(codes)):
+            for b in re.findall(r": (\d+)", block):
+                self.assertEqual(int(b) & (int(b) - 1), 0, block)
+
+    def test_lane_group_line_floor_skips_the_scalar_grid(self):
+        # the fuzzer's seed 57 (and 13 more of 300): a [64, 1] fp32 pair, a
+        # pad and a cast, realized on the scalar grid (no_x_dim: the x tree
+        # is the program's own index, XBLOCK 1 by construction) with the lane
+        # group's second atom on x: the line floor made it XBLOCK 8 and
+        # Inductor's check_config asserted inside the post-pass's costing
+        # ("numel == 1 => BLOCK == 1 but xnumel==1 and XBLOCK=8"); the floor
+        # skips the scalar grid
+        a = torch.randn(64, 1, device=GPU_TYPE)
+
+        def fn(a):
+            return torch.nn.functional.pad(a, (2, 0)), a.to(torch.float16)
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(a)
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out = torch.compile(fn, fullgraph=True)(a)
+        self.assertEqual(out, ref)
+
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
         # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:

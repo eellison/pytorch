@@ -1247,9 +1247,15 @@ def _realize_generalized_levels(
         run = _hint(kernel.sizes[lane_atom]) * lane_elem
         nxt = group[1]
         nxt_prefix = r_prefix.get(nxt) or (slots[nxt][0] if nxt in slots else None)
-        if nxt_prefix is not None and nxt_prefix not in pinned and run < SECTOR_LINE:
+        # not on the scalar grid (no_x_dim: XBLOCK is 1 by construction and
+        # check_config refuses a floor above it; the fuzzer's seeds 57, 235)
+        floored = nxt_prefix is not None and nxt_prefix not in pinned
+        if floored and not (scalar and nxt_prefix == "x") and run < SECTOR_LINE:
             nb = f"{nxt_prefix.upper()}BLOCK"
-            min_blocks[nb] = max(min_blocks.get(nb, 1), -(-SECTOR_LINE // run))
+            # a Triton block is a power of two (a 14-byte run asks for 10 rows
+            # and gets 16; the fuzzer's XBLOCK = 10 / 7 configs)
+            floor = next_power_of_2(-(-SECTOR_LINE // run))
+            min_blocks[nb] = max(min_blocks.get(nb, 1), floor)
     # no floor above its dim's extent: the runtime enforces min_blocks on
     # Inductor's configs too, and check_config refuses a block over a dim of
     # extent 1 (the peel move's one-program column norms, PEEL_rms_col_2049:
