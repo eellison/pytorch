@@ -120,10 +120,32 @@ ROUND_SECONDS = 2.0e-6
 # needs 0.95 MB in flight, 7 KB an SM.
 STREAM_ROUND_SECONDS = 0.44e-6
 WARP_OUTSTANDING_BYTES = 1024
-# a kernel's fixed cost in a stream: latency_bench.py's one-store kernel is
-# 0.9 us of GPU time, and T7's three ~6 us kernels fused into one saved
-# 6.7 us (25.6 -> 18.9), about 3 us a kernel
-LAUNCH_SECONDS = 3.0e-6
+# a kernel's fixed costs, measured (agent_space/microbench/launch_gap.py,
+# H100, do_bench of k back-to-back copy kernels, k = 1 .. 8): a kernel takes
+# 2.1 us at least (64 KB: 5.26 us for one, +2.10 per extra; 1 MB: +2.27),
+# and above that floor one more launch in a sequence costs 0.45 us (8 MB:
+# +4.20 us per kernel of 3.8 us of bytes). The 3.0 us credit per launch
+# saved (T7's three ~6 us kernels, near the floor) over-priced the fusion
+# of a launch-bound pair (18 of the primary gate's 25 taken-and-slower rows
+# are under 100 us): a side under the floor is priced at the floor, and the
+# launch saved at the gap
+KERNEL_FLOOR_SECONDS = 2.1e-6
+LAUNCH_SECONDS = 0.45e-6
+# a looped program's trip (a step's loads, the fold, the next step),
+# measured on synthetic kernels (agent_space/microbench/trip_bench.py, H100,
+# 64 trips, num_stages 1): a fixed 0.17 - 0.2 us per trip plus the step's
+# bytes at the CTA's own bandwidth, about 4 / 10 / 15 GB/s for 1 / 4 / 16
+# warps (a single CTA keeps 3 - 12 KB in flight whatever its step; the
+# warp-outstanding rule above reads 2.3 GB/s a warp), the SM's share of
+# the device (15.5 GB/s) reached with 2 - 4 CTAs per SM. A kernel whose
+# programs are few and long (the primary gate's program collapse: a wide
+# producer fused into a 128 - 1024-program consumer) takes at least its
+# waves of programs x trips x that trip: `critical_path_bytes`. Off until
+# checked against the forced collapse rows' residuals (plan 3v)
+TRIP_FIXED_SECONDS = 0.2e-6
+CTA_BANDWIDTH_1WARP = 4.0e9  # bytes per second one CTA of one warp streams
+SM_SHARE_BANDWIDTH = 15.5e9  # one SM's share of the measured 2.05 TB/s
+CRITICAL_PATH = False
 # today's eager per-output finalize (the wrapper's view().sum(dim=0), aten's
 # reduce_kernel): a fixed cost whatever the partials' size, 6.1 us at 196 KB
 # and 7.5 us at 6 MB on an H100 (probe2, kineto); MO2 makes it a kernel of
@@ -173,6 +195,11 @@ def launch_bytes() -> float:
     return LAUNCH_SECONDS * BANDWIDTH
 
 
+def floor_bytes() -> float:
+    """A kernel's least time, in bytes at the bandwidth."""
+    return KERNEL_FLOOR_SECONDS * BANDWIDTH
+
+
 def issue_seconds(elements: int, dev: Device) -> float:
     """Statement-elements at a streaming program's issue rate (the SMs' fp32
     lanes at the clock; configs.ISSUE_*), the issue term's currency before
@@ -206,6 +233,7 @@ class KernelCost:
     # the in-flight terms read, the owned `tile` being the plan's lower bound
     realized_tile: int = 1
     realized_warps: int = 0  # the primary pick's num_warps (0: Inductor's rule)
+    trips: int = 1  # steps of a program's loops (the product over its looped dims)
     # the bytes one program's step (the realized tile) loads, 0 when no step
     # is recorded (hand-built costs keep the register-state estimate)
     step_bytes: float = 0.0
@@ -386,12 +414,41 @@ def wave(k: KernelCost, dev: Device) -> float:
     return math.ceil(k.programs / dev.sms) * dev.sms / k.programs
 
 
+def cta_bandwidth(warps: int) -> float:
+    """What one resident CTA streams on its own: 4 GB/s a warp's worth,
+    growing as the square root of its warps (4 / 8 / 16 GB/s at 1 / 4 / 16,
+    the measured 4 / 10 / 15), no more than the SM's share."""
+    return min(SM_SHARE_BANDWIDTH, CTA_BANDWIDTH_1WARP * math.sqrt(max(1, warps)))
+
+
+def critical_path_bytes(k: KernelCost, dev: Device) -> float:
+    """The per-program critical path, in bytes at the bandwidth: the waves
+    of programs the device runs (programs over the programs resident at
+    once) times a program's trips, each the fixed trip cost plus the
+    resident programs' steps at what they stream together (their CTA
+    bandwidths, no more than the SM's share). 0 while CRITICAL_PATH is off."""
+    if not CRITICAL_PATH or k.programs <= 0 or not k.step_bytes:
+        return 0.0
+    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
+    per_sm = min(resident_per_sm(k, dev), max(1, -(-k.programs // dev.sms)))
+    waves = math.ceil(k.programs / max(1, dev.sms * per_sm))
+    streamed = min(SM_SHARE_BANDWIDTH, per_sm * cta_bandwidth(warps))
+    trip = TRIP_FIXED_SECONDS + per_sm * k.step_bytes / streamed
+    return waves * k.trips * trip * BANDWIDTH
+
+
 def time_bytes(k: KernelCost, dev: Device) -> float:
     """A kernel's time in the bytes currency: its bytes at its wave factor,
-    or its dependent latency when that is longer. What the autotune list is
-    ranked by: the autotuner runs the fastest candidate, so a kernel's cost
-    is its fastest candidate's (`kernel_cost`)."""
-    return max(total_bytes(k, dev) * wave(k, dev), latency_bytes(k, dev))
+    its dependent latency, its programs' critical path or the kernel floor,
+    whichever is longest. What the autotune list is ranked by: the
+    autotuner runs the fastest candidate, so a kernel's cost is its fastest
+    candidate's (`kernel_cost`)."""
+    return max(
+        total_bytes(k, dev) * wave(k, dev),
+        latency_bytes(k, dev),
+        critical_path_bytes(k, dev),
+        floor_bytes(),
+    )
 
 
 def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]]:
@@ -420,7 +477,9 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
             last[buf] = moved + int(b)
         moved += int(nbytes)
         w = wave(k, dev)
-        total += nbytes * w
+        # a side's time as the candidate's is priced: its bytes at its wave
+        # factor, its programs' critical path or the floor (symmetric)
+        total += max(nbytes * w, critical_path_bytes(k, dev), floor_bytes())
         amped = k.amplified
         lines.append(
             f"{k.name}: {nbytes * w / 2**20:.1f} MB ({len(k.loads)} loads, {len(k.stores)} stores"
@@ -439,8 +498,14 @@ def amplified_bytes(k: KernelCost) -> dict[str, float]:
 def guards(k: KernelCost, dev: Device) -> list[str]:
     """The guards the candidate fails, by name with the numbers."""
     out = []
-    # an amplified access matters once its extra sectors are a launch's worth
-    amped = {b: x for b, x in amplified_bytes(k).items() if x > launch_bytes()}
+    # an amplified access matters once its extra sectors exceed the model's
+    # margin on the kernel's own bytes (sum_30fd's x16 stream; not Q1's
+    # scale store at 10% of its kernel)
+    amped = {
+        b: x
+        for b, x in amplified_bytes(k).items()
+        if x > (MARGIN - 1) * max(k.bytes, 1.0)
+    }
     amped_text = " ".join(f"{b} +{x / 2**20:.0f} MB" for b, x in amped.items())
     checks = {
         "amplification": (bool(amped), f"amplification ({amped_text})"),
@@ -520,7 +585,9 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     # adds are costs, once
     launches = len(base) - 1 - sum(k.epilogue for k in base)
     w = wave(cand, dev)
-    nbytes = total_bytes(cand, dev) * w
+    nbytes = max(
+        total_bytes(cand, dev) * w, critical_path_bytes(cand, dev), floor_bytes()
+    )
     reread, dram_phases = reread_cost(cand, dev)
     where = "on chip" if dram_phases == 1 else "from DRAM"
     saved = bytes_base - nbytes + launches * launch_bytes()
@@ -616,6 +683,14 @@ def unsure(
     ratio = predicted_ratio(base, cand, dev)
     if 1 / MARGIN <= ratio <= MARGIN:
         out.append(f"ratio {ratio:.2f}")
+    # the absolute band: a gain or loss within a kernel's floor is inside
+    # the measurement's own noise on a launch-bound pair (Fable, Dec 3)
+    launches = len(base) - 1 - sum(k.epilogue for k in base)
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
+    if abs(sides - ratio * sides) < floor_bytes():
+        out.append(
+            f"gain {abs(sides - ratio * sides) / BANDWIDTH * 1e6:.1f} us under a kernel's floor"
+        )
     if plan_change:
         out.append("plan change")
     if symbolic:
@@ -1251,6 +1326,7 @@ def kernel_costs(
             tile,
             realized_tile=allocated,
             realized_warps=int(cfg.get("num_warps", 0)),
+            trips=int(trips),
             raw_amps=raw_amps,
             step_bytes=step_bytes,
             fill=fill,
