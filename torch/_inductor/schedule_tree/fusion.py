@@ -141,6 +141,9 @@ class ShadowRecord:
     # programs, allocated tile, warps, step bytes): what modelcheck compares
     # with the compiled kernel's winning config and launch
     model: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
+    # maps the compiled kernel's loads and stores back to the buffers
+    args: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -221,6 +224,14 @@ def _shadow_tree_record(
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
         )
+    args: dict[str, str] = {}
+    k = plan.emitter.k
+    for buf, arg in getattr(k.args, "input_buffers", {}).items():
+        args[str(arg)] = buf
+    for buf, arg in getattr(k.args, "output_buffers", {}).items():
+        args[str(arg)] = buf
+    for buf, arg in getattr(k.args, "inplace_buffers", {}).items():
+        args[str(getattr(arg, "inner_name", arg))] = buf
     model: list[dict[str, Any]] = []
     scheduler = getattr(V.graph, "scheduler", None)
     if scheduler is not None:
@@ -234,6 +245,8 @@ def _shadow_tree_record(
                     "step_bytes": k.step_bytes,
                     "fill": k.fill,
                     "state_bytes": k.state_bytes,
+                    "amps": {b: a for b, (_, a) in {**k.loads, **k.stores}.items()},
+                    "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
                 }
                 for k in cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
             ]
@@ -249,6 +262,7 @@ def _shadow_tree_record(
         realizer=realizer,
         fingerprint=fingerprint,
         model=model,
+        args=args,
         tree=plan.kernel.show(),
         program=plan.emitter.p,
         opaque=sum(a.opaque for m in plan.kernel.members for a in m.accesses),

@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 import re
+import tempfile
 import unittest
 from unittest import mock
 
@@ -1011,7 +1012,14 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(*shape, device=GPU_TYPE, dtype=bf)
             for shape in ((8191, 96), (8191, 96), (96,), (96,), (8191, 96), (8191, 96))
         )
-        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+        # a mechanics test of the generalized kernel's list: the split
+        # spelling is forced through the decision's seam (the model ranks
+        # the chunked spelling first on this tree; the arbiter's question)
+        seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"}
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.dict(os.environ, seam),
+        ):
             cfn = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)
             fusion.shadow_log.clear()
             _, codes = run_and_get_code(cfn, *args)
@@ -1287,10 +1295,18 @@ class TestScheduleTreeFusion(TestCase):
         os.environ,
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "grid_reduce"},
     )
+    @mock.patch.dict(
+        os.environ,
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "grid_reduce"},
+    )
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_split_partial_slice_of_one_element(self):
         # rmsnorm rows with the total sum of the normalized output: the sum is
         # grid-reduced over the rows, and the partial of a program is one
-        # element (every dim reduced), a [1, 1] tile stored at one address
+        # element (every dim reduced), a [1, 1] tile stored at one address.
+        # A mechanics test: the grid-reduce plan is forced through the
+        # decision's seam (which plan the model ranks first is the
+        # arbiter's question)
         def fn(x, w):
             xf = x.float()
             r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
@@ -1509,34 +1525,30 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
-        # the row re-read) stores the cast in strips along the program axis.
-        # With the realizer's lane floor (realization._lane_atom) the 128-row
-        # loop is pinned to 64 lanes and the strip is a full sector; the
-        # kernel's second pass re-reads x on chip (16 KB per program) at the
-        # L2 rate, and on those bytes the fusion is under the margin: the
-        # C1b table's open row (taken, 28.3 vs 24.2 us of GPU time) is
-        # declined by the re-read's own cost (MIXORDER_FP_PLAN.md 3f).
-        # The control is the realized block: the cost prices the kernel at
-        # the fastest candidate of its autotune list (the generator's and
-        # Inductor's own), so a list of one-lane candidates along the program
-        # axis is the sub-sector strip the amplification guard names first.
+        # the row re-read) reads x and writes the cast contiguous along the
+        # rows (x) with the column lane r0_ the kernel's other tile axis.
+        # Triton lays each load and store out along the axis it is
+        # contiguous on (Astra, a_coal.txt: order [1, 2, 0], sizePerThread
+        # [1, 4, 1] at the winning config), so the streams are sector-packed
+        # along x: amplification 1, and the model's tile-coverage count says
+        # the same; the pair is taken on the re-read's bytes (its measured
+        # 28.3 us against 24.2 is not an amplification, an arbiter row).
+        # Control: one lane along x (every candidate XBLOCK 1 and none of
+        # Inductor's) leaves one element per sector along the rows and the
+        # amplification guard names it
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
         self.assertEqual((len(names), len(fused)), (1, 1))
         self.assertIn("re-reads 2.9 MB on chip", fused[0].estimate)
         self._close(out, q2b_colgroups128(x), dict(rtol=0.5, atol=0.0))
-        real_candidates = cost.candidates
+        real_emitted = cost._emitted_configs
 
-        def one_lane(inp):
-            # every candidate of the autotune list one lane along the
-            # program axis (the kernel is priced at its fastest candidate),
-            # and none of Inductor's own configs beside them
-            return [{**c, "XBLOCK": 1} for c in real_candidates(inp)]
+        def one_lane(real, plan, extents, kernel):
+            return [
+                {**c, "XBLOCK": 1} for c in real_emitted(real, plan, extents, kernel)
+            ]
 
-        with (
-            unittest.mock.patch.object(cost, "candidates", one_lane),
-            unittest.mock.patch.object(cost, "_inductor_list", lambda *a: []),
-        ):
+        with unittest.mock.patch.object(cost, "_emitted_configs", one_lane):
             out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
         self.assertEqual((len(names), fused), (2, []))
         self.assertTrue(declined and "amplification (" in declined[0], declined)
@@ -1749,21 +1761,6 @@ class TestScheduleTreeFusion(TestCase):
         d = cost.fusion_decision([k], dataclasses.replace(k, issue=1e-6), dev)
         self.assertAlmostEqual(d.added, 1e-6 * cost.BANDWIDTH / (9 / 16), delta=1)
 
-    def test_cost_run_lanes_one_block_per_dim(self):
-        # Astra #3: a split var's two atoms on one dim (a digit split's low
-        # digit of 2 under its high digit of 4) consume the dim's XBLOCK 4
-        # between them: 4 contiguous lanes, not 2 x 4; a second var on its
-        # own dim joins while its stride is the span so far
-        block = {"x": 4, "y": 8}.get
-        self.assertEqual(cost.run_lanes([(1, [("x", 2), ("x", 4)])], block), 4)
-        self.assertEqual(cost.run_lanes([(1, [("x", 2)]), (2, [("y", 8)])], block), 16)
-        # a block under the inner atom's extent ends the run there
-        self.assertEqual(cost.run_lanes([(1, [("x", 16), ("y", 8)])], block), 4)
-        # a stride that is not the span so far is another run
-        self.assertEqual(cost.run_lanes([(1, [("x", 2)]), (4, [("y", 8)])], block), 2)
-        # an atom with no dim (a scalar slot) ends the run
-        self.assertEqual(cost.run_lanes([(1, [(None, 2)])], block), 1)
-
     def test_cost_live_components(self):
         # Astra #5: the fp32 values a reduction holds per element are its
         # accumulator's components: a welford's three, an argreduce's two,
@@ -1847,6 +1844,46 @@ class TestScheduleTreeFusion(TestCase):
         dram = dataclasses.replace(k, reread_footprint=0.0)
         self.assertEqual(cost.reread_cost(dram, dev), (64 * mb, 3))
 
+    def test_coalescing_reads_the_slot_divisor(self):
+        # BB sum_30fd5c612a69 (dm_nfnet_f0: a cropped channels-last product
+        # with its channel sum; Astra's a_30fd): the realization flattens the
+        # grid N x Hhi x C into x with the channel as the slowest digit
+        # (x // 1024), so an XBLOCK of 64 walks batches at one channel, one
+        # lane per 32-byte sector, 16x the sectors of every stream, and the
+        # kernel ran 36x slower. The model credited the channel lanes as
+        # contiguous from XBLOCK alone; it now reads the atom's slot divisor
+        # within the dim, so that realization prices its loads and stores at
+        # x16 and the amplification guard names it
+        N, C, H, W = 16, 64, 97, 97
+
+        def fn(a, b):
+            crop = a[:, :, : H - 1, : W - 1] * 1.7015043497085571
+            g = 0.5 * (1 + torch.erf(b.float() * 0.7071067811865476))
+            g = (
+                g
+                + b.float()
+                * torch.exp(-0.5 * b.float() * b.float())
+                * 0.3989422804014327
+            )
+            y = (crop.float() * g).to(torch.bfloat16)
+            return y, y.sum(dim=(0, 2, 3)).float()
+
+        cl = torch.channels_last
+        a = torch.randn(N, C, H, W, device=GPU_TYPE, dtype=torch.bfloat16).to(
+            memory_format=cl
+        )
+        b = torch.randn(N, C, H - 1, W - 1, device=GPU_TYPE, dtype=torch.bfloat16).to(
+            memory_format=cl
+        )
+        out, names, fused, declined = self._decision(fn, (a, b), "additive")
+        self._close(out, fn(a, b), dict(rtol=5e-2, atol=5e-1))
+        texts = [r.estimate for r in fused] + list(declined)
+        # the grid-reduce spellings whose channel is the slowest digit of x
+        # are named by the amplification guard; none is taken
+        self.assertTrue(any("amplification (" in t for t in texts), texts)
+        for r in fused:
+            self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
+
     def test_model_inputs_match_compiled_kernels(self):
         # the cost model's inputs against the compiled kernel (plan 3o): for
         # the tree kernels of T6 (the chunked node form: Inductor's mix-order
@@ -1856,9 +1893,12 @@ class TestScheduleTreeFusion(TestCase):
         # launch grid, its warps the config's; a spilling kernel the state
         # guard passed is a mismatch. Each of the input bugs of plan 3j
         # (lanes for programs, the primary for the pick, a tile's double
-        # count) would have failed this. Q2a is a known gap (the census
-        # check names it): Inductor's add_persistent_rblock config is in the
-        # emitted list and not in the model's
+        # count) would have failed this, as would the two list gaps the
+        # check found (Q2a's add_persistent_rblock config, the tiny-member
+        # pair's list of Inductor's 2-D reduction blocks for a kernel the
+        # emitter gives its own list with r0_ a tile constant); the
+        # tiny-member kernel is forced through the decision's seam, its
+        # decision being the arbiter's
         from torch._inductor.codecache import PyCodeCache
         from torch._inductor.schedule_tree import modelcheck
 
@@ -1868,6 +1908,11 @@ class TestScheduleTreeFusion(TestCase):
             B, D = x.shape
             return y.view(B, D // G, G).abs().amax(-1)
 
+        def tiny_member(x, s, m):
+            s2 = s * 0.9 + m * 0.1
+            return s2, x * s2.view(-1, 1, 1) + 1.0
+
+        forced = {"ST_FUSION_DECISION_BYPASS": "1"}
         cases = [
             (
                 t6_rms_col,
@@ -1875,6 +1920,7 @@ class TestScheduleTreeFusion(TestCase):
                     torch.randn(32768, 768, device=GPU_TYPE),
                     torch.randn(768, device=GPU_TYPE),
                 ),
+                {},
             ),
             (
                 t1,
@@ -1882,16 +1928,35 @@ class TestScheduleTreeFusion(TestCase):
                     torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16),
                     torch.randn(4096, device=GPU_TYPE, dtype=torch.bfloat16),
                 ),
+                {},
+            ),
+            (
+                tiny_member,
+                (
+                    torch.randn(958, 64, 640, device=GPU_TYPE),
+                    torch.randn(958, device=GPU_TYPE),
+                    torch.randn(958, device=GPU_TYPE),
+                ),
+                forced,
             ),
         ]
-        for fn, args in cases:
+        # Triton writes each kernel's TTGIR to its cache: the oracle's source
+        cache = {
+            "TRITON_CACHE_DIR": os.path.join(
+                tempfile.gettempdir(), "modelcheck_triton_cache"
+            )
+        }
+        for fn, args, env in cases:
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             patch = {
                 "triton.schedule_tree_mode": "additive",
                 "triton.nested_reduction": False,
             }
-            with inductor_config.patch(patch):
+            with (
+                inductor_config.patch(patch),
+                mock.patch.dict(os.environ, {**cache, **env}),
+            ):
                 _, codes = run_and_get_code(torch.compile(fn), *args)
             records = [
                 r
@@ -1900,15 +1965,16 @@ class TestScheduleTreeFusion(TestCase):
             ]
             self.assertTrue(records, [r.why for r in fusion.shadow_log])
             facts: dict[str, dict] = {}
-            for code in codes:
-                if "async_compile.triton(" not in code:
-                    continue
-                mod = PyCodeCache.load(code)
-                mod.benchmark_compiled_module(mod.get_args(), times=1, repeat=1)
-                torch.cuda.synchronize()
-                facts.update(modelcheck.compiled_facts(mod, records))
-            self.assertTrue(facts, [r.kernel_name for r in records])
-            mismatches = modelcheck.compare(records, facts)
+            with mock.patch.dict(os.environ, cache):
+                for code in codes:
+                    if "async_compile.triton(" not in code:
+                        continue
+                    mod = PyCodeCache.load(code)
+                    mod.benchmark_compiled_module(mod.get_args(), times=1, repeat=1)
+                    torch.cuda.synchronize()
+                    facts.update(modelcheck.compiled_facts(mod, records))
+                self.assertTrue(facts, [r.kernel_name for r in records])
+                mismatches = modelcheck.compare(records, facts)
             self.assertFalse(mismatches, "\n".join(mismatches))
 
     def test_guard_latency_t6_bf16(self):
@@ -2735,12 +2801,23 @@ class TestScheduleTreeFusion(TestCase):
             self.assertTrue(k.error or _chunked_shape(k) is None, k.error)
 
     def test_q1_mxfp4_pack(self):
-        # one kernel (the base's 43.4 us against Inductor's 53.8); the input's
-        # 32-lane group is split 16 x 2 by the realizer and the fusion decision's sector
-        # run must cross the digit, else the load is charged 8x and the pair
-        # declines (cost.run_block)
+        # one kernel (the base's 43.4 us against Inductor's 53.8), forced
+        # through the decision's seam: the mechanics (exact numerics). The
+        # decision is the arbiter's: priced right, the input is one stream
+        # (its 32-lane group split 16 x 2 by the realizer; the two loads at
+        # 2i and 2i + 1 fill each sector between them, and the side kernels'
+        # loads, read by one member, are priced too) and what remains
+        # amplified is the two stores (the scale, a byte per lane 128 apart;
+        # the packed bytes, 16 per lane), real in the compiled layout and not
+        # the kernel's time by the measurement; the decline names the stores
+        # and never the input
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
-        self._check(q1_mxfp4_pack, (x,), 1, 1, tol=dict(rtol=0, atol=0))
+        _, _, fused, declined = self._decision(q1_mxfp4_pack, (x,), "additive")
+        self.assertEqual(fused, [], [r.estimate for r in fused])
+        self.assertTrue(declined and "amplification (buf" in declined[0], declined)
+        self.assertNotIn("arg0_1 +", declined[0])
+        with mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}):
+            self._check(q1_mxfp4_pack, (x,), 1, 1, tol=dict(rtol=0, atol=0))
 
     @parametrize("dynamic", [False, True])
     def test_q2a_block128x128(self, dynamic):

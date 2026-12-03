@@ -7719,12 +7719,26 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     @functools.cached_property
     def add_persistent_rblock(self) -> bool:
+        return self.wants_persistent_rblock(
+            self.features, self.tiling, self.tiling_scores, self.persistent_reduction
+        )
+
+    @staticmethod
+    def wants_persistent_rblock(
+        features: SIMDKernelFeatures,
+        tiling: dict[str, sympy.Expr],
+        tiling_scores: dict[str, sympy.Expr] | None,
+        persistent_reduction: bool,
+    ) -> bool:
+        """Whether the autotune list gets a persistent-RBLOCK config: a
+        function of the kernel's features and tiling, so a caller that has
+        not built the kernel yet (the schedule tree's cost model) reads the
+        same answer as codegen."""
         # Bail on 3d tiling, which has more complicated coalesce patterns
-        looped_red = self.features.is_reduction() and not self.persistent_reduction
-        tiling_scores = self.tiling_scores
-        two_d_red = len(self.tiling) == 2
+        looped_red = features.is_reduction() and not persistent_reduction
+        two_d_red = len(tiling) == 2
         if looped_red and two_d_red:
-            memory_stats = self.features.memory_stats(self.tiling)
+            memory_stats = features.memory_stats(tiling)
             dim_stats = memory_stats.persistent.memory.dim[0]
             mem_ops_per_thread = dim_stats.count_per_thread
 
@@ -7734,12 +7748,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 and "r0_" in tiling_scores
             ):
                 contiguous_red = tiling_scores_suggest_inner_reduction(
-                    tiling_scores, self.features.reduction_numel
+                    tiling_scores, features.reduction_numel
                 )
             else:
                 contiguous_red = (
-                    self.features.get_reduction_hint(tiling_scores)
-                    == ReductionHint.INNER
+                    features.get_reduction_hint(tiling_scores) == ReductionHint.INNER
                 )
 
             looped_mem = memory_stats.looped.memory.bytes
@@ -7757,12 +7770,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 and contiguous_red
                 # TODO - need more detailed register analysis
                 and V.graph.sizevars.statically_known_leq(
-                    self.features.reduction_numel, 32768
+                    features.reduction_numel, 32768
                 )
                 # We will already generate a persistent config in this case
-                and V.graph.sizevars.statically_known_gt(
-                    self.features.reduction_numel, 2048
-                )
+                and V.graph.sizevars.statically_known_gt(features.reduction_numel, 2048)
                 and mem_ops_per_thread <= 10
             ):
                 return True

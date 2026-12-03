@@ -157,6 +157,122 @@ class Env:
             b.clear()
 
 
+def kernel_meta_for_configs(
+    real: Realization, n_load: int, n_red: int
+) -> dict[str, Any]:
+    """The inductor_meta Inductor's config generators read, from the
+    realization alone (before the kernel exists): TritonKernel's common meta
+    (the autotune flags of config) and the per-kernel keys the lists depend
+    on, the reduction hint at the plan's tiling scores, the load and
+    reduction counts (the callers' own: the Program's at emission, the
+    members' at the decision), the scalar-accumulator hint, the chunked
+    spelling's RSPLIT_SIZE, the tiling scores, the block floors, the strict
+    rblock, and whether a persistent-RBLOCK config joins the list
+    (TritonKernel.wants_persistent_rblock on the plan's tiling)."""
+    plan = real.inductor
+    features = plan.kernel_kwargs.get("features")
+    scores = plan.kernel_kwargs.get("tiling_scores")
+    meta: dict[str, Any] = {
+        **TritonKernel.inductor_meta_common(),
+        "reduction_hint": features.get_reduction_hint(scores) if features else None,
+        "num_load": n_load,
+        "num_reduction": n_red,
+        "autotune_hints": (
+            (AutotuneHint.SCALAR_ACCUMULATORS,) if plan.scalar_accumulators else ()
+        ),
+        "no_x_dim": bool(plan.generalized and plan.no_x_dim),
+    }
+    chunk = next((g.chunk for g in real.grid if g.chunk is not None), None)
+    if chunk is not None and plan.kernel_kwargs.get("mix_order_reduction"):
+        meta["RSPLIT_SIZE"] = int(chunk)
+    if scores:
+        meta["tiling_scores"] = scores
+    if plan.min_blocks:
+        meta["min_blocks"] = dict(plan.min_blocks)
+    if plan.strict_rblock is not None:
+        meta["strict_reduction_rblock"] = plan.strict_rblock
+    if features is not None:
+        try:
+            persistent_rblock = TritonKernel.wants_persistent_rblock(
+                features, plan.tiling, scores, plan.persistent
+            )
+        except Exception:
+            # the rule reads Inductor's memory stats of the tiling, which a
+            # tiling of the tree's own (a peeled 1025-wide piece under a
+            # 1024 tile: CantSplit) does not have; no persistent-RBLOCK
+            # config then, as for the kernels Inductor's generator refuses
+            persistent_rblock = False
+        if persistent_rblock:
+            meta["add_persistent_rblock"] = True
+    return meta
+
+
+def inductor_union_configs(
+    real: Realization, device: Any, n_load: int, n_red: int
+) -> list[dict[str, int]]:
+    """The autotune list a generalized reduction kernel is emitted with: the
+    config generator's candidates (configs.candidates) and then Inductor's
+    own configs for the kernel's hints (its reduction or persistent
+    reduction generator on `kernel_meta_for_configs`), put through the
+    plan's floors (min_blocks and the tile constants, as the runtime
+    enforces them) with the tile kwargs dropped, less duplicates; [] of
+    Inductor's when its generator does not name the kernel's trees (a z
+    grid, a third reduce tree). `device` is a DeviceProperties or a torch
+    device."""
+    from ..runtime.hints import DeviceProperties
+    from ..runtime.triton_heuristics import (
+        _enforce_reduction_config_block_minimums,
+        _persistent_reduction_configs,
+        _reduction_configs,
+    )
+
+    plan = real.inductor
+    own = candidates(plan.configs) if plan.configs is not None else []
+    sv = V.graph.sizevars
+    hints = {
+        d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
+    }
+    if plan.persistent_hint is not None:
+        for p in [p for p in hints if prefix_is_reduction(p)]:
+            hints.pop(p)
+        hints["r0_"] = plan.persistent_hint
+    # Inductor's reduction generator names x and y blocks and r0_ / r1_
+    # (never ZBLOCK): with a z tree there is no list to be a superset of
+    if "z" in hints or any(
+        prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
+    ):
+        return own
+    meta = kernel_meta_for_configs(real, n_load, n_red)
+    if meta.get("no_x_dim"):
+        hints["x"] = 1
+    if not isinstance(device, DeviceProperties):
+        device = DeviceProperties.create(device)
+    triton_meta = {"device": device, "signature": {}}
+    if plan.persistent:
+        cfgs = _persistent_reduction_configs(
+            hints, meta["reduction_hint"], meta, triton_meta
+        )
+    else:
+        cfgs = _reduction_configs(
+            size_hints=hints, inductor_meta=meta, triton_meta=triton_meta
+        )
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    floors = {**plan.min_blocks, **tiles}
+    enforced: list[Any] = _enforce_reduction_config_block_minimums(
+        copy.deepcopy(cfgs), hints, {"min_blocks": floors}
+    )
+    theirs = [
+        {
+            **{k: v for k, v in c.kwargs.items() if k not in tiles},
+            "num_warps": c.num_warps,
+            "num_stages": c.num_stages,
+        }
+        for c in enforced
+    ]
+    seen = OrderedSet([tuple(sorted(c.items())) for c in own])
+    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+
+
 class Adapter(TritonKernel):
     """TritonKernel hosting the ops handler, CSE, args and indexing for a
     Program; its range trees are the Program's dims, and its prologue, body
@@ -330,7 +446,9 @@ class Adapter(TritonKernel):
         realization's candidates (configs.candidates) and, when Inductor's
         generator accepts the kernel's hints, the configs it would have
         produced, enforced with the same floors (a superset of the old list);
-        the runtime keeps its filters, floors, cache and rblock scaling."""
+        the runtime keeps its filters, floors, cache and rblock scaling. The
+        list is `inductor_union_configs`, the one the cost model prices, so
+        the model's candidates are the emitted ones by construction."""
         plan = self.real.inductor
         if plan.configs is None or not self.inside_reduction or self.fixed_config:
             return super().heuristics_decorator(
@@ -338,12 +456,13 @@ class Adapter(TritonKernel):
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
         own = candidates(plan.configs)
-        theirs = self._inductor_configs(
-            size_hints, reduction_hint, triton_meta, inductor_meta
+        loads = OrderedSet(
+            s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )
-        seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-        configs = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
-        self.tree_configs, self.inductor_configs = own, theirs
+        configs = inductor_union_configs(
+            self.real, triton_meta["device"], len(loads), self.prog.n_reductions
+        )
+        self.tree_configs, self.inductor_configs = own, configs[len(own) :]
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},
@@ -355,66 +474,6 @@ class Adapter(TritonKernel):
             )
             @triton.jit
         """
-
-    def _inductor_configs(
-        self,
-        size_hints: dict[str, int],
-        reduction_hint: Any,
-        triton_meta: Any,
-        inductor_meta: dict[str, Any],
-    ) -> list[dict[str, int]]:
-        """Inductor's generator on the hints the old path passed it (a
-        persistent kernel's one collapsed reduction hint), its configs put
-        through the old path's floors (chunk, lane, tiles); the tile kwargs
-        go (the tile is a body constant of that value); [] when the hints
-        name reduce trees Inductor's generator does not."""
-        from ..runtime.triton_heuristics import (
-            _enforce_reduction_config_block_minimums,
-            _persistent_reduction_configs,
-            _reduction_configs,
-        )
-
-        plan = self.real.inductor
-        hints = dict(size_hints)
-        if plan.persistent_hint is not None:
-            for p in [p for p in hints if prefix_is_reduction(p)]:
-                hints.pop(p)
-            hints["r0_"] = plan.persistent_hint
-        # Inductor's reduction generator names x and y blocks and r0_ / r1_
-        # (never ZBLOCK): with a z tree there is no list to be a superset of
-        if "z" in hints or any(
-            prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
-        ):
-            return []
-        meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
-        if meta.get("no_x_dim"):
-            hints["x"] = 1
-        cfgs: list[Any]
-        if plan.persistent:
-            cfgs = _persistent_reduction_configs(
-                hints, reduction_hint, meta, triton_meta
-            )
-        else:
-            num_dynamic = sum("ks" in k for k in triton_meta["signature"])
-            cfgs = _reduction_configs(
-                size_hints=hints,
-                inductor_meta=meta,
-                triton_meta=triton_meta,
-                num_dynamic=num_dynamic,
-            )
-        tiles = self._tile_constants()
-        floors = {**plan.min_blocks, **tiles}
-        enforced: list[Any] = _enforce_reduction_config_block_minimums(
-            copy.deepcopy(cfgs), hints, {"min_blocks": floors}
-        )
-        return [
-            {
-                **{k: v for k, v in c.kwargs.items() if k not in tiles},
-                "num_warps": c.num_warps,
-                "num_stages": c.num_stages,
-            }
-            for c in enforced
-        ]
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
     # constructed; here Emitter.prologue writes them, per dim, into its Env.
