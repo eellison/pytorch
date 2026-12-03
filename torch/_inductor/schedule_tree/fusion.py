@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import logging
+import math
 import os
 import traceback
 from typing import Any, TYPE_CHECKING
@@ -234,6 +235,29 @@ def _shadow_tree_record(
         args[str(getattr(arg, "inner_name", arg))] = buf
     model: list[dict[str, Any]] = []
     scheduler = getattr(V.graph, "scheduler", None)
+    # buf -> the bytes its accesses' index domains span (the product of the
+    # extents of the vars in each index, the whole buffer at most), whether
+    # some access is dense (every var of its member in its index, no
+    # gather), and the buffer's own bytes: modelcheck's byte bound
+    domains: dict[str, dict[str, Any]] = {}
+    try:
+        hint = V.graph.sizevars.optimization_hint
+        for m in plan.kernel.members:
+            for acc in m.accesses:
+                numel = hint(V.graph.get_numel(acc.buf))
+                itemsize = V.graph.get_dtype(acc.buf).itemsize
+                vs = [v for v in m.vars if v in acc.index.free_symbols]
+                span = math.prod(hint(m.ranges[v]) for v in vs) if vs else 1
+                if acc.opaque and not acc.indirect:
+                    span = numel
+                d = domains.setdefault(
+                    acc.buf, {"bound": 0, "dense": False, "buffer": numel * itemsize}
+                )
+                d["bound"] = min(numel * itemsize, d["bound"] + span * itemsize)
+                if not acc.indirect and not acc.opaque and len(vs) == len(m.vars):
+                    d["dense"] = True
+    except Exception:
+        log.debug("schedule_tree: no access domains for %s", kernel_name, exc_info=True)
     if scheduler is not None:
         try:
             model = [
@@ -245,8 +269,13 @@ def _shadow_tree_record(
                     "step_bytes": k.step_bytes,
                     "fill": k.fill,
                     "state_bytes": k.state_bytes,
-                    "amps": {b: a for b, (_, a) in {**k.loads, **k.stores}.items()},
+                    "trips": k.trips,
+                    "amps": {
+                        b: k.raw_amps.get(b, a)
+                        for b, (_, a) in {**k.loads, **k.stores}.items()
+                    },
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
+                    "domains": domains,
                 }
                 for k in cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
             ]

@@ -185,7 +185,7 @@ def ttgir_accesses(text: str) -> list[dict[str, Any]]:
 
 def warp_sectors(
     index: Any, syms: dict[int, list[Any]], access: dict[str, Any]
-) -> float:
+) -> float | None:
     """The sector amplification of one warp's issued instructions for an
     access under its blocked layout: lane l of warp 0 holds, along each
     tensor axis a, sizePerThread[a] consecutive elements at thread
@@ -199,8 +199,26 @@ def warp_sectors(
     n = len(spt)
     if not order or len(tpw) != n:
         return 1.0
-    itemsize = _ITEMSIZE.get(access["dtype"], 4)
-    zero = dict.fromkeys(index.free_symbols, 0)
+    itemsize = _ITEMSIZE.get(access["dtype"])
+    if itemsize is None:
+        return None
+    known = OrderedSet([ix.sym for axis in syms.values() for ix in axis])
+    uniform = access.get("uniform", OrderedSet())
+    unbound = [
+        sym for sym in index.free_symbols if sym not in known and sym not in uniform
+    ]
+    access["unbound"] = unbound
+    if unbound or any(
+        not (ix.divisor.is_number and ix.length.is_number)
+        for axis in syms.values()
+        for ix in axis
+    ):
+        # a size symbol the layout does not bind: no reading (the zero that
+        # stood in for it read i * stride as one sector); a loop dim's or a
+        # scalar grid dim's index is one value for the whole instruction and
+        # reads as 0
+        return None
+    index = index.subs(dict.fromkeys(uniform, 0))
     vec = spt[order[0]]
     regs = [range(spt[a]) if a != order[0] else range(1) for a in range(n)]
     total_sectors = 0.0
@@ -219,9 +237,9 @@ def warp_sectors(
                     e = coord[a] * spt[a] + (v if a == order[0] else reg[a])
                     for ix in syms.get(a, []):
                         elem[ix.sym] = (e // int(ix.divisor)) % int(ix.length)
-                addr = index.subs({**zero, **elem})
+                addr = index.subs(elem)
                 if not addr.is_number:
-                    return 1.0
+                    return None
                 sectors.add(int(addr) * itemsize // 32)
         total_sectors += len(sectors)
         total_bytes += 32 * vec * itemsize
@@ -256,22 +274,37 @@ def emitted_amps(record: Any, autotuner: Any, launcher: Any) -> dict[str, float]
 
     axis_of = {d[0]: int(d[3]) for d in dims}
     syms: dict[int, list[Any]] = {}
+    # the index symbols of dims with no tensor axis (loops, a scalar grid):
+    # one value per instruction
+    uniform: OrderedSet[Any] = OrderedSet()
     for ix in prog.indices:
         a = axis_of.get(ix.dim.name)
         if a is not None:
             syms.setdefault(a, []).append(ix)
+        else:
+            uniform.add(ix.sym)
     spelling: dict[str, Any] = {}
     for stmt in walk(prog.body):
         if isinstance(stmt, (Load, Store)) and stmt.buf.name not in spelling:
             spelling[stmt.buf.name] = stmt.index
     out: dict[str, float] = {}
+    unbound_of: dict[str, list[Any]] = {}
     for acc in ttgir_accesses(text):
         name = param(acc["arg"])
         buf = record.args.get(name) if name else None
         if buf is None or buf not in spelling:
             continue
-        amp = warp_sectors(spelling[buf], syms, acc)
-        out[buf] = min(out.get(buf, amp), amp)
+        probe = {**acc, "uniform": uniform}
+        amp = warp_sectors(spelling[buf], syms, probe)
+        if amp is None:
+            # an address the layout cannot be read on: the check names the
+            # buffer as unread rather than counting it as one sector
+            out.setdefault(buf, None)
+            unbound_of[buf] = probe.get("unbound", [])
+            continue
+        prev = out.get(buf)
+        out[buf] = amp if prev is None else min(prev, amp)
+    record.blind_symbols = unbound_of
     return out
 
 
@@ -323,6 +356,13 @@ def compare(records: list[Any], facts: dict[str, dict[str, Any]]) -> list[str]:
             # the decision sees; its sectors are not an input
             if m.get("bytes", {}).get(buf, 0) < 2**20:
                 continue
+            if buf in emitted and e is None:
+                syms_ = getattr(rec, "blind_symbols", {}).get(buf, [])
+                out.append(
+                    f"{rec.kernel_name}: no compiled layout read for {buf} (an address"
+                    f" with symbols the layout does not bind: {syms_}; the check is blind here)"
+                )
+                continue
             # the compiled count is sectors per warp instruction, the model's
             # the sectors a tile step needs: a half-used sector completed by
             # the next instruction (a 16 x 2 digit split) reads 2 against 1
@@ -335,14 +375,60 @@ def compare(records: list[Any], facts: dict[str, dict[str, Any]]) -> list[str]:
         spills = f["n_spills"] or 0
         from . import cost
 
-        regfile = cost.device_constants(
-            __import__("torch").device("cuda")
-        ).regfile_bytes
+        dev = cost.device_constants(__import__("torch").device("cuda"))
+        regfile = dev.regfile_bytes
         if spills and m["state_bytes"] <= regfile:
             out.append(
                 f"{rec.kernel_name}: {spills} spills, the model's state {m['state_bytes'] // 1024} KB"
                 f" under the register file"
             )
+        # the byte bound per access (the coordinator, Dec 3): a buffer's
+        # priced bytes within its accesses' index domains (a gather of 8192
+        # lanes from a 4 GB buffer is 8192 elements, not 4 GB), and a dense
+        # access's within a small factor of its domain; the re-read factor
+        # of a replicated member stays under the L2 rate (1 / 11 a copy)
+        for buf, nbytes in m.get("bytes", {}).items():
+            d = m.get("domains", {}).get(buf)
+            if d is None or not d["bound"]:
+                continue
+            if nbytes > 1.1 * d["bound"] + nbytes / 11:
+                out.append(
+                    f"{rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB beyond its"
+                    f" index domain of {d['bound'] / 2**20:.1f} MB"
+                    + (" (the whole buffer)" if nbytes >= d["buffer"] else "")
+                )
+            elif d["dense"] and nbytes < d["bound"] / 4:
+                out.append(
+                    f"{rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB, a dense"
+                    f" access of {d['bound'] / 2**20:.1f} MB"
+                )
+        # the programs an SM holds: the model's (its state against the
+        # register file, its warps against the warp slots) against the
+        # compiled kernel's (its registers per thread times its threads
+        # against the register file): the in-flight term's input
+        regs = f.get("n_regs") or 0
+        warps = cfg.get("num_warps") or m["realized_warps"] or 1
+        if regs and m["state_bytes"]:
+            compiled = min(
+                dev.blocks,
+                max(1, dev.warp_slots // warps),
+                max(1, (regfile // 4) // (regs * warps * 32)),
+            )
+            modeled = min(
+                dev.blocks,
+                max(1, dev.warp_slots // warps),
+                max(1, regfile // m["state_bytes"]),
+            )
+            if not (0.5 <= modeled / compiled <= 2.0):
+                # more programs than the registers hold hides starvation (a
+                # mismatch); fewer is the state estimate's pessimism (a note:
+                # SSA liveness, the IR migration)
+                kind = "" if modeled > compiled else "note: "
+                out.append(
+                    f"{kind}{rec.kernel_name}: {modeled} programs per SM (model, state"
+                    f" {m['state_bytes'] // 1024} KB) vs {compiled} (compiled: {regs} regs x"
+                    f" {warps} warps)"
+                )
     return out
 
 

@@ -2126,7 +2126,11 @@ class TestScheduleTreeFusion(TestCase):
                     torch.cuda.synchronize()
                     facts.update(modelcheck.compiled_facts(mod, records))
                 self.assertTrue(facts, [r.kernel_name for r in records])
-                mismatches = modelcheck.compare(records, facts)
+                mismatches = [
+                    m
+                    for m in modelcheck.compare(records, facts)
+                    if not m.startswith("note:")
+                ]
             self.assertFalse(mismatches, "\n".join(mismatches))
 
     def test_guard_latency_t6_bf16(self):
