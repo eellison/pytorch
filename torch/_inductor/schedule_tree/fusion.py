@@ -1360,6 +1360,7 @@ class Alternative:
     launches: list[Launch]
     predicted: float
     payload: Any = None
+    verdict: str = ""  # the model's own: "take" / "decline" (the default: "")
 
 
 @dataclasses.dataclass
@@ -1371,6 +1372,30 @@ class Arbitration:
 
 
 ARBITER_NOISE = 0.03  # two times within this of the fastest are a tie
+# a candidate's first timed rep past this multiple of the best time so far
+# ends its timing: it is the slower one either way
+ARBITER_ABORT = 2.0
+# a candidate the model prices past this multiple of the sides is not compiled
+ARBITER_PREFILTER = 2.0
+# finalists timed for a region the model is very unsure of (very_unsure): a
+# budgeted fallback, not the plan; any other region times one
+ARBITER_UNSURE_FINALISTS = 3
+
+
+def very_unsure(
+    unsure: list[str], alternatives: list[Alternative], sides_bytes: float
+) -> bool:
+    """Not every unsure flag: the model is very unsure when two of its terms
+    each flip the decision within their errors, or when its top two
+    candidates are priced inside its error of each other ((MARGIN - 1) of
+    the sides' bytes). Only then are more finalists timed (and, later,
+    same-signature variants offered to autotune, VARIANTS_DESIGN.md)."""
+    if len(unsure) >= 2:
+        return True
+    if len(alternatives) > 2 and unsure:
+        band = (cost.MARGIN - 1) * sides_bytes
+        return abs(alternatives[1].predicted - alternatives[2].predicted) <= band
+    return False
 
 
 def _arbiter_state() -> dict[str, Any]:
@@ -1382,9 +1407,27 @@ def _arbiter_state() -> dict[str, Any]:
     choice depends on this graph's hints)."""
     st = getattr(V.graph, "_schedule_tree_arbiter", None)
     if st is None:
-        st = {"cache": {}, "spent": 0}
+        # timed: sequences measured; offered: alternatives put to the
+        # arbiter; pruned: candidates the model's prefilter kept from compile
+        st = {"cache": {}, "spent": 0, "timed": 0, "offered": 0, "pruned": 0}
         V.graph._schedule_tree_arbiter = st
     return st
+
+
+def arbiter_prefilter(d: Decision) -> str | None:
+    """The model's prune ahead of the compile (it prunes and orders, the
+    measurement decides): a candidate priced past ARBITER_PREFILTER of the
+    sides in bytes, or failing a guard that names a wrong kernel
+    (amplification, latency, state; occupancy is relative to the sides and
+    measurable), is not compiled. The reason, or None to keep it."""
+    sides = d.bytes + d.saved
+    modeled = (d.bytes + d.added) / sides if sides > 0 else float("inf")
+    hard = [g for g in d.failed if g.startswith(("amplification", "latency", "state"))]
+    if modeled > ARBITER_PREFILTER or hard:
+        return f"prefilter: modeled {modeled:.2f}x the sides" + (
+            f", fails {'; '.join(hard)}" if hard else ""
+        )
+    return None
 
 
 def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, str]:
@@ -1459,11 +1502,17 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
 
 
 def _time_sequence(
-    scheduler: Scheduler, launches: list[Launch], device: torch.device
-) -> tuple[float, int]:
+    scheduler: Scheduler,
+    launches: list[Launch],
+    device: torch.device,
+    bound: float | None = None,
+) -> tuple[float, int, bool]:
     """GPU time of a sequence (its module's `call`, do_bench over the whole
-    sequence; the first call compiles and autotunes each kernel) and the
-    most registers any of its kernels spills. Each kernel's autotuned
+    sequence; the first call compiles and autotunes each kernel), the most
+    registers any of its kernels spills, and whether the timing was cut
+    short: with `bound` (ms), one timed rep past it ends the measurement at
+    that rep's time, the sequence being the slower one either way. Each
+    kernel's autotuned
     config is pinned in config.autotune_lookup_table under Inductor's
     name-agnostic key (size hints + function text), so the final codegen of
     the same kernel, in this process or its compile workers, runs the
@@ -1480,8 +1529,20 @@ def _time_sequence(
             mod.call(args)
         except Exception as e:
             log.debug("schedule_tree: arbiter: a sequence does not run: %s", e)
-            return float("inf"), 0
-        ms = benchmarker.benchmark(lambda: mod.call(args), device=device)
+            return float("inf"), 0, False
+        aborted = False
+        if bound is not None:
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            torch.cuda.synchronize()
+            start.record()
+            mod.call(args)
+            end.record()
+            torch.cuda.synchronize()
+            ms = start.elapsed_time(end)
+            aborted = ms > bound
+        if not aborted:
+            ms = benchmarker.benchmark(lambda: mod.call(args), device=device)
     spills = 0
     for i in range(len(launches)):
         autotuner = getattr(mod, f"triton_{i}")
@@ -1500,7 +1561,7 @@ def _time_sequence(
                     "num_stages": cfg.num_stages,
                 },
             )
-    return ms, spills
+    return ms, spills, aborted
 
 
 def arbitrate(
@@ -1508,6 +1569,7 @@ def arbitrate(
     alternatives: list[Alternative],
     reason: str = "",
     device: torch.device | None = None,
+    unsure: list[str] | None = None,
 ) -> Arbitration:
     """Pick among alternatives by measuring them, the first being the
     caller's default. Under config.triton.schedule_tree_arbiter and the
@@ -1522,6 +1584,7 @@ def arbitrate(
     in deterministic mode (no timing-dependent decision), when the budget
     leaves nothing to compare the default with, or when nothing timed
     finite."""
+    unsure = list(unsure or [])
     if not config.triton.schedule_tree_arbiter:
         return Arbitration(None, {}, {}, "arbiter off")
     if len(alternatives) < 2:
@@ -1553,11 +1616,28 @@ def arbitrate(
         return Arbitration(None, {}, {}, why)
     times: dict[str, float] = {}
     spills: dict[str, int] = {}
-    for a in admitted:
+    st["offered"] += len(alternatives)
+    aborts: dict[str, bool] = {}
+    best_ms: float | None = None
+    for a in admitted:  # the default first: its time bounds the rest
         if keys[a.name] not in st["cache"]:
-            st["cache"][keys[a.name]] = _time_sequence(scheduler, a.launches, device)
+            bound = None if best_ms is None else ARBITER_ABORT * best_ms
+            st["cache"][keys[a.name]] = _time_sequence(
+                scheduler, a.launches, device, bound
+            )
             st["spent"] += 1
-        times[a.name], spills[a.name] = st["cache"][keys[a.name]]
+            st["timed"] += 1
+        times[a.name], spills[a.name], aborts[a.name] = st["cache"][keys[a.name]]
+        if times[a.name] != float("inf") and (
+            best_ms is None or times[a.name] < best_ms
+        ):
+            best_ms = times[a.name]
+    log.debug(
+        "schedule_tree: arbiter: %d sequences timed of %d alternatives offered this graph, %d candidates pruned by the model",
+        st["timed"],
+        st["offered"],
+        st["pruned"],
+    )
     pool = [a for a in alternatives if a in admitted]
     finite = [a for a in pool if times[a.name] != float("inf")]
     if not finite:
@@ -1567,7 +1647,8 @@ def arbitrate(
     best = min(times[a.name] for a in finite)
     chosen = next(a for a in finite if times[a.name] <= best * (1 + ARBITER_NOISE))
     text = ", ".join(
-        f"{a.name} {times[a.name] * 1e3:.1f} us"
+        f"{a.name} {'>= ' if aborts[a.name] else ''}{times[a.name] * 1e3:.1f} us"
+        + (" (aborted)" if aborts[a.name] else "")
         + (f" ({spills[a.name]} spills)" if spills[a.name] else "")
         for a in pool
     )
@@ -1575,7 +1656,89 @@ def arbitrate(
         text += f"; not timed (budget): {', '.join(skipped)}"
     why = f"arbiter{(' (' + reason + ')') if reason else ''}: {text} -> {chosen.name}"
     log.debug("schedule_tree: %s", why)
+    _record_decision(
+        st, reason, unsure, alternatives, admitted, times, spills, aborts, chosen
+    )
     return Arbitration(chosen, times, spills, why)
+
+
+def _record_decision(
+    st: dict[str, Any],
+    reason: str,
+    unsure: list[str],
+    alternatives: list[Alternative],
+    admitted: list[Alternative],
+    times: dict[str, float],
+    spills: dict[str, int],
+    aborts: dict[str, bool],
+    chosen: Alternative,
+) -> None:
+    """One structured record per arbitrated region, the feedback the model
+    is tuned on (the arbiter is a safety net and a data source, not the
+    decision maker): the alternatives in the model's order with its verdicts
+    and predicted costs, the measured times, the winner, whether the model's
+    own choice (its first "take", else the default) won, and by how much it
+    was wrong when it did not (beyond MARGIN of the winner's time), with the
+    terms cost.unsure named and the compile's running totals. Written to
+    trace_structured (artifact "schedule_tree_arbiter", one JSON line each)
+    and, under config.triton.schedule_tree_arbiter_log, appended to that
+    file."""
+    import json
+
+    from torch._logging import trace_structured
+
+    default = alternatives[0]
+    model = next((a for a in alternatives[1:] if a.verdict == "take"), default)
+    agreed = chosen is model
+    wrong_by = None
+    if (
+        not agreed
+        and model.name in times
+        and times[model.name] != float("inf")
+        and times[chosen.name] > 0
+    ):
+        wrong_by = round(times[model.name] / times[chosen.name], 3)
+    beyond = wrong_by is not None and wrong_by > cost.MARGIN
+    tot = st.setdefault(
+        "totals", {"regions": 0, "unsure": 0, "agreed": 0, "wrong_beyond_margin": 0}
+    )
+    tot["regions"] += 1
+    tot["unsure"] += bool(unsure)
+    tot["agreed"] += agreed
+    tot["wrong_beyond_margin"] += beyond
+    rec = {
+        "reason": reason,
+        "unsure": list(unsure),
+        "default": default.name,
+        "model_choice": model.name,
+        "chosen": chosen.name,
+        "model_agreed": agreed,
+        "model_wrong_by": wrong_by,
+        "model_wrong_beyond_margin": beyond,
+        "alternatives": [
+            {
+                "name": a.name,
+                "predicted": a.predicted,
+                "verdict": a.verdict,
+                "timed": a in admitted,
+                "time_ms": times.get(a.name),
+                "spills": spills.get(a.name),
+                "aborted": aborts.get(a.name, False),
+            }
+            for a in alternatives
+        ],
+        "budget": {k: st[k] for k in ("spent", "timed", "offered", "pruned")},
+        "compile_totals": dict(tot),
+    }
+    line = json.dumps(rec, default=str)
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {"name": "schedule_tree_arbiter", "encoding": "json"},
+        payload_fn=lambda: line,
+    )
+    if path := config.triton.schedule_tree_arbiter_log:
+        with open(path, "a") as f:
+            f.write(line + "\n")
 
 
 def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
@@ -1640,25 +1803,42 @@ def fusion_alternatives(
     sides: Sides,
     scored: list[tuple[Candidate, Candidate, Realized, float]],
     device: torch.device,
-) -> tuple[list[Alternative], list[str]]:
+) -> tuple[list[Alternative], list[str], list[str]]:
     """The fusion decision's alternatives for the arbiter: Inductor's kernels
     first (the default), then each candidate that plans, in the model's
     order; a grid-reduce candidate with lowering-split members as its node
     form (the tree kernel plus the re-split finalizes as Inductor emits
     them) and as its wrapper form. A node form is undone once its launches
     are captured (one re-split at a time); the winner's is re-made. The
-    payload is (form, cand, rz, plan). Also the declines of the candidates
-    that did not plan."""
+    payload is (form, cand, rz, plan), the verdict the model's own. Also
+    the declines of the candidates that did not plan, and the terms the
+    model is unsure of over the candidates offered (cost.unsure, the
+    mix-order agent's definition; [] when none, or on a tree without it)."""
     alts = [Alternative("inductor", sides.launches(), 0.0, None)]
     whys: list[str] = []
+    unsure: list[str] = []
+    unsure_fn = getattr(cost, "unsure", None)
     wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
     by = {s.get_name(): s for s in snodes}
+    dev = cost.device_constants(device)
     for cand, realized_as, rz, predicted in scored:
         if cand.chunk != realized_as.chunk:
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 whys.append(f"{cand}: {why}")
                 continue
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
+            kc = kc.with_chunk(cand.chunk)
+        d = cost.fusion_decision(base, kc, dev)
+        pruned = arbiter_prefilter(d)
+        if pruned is not None:
+            _arbiter_state()["pruned"] += 1
+            whys.append(f"{cand}: {pruned}")
+            continue
+        verdict = "take" if d.profitable else "decline"
+        if unsure_fn is not None:
+            unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(
                 scheduler, snodes, cand, rz, base, renames, pending, gate=False
@@ -1680,6 +1860,7 @@ def fusion_alternatives(
                         launches,
                         predicted,
                         ("node", cand, rz, None),
+                        verdict,
                     )
                 )
             else:
@@ -1702,9 +1883,10 @@ def fusion_alternatives(
                 [_plan_launch(plan, device)],
                 predicted,
                 ("wrapper", cand, rz, plan),
+                verdict,
             )
         )
-    return alts, whys
+    return alts, whys, unsure
 
 
 # the supplier of a fusion decision's alternatives; the decision's owner may rebind it
@@ -1723,13 +1905,14 @@ def _arbitrated(
     whys: list[str],
     device: torch.device,
 ) -> tuple[Plan | None, str]:
-    """The fusion decision by measurement (MIXORDER_FP_PLAN.md 4b'): one
-    finalist per region, the model's first candidate that plans, against
-    Inductor's kernels for the region; the model only shortlisted.
+    """The fusion decision by measurement (MIXORDER_FP_PLAN.md 4b'): the
+    model's finalist, its first candidate that plans, against Inductor's
+    kernels for the region, or its top few when it is unsure; the model only
+    shortlisted, and every decision is recorded as its feedback.
     Inductor's kernels stand when the budget is spent, the decline naming
     it, and when a side is no Triton kernel the arbiter can run."""
     try:
-        alts, more = FUSION_ALTERNATIVES(
+        alts, more, unsure = FUSION_ALTERNATIVES(
             scheduler, snodes, base, renames, pending, sides, scored, device
         )
     except NotImplementedError as e:
@@ -1739,10 +1922,19 @@ def _arbitrated(
         return None, Decline(
             f"estimate: {text}; {'; '.join(whys)}", kind_of(whys and whys[0])
         )
-    if len(alts) > 2:
-        whys.append(f"shortlisted out: {', '.join(a.name for a in alts[2:])}")
-        alts = alts[:2]
-    arb = arbitrate(scheduler, alts, "fusion decision", device)
+    # one finalist unless the model is very unsure; then its top
+    # ARBITER_UNSURE_FINALISTS (a budgeted fallback)
+    sides_bytes = (
+        cost.base_bytes(base, cost.device_constants(device))[0] if base else 0.0
+    )
+    keep = 1 + (
+        ARBITER_UNSURE_FINALISTS if very_unsure(unsure, alts, sides_bytes) else 1
+    )
+    if len(alts) > keep:
+        whys.append(f"shortlisted out: {', '.join(a.name for a in alts[keep:])}")
+        alts = alts[:keep]
+    reason = "fusion decision" + (f", unsure of {', '.join(unsure)}" if unsure else "")
+    arb = arbitrate(scheduler, alts, reason, device, unsure)
     if arb.chosen is None or arb.chosen.payload is None:
         return None, Decline(
             f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
@@ -2365,7 +2557,9 @@ def lone_kernel_alternatives(
         kw: dict[str, Any] = {"inductor_only": False, "partition": proposed}
         cut, why_part = plan_or_decline(scheduler, snodes, **kw)
         if cut is not None:
-            alts.append(Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, [])))
+            alts.append(
+                Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, []), "take")
+            )
         else:
             log.debug("schedule_tree: partition of %s declined: %s", names, why_part)
     kw = {"inductor_only": True, "retile": True}
@@ -2374,7 +2568,9 @@ def lone_kernel_alternatives(
         m.startswith("retile:") for m in retiled.kernel.moves
     ):
         alts.append(
-            Alternative("retile", [_plan_launch(retiled, device)], 0.0, (kw, []))
+            Alternative(
+                "retile", [_plan_launch(retiled, device)], 0.0, (kw, []), "take"
+            )
         )
     else:
         for cand, kw2, moves in _digit_candidates(
@@ -2382,7 +2578,9 @@ def lone_kernel_alternatives(
         ):
             name = moves[0] if moves else "digit retile"
             alts.append(
-                Alternative(name, [_plan_launch(cand, device)], 0.0, (kw2, moves))
+                Alternative(
+                    name, [_plan_launch(cand, device)], 0.0, (kw2, moves), "take"
+                )
             )
     return alts, ""
 

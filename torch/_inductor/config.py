@@ -2499,6 +2499,12 @@ class triton:
     schedule_tree_arbiter_budget: int = int(
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_BUDGET", "8")
     )
+    # a file the arbiter appends one JSON record per decision to (the model's
+    # predicted order and verdicts, the measured times, the winner, whether
+    # the model agreed); every record also goes to trace_structured
+    schedule_tree_arbiter_log: str = os.environ.get(
+        "TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_LOG", ""
+    )
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}
