@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 import re
+import textwrap
 import unittest
 from unittest import mock
 
@@ -43,7 +44,7 @@ from torch._inductor.schedule_tree.structure import (
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import Placeholder, run_and_get_code
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
@@ -552,6 +553,270 @@ class TestScheduleTreeFusion(TestCase):
             self.assertFalse(
                 [w for w in whys if "internal" in w or "cannot override" in w], whys
             )
+
+    # ---- the compile-time arbiter (MIXORDER_FP_PLAN.md 4b')
+
+    class _FakeSched:
+        current_device = torch.device(GPU_TYPE)
+
+        def get_backend(self, device):
+            return object()
+
+    def _arbitrate(self, specs, timed=None, **patch):
+        """specs: name -> (ms, spills, predicted); the sources are the names,
+        the timer mocked (no kernel compiled), a fresh graph per call unless
+        `graph` is passed through patch."""
+        graph = patch.pop("graph", None) or _FakeGraph()
+        alts = [
+            fusion.Alternative(n, [fusion.Launch(n, [], [])], pred)
+            for n, (_, _, pred) in specs.items()
+        ]
+
+        def timer(scheduler, launches, device):
+            if timed is not None:
+                timed.append(launches[0].src)
+            ms, spills, _ = specs[launches[0].src]
+            return ms, spills
+
+        cfg = {
+            "triton.schedule_tree_arbiter": True,
+            "triton.schedule_tree_arbiter_budget": 100,
+            **patch,
+        }
+        with (
+            V.set_graph_handler(graph),
+            inductor_config.patch(cfg),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            return fusion.arbitrate(self._FakeSched(), alts)
+
+    def test_arbiter_deterministic_choice(self):
+        # the fastest wins
+        arb = self._arbitrate(
+            {"a": (1.0, 0, 5.0), "b": (0.5, 0, 9.0), "c": (0.9, 0, 1.0)}
+        )
+        self.assertEqual(arb.chosen.name, "b")
+        self.assertEqual(arb.why, "arbiter: a 1000.0 us, b 500.0 us, c 900.0 us -> b")
+        # a tie within the noise goes to the earliest in position (the
+        # default), whatever the model predicted
+        arb = self._arbitrate(
+            {"a": (1.01, 0, 5.0), "b": (1.00, 0, 1.0), "c": (1.02, 0, 3.0)}
+        )
+        self.assertEqual(arb.chosen.name, "a")
+        arb = self._arbitrate({"a": (1.05, 0, 5.0), "b": (1.00, 0, 1.0)})
+        self.assertEqual(arb.chosen.name, "b")
+        # a spilling alternative loses to a non-spilling one, however fast
+        arb = self._arbitrate({"a": (2.0, 0, 1.0), "b": (0.1, 4, 1.0)})
+        self.assertEqual(arb.chosen.name, "a")
+        self.assertIn("b 100.0 us (4 spills)", arb.why)
+        # all spilling: measured like any other
+        arb = self._arbitrate({"a": (2.0, 2, 1.0), "b": (0.1, 4, 1.0)})
+        self.assertEqual(arb.chosen.name, "b")
+        # one that fails to compile is out
+        arb = self._arbitrate({"a": (float("inf"), 0, 1.0), "b": (3.0, 0, 9.0)})
+        self.assertEqual(arb.chosen.name, "b")
+        # off: no choice, the reason named
+        arb = self._arbitrate(
+            {"a": (2.0, 0, 1.0), "b": (0.1, 0, 1.0)},
+            **{"triton.schedule_tree_arbiter": False},
+        )
+        self.assertIsNone(arb.chosen)
+        self.assertEqual(arb.why, "arbiter off")
+        # deterministic mode: no timing-dependent decision, the default stands
+        timed = []
+        arb = self._arbitrate(
+            {"a": (2.0, 0, 1.0), "b": (0.1, 0, 1.0)}, timed, deterministic=True
+        )
+        self.assertIsNone(arb.chosen)
+        self.assertEqual(
+            (arb.why, timed), ("arbiter: deterministic mode, a stands", [])
+        )
+
+    def test_arbiter_budget_and_cache(self):
+        graph = _FakeGraph()
+        timed = []
+        budget = {"triton.schedule_tree_arbiter_budget": 3, "graph": graph}
+        arb = self._arbitrate({"a": (1.0, 0, 1.0), "b": (0.5, 0, 1.0)}, timed, **budget)
+        self.assertEqual(arb.chosen.name, "b")
+        # the same alternatives again: a cache hit, nothing timed, no budget spent
+        arb = self._arbitrate({"a": (1.0, 0, 1.0), "b": (0.5, 0, 1.0)}, timed, **budget)
+        self.assertEqual(arb.chosen.name, "b")
+        self.assertEqual(timed, ["a", "b"])
+        with V.set_graph_handler(graph):
+            self.assertEqual(fusion._arbiter_state()["spent"], 2)
+        # one unit of budget left: the default and the best predicted of the
+        # new ones are compared, the rest named as not timed
+        arb = self._arbitrate(
+            {"a": (1.0, 0, 1.0), "c": (0.9, 0, 5.0), "d": (0.8, 0, 1.0)},
+            timed,
+            **budget,
+        )
+        self.assertEqual(arb.chosen.name, "d")
+        self.assertEqual(timed, ["a", "b", "d"])
+        self.assertIn("not timed (budget): c", arb.why)
+        # the budget spent: the default stands, the reason names the budget
+        arb = self._arbitrate({"a": (1.0, 0, 1.0), "e": (0.1, 0, 1.0)}, timed, **budget)
+        self.assertIsNone(arb.chosen)
+        self.assertIn("budget of 3 timed sequences spent (3 used): a stands", arb.why)
+        self.assertEqual(timed, ["a", "b", "d"])
+
+    @unittest.skipUnless(IS_H100, "the catalog shape is an H100 measurement")
+    def test_arbiter_decides_layer_norm_by_measurement(self):
+        # O_layer_norm_fwd_bwd_mo_off (the catalog, MIXORDER_FP_PLAN.md 3k):
+        # the LN backward pair, whose node form the integration tip measured
+        # 1.48x slower and the input-fix tip 1.63x faster than Inductor's
+        # kernels. Under the arbiter the model's finalist is timed as a
+        # sequence against Inductor's sequence for the region; whichever it
+        # picks, the compiled function must be no slower than Inductor's own
+        # (the measurement decided, and decided right end to end). Each timed
+        # sequence is checked to carry its kernels' own text (the codegen's:
+        # no second lowering, and Triton's compile cache serves the final
+        # compile of a winner) and Inductor's side to be more than one kernel.
+        from torch._inductor.runtime.benchmarking import benchmarker
+
+        x = torch.randn(
+            4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
+        )
+        w = torch.randn(4096, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(4096, device=GPU_TYPE, requires_grad=True)
+        dy = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn():
+            y = F.layer_norm(x.float(), (4096,), w, b, 1e-5).to(x.dtype)
+            return torch.autograd.grad(y, (x, w, b), dy)
+
+        ref = fn()
+        lengths = []
+        real = fusion._sequence_source
+
+        def checked(launches, device):
+            src = real(launches, device)
+            for i, l in enumerate(launches):
+                kernel = l.src[l.src.index("@triton.jit") :]
+                self.assertIn(
+                    kernel.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"), src
+                )
+                self.assertIn(f"triton_{i}.run(", src)
+            lengths.append(len(launches))
+            return src
+
+        logged = []
+        handler = logging.Handler()
+        handler.emit = lambda r: logged.append(r.getMessage())  # type: ignore[method-assign]
+        logger = logging.getLogger("torch._inductor.schedule_tree.fusion")
+        logger.addHandler(handler)
+        level = logger.level
+        logger.setLevel(logging.DEBUG)
+        times = {}
+        try:
+            for mode, patch in (
+                ("inductor", {"triton.schedule_tree_fusion": False}),
+                (
+                    "arbiter",
+                    {
+                        "triton.schedule_tree_mode": "take_all",
+                        "triton.schedule_tree_arbiter": True,
+                        "triton.schedule_tree_arbiter_budget": 16,
+                    },
+                ),
+            ):
+                torch._dynamo.reset()
+                fusion.shadow_log.clear()
+                patch = {
+                    "triton.mix_order_reduction": False,
+                    "force_disable_caches": True,
+                    **patch,
+                }
+                with (
+                    inductor_config.patch(patch),
+                    mock.patch.object(fusion, "_sequence_source", checked),
+                ):
+                    cfn = torch.compile(fn, fullgraph=False)
+                    out, _ = run_and_get_code(cfn)
+                    for o, r in zip(out, ref):
+                        self.assertEqual(o, r, rtol=5e-2, atol=5e-1)
+                    times[mode] = benchmarker.benchmark_gpu(cfn, rep=100)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+        arbitrated = [m for m in logged if "arbiter (fusion decision):" in m]
+        self.assertTrue(arbitrated, logged[-5:])
+        self.assertIn(" -> ", arbitrated[0])
+        self.assertGreaterEqual(max(lengths, default=0), 2, lengths)
+        self.assertLessEqual(
+            times["arbiter"], 1.05 * times["inductor"], (times, arbitrated)
+        )
+
+    @unittest.skipUnless(IS_H100, "the catalog shape is an H100 measurement")
+    def test_arbiter_pins_the_measured_config(self):
+        # The arbiter times a kernel under a benchmark name; its final codegen
+        # compiles the same text under its own and would autotune again (the
+        # 8-vs-1-warp flip seen across processes). The measured config is
+        # pinned in config.autotune_lookup_table under Inductor's name-agnostic
+        # key, so in each fresh process every final kernel the arbiter timed
+        # runs the config it measured (in the parent or its compile workers),
+        # and two processes agree on the plan and on the configs.
+        import json
+        import subprocess
+        import sys
+
+        script = textwrap.dedent(
+            """
+            import gc, json, re
+            import torch, torch.nn.functional as F
+            import torch._inductor.config as cfg
+            from torch._inductor.runtime.triton_heuristics import CachingAutotuner, generate_lookup_hash_from_source_code
+            from torch._inductor.utils import run_and_get_code
+            x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            w = torch.randn(4096, device="cuda", requires_grad=True)
+            b = torch.randn(4096, device="cuda", requires_grad=True)
+            dy = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+            def fn():
+                y = F.layer_norm(x.float(), (4096,), w, b, 1e-5).to(x.dtype)
+                return torch.autograd.grad(y, (x, w, b), dy)
+            patch = {"triton.schedule_tree_fusion": True, "triton.schedule_tree_mode": "take_all", "triton.mix_order_reduction": False,
+                     "triton.schedule_tree_arbiter": True, "triton.schedule_tree_arbiter_budget": 16, "force_disable_caches": True}
+            with cfg.patch(patch):
+                _, codes = run_and_get_code(torch.compile(fn, fullgraph=False))
+            names = [m for c in codes for m in re.findall(r"(triton_\\w+)\\.run\\(", c)]
+            final, pinned = {}, 0
+            for at in gc.get_objects():
+                try:
+                    if not isinstance(at, CachingAutotuner) or not at.launchers:
+                        continue
+                except ReferenceError:  # a dead weak proxy among the objects
+                    continue
+                name = at.fn.__name__
+                if re.fullmatch(r"triton_\\d+", name):
+                    continue  # the arbiter's own benchmark modules
+                c = at.launchers[0].config
+                final[name] = [dict(c.kwargs), c.num_warps, c.num_stages]
+                pin = cfg.autotune_lookup_table.get(generate_lookup_hash_from_source_code(str(at.size_hints), at.fn.src))
+                if pin is not None:
+                    pinned += 1
+                    want = [{k: v for k, v in pin.items() if k not in ("num_warps", "num_stages")}, pin["num_warps"], pin["num_stages"]]
+                    assert want == final[name], (name, final[name], pin)
+            print("RESULT " + json.dumps({"names": names, "final": final, "pinned": pinned, "pins": len(cfg.autotune_lookup_table)}))
+            """
+        )
+        runs = []
+        for _ in range(2):
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+            self.assertTrue(lines, proc.stderr[-3000:])
+            runs.append(json.loads(lines[0][len("RESULT ") :]))
+        first, second = runs
+        self.assertGreaterEqual(first["pins"], 2, first)
+        self.assertGreaterEqual(
+            first["pinned"], 1, first
+        )  # the winner's kernels run the measured config
+        self.assertEqual(sorted(first["names"]), sorted(second["names"]))
+        self.assertEqual(first["final"], second["final"])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):

@@ -2483,6 +2483,22 @@ class triton:
     # schedule_tree.fusion.shadow_log, for the census, the catalog and the
     # tests. Off, a compile retains no IR.
     schedule_tree_shadow_log: bool = False
+    # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
+    # tree proposes (a pair that changes the kernel set) is decided by timing
+    # the region's complete kernel sequences (Inductor's kernels for the
+    # region vs the model's finalist, finalizes and epilogues included) at
+    # compile time, at hint sizes on random inputs; the cost model only
+    # prunes and shortlists, an inconclusive timing keeps Inductor's kernels,
+    # and deterministic mode takes no timing-dependent decision. No guards,
+    # no recompiles: the choice is baked into the schedule.
+    schedule_tree_arbiter: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER", "0") == "1"
+    )
+    # sequences the arbiter may time per graph (their Triton compiles and a
+    # do_bench each; a repeat is cached); past it Inductor's kernels stand
+    schedule_tree_arbiter_budget: int = int(
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_BUDGET", "8")
+    )
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}

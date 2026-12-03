@@ -6225,6 +6225,43 @@ class SIMDScheduling(BaseScheduling):
     def ready_to_flush(self) -> bool:
         return False
 
+    def kernel_from_nodes(
+        self, nodes, coalesce_analysis: CoalesceVarAnalysis | None = None
+    ):
+        """The kernel a non-template node set codegens as, with its body
+        generated but its source not yet emitted (its args name the graph's
+        buffers), the node schedule, and the ops' config patches its codegen
+        runs under."""
+        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
+        node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
+        if (
+            coalesce_analysis is None
+            and torch._inductor.config.triton.coalesce_tiling_analysis
+        ):
+            from torch._inductor.tiling_utils import analyze_memory_coalescing_for_nodes
+
+            coalesce_analysis = analyze_memory_coalescing_for_nodes(nodes)
+        features = SIMDKernelFeatures(
+            node_schedule, numel, rnumel, coalesce_analysis=coalesce_analysis
+        )
+        tiling, tiling_scores = self.get_tiling_and_scores(
+            node_schedule,
+            numel,
+            rnumel,
+            features.coalesce_analysis,
+        )
+        kernel_kwargs: dict[str, Any] = {}
+        self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
+        kernel = self.kernel_type(
+            tiling,
+            features=features,
+            tiling_scores=tiling_scores,
+            **kernel_kwargs,
+        )
+        self.codegen_node_schedule_with_kernel(node_schedule, kernel)
+        # Collect config_patches from operations
+        return kernel, node_schedule, self._collect_config_patches(node_schedule)
+
     def generate_kernel_code_from_nodes(
         self,
         nodes,
@@ -6233,37 +6270,7 @@ class SIMDScheduling(BaseScheduling):
         coalesce_analysis: CoalesceVarAnalysis | None = None,
     ):
         if not any(n.is_template() for n in nodes):
-            _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
-            node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
-            if (
-                coalesce_analysis is None
-                and torch._inductor.config.triton.coalesce_tiling_analysis
-            ):
-                from torch._inductor.tiling_utils import (
-                    analyze_memory_coalescing_for_nodes,
-                )
-
-                coalesce_analysis = analyze_memory_coalescing_for_nodes(nodes)
-            features = SIMDKernelFeatures(
-                node_schedule, numel, rnumel, coalesce_analysis=coalesce_analysis
-            )
-            tiling, tiling_scores = self.get_tiling_and_scores(
-                node_schedule,
-                numel,
-                rnumel,
-                features.coalesce_analysis,
-            )
-            kernel_kwargs: dict[str, Any] = {}
-            self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
-            kernel = self.kernel_type(
-                tiling,
-                features=features,
-                tiling_scores=tiling_scores,
-                **kernel_kwargs,
-            )
-            self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-            # Collect config_patches from operations
-            config_patches = self._collect_config_patches(node_schedule)
+            kernel, _, config_patches = self.kernel_from_nodes(nodes, coalesce_analysis)
             config_patches["benchmark_kernel"] = benchmark_kernel
             with (
                 config.patch(**config_patches),
