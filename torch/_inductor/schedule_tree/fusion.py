@@ -138,6 +138,10 @@ class ShadowRecord:
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
     estimate: str = ""  # the fusion decision's decision text, when the post-pass chose
+    # the cost model's inputs per autotune candidate of this kernel (config,
+    # programs, allocated tile, warps, step bytes): what modelcheck compares
+    # with the compiled kernel's winning config and launch
+    model: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -229,6 +233,26 @@ def _shadow_tree_record(
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
         )
+    model: list[dict[str, Any]] = []
+    scheduler = getattr(V.graph, "scheduler", None)
+    if scheduler is not None:
+        try:
+            model = [
+                {
+                    "config": dict(k.config),
+                    "programs": k.programs,
+                    "realized_tile": k.realized_tile,
+                    "realized_warps": k.realized_warps,
+                    "step_bytes": k.step_bytes,
+                    "fill": k.fill,
+                    "state_bytes": k.state_bytes,
+                }
+                for k in cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
+            ]
+        except Exception:
+            log.debug(
+                "schedule_tree: no model facts for %s", kernel_name, exc_info=True
+            )
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
@@ -236,6 +260,7 @@ def _shadow_tree_record(
         idempotent=idempotent,
         realizer=realizer,
         fingerprint=fingerprint,
+        model=model,
         tree=plan.kernel.show(),
         program=plan.emitter.p,
         opaque=sum(a.opaque for m in plan.kernel.members for a in m.accesses),

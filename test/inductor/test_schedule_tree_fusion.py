@@ -2247,6 +2247,70 @@ class TestScheduleTreeFusion(TestCase):
         dram = dataclasses.replace(k, reread_footprint=0.0)
         self.assertEqual(cost.reread_cost(dram, dev), (64 * mb, 3))
 
+    def test_model_inputs_match_compiled_kernels(self):
+        # the cost model's inputs against the compiled kernel (plan 3o): for
+        # the tree kernels of T6 (the chunked node form: Inductor's mix-order
+        # list with RSPLIT_SIZE, 4 warps) and T1 nestedoff (the looped
+        # generalized kernel), the winning autotune config is among the
+        # model's candidates and the model's programs for it equal the
+        # launch grid, its warps the config's; a spilling kernel the state
+        # guard passed is a mismatch. Each of the input bugs of plan 3j
+        # (lanes for programs, the primary for the pick, a tile's double
+        # count) would have failed this. Q2a is a known gap (the census
+        # check names it): Inductor's add_persistent_rblock config is in the
+        # emitted list and not in the model's
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.schedule_tree import modelcheck
+
+        def t1(x, w, G=32):
+            var = x.pow(2).mean(-1, keepdim=True)
+            y = x * (var + 1e-6).rsqrt() * w
+            B, D = x.shape
+            return y.view(B, D // G, G).abs().amax(-1)
+
+        cases = [
+            (
+                t6_rms_col,
+                (
+                    torch.randn(32768, 768, device=GPU_TYPE),
+                    torch.randn(768, device=GPU_TYPE),
+                ),
+            ),
+            (
+                t1,
+                (
+                    torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16),
+                    torch.randn(4096, device=GPU_TYPE, dtype=torch.bfloat16),
+                ),
+            ),
+        ]
+        for fn, args in cases:
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            patch = {
+                "triton.schedule_tree_mode": "additive",
+                "triton.nested_reduction": False,
+            }
+            with inductor_config.patch(patch):
+                _, codes = run_and_get_code(torch.compile(fn), *args)
+            records = [
+                r
+                for r in fusion.shadow_log
+                if r.status in ("tree", "tree_fused") and r.model
+            ]
+            self.assertTrue(records, [r.why for r in fusion.shadow_log])
+            facts: dict[str, dict] = {}
+            for code in codes:
+                if "async_compile.triton(" not in code:
+                    continue
+                mod = PyCodeCache.load(code)
+                mod.benchmark_compiled_module(mod.get_args(), times=1, repeat=1)
+                torch.cuda.synchronize()
+                facts.update(modelcheck.compiled_facts(mod, records))
+            self.assertTrue(facts, [r.kernel_name for r in records])
+            mismatches = modelcheck.compare(records, facts)
+            self.assertFalse(mismatches, "\n".join(mismatches))
+
     def test_guard_latency_t6_bf16(self):
         # T6 in bf16 (32768 x 768): the looped split construction's bytes
         # halve against fp32 but its two dependent passes' round trips do not
