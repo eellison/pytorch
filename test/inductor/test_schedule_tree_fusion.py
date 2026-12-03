@@ -1988,6 +1988,54 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
         self.assertNotIn("finalize kernels", fused[0].estimate)
 
+    def test_coalescing_keeps_the_constant_offset(self):
+        # Astra's audit #3: the sector simulation started every address at
+        # zero, so A[16 i] and A[16 i + 8] (fp32: a sector per lane each)
+        # fused looked like one sector set and the pair's input priced at
+        # half its sectors. Forced through the seam: the fused kernel's
+        # amplification of the input is the sides' (8), not 4
+        x = torch.randn(1 << 20, 16, device=GPU_TYPE)
+
+        def fn(x):
+            return x[:, 0].sum(), x[:, 8] * 3
+
+        with mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}):
+            _, _, fused, _ = self._decision(fn, (x,), "take_all")
+        self.assertTrue(fused, "no fused record")
+        amps = fused[0].model[0]["amps"]
+        self.assertEqual(amps.get("arg0_1"), 8.0, (fused[0].estimate, amps))
+
+    def test_step_bytes_are_each_loads_own_lanes(self):
+        # Astra's audit #5: every load took the widest member's tile, so a
+        # 128-lane row load beside nine per-row scalars was priced at ten
+        # full tiles a step (5120 B per row instead of 548), 7.5x the bytes
+        # in flight and no starvation. Each load now spans the lanes its
+        # own address spans in a step
+        n = 8192
+        x = torch.randn(n, 128, device=GPU_TYPE)
+        scalars = [torch.randn(n, device=GPU_TYPE) for _ in range(9)]
+
+        def fn(x, *ss):
+            y = x
+            for s_ in ss:
+                y = y * s_.view(-1, 1)
+            return y
+
+        _, names, _, _ = self._decision(fn, (x, *scalars), "replace")
+        recs = [r for r in fusion.shadow_log if r.status == "tree" and r.model]
+        self.assertTrue(recs, names)
+        m = recs[0].model[0]
+        rows = int(m["config"].get("YBLOCK", m["config"].get("XBLOCK", 1)))
+        per_row = m["step_bytes"] / max(
+            1, m["realized_tile"] / 128 if m["realized_tile"] >= 128 else rows
+        )
+        self.assertLess(
+            per_row, 1024, (m["config"], m["step_bytes"], m["realized_tile"])
+        )
+        self.assertGreater(
+            per_row, 512, (m["config"], m["step_bytes"], m["realized_tile"])
+        )
+
     def test_model_inputs_match_compiled_kernels(self):
         # the cost model's inputs against the compiled kernel (plan 3o): for
         # the tree kernels of T6 (the chunked node form: Inductor's mix-order

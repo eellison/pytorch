@@ -228,6 +228,9 @@ class KernelCost:
     # generalized lowering's one nest per reduction level); priced by
     # `reread_cost` from where the row sits between the passes
     reread_bytes: float = 0.0
+    # buf -> sectors per sector's worth before the completed-store discount
+    # (the check reads these against the compiled layout)
+    raw_amps: dict[str, float] = dataclasses.field(default_factory=dict)
 
     @property
     def bytes(self) -> float:
@@ -712,7 +715,9 @@ def _components(rtype: str | None) -> int:
         return 0
     if rtype.startswith("welford"):
         return 3
-    if rtype in ("argmax", "argmin"):
+    # an argreduce carries (value, index) in every spelling (argmax,
+    # argmax_value, argmax_with_value); an online softmax (max, sum)
+    if rtype.startswith(("argmax", "argmin", "online_softmax")):
         return 2
     return 1
 
@@ -820,9 +825,18 @@ def kernel_costs(
         index (a broadcast's missing var spans none), the whole buffer for an
         opaque or gathered index."""
         numel = hint(V.graph.get_numel(acc.buf))
-        if acc.opaque or acc.indirect:
+        if acc.opaque and not acc.indirect:
             return numel
-        vs = [v for v in m.vars if v in acc.index.free_symbols]
+        # a gather executes once per lane of its member (a cross entropy's
+        # 8192 picks of a 4 GB logits buffer are 8192 elements, not 4 GB:
+        # the side kernel at x132 waves priced 540 GB); the vars its
+        # indirect value depends on are not in the address, so every var
+        # counts (Astra #2: A[index[i]] is not one element)
+        vs = (
+            list(m.vars)
+            if acc.indirect
+            else [v for v in m.vars if v in acc.index.free_symbols]
+        )
         return min(numel, math.prod(hint(m.ranges[v]) for v in vs) if vs else 1)
 
     dev = device_constants(_device_of(kernel))
@@ -885,30 +899,12 @@ def kernel_costs(
         def index_of(m: Member, atom: str) -> Any:
             return real.member_indices.get((m.name, atom)) or real.indices.get(atom)
 
-        def sectors_of(m: Member, acc: Any) -> tuple[OrderedSet[int], int] | None:
-            """The distinct 32-byte sectors the addresses of one tile step
-            touch and the elements it loads (the access's address function,
-            a stride per digit of each var and the digit's slot (dim //
-            divisor) % length, over every blocked dim's coordinates); None
-            for an access priced at one sector per element's worth (opaque,
-            gathered, a broadcast along every blocked dim: a per-row scalar
-            is resident). Order-free (a 32-lane group split 16 x 2 across
-            two dims is covered whole, Q1), digit-aware (sum_30fd's channel
-            on x's slowest digit is a sector per element under any XBLOCK,
-            x16; Q2b's rows along x coalesce); modulo and floor digits count
-            as the addresses they make. The tile is capped at 4096
-            coordinates (the blocks halved largest first), enough for any
-            sector run."""
-            # a read that links no members is opaque to structure and still
-            # priced by its own terms (Q1's input, read by one member of
-            # each side kernel: a stride-2 pair of loads)
-            if acc.indirect or not (acc.terms or acc.priced):
-                return None
-            elem = V.graph.get_dtype(acc.buf).itemsize
-            # the address function: each term is stride x ((v // lo) % n)
-            # of its var's value, and a var's value is its atoms' slots
-            # (dim // divisor) % length at their digit weights (a 32-group
-            # split 16 x 2 over two dims is one var: Q1 reads it whole)
+        def address_terms(m: Member, acc: Any) -> tuple[list[Any], OrderedSet[str]]:
+            """The address function of an access: each term is stride x
+            ((v // lo) % n) of its var's value, and a var's value is its
+            atoms' slots (dim // divisor) % length at their digit weights (a
+            32-group split 16 x 2 over two dims is one var: Q1 reads it
+            whole); with the dims the terms span."""
             terms = []
             dims_used: OrderedSet[str] = OrderedSet()
             for t in acc.terms or acc.priced:
@@ -930,6 +926,50 @@ def kernel_costs(
                 lo = hint(t.lo)
                 n = (hint(t.hi) // lo) if t.hi is not None else None
                 terms.append((hint(t.stride), lo, n, weights))
+            return terms, dims_used
+
+        def step_lanes(m: Member, acc: Any) -> int | None:
+            """The lanes one step of the program gives an access: a grid
+            dim's step block, a looped reduce dim's block, a persistent
+            reduce dim's extent, over the dims its address spans; None
+            when the address is not read (a gather, an opaque read). A
+            per-row scalar beside a 128-lane load is one lane, not 128
+            (Astra #5: nine scalars priced at the widest member's tile put
+            7.5x the bytes in flight and hid the latency veto)."""
+            if acc.indirect or not (acc.terms or acc.priced):
+                return None
+            _, dims = address_terms(m, acc)
+            lanes = 1
+            for d in dims:
+                if prefix_is_reduction(d) and d not in looped:
+                    lanes *= extents[d]
+                elif prefix_is_reduction(d):
+                    lanes *= min(extents[d], block(d))
+                else:
+                    lanes *= min(extents[d], step_block(d))
+            return lanes
+
+        def sectors_of(m: Member, acc: Any) -> tuple[OrderedSet[int], int] | None:
+            """The distinct 32-byte sectors the addresses of one tile step
+            touch and the elements it loads (the access's address function,
+            a stride per digit of each var and the digit's slot (dim //
+            divisor) % length, over every blocked dim's coordinates); None
+            for an access priced at one sector per element's worth (opaque,
+            gathered, a broadcast along every blocked dim: a per-row scalar
+            is resident). Order-free (a 32-lane group split 16 x 2 across
+            two dims is covered whole, Q1), digit-aware (sum_30fd's channel
+            on x's slowest digit is a sector per element under any XBLOCK,
+            x16; Q2b's rows along x coalesce); modulo and floor digits count
+            as the addresses they make. The tile is capped at 4096
+            coordinates (the blocks halved largest first), enough for any
+            sector run."""
+            # a read that links no members is opaque to structure and still
+            # priced by its own terms (Q1's input, read by one member of
+            # each side kernel: a stride-2 pair of loads)
+            if acc.indirect or not (acc.terms or acc.priced):
+                return None
+            elem = V.graph.get_dtype(acc.buf).itemsize
+            terms, dims_used = address_terms(m, acc)
             digits = terms
             # the coordinates one program touches around a step: a grid
             # dim's block; a reduce dim's whole extent, its tile at once and
@@ -954,7 +994,10 @@ def kernel_costs(
             points = 0
             for coords in itertools.product(*(range(spans[d]) for d in names)):
                 at = dict(zip(names, coords))
-                addr = 0
+                # the constant offset stays: A[16 i] and A[16 i + 8] touch
+                # distinct sectors (Astra #3: dropped, two such loads fused
+                # looked like one stream and a 172 MB candidate priced 140)
+                addr = hint(acc.const) if acc.const is not None else 0
                 for stride, lo, n, weights in terms:
                     v = sum(
                         w * ((at.get(d, 0) // divisor) % length)
@@ -992,6 +1035,7 @@ def kernel_costs(
         # them), one spelling shared by members is one; the bytes are the
         # spellings' elements together, no more than the buffer (pigeonhole)
         domains: dict[tuple[str, bool], dict[str, int]] = {}
+        load_lanes: dict[str, int] = {}  # buf -> the lanes a step gives its loads
         # buf -> (index spelling -> its step's sectors and elements)
         touches: dict[tuple[str, bool], dict[str, tuple[OrderedSet[int], int]]] = {}
         copies: dict[str, int] = {}
@@ -1017,6 +1061,10 @@ def kernel_costs(
                 elems = domain(m, acc)
                 touch = sectors_of(m, acc)
                 a = amp_of([touch] if touch else [], V.graph.get_dtype(buf).itemsize)
+                if not acc.is_write:
+                    sl = step_lanes(m, acc)
+                    if sl is not None:
+                        load_lanes[buf] = max(load_lanes.get(buf, 0), sl)
                 if m.replicated and not acc.is_write:
                     # the held move: a member replicated along the grid reads
                     # its inputs once per program along its replicated atoms,
@@ -1066,6 +1114,7 @@ def kernel_costs(
                     per_nest[nest] = max(per_nest.get(nest, 0), elems)
         loads: dict[str, tuple[int, float]] = {}
         stores: dict[str, tuple[int, float]] = {}
+        raw_amps: dict[str, float] = {}
         for (buf, store), spellings in domains.items():
             numel = hint(V.graph.get_numel(buf))
             itemsize = V.graph.get_dtype(buf).itemsize
@@ -1073,6 +1122,7 @@ def kernel_costs(
             if not store:
                 nbytes = int(nbytes * (1 + (copies.get(buf, 1) - 1) / L2_REREAD))
             amp = amp_of(list(touches.get((buf, store), {}).values()), itemsize)
+            raw_amps[buf] = amp
             covered = sum(spellings.values()) >= numel
             if store and covered and numel * itemsize <= STORE_COMPLETED_BYTES:
                 amp = 1 + (amp - 1) * STORE_SECTOR_COMPLETED
@@ -1170,21 +1220,22 @@ def kernel_costs(
             if m_alloc > allocated:
                 allocated, active = m_alloc, m_active
         fill = active / max(allocated, 1)
-        step_bytes = float(active * sum(V.graph.get_dtype(b).itemsize for b in loads))
+        # a step's bytes: each load at the lanes its own address spans in a
+        # step (a per-row scalar is one lane), the widest member's active
+        # lanes for a load whose address is not read
+        step_bytes = float(
+            sum(
+                min(active, load_lanes.get(b, active)) * V.graph.get_dtype(b).itemsize
+                for b in loads
+            )
+        )
         programs = (
             math.prod(programs_along(g.dim.name) for g in real.grid) if real.grid else 1
         )
-        if os.environ.get("ST_COST_DEBUG"):
-            print(
-                f"cost {name}: cfg={cfg} numel={numel} extents={extents}"
-                f" live={live} phases={phases} red={n_red} tile={tile}"
-                f" persistent={plan.persistent} generalized={plan.generalized} chunk={chunk}"
-                f" min_blocks={plan.min_blocks} looped={sorted(looped)} tile_blocks={plan.tile_blocks}"
-                f" allocated={allocated} active={active} fill={fill:.2f}"
-                f" step_bytes={step_bytes} programs={programs} (lanes {real.programs})"
-                f" reread={reread / 2**20:.1f}MB footprint={footprint / 2**20:.1f}MB"
-            )
-        return KernelCost(
+        trips = math.prod(
+            -(-extents[d] // max(1, block(d))) for d in looped if d in extents
+        )
+        kc = KernelCost(
             name,
             loads,
             stores,
@@ -1200,6 +1251,7 @@ def kernel_costs(
             tile,
             realized_tile=allocated,
             realized_warps=int(cfg.get("num_warps", 0)),
+            raw_amps=raw_amps,
             step_bytes=step_bytes,
             fill=fill,
             reread_footprint=footprint,
@@ -1210,6 +1262,21 @@ def kernel_costs(
             finalize_launches=len(partial_bufs) if node else 0,
             reread_bytes=reread,
         )
+        if os.environ.get("ST_COST_DEBUG"):
+            print(
+                f"cost {name}: cfg={cfg} numel={numel} extents={extents}"
+                f" live={live} phases={phases} red={n_red} tile={tile}"
+                f" persistent={plan.persistent} generalized={plan.generalized} chunk={chunk}"
+                f" min_blocks={plan.min_blocks} looped={sorted(looped)} tile_blocks={plan.tile_blocks}"
+                f" allocated={allocated} active={active} fill={fill:.2f}"
+                f" step_bytes={step_bytes} programs={programs} (lanes {real.programs})"
+                f" reread={reread / 2**20:.1f}MB footprint={footprint / 2**20:.1f}MB"
+                f" state={kc.state_bytes // 1024}KB resident/sm={resident_per_sm(kc, dev)}"
+                f" resident={resident_programs(kc, dev)} in_flight={in_flight_bytes(kc, dev) / 2**10:.0f}KB"
+                f" starvation={starvation(kc, dev):.2f} wave={wave(kc, dev):.2f}"
+                f" time={time_bytes(kc, dev) / 2**20:.1f}MB"
+            )
+        return kc
 
     costs = [cost_under(c) for c in configs]
     if os.environ.get("ST_COST_DEBUG") and len(costs) > 1:
@@ -1251,9 +1318,8 @@ def _emitted_configs(
     Inductor-shaped kernel's is Inductor's own list (its reduction,
     persistent reduction or pointwise heuristic); the empty config when no
     list applies (the realization's blocks and the table estimate stand)."""
-    members = kernel.members
-    n_red = sum(1 for m in members if m.is_reduction)
-    loads = OrderedSet([a.buf for m in members for a in m.accesses if not a.is_write])
+    n_red = _reduction_count(kernel)
+    loads = _load_buffers(kernel)
     # the emitter's predicate (heuristics_decorator): a kernel with reduce
     # trees is inside_reduction whatever its members' kinds (the tiny-member
     # pair's pointwise over 64 x 640 loops a tree with no reduction)
@@ -1277,6 +1343,44 @@ def _emitted_configs(
     return _inductor_list(real, plan, extents, kernel) or [{}]
 
 
+def _reduction_count(kernel: Kernel) -> int:
+    """The reductions the emitted kernel counts (the emitter's
+    Program.n_reductions): members that reduce the same operands the same
+    way over the same atoms share one reduction op (var_mean's two outputs
+    are one welford), so the count is the distinct folds, not the reducing
+    members."""
+    folds = OrderedSet(
+        [
+            (
+                m.rtype,
+                tuple(m.reduced),
+                tuple(sorted(a.buf for a in m.accesses if not a.is_write)),
+            )
+            for m in kernel.members
+            if m.is_reduction
+        ]
+    )
+    return len(folds)
+
+
+def _load_buffers(kernel: Kernel) -> OrderedSet[str]:
+    """The buffers the emitted kernel loads (the emitter's num_load: its
+    Program's distinct Loads): the members' reads less the buffers a member
+    writes, whose values the lowering forwards (var_mean_84dec355d0a4's
+    four in-kernel intermediates counted as loads put the model's
+    num_load at Inductor's register_intensive threshold and its list apart
+    from the emitted one)."""
+    written = OrderedSet([b for m in kernel.members for b in m.write_bufs])
+    return OrderedSet(
+        [
+            a.buf
+            for m in kernel.members
+            for a in m.accesses
+            if not a.is_write and a.buf not in written
+        ]
+    )
+
+
 def _inductor_list(
     real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel
 ) -> list[dict[str, int]]:
@@ -1290,7 +1394,6 @@ def _inductor_list(
     from ..runtime.hints import DeviceProperties
     from .triton_emit import kernel_meta_for_configs
 
-    members = kernel.members
     try:
         hints = {d.name: next_power_of_2(extents[d.name]) for d in real.dims}
         if plan.persistent_hint is not None:
@@ -1301,10 +1404,8 @@ def _inductor_list(
             p.startswith("r") and p not in ("r0_", "r1_") for p in hints
         ):
             return []
-        n_red = sum(1 for m in members if m.is_reduction)
-        loads = OrderedSet(
-            [a.buf for m in members for a in m.accesses if not a.is_write]
-        )
+        n_red = _reduction_count(kernel)
+        loads = _load_buffers(kernel)
         meta = kernel_meta_for_configs(real, len(loads), n_red)
         hint = meta["reduction_hint"]
         if meta.get("no_x_dim"):
