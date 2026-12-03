@@ -2718,12 +2718,17 @@ class TestScheduleTreeFusion(TestCase):
                 ("grid_reduce" in m and ("fails" in m or "under the margin" in m))
                 or "under a wave of" in m
                 or ("rejected" in m and "collapsed:" in m)
+                or ("rejected" in m and "invariant:" in m)
                 for m in cm.output
             ),
             [
                 m[:300]
                 for m in cm.output
-                if "estimate" in m or "fused" in m or "collapsed" in m or "wave" in m
+                if "estimate" in m
+                or "fused" in m
+                or "collapsed" in m
+                or "wave" in m
+                or "invariant" in m
             ][:4],
         )
         # the split plan is the one declined; the held move may offer another
@@ -3086,14 +3091,16 @@ class TestScheduleTreeFusion(TestCase):
             declined,
         )
         self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
-        # the forced collapse: the guards and the margin lifted, and the
-        # planner's own collapse rule (fusion._collapsed) out of the way
+        # the forced collapse: the guards and the margin lifted, the planner's
+        # own collapse rule (fusion._collapsed) out of the way, and the
+        # emission invariant that refuses a 4-program launch over 262144
+        # columns per member (grid_not_collapsed) off for this call alone
         with mock.patch.object(fusion, "COLLAPSED_WORK", 1 << 62):
             out, names, fused, _ = self._decision(
                 f,
                 (x,),
                 "additive",
-                patch=patch,
+                patch={**patch, "triton.schedule_tree_invariants": False},
                 attrs={"GUARDS": ("amplification", "state"), "MARGIN": 0.0},
             )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
@@ -4785,6 +4792,7 @@ class TestScheduleTreeFusion(TestCase):
                 ("fails" in m and "occupancy (1 programs" in m)
                 or "inside 1 programs under a wave of" in m
                 or "collapsed: 1 programs" in m
+                or "invariant: grid_not_collapsed: 1 programs" in m
                 for m in cm.output
             ),
             [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
@@ -5272,7 +5280,13 @@ class TestScheduleTreeFusion(TestCase):
         # it is read after the mutation
         ref = f(*[a.clone() for a in args])
         torch._dynamo.reset()
-        with unittest.mock.patch.object(fusion, "realize_candidate", hook):
+        # the observable is the lowering of the one-program pair; the
+        # emission invariant that refuses that launch (grid_not_collapsed: 1
+        # program over 65536) is off for this compile alone
+        with (
+            unittest.mock.patch.object(fusion, "realize_candidate", hook),
+            inductor_config.patch({"triton.schedule_tree_invariants": False}),
+        ):
             out = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])
         self._close(out, ref, dict(rtol=1e-5, atol=1e-5))
         two_loops = [p for p in plans if len(p[0]) >= 2 and len(p[1]) >= 2]
@@ -8763,6 +8777,161 @@ program ema grid [a0[64]] dims [a0[64], a1[128], a2[256]]
         n = loopir.uses(prog.body)
         self.assertEqual((n[v[0]], n[v[1]], n[v[5]], n[v[6]]), (1, 1, 1, 1))
         self.assertEqual(n[v[7]], 1)
+
+
+class TestInvariants(TestCase):
+    """The emission invariants (agent_space/INVARIANTS.md) on hand-built
+    programs and realizations: each check fires on its class and stays quiet
+    on a sound kernel."""
+
+    def _prog(self, index, ws=None, ws_dtype=torch.float32):
+        from torch._inductor.schedule_tree.loopir import (
+            Dim,
+            GridDim,
+            Index,
+            Load,
+            Param,
+            Partial,
+            Program,
+            Store,
+            Value,
+        )
+
+        x = Dim("x", 4096)
+        prog = Program("k", [x], grid=[GridDim(x, 64)])
+        prog.indices = [Index("x0", x)]
+        a = Param("in_ptr0", "in", torch.float32, [4096])
+        out = Param("out_ptr0", "out", torch.float32, [4096])
+        prog.params = [a, out]
+        v = Value(1, torch.float32, (x,))
+        prog.body = [
+            Load(a, index, None, 0.0, v),
+            Store(out, prog.indices[0].sym, v, None),
+        ]
+        if ws is not None:
+            w = Param(ws, "workspace", ws_dtype, [64, 1])
+            prog.params.append(w)
+            prog.partials["buf1"] = Partial("buf1", w, "sum", torch.float32)
+            prog.body.append(
+                Store(w, prog.indices[0].sym, Value(2, torch.bfloat16, (x,)), None)
+            )
+        return prog
+
+    def _real(self, **plan):
+        from torch._inductor.schedule_tree.realization import InductorPlan, Realization
+
+        ip = InductorPlan({"x": 4096}, {}, False, **plan)
+        return Realization([], {}, 64, {}, ip, [], OrderedSet())
+
+    def test_symbols_bound(self):
+        from torch._inductor.schedule_tree import invariants
+
+        with V.set_graph_handler(_FakeGraph()):
+            prog = self._prog(sympy.Symbol("i_x0", integer=True, nonnegative=True))
+            self.assertEqual(
+                invariants.symbols_bound(
+                    None, self._real(), prog, "x0 = xindex", [], None
+                ),
+                [],
+            )
+            leak = sympy.Symbol("i_l0", integer=True, nonnegative=True)
+            bad = self._prog(prog.indices[0].sym + 672 * leak)
+            found = invariants.symbols_bound(
+                None, self._real(), bad, "tl.load(in_ptr1 + (x0 + 672*i_l0))", [], None
+            )
+            self.assertEqual(len(found), 2, found)
+            self.assertIn("i_l0 is not bound", found[0])
+            self.assertIn("['i_l0']", found[1])
+
+    def test_aranges_pow2(self):
+        from torch._inductor.schedule_tree import invariants
+
+        with V.set_graph_handler(_FakeGraph()):
+            prog = self._prog(sympy.Symbol("i_x0"))
+            src = "    R0_BLOCK: tl.constexpr = 16\n    r0_index = tl.arange(0, R0_BLOCK)[None, :]\n    xindex = tl.arange(0, XBLOCK)\n"
+            self.assertEqual(
+                invariants.aranges_pow2(None, self._real(), prog, src, [], None), []
+            )
+            bad = "    R1_BLOCK: tl.constexpr = 10\n    tmp = tl.arange(0, 12)\n"
+            self.assertEqual(
+                invariants.aranges_pow2(None, self._real(), prog, bad, [], None),
+                ["tl.arange(0, 12)", "R1_BLOCK = 10"],
+            )
+
+    def test_blocks_pow2(self):
+        from torch._inductor.schedule_tree import invariants
+
+        with V.set_graph_handler(_FakeGraph()):
+            prog = self._prog(sympy.Symbol("i_x0"))
+            self.assertEqual(
+                invariants.blocks_pow2(
+                    None, self._real(tile_blocks={"r1_": 16}), prog, "", [], None
+                ),
+                [],
+            )
+            found = invariants.blocks_pow2(
+                None,
+                self._real(tile_blocks={"r1_": 10}, min_blocks={"r0_": 3}),
+                prog,
+                "",
+                [],
+                None,
+            )
+            self.assertEqual(sorted(found), ["r0_ block 3", "r1_ block 10"])
+
+    def test_storage_consistent(self):
+        from torch._inductor.schedule_tree import invariants
+
+        with V.set_graph_handler(_FakeGraph()):
+            # a float32 partial (the helper's Partial dtype) in a bf16 workspace
+            prog = self._prog(sympy.Symbol("i_x0"), ws="ws0", ws_dtype=torch.bfloat16)
+            found = invariants.storage_consistent(
+                None, self._real(), prog, "", [], None
+            )
+            self.assertTrue(
+                any("not its partial's torch.float32" in f for f in found), found
+            )
+            # the fuzz-suite finding: a bf16 partial stored into the fp32 workspace
+            prog = self._prog(sympy.Symbol("i_x0"), ws="ws0")
+            found = invariants.storage_consistent(
+                None, self._real(), prog, "", [], None
+            )
+            self.assertEqual(
+                found, ["store ws0: torch.bfloat16 into a torch.float32 workspace"]
+            )
+            prog.params[0].storage = prog.params[1].storage = "buf9"
+            prog.params[1].dtype = torch.bfloat16
+            found = invariants.storage_consistent(
+                None, self._real(), prog, "", [], None
+            )
+            self.assertTrue(any("storage buf9 is" in f for f in found), found)
+
+    def test_check_declines_by_kind(self):
+        # the hard checks decline every kernel; a layout check only a
+        # generalized realization (an Inductor-shaped kernel is the baseline)
+        from torch._inductor.schedule_tree import invariants
+
+        with V.set_graph_handler(_FakeGraph()):
+            prog = self._prog(sympy.Symbol("i_x0"))
+            invariants.records.clear()
+            checks = [
+                ("blocks_pow2", lambda *a: ["x block 3"], True),
+                ("symbols_bound", lambda *a: ["i_l0"], True),
+                ("coalesced", lambda *a: ["lane"], False),
+            ]
+            with mock.patch.object(invariants, "CHECKS", checks):
+                # without a Program only the realization checks run
+                found = invariants.check(None, self._real(), None, "", [], None)
+                self.assertEqual(found, ["blocks_pow2: x block 3"])
+                found = invariants.check(None, self._real(), prog, "", [], None)
+                self.assertEqual(found, ["symbols_bound: i_l0"])
+                found = invariants.check(
+                    None, self._real(generalized=True), prog, "", [], None
+                )
+                self.assertEqual(found, ["symbols_bound: i_l0", "coalesced: lane"])
+            self.assertEqual(
+                [r[3] for r in invariants.records], [True, True, False, True, True]
+            )
 
 
 if __name__ == "__main__":
