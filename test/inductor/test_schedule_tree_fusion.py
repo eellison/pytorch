@@ -3084,16 +3084,19 @@ class TestScheduleTreeFusion(TestCase):
         ):
             out = torch.compile(fn, fullgraph=True)(*args)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+        self.assertTrue(captured)
+        if seed == 161:
+            # a split welford in up to three stages (reduce, combine,
+            # combine) in one kernel: one accumulator set per stage and the
+            # step's load, live 10 at most (28 with every output counted);
+            # at the corrected count the 512-row tile fits a persistent
+            # kernel, and looped it is budget-bound at block 1 on the
+            # per-thread budget too (a doubled block is 8 x 10 per thread)
+            live = max(n.live for i in captured for n in i.nests)
+            self.assertLessEqual(live, 10, [str(i)[:160] for i in captured])
+            return
         looped = [i for i in captured if not i.persistent and i.hints]
         self.assertTrue(looped, [str(i)[:120] for i in captured])
-        if seed == 161:
-            # a split welford in three stages (reduce, combine, combine) in
-            # one kernel: one accumulator set per stage and the step's load,
-            # live 10 (28 with every output counted); the 512-row tile at
-            # that count is budget-bound at block 1, on the per-thread
-            # budget too (a doubled block is 8 x 10 values per thread)
-            self.assertLessEqual(max(n.live for n in looped[0].nests), 10, looped)
-            return
 
         def block(c, p):
             return c.get(f"{p.upper()}BLOCK", 1)
