@@ -68,6 +68,16 @@ MARGIN = 1.2  # the saving must exceed the cost by this factor (model error)
 # 2-32 MB tensors, launch-bound at those sizes.)
 L2_REREAD = 11.0
 L2_FRACTION = 40 / 60
+# a store's amplified sectors the kernel completes (the store covers its
+# buffer: the sector's other bytes come from other lanes or programs) are
+# merged in L2 at a fraction of the sector price while the buffer is
+# resident: agent_space/microbench/store_amp.py (H100, Dec 3), a byte per
+# lane 128 B apart beside a 34 MB stream, 0.24 of the price into 0.5 MB,
+# 0.26 / 0.35 into 2 / 8 MB with the rows completed; sectors never
+# completed cost 2.8 to 3.3x (a read-modify-write), the model's 1.0 there
+# stands (sum_30fd's x16 store on 38 MB measured as part of its 36x)
+STORE_SECTOR_COMPLETED = 0.3
+STORE_COMPLETED_BYTES = 8 * 2**20  # the measured range of the discount
 # the sides' credit for a buffer the previous kernel touched is another
 # measurement (l2_rate_bench.py `cross`: 20 producer + consumer pairs back to
 # back, the consumer a one-pass stream of the producer's input, less the
@@ -1014,6 +1024,9 @@ def kernel_costs(
             if not store:
                 nbytes = int(nbytes * (1 + (copies.get(buf, 1) - 1) / L2_REREAD))
             amp = amp_of(list(touches.get((buf, store), {}).values()), itemsize)
+            covered = sum(spellings.values()) >= numel
+            if store and covered and numel * itemsize <= STORE_COMPLETED_BYTES:
+                amp = 1 + (amp - 1) * STORE_SECTOR_COMPLETED
             (stores if store else loads)[buf] = (int(nbytes), amp)
         node = kernel.finalize.get("chunk") == "node"
         out_bytes = sum(

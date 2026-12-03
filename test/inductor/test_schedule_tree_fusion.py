@@ -2883,23 +2883,21 @@ class TestScheduleTreeFusion(TestCase):
             self.assertTrue(k.error or _chunked_shape(k) is None, k.error)
 
     def test_q1_mxfp4_pack(self):
-        # one kernel (the base's 43.4 us against Inductor's 53.8), forced
-        # through the decision's seam: the mechanics (exact numerics). The
-        # decision is the arbiter's: priced right, the input is one stream
-        # (its 32-lane group split 16 x 2 by the realizer; the two loads at
-        # 2i and 2i + 1 fill each sector between them, and the side kernels'
-        # loads, read by one member, are priced too) and what remains
-        # amplified is the two stores (the scale, a byte per lane 128 apart;
-        # the packed bytes, 16 per lane), real in the compiled layout and not
-        # the kernel's time by the measurement; the decline names the stores
-        # and never the input
+        # one kernel (the base's 43.4 us against Inductor's 53.8), taken by
+        # the model at measured inputs: the input is one stream (its 32-lane
+        # group split 16 x 2 by the realizer; the two loads at 2i and 2i + 1
+        # fill each sector between them, and the side kernels' single-reader
+        # loads are priced the same way) and the two stores' amplification
+        # (the scale, a byte per lane 128 apart; the packed bytes, 16 per
+        # lane), real in the compiled layout, is priced at the measured
+        # fraction of a completed sector (STORE_SECTOR_COMPLETED). The
+        # estimate names no amplification of the input; the numerics are
+        # exact
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
-        _, _, fused, declined = self._decision(q1_mxfp4_pack, (x,), "additive")
-        self.assertEqual(fused, [], [r.estimate for r in fused])
-        self.assertTrue(declined and "amplification (buf" in declined[0], declined)
-        self.assertNotIn("arg0_1 +", declined[0])
-        with mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}):
-            self._check(q1_mxfp4_pack, (x,), 1, 1, tol=dict(rtol=0, atol=0))
+        out, names, fused, declined = self._decision(q1_mxfp4_pack, (x,), "additive")
+        self.assertEqual((len(names), len(fused)), (1, 1), (names, declined))
+        self.assertNotIn("arg0_1x", fused[0].estimate or "")
+        self._close(out, q1_mxfp4_pack(x), dict(rtol=0, atol=0))
 
     @parametrize("dynamic", [False, True])
     def test_q2a_block128x128(self, dynamic):
