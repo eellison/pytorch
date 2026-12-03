@@ -20,6 +20,7 @@ so a broadcast operand alone never retiles; the sectors do. Inductor's own
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from torch.utils._ordered_set import OrderedSet
@@ -37,6 +38,8 @@ from ..utils import get_gpu_dram_gbps
 from ..virtualized import V
 from .configs import ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM, lane_floor, SECTOR
 
+
+log = logging.getLogger(__name__)
 
 MARGIN = 0.10  # the 2-D tiling must beat 1-D by this much of the 1-D time
 # instructions per element: a var derived from the flat index is a div and a
@@ -190,7 +193,17 @@ def group_gain(plan: Any, group: list[str]) -> tuple[bool, str]:
             total += n * (item if cv in lanes else SECTOR) * (2 if is_write else 1)
         return total
 
+    # a flat x makes one grid atom the fastest digit: of the group's grid
+    # atoms only the innermost coalesces its accesses; a reduce / tile atom of
+    # the group spans whole runs wherever it sits (T5's (h, r): h the fastest
+    # digit, r the tile). A transposed pair (the fuzzer's seed 10: one output
+    # contiguous along w, the other along h, both grid atoms) coalesces one
+    # side at a time, under the group as under 1-D
+    grid_atoms = [a for a in group if a in grid]
+    lanes = OrderedSet(atom_var[a] for a in group if a in atom_var and a not in grid)
+    if grid_atoms and grid_atoms[0] in atom_var:
+        lanes.add(atom_var[grid_atoms[0]])
     base = sectors(OrderedSet([pw[-1]])) / bw
-    grouped = sectors(group_vars) / bw
+    grouped = sectors(lanes) / bw
     text = f"lane group {group}: 1-D {base * 1e6:.1f} us of sectors modeled, grouped {grouped * 1e6:.1f} us"
     return grouped < base * (1 - MARGIN), text

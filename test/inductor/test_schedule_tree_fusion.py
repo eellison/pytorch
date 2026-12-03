@@ -2040,12 +2040,105 @@ class TestScheduleTreeFusion(TestCase):
         def fn(a):
             return torch.nn.functional.pad(a, (2, 0)), a.to(torch.float16)
 
+    def test_collapsed_candidate_is_named_before_the_estimate(self):
+        # the fuzzer's seed 107 (class 3, 15 of 600 seeds): a row mean, the
+        # mean of the means (one program) and the pointwise over the whole
+        # tensor; the plain fusion of all of them is one program covering
+        # 25600 elements, which the occupancy guard rejected after realizing
+        # and pricing it. The candidate is named a collapse before the
+        # estimate, and the tree's kernels run Inductor's launches
+        a0 = torch.randn(100, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        a1 = torch.randn(1, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(a0, a1):
+            t0 = a0.float().mean(dim=1)
+            t1 = a0.to(torch.float32)
+            t2 = torch.where(
+                a0 > 0, a0, torch.zeros((), device=a0.device, dtype=a0.dtype)
+            )
+            return t0, t1, t2, t0.mean(dim=0), torch.cat([a0, a1], dim=0)
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(a0, a1)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+                out = torch.compile(fn, fullgraph=True)(a0, a1)
+        self.assertEqual(out, ref)
+        self.assertTrue(
+            any("collapsed: 1 programs" in m for m in cm.output),
+            [m[:200] for m in cm.output if "rejected" in m][:4],
+        )
+        self.assertFalse(any("occupancy (1 programs" in m for m in cm.output))
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        self.assertFalse(
+            [
+                r.nodes
+                for r in fusion.shadow_log
+                if r.status == "tree_fused" and r.programs < sms
+            ]
+        )
+
+    def test_transposed_pair_is_not_a_lane_group(self):
+        # the fuzzer's seed 10: erf and its transposed copy, one output
+        # contiguous along w and one along h, both grid atoms of the flat x.
+        # The lane group (h, w) priced both as coalesced and tiled it, with w
+        # the fastest digit and the transposed store a sector per element; a
+        # flat x coalesces one grid atom at a time, so the group gains nothing
+        # and the pair keeps Inductor's layout
+        a = torch.randn(2, 100, 256, 1, device=GPU_TYPE)
+
+        def fn(a):
+            t = torch.erf(a)
+            return t, t.permute([0, 3, 2, 1]).contiguous()
+
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             ref = torch.compile(fn, fullgraph=True)(a)
         torch._dynamo.reset()
+        fusion.shadow_log.clear()
         with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
             out = torch.compile(fn, fullgraph=True)(a)
         self.assertEqual(out, ref)
+        taken = [r for r in fusion.shadow_log if r.status != "fallback"]
+        self.assertFalse(
+            [
+                r.moves
+                for r in taken
+                if any(m.startswith("retile:lane") for m in r.moves)
+            ],
+            [(r.nodes, r.moves, r.realizer) for r in taken],
+        )
+
+    def test_hold_does_not_replicate_a_member_parallel_elsewhere(self):
+        # the BB gate's maxGridSize row: a column sum of x beside a pad of x
+        # along the same axis. The pad's padded view unifies its columns as
+        # other atoms than the sum's, so the sum "does not iterate" the pad
+        # member's atoms and the held move replicated it along them: a grid
+        # of columns x padded columns (x ~ 2.6e14 on the model, over
+        # maxGridSize). A member parallel over atoms outside the held ones is
+        # not a replication target; no hold is proposed for the pair
+        x = torch.randn(64, 1000, device=GPU_TYPE)
+
+        def fn(x):
+            return torch.nn.functional.pad(x, (0, 4)) * 2, x.sum(0)
+
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(x)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+                out = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(out, ref)
+        self.assertFalse(
+            [m for m in cm.output if "held:" in m],
+            [m[:200] for m in cm.output if "held" in m][:4],
+        )
+        numel = x.numel() + 64 * 4
+        self.assertFalse(
+            [(r.nodes, r.programs) for r in fusion.shadow_log if r.programs > numel]
+        )
 
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
@@ -2617,15 +2710,21 @@ class TestScheduleTreeFusion(TestCase):
         # the hook declines the grid-reduce plan by a named guard or under
         # the margin (the lane segments' sectors are its amplification term),
         # or the realizer names the plain plan's collapse first (the row
-        # sums' 32768 rows looped inside the sink grad's 16 programs) and
+        # sums' 32768 rows looped inside the sink grad's 16 programs:
+        # realization.grid_collapse, or the planner's fusion._collapsed) and
         # the grid-reduce candidates decline on the shape
         self.assertTrue(
             any(
                 ("grid_reduce" in m and ("fails" in m or "under the margin" in m))
                 or "under a wave of" in m
+                or ("rejected" in m and "collapsed:" in m)
                 for m in cm.output
             ),
-            [m[:300] for m in cm.output if "estimate" in m or "fused" in m][:4],
+            [
+                m[:300]
+                for m in cm.output
+                if "estimate" in m or "fused" in m or "collapsed" in m or "wave" in m
+            ][:4],
         )
         # the split plan is the one declined; the held move may offer another
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
@@ -2978,15 +3077,25 @@ class TestScheduleTreeFusion(TestCase):
         patch = {"split_reductions": False}
         out, names, fused, declined = self._decision(f, (x,), "additive", patch=patch)
         self.assertEqual(fused, [], [r.estimate for r in fused])
-        self.assertTrue(declined and "occupancy (4 programs" in declined[0], declined)
-        self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
-        out, names, fused, _ = self._decision(
-            f,
-            (x,),
-            "additive",
-            patch=patch,
-            attrs={"GUARDS": ("amplification", "state"), "MARGIN": 0.0},
+        self.assertTrue(
+            declined
+            and (
+                "occupancy (4 programs" in declined[0]
+                or "collapsed: 4 programs" in declined[0]
+            ),
+            declined,
         )
+        self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
+        # the forced collapse: the guards and the margin lifted, and the
+        # planner's own collapse rule (fusion._collapsed) out of the way
+        with mock.patch.object(fusion, "COLLAPSED_WORK", 1 << 62):
+            out, names, fused, _ = self._decision(
+                f,
+                (x,),
+                "additive",
+                patch=patch,
+                attrs={"GUARDS": ("amplification", "state"), "MARGIN": 0.0},
+            )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertLess(fused[0].programs, 64)
 
@@ -3506,8 +3615,11 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, fn(a, b), dict(rtol=5e-2, atol=5e-1))
         texts = [r.estimate for r in fused] + list(declined)
         # the grid-reduce spellings whose channel is the slowest digit of x
-        # are named by the amplification guard; none is taken
-        self.assertTrue(any("amplification (" in t for t in texts), texts)
+        # are named by the amplification guard, or the planner names the
+        # plain plan a collapse first (fusion._collapsed); none is taken
+        self.assertTrue(
+            any("amplification (" in t or "collapsed:" in t for t in texts), texts
+        )
         for r in fused:
             self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
 
@@ -4666,10 +4778,13 @@ class TestScheduleTreeFusion(TestCase):
         fusion.shadow_log.clear()
         with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        # the occupancy guard's decline, or the planner's own naming of the
+        # one-program candidate before the estimate (fusion._collapsed)
         self.assertTrue(
             any(
                 ("fails" in m and "occupancy (1 programs" in m)
                 or "inside 1 programs under a wave of" in m
+                or "collapsed: 1 programs" in m
                 for m in cm.output
             ),
             [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
