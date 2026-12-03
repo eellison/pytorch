@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -69,6 +70,8 @@ log = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from ..codegen.triton import TritonScheduling
 
 
@@ -172,6 +175,40 @@ def unconfigured(real: Realization) -> str | None:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
+    return None
+
+
+def grid_collapse(
+    kernel: Kernel, programs: int, looped: Collection[str], sms: int
+) -> str | None:
+    """A fused grid under a wave of the device while a reduction member's
+    own grid is not: the member's parallel atoms in `looped` (levels another
+    member reduces) run serially inside each program, its own reduce loop
+    under them, so the grid shrank to the reducing member's
+    (DISTILBERT_CE_80X.md: the online-softmax stats of 32768 rows looped
+    inside the NLL sum's 4 programs, 80x Inductor; the cost model's
+    occupancy guard is relative to the sides, and that side has 4 programs
+    too). A program count is this module's, the product of the parallel
+    extents (Realization.programs). Only the grid-reduce move puts such a
+    level across programs; this realization names the collapse and declines.
+    A pointwise member's parallel atoms inside a reduction's loop are
+    Inductor's own prologue / epilogue fusion (its lanes carry the work),
+    priced by the cost model against the sides' own grids. The decision's
+    forced mode (ST_FUSION_DECISION_BYPASS, the gate's and the tests' seam)
+    takes the plan as it is, as it takes every priced refusal."""
+    if programs >= sms or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
+        return None
+    for m in kernel.members:
+        if not m.is_reduction:
+            continue
+        serial = [a for a in m.parallel if a in looped]
+        own = programs * math.prod(_hint(kernel.sizes[a]) for a in serial)
+        if serial and own >= sms:
+            return (
+                f"{m.name} loops its parallel {', '.join(serial)} inside {programs}"
+                f" programs under a wave of {sms} SMs (its own grid {own}):"
+                " the grid-reduce move's shape"
+            )
     return None
 
 
@@ -572,6 +609,11 @@ def _realize_inductor_shaped(
         )
     indices = _entry_order(dims, slots, kernel)
     programs = math.prod(_hint(n) for _, n in pw_trees)
+    device = V.graph.get_current_device_or_throw()
+    sms = DeviceProperties.create(device).multi_processor_count
+    collapse = grid_collapse(kernel, programs, () if persistent else red, sms)
+    if collapse is not None:
+        return None, collapse
     kwargs.update(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
@@ -1280,6 +1322,14 @@ def _realize_generalized_levels(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
     )
+    sms = DeviceProperties.create(device).multi_processor_count
+    if not chunked:
+        # the split move's chunked grid is the move's own program count
+        # (split_chunk), priced by the cost model's occupancy and state guards
+        seq_atoms = [a for a, r in roles_atom.items() if r == "seq"]
+        collapse = grid_collapse(kernel, programs, seq_atoms, sms)
+        if collapse is not None:
+            return None, collapse
     store_lane = _store_run(
         members, kernel, lane_atom, roles_atom, lo_atoms, grid, slots
     )
@@ -1310,7 +1360,7 @@ def _realize_generalized_levels(
             persistent=persistent,
             no_x_dim=scalar,
             programs=programs,
-            sms=DeviceProperties.create(device).multi_processor_count,
+            sms=sms,
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
             elem_bytes=lane_elem or 4,
             store_floor=store_floor_of(store_lane),
