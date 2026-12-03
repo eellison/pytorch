@@ -123,3 +123,9 @@ is to be invented in their place.
     together (T4b: re-partitioning via the partition primitive).
 14. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
     Inductor bug fixes in that stack (commits 2-5) need review on their own.
+
+15. Three collapse definitions coexist after the Dec 3 merges: st-weird4's
+    fusion._collapsed (COLLAPSED_WORK 8192 elements per program under a wave),
+    st-cfg2's realization.grid_collapse (the device wave, looped and tiled
+    parallel levels) and st-invariants' grid_not_collapsed (8192). The config
+    agent unifies them; the merges left all three as they are.
