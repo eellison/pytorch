@@ -1269,7 +1269,13 @@ def _take_node_form(
     of its re-splits (the arbiter captures a form, then undoes it). `gate`:
     the model's profitability check; off under the arbiter."""
     none = lambda: None  # noqa: E731
-    chunked = next(g for g in rz.real.grid if g.chunk is not None)
+    chunked = next((g for g in rz.real.grid if g.chunk is not None), None)
+    if chunked is None:
+        # the split spelling of a grid-reduce candidate has no chunked grid
+        # dim (its chunk is a split level): the node form is the chunked
+        # spelling's; the wrapper form stands (BB sum_03788f40c42f and ten
+        # more rows raised StopIteration here in take_all, two in additive)
+        return None, "node form: not the chunked spelling", none
     extent = V.graph.sizevars.simplify(chunked.dim.extent)
     if not extent.is_number or int(extent) % cand.chunk:
         return (

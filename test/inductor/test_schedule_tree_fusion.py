@@ -2283,6 +2283,23 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(declined and "under the margin" in declined[0], declined)
         self._close(out, f(x, s, m), dict(rtol=1e-5, atol=1e-5))
 
+    def test_node_form_declines_the_split_spelling(self):
+        # a grid-reduce candidate realized in the split spelling has no
+        # chunked grid dim; _take_node_form must decline by name, not raise
+        # StopIteration (BB sum_03788f40c42f: a default-mode crash)
+        from types import SimpleNamespace
+
+        rz = SimpleNamespace(
+            real=SimpleNamespace(grid=[SimpleNamespace(chunk=None, dim=None)])
+        )
+        cand = fusion.Candidate(
+            "grid_reduce", ("op1",), ("l0",), None, {("op1", 0): 16}, {"op1": None}
+        )
+        plan, why, undo = fusion._take_node_form(None, [], cand, rz, [], {}, {})
+        self.assertIsNone(plan)
+        self.assertIn("not the chunked spelling", why)
+        undo()
+
     def test_mo2_split_reduction_in_scheduler(self):
         # MO2 step 1: a column sum split in the scheduler into a [16, 768]
         # fp32 partial node and the second stage in the original buffer;
