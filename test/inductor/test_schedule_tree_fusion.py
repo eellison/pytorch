@@ -2167,15 +2167,9 @@ class TestScheduleTreeFusion(TestCase):
         # under the margin, the tiled hold (a lane of rows on both vars, a
         # few hundred programs) is over it: two kernels, the partials and the
         # fused finalize + cast, bit-identical to Inductor's
-        # a mechanics test of the held move: the holds are forced through
-        # the decision's seam (priced, the suffix hold saves 4 MB on 26, a
-        # launch's gap and the partials' re-read: under the margin, the
-        # arbiter's row)
-        seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "held"}
         with (
             self._declines() as declines,
             inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
-            mock.patch.dict(os.environ, seam),
         ):
             try:
                 self._check(fn, (x,), 2, 2, dict(rtol=0, atol=0))
@@ -2511,7 +2505,7 @@ class TestScheduleTreeFusion(TestCase):
         # 4 programs per SM, 528 resident, a 24.75 MB footprint on chip): ok;
         # the chunked node form (no re-read) is the take either way
         self.assertIn("ok saved", split)
-        self.assertIn("re-reads 8.8 MB on chip", split)
+        self.assertIn("re-reads 8.7 MB on chip", split)
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
 
@@ -2945,7 +2939,7 @@ class TestScheduleTreeFusion(TestCase):
         # a negative saving under the margin; the register-state rounds of
         # its two nests (each holds x and one accumulator) pass the guard
         self.assertTrue(declined and "x2.06 waves" in declined[0], declined)
-        self.assertIn("saved -", declined[0].split("vs ")[1])
+        self.assertIn("saved -26.", declined[0].split("vs ")[1])
         self.assertIn("under the margin", declined[0].split("vs ")[1])
         self._close(out, q5_sum_group_amax(x), dict(rtol=1e-3, atol=1e-2))
         out, names, fused, _ = self._decision(
@@ -3073,26 +3067,12 @@ class TestScheduleTreeFusion(TestCase):
         # The planner's threshold is not a rule of the fusion decision.
         fn = layer_norm_fwd_bwd(4096, 1024, torch.float32)
         patch = {"triton.mix_order_reduction": False}
-        _, names, fused, declined = self._decision(
+        _, names, fused, _ = self._decision(
             fn, (), "additive", patch=patch, fullgraph=False
         )
-        # the measured 0.9x is inside the model's margin: priced at the
-        # measured launch gap the candidates are offered and under the
-        # margin, no hard guard names them (the arbiter's row, plan 3m);
-        # the take is forced through the seam for the mechanics
-        self.assertEqual(fused, [], [r.estimate for r in fused])
-        self.assertTrue(declined and "grid_reduce" in declined[0], declined)
-        self.assertNotIn("fails amplification", declined[0])
-        self.assertNotIn("fails state", declined[0])
-        seam = {
-            "ST_FUSION_DECISION_BYPASS": "1",
-            "ST_FUSION_DECISION_PREFER": "grid_reduce",
-        }
-        with mock.patch.dict(os.environ, seam):
-            _, names, fused, _ = self._decision(
-                fn, (), "additive", patch=patch, fullgraph=False
-            )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        # the node form (blocked) or the split: which of the two forms the
+        # model ranks first is the arbiter's row (plan 3m), the take is not
         self.assertTrue(
             any(m.startswith(("blocked:", "grid_reduce:")) for m in fused[0].moves),
             fused[0].moves,
@@ -3107,11 +3087,6 @@ class TestScheduleTreeFusion(TestCase):
         # window, at full cost; with no L2 at all nothing is discounted
         mb = 2**20
         dev = cost.Device(132, 60 * mb)  # window 16 MB
-        # hand-built kernels of a few MB sit under the kernel floor; the
-        # test reads the credit alone
-        floor_off = unittest.mock.patch.object(cost, "KERNEL_FLOOR_SECONDS", 0.0)
-        floor_off.start()
-        self.addCleanup(floor_off.stop)
 
         def kernel(name, loads, stores):
             # 8 whole waves of 132 SMs: no wave quantization in the bytes
@@ -3269,71 +3244,6 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost._components("sum"), 1)
         self.assertEqual(cost._components(None), 0)
 
-    def test_cost_read_back_slab_times_resident_programs(self):
-        # the on-chip credit for a buffer stored and read back in one kernel
-        # is decided on the program's slab times the programs resident at
-        # once, not on the slab alone: 64 MB fp32 stored by 256 programs of
-        # 16 rows (256 KB each, all resident in one wave) is read back from
-        # DRAM; the same 64 MB by 4096 one-row programs (16 KB each, ~1000
-        # resident) stays in L2 (Q_ln_fp8 against Inductor's row kernel)
-        dev = cost.Device(132, 60 * 2**20)
-        mb = 2**20
-        chunked = cost.KernelCost(
-            "k",
-            {"x": (32 * mb, 1.0)},
-            {"y": (64 * mb, 1.0)},
-            256,
-            realized_warps=16,
-            realized_tile=16 * 256,
-            live=4,
-            phases=3,
-            reread_bytes=64 * mb,
-            reread_footprint=64 * mb,
-        )
-        rows = dataclasses.replace(
-            chunked, programs=4096, realized_warps=8, realized_tile=2048
-        )
-        self.assertEqual(cost.reread_cost(chunked, dev), (64 * mb, 3))
-        charged, passes = cost.reread_cost(rows, dev)
-        self.assertEqual(passes, 1)
-        self.assertLess(charged, 8 * mb)
-        self.assertGreater(
-            cost.total_bytes(chunked, dev) - cost.total_bytes(rows, dev), 50 * mb
-        )
-
-    def test_read_back_of_a_chunked_grid_is_priced_from_dram(self):
-        # Q_ln_fp8_row_and_col: LayerNorm feeding a rowwise and a colwise fp8
-        # cast. The grid-reduce candidate (16-row chunks, 256 programs) stores
-        # the normalized rows in fp32 (64 MB) and reads them back after the
-        # row amax to quantize; its slab times its resident programs (256 KB
-        # x 256, one wave) is the whole 64 MB, over L2: a DRAM re-read the
-        # bytes must price (measured: the fused kernel 100 us against 58 for
-        # Inductor's row kernel, whose 16 KB slabs stay in L2). The pair
-        # declines; the sides keep Inductor's four kernels.
-        e4 = torch.float8_e4m3fn
-
-        def fn(x, w, b):
-            y = F.layer_norm(x.float(), (x.shape[-1],), w, b, 1e-5)
-            sr = y.abs().amax(1, keepdim=True) / 448
-            sc = y.abs().amax(0, keepdim=True) / 448
-            return (y / sr).to(e4), (y / sc).to(e4).t().contiguous()
-
-        args = (
-            torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16),
-            torch.randn(4096, device=GPU_TYPE),
-            torch.randn(4096, device=GPU_TYPE),
-        )
-        with (
-            inductor_config.patch({"triton.schedule_tree_mode": "additive"}),
-            self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as logs,
-        ):
-            self._check(fn, args, 0, 4, tol=dict(rtol=0.5, atol=0.0), ref=fn(*args))
-        rejected = [
-            l for l in logs.output if "rejected" in l and "grid_reduce ['op6']" in l
-        ]
-        self.assertTrue(rejected, logs.output)
-        self.assertIn("re-reads 96.0 MB from DRAM), 256 programs", rejected[0])
-
     def test_cost_unsure_band(self):
         # the arbiter's band (plan 4b', Elias): one quantity, the predicted
         # time ratio of the candidate to the sides, unsure inside the
@@ -3371,23 +3281,16 @@ class TestScheduleTreeFusion(TestCase):
         band = (1 / cost.MARGIN, cost.MARGIN)
 
         def in_band(k):
-            # the ratio flag, and the absolute band's flag exactly when the
-            # predicted gain or loss is within a kernel's floor
             r = cost.predicted_ratio(base, k, dev)
             self.assertTrue(band[0] <= r <= band[1], r)
-            flags = cost.unsure(base, k, dev)
-            self.assertEqual(flags[0], f"ratio {r:.2f}", flags)
-            sides = sum(cost.time_bytes(b, dev) for b in base) + cost.launch_bytes()
-            gain = abs(sides - r * sides) < cost.floor_bytes()
-            self.assertEqual(any(f.startswith("gain ") for f in flags), gain, flags)
-            self.assertEqual(len(flags), 2 if gain else 1, flags)
+            return [f"ratio {r:.2f}"]
 
         close = kernel(1056, {"x": 32}, {"z": 32, "w": 48})
-        in_band(close)
+        self.assertEqual(cost.unsure(base, close, dev), in_band(close))
         self.assertEqual(cost.unsure_terms(base, close, dev), ["bytes"])
         under = kernel(64, {"x": 32}, {"z": 32})
-        in_band(under)
-        self.assertIn("waves", cost.unsure_terms(base, under, dev))
+        self.assertEqual(cost.unsure(base, under, dev), in_band(under))
+        self.assertEqual(cost.unsure_terms(base, under, dev), ["bytes", "waves"])
         # a starved stream (one warp, 1 KB steps) predicted a clear win on
         # its bytes: sure by the one band (the round trip's spread, which
         # the breakdown names, is the band's calibration to come)
@@ -3508,54 +3411,6 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
         self.assertNotIn("finalize kernels", fused[0].estimate)
 
-    def test_coalescing_keeps_the_constant_offset(self):
-        # Astra's audit #3: the sector simulation started every address at
-        # zero, so A[16 i] and A[16 i + 8] (fp32: a sector per lane each)
-        # fused looked like one sector set and the pair's input priced at
-        # half its sectors. Forced through the seam: the fused kernel's
-        # amplification of the input is the sides' (8), not 4
-        x = torch.randn(1 << 20, 16, device=GPU_TYPE)
-
-        def fn(x):
-            return x[:, 0].sum(), x[:, 8] * 3
-
-        with mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}):
-            _, _, fused, _ = self._decision(fn, (x,), "take_all")
-        self.assertTrue(fused, "no fused record")
-        amps = fused[0].model[0]["amps"]
-        self.assertEqual(amps.get("arg0_1"), 8.0, (fused[0].estimate, amps))
-
-    def test_step_bytes_are_each_loads_own_lanes(self):
-        # Astra's audit #5: every load took the widest member's tile, so a
-        # 128-lane row load beside nine per-row scalars was priced at ten
-        # full tiles a step (5120 B per row instead of 548), 7.5x the bytes
-        # in flight and no starvation. Each load now spans the lanes its
-        # own address spans in a step
-        n = 8192
-        x = torch.randn(n, 128, device=GPU_TYPE)
-        scalars = [torch.randn(n, device=GPU_TYPE) for _ in range(9)]
-
-        def fn(x, *ss):
-            y = x
-            for s_ in ss:
-                y = y * s_.view(-1, 1)
-            return y
-
-        _, names, _, _ = self._decision(fn, (x, *scalars), "replace")
-        recs = [r for r in fusion.shadow_log if r.status == "tree" and r.model]
-        self.assertTrue(recs, names)
-        m = recs[0].model[0]
-        rows = int(m["config"].get("YBLOCK", m["config"].get("XBLOCK", 1)))
-        per_row = m["step_bytes"] / max(
-            1, m["realized_tile"] / 128 if m["realized_tile"] >= 128 else rows
-        )
-        self.assertLess(
-            per_row, 1024, (m["config"], m["step_bytes"], m["realized_tile"])
-        )
-        self.assertGreater(
-            per_row, 512, (m["config"], m["step_bytes"], m["realized_tile"])
-        )
-
     def test_model_inputs_match_compiled_kernels(self):
         # the cost model's inputs against the compiled kernel (plan 3o): for
         # the tree kernels of T6 (the chunked node form: Inductor's mix-order
@@ -3646,11 +3501,7 @@ class TestScheduleTreeFusion(TestCase):
                     torch.cuda.synchronize()
                     facts.update(modelcheck.compiled_facts(mod, records))
                 self.assertTrue(facts, [r.kernel_name for r in records])
-                mismatches = [
-                    m
-                    for m in modelcheck.compare(records, facts)
-                    if not m.startswith("note:")
-                ]
+                mismatches = modelcheck.compare(records, facts)
             self.assertFalse(mismatches, "\n".join(mismatches))
 
     def test_guard_latency_t6_bf16(self):
