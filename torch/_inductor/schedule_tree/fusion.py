@@ -15,7 +15,7 @@ import itertools
 import logging
 import os
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TYPE_CHECKING
 from typing_extensions import Self
 
@@ -1349,10 +1349,10 @@ def _take_node_form(
 
 # ---------------------------------------------------------------- the arbiter (MIXORDER_FP_PLAN.md 4b')
 #
-# The boundary every timing-dependent acceptance is to pass through: today
-# the fusion decision (fusion_alternatives); the peel (peel.py) and the lane
-# group's retile (retile.py) still accept by their own rules and are to
-# bring their Alternatives here (a Launch sequence each) in a later change.
+# The boundary every timing-dependent acceptance passes through: the fusion
+# decision (fusion_alternatives) and a lone kernel's moves, the peel's cut
+# (peel.py), the retile and the lane group (retile.py), through
+# lone_kernel_alternatives; with the arbiter off each keeps its own rule.
 
 
 @dataclasses.dataclass
@@ -2226,9 +2226,21 @@ def codegen_node_via_tree(
     names = [s.get_name() for s in snodes]
     why = _ineligible(scheduler, node)
     plan = None
-    if why is None and config.triton.schedule_tree_mode == "take_all":
+    take_all = config.triton.schedule_tree_mode == "take_all"
+    if why is None and take_all and config.triton.schedule_tree_arbiter:
+        # the moves' candidates (the peel's cut, the retile, the lane group)
+        # against Inductor's own tiling, by measurement; the rules below
+        # decide only when there is no candidate or the arbiter is off
+        plan, why_lone = _arbitrated_lone(scheduler, snodes, names)
+        if plan is None and why_lone:
+            log.debug(
+                "schedule_tree: %s: the arbiter's winner does not re-plan: %s",
+                names,
+                why_lone,
+            )
+    if why is None and plan is None and take_all:
         # a move that partitions a var (structure.Partition) plans the node
-        # as a generalized kernel of the tree's own; none is registered yet
+        # as a generalized kernel of the tree's own
         proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
         if proposed:
             plan, why_part = plan_or_decline(
@@ -2259,43 +2271,42 @@ def codegen_node_via_tree(
     return True
 
 
-def _retile_through_digit_split(
-    scheduler: Scheduler, snodes: list[BaseSchedulerNode], names: list[str], plan: Plan
-) -> Plan:
+def _digit_candidates(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    names: list[str],
+    members: list[Member],
+    codegen: bool,
+) -> Iterator[tuple[Plan, dict[str, Any], list[str]]]:
     """A lone kernel whose own accesses carry x % C and x // C on one flat
     var: the digit split x = C*a + b (the size default's algebra, seeded from
     the member itself) gives the retile term the two atoms; failing that, the
     generalized realizer tiles the lane group (a stride-1 digit and the
     reduce atom that continues its run) innermost, taken when the roofline
-    over the split's atoms says it pays (retile.group_gain). A lone kernel's
-    tiling against Inductor's 1-D one, not a fusion: the hook has no part."""
-    for split in _digit_splits(plan.kernel.members):
-        cand, why2 = plan_or_decline(
-            scheduler,
-            snodes,
-            split=split,
-            refined=OrderedSet(split),
-            codegen=True,
-            inductor_only=True,
-            retile=True,
+    over the split's atoms says it pays (retile.group_gain). Yields each
+    candidate the rules accept, in order, with the plan_or_decline keywords
+    that re-make it and the moves to add to a re-made plan."""
+    for split in _digit_splits(members):
+        kw: dict[str, Any] = dict(
+            split=split, refined=OrderedSet(split), inductor_only=True, retile=True
         )
+        cand, why2 = plan_or_decline(scheduler, snodes, codegen=codegen, **kw)
         if cand is not None and any(m.startswith("retile:") for m in cand.kernel.moves):
             log.debug(
                 "schedule_tree: %s re-tiled through the digit split %s", names, split
             )
-            return cand
+            yield cand, kw, []
+            continue
         log.debug(
             "schedule_tree: %s digit split %s: %s", names, split, why2 or "no retile"
         )
-        gen, why3 = plan_or_decline(
-            scheduler,
-            snodes,
+        kw = dict(
             split=split,
             refined=OrderedSet(split),
-            codegen=True,
             inductor_only=False,
             generalized=True,
         )
+        gen, why3 = plan_or_decline(scheduler, snodes, codegen=codegen, **kw)
         lane = _lane_atom(gen.kernel.members, inputs=True) if gen is not None else None
         if gen is not None and log.isEnabledFor(logging.DEBUG):
             for m in gen.kernel.members:
@@ -2335,9 +2346,97 @@ def _retile_through_digit_split(
         gain, text = group_gain(gen, group)
         log.debug("schedule_tree: %s %s; dims %s", names, text, dims)
         if gain:
-            gen.kernel.moves.append(f"retile:lane{'x'.join(group)}")
-            return gen
+            move = f"retile:lane{'x'.join(group)}"
+            gen.kernel.moves.append(move)
+            yield gen, kw, [move]
+
+
+def _retile_through_digit_split(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], names: list[str], plan: Plan
+) -> Plan:
+    """The rule path (arbiter off): the first digit-split candidate the
+    rules accept, else the plan as it is. A lone kernel's tiling against
+    Inductor's 1-D one, not a fusion: the hook has no part."""
+    for cand, _, _ in _digit_candidates(
+        scheduler, snodes, names, plan.kernel.members, True
+    ):
+        return cand
     return plan
+
+
+def lone_kernel_alternatives(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    names: list[str],
+    device: torch.device,
+) -> tuple[list[Alternative], str]:
+    """A lone node's ways to run (take_all) for the arbiter: Inductor's own
+    tiling first (the default), then the candidates the rules accept today,
+    in their order: the peel's cut (PARTITION_PROPOSER), the 2-D retile, a
+    digit split's retile or lane group. Planning emissions (no in-place
+    decision, which a loser must not make); each payload is the
+    plan_or_decline keywords that re-make it for codegen and the moves to
+    add. The rules order; under the arbiter they no longer decide."""
+    base, why = plan_or_decline(scheduler, snodes, inductor_only=True)
+    if base is None:
+        return [], why
+    alts = [
+        Alternative(
+            "inductor", [_plan_launch(base, device)], 0.0, ({"inductor_only": True}, [])
+        )
+    ]
+    proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
+    if proposed:
+        kw: dict[str, Any] = {"inductor_only": False, "partition": proposed}
+        cut, why_part = plan_or_decline(scheduler, snodes, **kw)
+        if cut is not None:
+            alts.append(Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, [])))
+        else:
+            log.debug("schedule_tree: partition of %s declined: %s", names, why_part)
+    kw = {"inductor_only": True, "retile": True}
+    retiled, _ = plan_or_decline(scheduler, snodes, **kw)
+    if retiled is not None and any(
+        m.startswith("retile:") for m in retiled.kernel.moves
+    ):
+        alts.append(
+            Alternative("retile", [_plan_launch(retiled, device)], 0.0, (kw, []))
+        )
+    else:
+        for cand, kw2, moves in _digit_candidates(
+            scheduler, snodes, names, base.kernel.members, False
+        ):
+            name = moves[0] if moves else "digit retile"
+            alts.append(
+                Alternative(name, [_plan_launch(cand, device)], 0.0, (kw2, moves))
+            )
+    return alts, ""
+
+
+# the supplier of a lone kernel's alternatives; the moves' owners may rebind it
+LONE_ALTERNATIVES = lone_kernel_alternatives
+
+
+def _arbitrated_lone(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], names: list[str]
+) -> tuple[Plan | None, str]:
+    """A lone node's tiling by measurement: the rules' candidates against
+    Inductor's own tiling (`arbitrate`, the budget shared with the fusion
+    decisions); the winner re-made as a codegen emission. (None, "") when
+    there is nothing to decide (no candidate) and the rule path stands."""
+    device = snodes[0].get_device()
+    if device is None:
+        raise AssertionError(f"{snodes[0].get_name()}: no device")
+    alts, why = LONE_ALTERNATIVES(scheduler, snodes, names, device)
+    if len(alts) < 2:
+        return None, ""
+    arb = arbitrate(scheduler, alts, "lone kernel", device)
+    kw, moves = (arb.chosen or alts[0]).payload
+    plan, why = plan_or_decline(scheduler, snodes, codegen=True, **kw)
+    if plan is None:
+        return None, why
+    plan.kernel.moves.extend(m for m in moves if m not in plan.kernel.moves)
+    plan.estimate = arb.why
+    return plan, ""
 
 
 def _digit_splits(members: list[Member]) -> list[dict[tuple[str, int], Any]]:

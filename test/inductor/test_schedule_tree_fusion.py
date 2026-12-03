@@ -818,6 +818,139 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(sorted(first["names"]), sorted(second["names"]))
         self.assertEqual(first["final"], second["final"])
 
+    ARBITER_ON = {
+        "triton.schedule_tree_mode": "take_all",
+        "triton.schedule_tree_arbiter": True,
+        "triton.schedule_tree_arbiter_budget": 8,
+    }
+
+    @staticmethod
+    def _lone_timer(fast):
+        """A mocked sequence timer: 0.5 ms when `fast(src)` holds for the
+        sequence's first kernel, 1 ms otherwise (no kernel is compiled)."""
+
+        def timer(scheduler, launches, device):
+            return (0.5 if fast(launches[0].src) else 1.0), 0
+
+        return timer
+
+    @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_decides_the_peel(self):
+        # the 1025-wide softmax row: the peel's rule cuts it at 1024 (the main
+        # piece one persistent tile). Under the arbiter the cut is a candidate
+        # against Inductor's looped kernel: taken when it measures faster,
+        # else Inductor's stands, the record naming the measurement
+        def fn(x):
+            return torch.softmax(x, -1)
+
+        x = torch.randn(4096, 1025, device=GPU_TYPE)
+        ref = fn(x)
+        for cut_wins in (True, False):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            timer = self._lone_timer(
+                lambda src, w=cut_wins: ("persistent_reduction(" in src) == w
+            )
+            with mock.patch.object(fusion, "_time_sequence", timer):
+                out, _ = run_and_get_code(torch.compile(fn), x)
+            self._close(out, ref, dict(rtol=1e-2, atol=1e-2))
+            recs = [r for r in fusion.shadow_log if r.status != "fallback"]
+            self.assertEqual(
+                len(recs), 1, [(r.status, r.why) for r in fusion.shadow_log]
+            )
+            self.assertEqual(
+                any(m.startswith("piece:") for m in recs[0].moves),
+                cut_wins,
+                recs[0].moves,
+            )
+            want = (
+                "inductor 1000.0 us, cut 500.0 us -> cut"
+                if cut_wins
+                else "inductor 500.0 us, cut 1000.0 us -> inductor"
+            )
+            self.assertIn(f"arbiter (lone kernel): {want}", recs[0].estimate)
+
+    @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_decides_the_lane_group(self):
+        # T5's amax_sum (test_retile_lane_group_across_reduction): the digit
+        # split's lane group, which the roofline takes today, is a candidate
+        # against Inductor's 1-D tiling under the arbiter
+        a = torch.randn(64, 1024, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(8, 1024, 1024, 8, device=GPU_TYPE).permute(0, 3, 1, 2)
+
+        def fn(a, b):
+            y = (a.view(8, 8, 1024, 1024) + b).to(torch.bfloat16)
+            return y.view(64, 1024, 1024), y.float().amax(-1)
+
+        # the reference is Inductor's own compile (the bf16 round trip of y
+        # differs from eager's, as in test_retile_lane_group_across_reduction)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, _ = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        for grouped_wins in (True, False):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            timer = self._lone_timer(
+                lambda src, w=grouped_wins: ("% 1024" not in src) == w
+            )
+            with mock.patch.object(fusion, "_time_sequence", timer):
+                out, _ = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+            self.assertEqual(out, ref)
+            recs = [r for r in fusion.shadow_log if r.status != "fallback"]
+            self.assertTrue(recs, [(r.status, r.why) for r in fusion.shadow_log])
+            taken = any("retile:lane" in (r.tree or "") for r in recs)
+            self.assertEqual(taken, grouped_wins, [r.tree for r in recs])
+            est = " | ".join(r.estimate or "" for r in recs)
+            self.assertIn("arbiter (lone kernel): inductor", est)
+            self.assertIn("-> retile:lane" if grouped_wins else "-> inductor", est)
+
+    def test_arbiter_budget_is_shared_across_decisions(self):
+        # one graph, two decisions: the post-pass fuses the rsqrt row stat with
+        # the weighted sum (a grid-reduce candidate, decided by the arbiter at
+        # scheduling) and the 1025-wide softmax is a lone kernel with a cut
+        # (decided at codegen). One per-graph budget: at 2 the fusion
+        # decision's two sequences spend it and the lone kernel's arbitration
+        # names the budget, Inductor's tiling standing; at 4 both decide
+        def fn(x, w, y):
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (xf * r * w).to(torch.bfloat16).sum(), torch.softmax(y, -1)
+
+        x = torch.randn(32768, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(512, device=GPU_TYPE)
+        y = torch.randn(4096, 1025, device=GPU_TYPE)
+        for budget, expect in (
+            (2, "arbiter: budget of 2 timed sequences spent (2 used): inductor stands"),
+            (4, "arbiter (lone kernel): inductor 1000.0 us, cut 1000.0 us -> inductor"),
+        ):
+            logged = []
+            handler = logging.Handler()
+            handler.emit = lambda r: logged.append(r.getMessage())  # type: ignore[method-assign]
+            logger = logging.getLogger("torch._inductor.schedule_tree.fusion")
+            logger.addHandler(handler)
+            level = logger.level
+            logger.setLevel(logging.DEBUG)
+            try:
+                torch._dynamo.reset()
+                patch = {
+                    **self.ARBITER_ON,
+                    "triton.schedule_tree_arbiter_budget": budget,
+                }
+                with (
+                    inductor_config.patch(patch),
+                    mock.patch.object(fusion, "_time_sequence", lambda *a: (1.0, 0)),
+                ):
+                    run_and_get_code(torch.compile(fn, fullgraph=True), x, w, y)
+            finally:
+                logger.removeHandler(handler)
+                logger.setLevel(level)
+            self.assertTrue(
+                any("arbiter (fusion decision):" in m for m in logged), logged[-10:]
+            )
+            self.assertTrue(
+                any(expect in m for m in logged),
+                (budget, [m for m in logged if "arbiter" in m]),
+            )
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
