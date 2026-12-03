@@ -14,6 +14,7 @@ import dataclasses
 import itertools
 import logging
 import os
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from typing import Any, TYPE_CHECKING
@@ -89,6 +90,10 @@ class Plan:
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
     estimate: str = ""  # the fusion decision's decision text (post-pass plans)
+    # the config the arbiter measured the kernel at: every emission of this
+    # plan (the codegen re-plan of a fused node included) writes it into
+    # the kernel's text
+    frozen: dict[str, Any] | None = None
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
@@ -777,11 +782,13 @@ def plan_kernel(
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
     retile: bool = False,
     generalized: bool = False,
+    frozen: dict[str, Any] | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
     realizes with Inductor's combo kwargs and emits the body alone onto the
-    combo's shared args."""
+    combo's shared args. `frozen`: the config the arbiter measured this
+    kernel at, written into the emission's text (no autotune at run)."""
     if realized is None:
         realized, why = realize_candidate(
             scheduler,
@@ -834,7 +841,7 @@ def plan_kernel(
                         raise AssertionError(f"{s.get_name()}: not a SchedulerNode")
                     backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
-            emitter = Emitter(prog, snodes, real, inplace=codegen)
+            emitter = Emitter(prog, snodes, real, inplace=codegen, frozen=frozen)
             if combo is None:
                 src = emitter.source()
             else:
@@ -848,7 +855,7 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
-    plan = Plan(kernel, real, renames, emitter, src)
+    plan = Plan(kernel, real, renames, emitter, src, frozen=frozen)
     return plan, ""
 
 
@@ -1295,6 +1302,7 @@ def _take_node_form(
     renames: dict[str, str],
     pending: dict[BaseSchedulerNode, SchedulerNode],
     gate: bool = True,
+    frozen: dict[str, Any] | None = None,
 ) -> tuple[Plan | None, str, Callable[[], None]]:
     """MO2: a taken grid-reduce candidate as the node form. Its column
     members, lowering-split pairs restored to their unsplit form for this
@@ -1350,7 +1358,12 @@ def _take_node_form(
             or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
         ):
             plan, why = plan_or_decline(
-                scheduler, snodes, renames=kept, chunked=node_cand.chunked, realized=rz2
+                scheduler,
+                snodes,
+                renames=kept,
+                chunked=node_cand.chunked,
+                realized=rz2,
+                frozen=frozen,
             )
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
@@ -1385,6 +1398,18 @@ class Launch:
     args: list[str]
     values: list[str]
     extra: list[str] = dataclasses.field(default_factory=list)
+    # per argument, the storage it shares (an in-place pair, a mutation's
+    # real buffer, a view's base): the sequence allocates one tensor per
+    # storage, so a consumer reads what its producer wrote; `views` names
+    # the (size, stride, offset) of an argument that is a view of its base
+    storage: list[str] | None = None
+    views: dict[str, tuple[list[int], list[int], int]] = dataclasses.field(
+        default_factory=dict
+    )
+    # the arguments the kernel mutates (in-place outputs), restored from a
+    # snapshot before every rep, and the workspaces it expects zeroed
+    mutated: list[str] = dataclasses.field(default_factory=list)
+    zeroed: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1400,6 +1425,31 @@ class Alternative:
     launches: list[Launch]
     predicted: float
     payload: Any = None
+    verdict: str = ""  # the model's own: "take" / "decline" (the default: "")
+    # the candidate's plan in words, for a catastrophic dump: kernel tree,
+    # dims, grid, moves, blocks
+    describe: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class Timing:
+    """One sequence's measurement: the time (inf when it did not run),
+    the most registers any kernel spills, whether the screen cut it short
+    (a censored observation: never eligible to win), the failure text, and
+    per kernel the compiled facts (config, registers, spills)."""
+
+    ms: float
+    spills: int = 0
+    aborted: bool = False
+    failed: str = ""
+    kernels: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+def _as_timing(res: Any) -> Timing:
+    if isinstance(res, Timing):
+        return res
+    ms, spills, *rest = res  # a test's timer: (ms, spills[, aborted])
+    return Timing(ms, spills, bool(rest and rest[0]))
 
 
 @dataclasses.dataclass
@@ -1408,9 +1458,38 @@ class Arbitration:
     times_ms: dict[str, float]
     spills: dict[str, int]
     why: str
+    timings: dict[str, Timing] = dataclasses.field(default_factory=dict)
 
 
 ARBITER_NOISE = 0.03  # two times within this of the fastest are a tie
+# a candidate's first timed rep past this multiple of the best time so far
+# ends its timing: it is the slower one either way
+ARBITER_ABORT = 2.0
+# a candidate the model prices past this multiple of the sides is not compiled
+ARBITER_PREFILTER = 2.0
+# a timed candidate at this multiple of the default (or more) is flagged
+# catastrophic: almost always a realizer bug (a wrong grid, an uncoalesced
+# lane, a block-1 loop), dumped next to the record for root cause
+ARBITER_CATASTROPHIC = 2.0
+# no early abort under this time: host launch latency dominates the sample
+ARBITER_ABORT_FLOOR_MS = 0.2
+
+
+def very_unsure(
+    unsure: list[str], alternatives: list[Alternative], sides_bytes: float
+) -> bool:
+    """Not every unsure flag: the model is very unsure when two of its terms
+    each flip the decision within their errors, or when its top two
+    candidates are priced inside its error of each other ((MARGIN - 1) of
+    the sides' bytes). Only then are more finalists timed, and only when
+    schedule_tree_arbiter_unsure_finalists allows it (parked at 1; the
+    same gate is meant for same-signature variants, VARIANTS_DESIGN.md)."""
+    if len(unsure) >= 2:
+        return True
+    if len(alternatives) > 2 and unsure:
+        band = (cost.MARGIN - 1) * sides_bytes
+        return abs(alternatives[1].predicted - alternatives[2].predicted) <= band
+    return False
 
 
 def _arbiter_state() -> dict[str, Any]:
@@ -1422,9 +1501,62 @@ def _arbiter_state() -> dict[str, Any]:
     choice depends on this graph's hints)."""
     st = getattr(V.graph, "_schedule_tree_arbiter", None)
     if st is None:
-        st = {"cache": {}, "spent": 0}
+        # spent: kernels compiled for timing (the budget's unit); timed:
+        # sequences measured; offered: alternatives put to the arbiter;
+        # pruned: candidates the model's prefilter kept from compile;
+        # wall_s: seconds spent arbitrating; started: when the first
+        # arbitration began (the compile so far caps the wall clock)
+        st = {
+            "cache": {},
+            "spent": 0,
+            "timed": 0,
+            "offered": 0,
+            "pruned": 0,
+            "wall_s": 0.0,
+            "started": None,
+            "records": 0,
+        }
         V.graph._schedule_tree_arbiter = st
     return st
+
+
+def _wall_cap_s(st: dict[str, Any]) -> float:
+    """The arbiter's wall-clock cap for this graph: a fraction
+    (schedule_tree_arbiter_wall_fraction) of the compile's elapsed time at
+    the first arbitration (the lowering and scheduling so far, a proxy for
+    the compile without the arbiter), at least 5 s."""
+    if st["started"] is None:
+        st["started"] = time.time()
+    created = getattr(V.graph, "creation_time", st["started"])
+    return max(
+        5.0,
+        config.triton.schedule_tree_arbiter_wall_fraction * (st["started"] - created),
+    )
+
+
+def has_wrapper_finalize(plan: Plan) -> bool:
+    """A plan whose execution goes on after its kernel: partials the
+    wrapper reduces (finalize_partials) or absorbed finalizes it writes.
+    The arbiter's sequences are kernels only, so such a plan cannot be
+    compared yet (a candidate would win by omitting that work)."""
+    p = plan.emitter.p if plan.emitter is not None else None
+    return bool(plan.renames) or bool(p is not None and p.partials)
+
+
+def arbiter_prefilter(d: Decision) -> str | None:
+    """The model's prune ahead of the compile (it prunes and orders, the
+    measurement decides): a candidate priced past ARBITER_PREFILTER of the
+    sides in bytes, or failing a guard that names a wrong kernel
+    (amplification, latency, state; occupancy is relative to the sides and
+    measurable), is not compiled. The reason, or None to keep it."""
+    sides = d.bytes + d.saved
+    modeled = (d.bytes + d.added) / sides if sides > 0 else float("inf")
+    hard = [g for g in d.failed if g.startswith(("amplification", "latency", "state"))]
+    if modeled > ARBITER_PREFILTER or hard:
+        return f"prefilter: modeled {modeled:.2f}x the sides" + (
+            f", fails {'; '.join(hard)}" if hard else ""
+        )
+    return None
 
 
 def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, str]:
@@ -1460,6 +1592,48 @@ def _harness_value(name: str, sig: Any, device: torch.device) -> str:
     )
 
 
+def _base_value(name: str, device: torch.device) -> str | None:
+    """The allocation of a buffer that is only a view's base in the sequence."""
+    buf = V.graph.try_get_buffer(name)
+    if buf is None:
+        return None
+    sv = V.graph.sizevars
+    size = [sv.optimization_hint(x) for x in buf.get_size()]
+    stride = [sv.optimization_hint(x) for x in buf.get_stride()]
+    return f"rand_strided({size}, {stride}, device='{buf.get_device()}', dtype={buf.get_dtype()})"
+
+
+def _storage_of(
+    kernel: Any, name: str
+) -> tuple[str, tuple[list[int], list[int], int] | None]:
+    """The storage an argument shares and, for a view, its (size, stride,
+    offset): an in-place pair's first name (KernelArgs.inplace_buffers), a
+    mutation's real buffer (the scheduler's mutation_real_name), a
+    NonOwningLayout's base."""
+    key = name
+    inplaced = getattr(getattr(kernel, "args", None), "inplace_buffers", {}).get(name)
+    names = getattr(inplaced, "other_names", None)
+    if names:
+        key = names[0]
+    real = getattr(getattr(V.graph, "scheduler", None), "mutation_real_name", {})
+    key = real.get(key, key)
+    try:
+        buf = V.graph.try_get_buffer(key)
+        layout = buf.get_layout() if buf is not None else None
+        if isinstance(layout, ir.NonOwningLayout):
+            base = layout.view.data.get_name()  # type: ignore[union-attr]
+            sv = V.graph.sizevars
+            view = (
+                [sv.optimization_hint(x) for x in layout.size],
+                [sv.optimization_hint(x) for x in layout.stride],
+                sv.optimization_hint(layout.offset),
+            )
+            return base, view
+    except Exception:  # a storage fact must never fail a measurement
+        pass
+    return key, None
+
+
 def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     """One benchmark module for a sequence of kernels: each kernel's own
     text (renamed triton_<i>; the function's text is the codegen's, so
@@ -1477,16 +1651,55 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     ]
     for i, l in enumerate(launches):
         head.append(l.src.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"))
+    # one tensor per storage: an argument that shares a producer's storage
+    # (an in-place pair, a mutation's real buffer, a view's base) reads
+    # what the producer wrote; a view is as_strided over its base
     slots: dict[str, int] = {}
     defs: list[str] = []
+    base_of: dict[str, int] = {}
     for l in launches:
-        for name, value in zip(l.args, l.values):
-            if name not in slots:
-                slots[name] = len(slots)
+        storage = l.storage or l.args
+        for name, value, key in zip(l.args, l.values, storage):
+            if name in slots:
+                continue
+            view = l.views.get(name)
+            if key == name or (key not in base_of and view is None):
+                slots[name] = base_of[key] = len(defs)
                 defs.append(value)
-    body = ["", "", "def get_args():"]
+            elif view is None:
+                slots[name] = base_of[key]
+            else:
+                if key not in base_of:
+                    base_of[key] = len(defs)
+                    defs.append(_base_value(key, device) or value)
+                size, stride, offset = view
+                slots[name] = len(defs)
+                defs.append(f"a{base_of[key]}.as_strided({size}, {stride}, {offset})")
+    # the state a rep changes is put back before the next: a mutated
+    # argument from a snapshot taken once, a workspace zeroed again
+    restored = sorted(
+        OrderedSet([slots[n] for l in launches for n in l.mutated if n in slots])
+    )
+    zeroed = sorted(
+        OrderedSet([slots[n] for l in launches for n in l.zeroed if n in slots])
+        - OrderedSet(restored)
+    )
+    body = [
+        "",
+        "",
+        "SNAP = {}",
+        f"RESET = {bool(restored or zeroed)}",
+        "",
+        "",
+        "def get_args():",
+    ]
     body += [f"    a{i} = {d}" for i, d in enumerate(defs)]
+    body += [f"    SNAP[{i}] = a{i}.clone()" for i in restored]
     body.append(f"    return [{', '.join(f'a{i}' for i in range(len(defs)))}]")
+    body += ["", "", "def reset(args):"]
+    body += [f"    args[{i}].copy_(SNAP[{i}])" for i in restored]
+    body += [f"    args[{i}].zero_()" for i in zeroed]
+    body.append("    pass")
     body += ["", "", "def call(args):", f"    with {ops.device_guard(device.index)}:"]
     body += [
         f"        {ops.set_device(device.index)}",
@@ -1498,40 +1711,159 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     return "\n".join(head + body) + "\n"
 
 
+def _poisons_context(e: BaseException) -> bool:
+    """An asynchronous device fault leaves the CUDA context unusable: no
+    later measurement in this process can be trusted, so it is not a
+    candidate's decline but the compile's error."""
+    text = str(e)
+    return any(
+        m in text
+        for m in (
+            "illegal memory access",
+            "device-side assert",
+            "unspecified launch failure",
+            "CUDA error",
+            "misaligned address",
+        )
+    )
+
+
+def _kernel_stats(autotuners: list[Any]) -> list[dict[str, Any]]:
+    out = []
+    for at in autotuners:
+        launchers = getattr(at, "launchers", None) or []
+        l = launchers[0] if launchers else None
+        cfg = getattr(l, "config", None)
+        out.append(
+            {
+                "kernel": getattr(getattr(at, "fn", None), "__name__", ""),
+                "config": str(cfg) if cfg is not None else None,
+                "config_dict": (
+                    {
+                        **cfg.kwargs,
+                        "num_warps": cfg.num_warps,
+                        "num_stages": cfg.num_stages,
+                    }
+                    if cfg is not None and hasattr(cfg, "kwargs")
+                    else None
+                ),
+                "n_regs": getattr(l, "n_regs", None),
+                "n_spills": getattr(l, "n_spills", None),
+                "size_hints": getattr(at, "size_hints", None),
+            }
+        )
+    return out
+
+
+def frozen_of(timing: Timing | None, index: int = 0) -> dict[str, Any] | None:
+    """The config a measured sequence's kernel ran at, to freeze into its
+    codegen emission; None when the sequence was not timed or the kernel
+    has no config (a mocked timing)."""
+    if timing is None or index >= len(timing.kernels):
+        return None
+    return timing.kernels[index].get("config_dict")
+
+
+def kernel_text(src: str) -> str:
+    """A kernel source's function text (from @triton.jit on), the part the
+    measurement and the codegen must share."""
+    i = src.find("@triton.jit")
+    return src[i:] if i >= 0 else src
+
+
 def _time_sequence(
-    scheduler: Scheduler, launches: list[Launch], device: torch.device
-) -> tuple[float, int]:
+    scheduler: Scheduler,
+    launches: list[Launch],
+    device: torch.device,
+    bound: float | None = None,
+) -> Timing:
     """GPU time of a sequence (its module's `call`, do_bench over the whole
-    sequence; the first call compiles and autotunes each kernel) and the
-    most registers any of its kernels spills. Each kernel's autotuned
-    config is pinned in config.autotune_lookup_table under Inductor's
-    name-agnostic key (size hints + function text), so the final codegen of
-    the same kernel, in this process or its compile workers, runs the
-    config that was measured instead of autotuning again. A sequence that
-    fails to compile or run times infinite."""
+    sequence), the whole attempt (module load, allocation, compile, warmup,
+    timing, synchronization) under the sequence's device guard and one
+    try: a recoverable failure (an OOM, a compile error) is a Timing of
+    inf with the text; a fault that poisons the context is raised. With
+    `bound` (ms) the sequence is screened first on each kernel's primary
+    config (the autotuner's first), with a short do_bench of the same
+    protocol as the final measurement, before any autotune sweep: past the
+    bound (and above ARBITER_ABORT_FLOOR_MS) the timing ends there,
+    censored. Each kernel's autotuned config is pinned in
+    config.autotune_lookup_table under Inductor's name-agnostic key (size
+    hints + function text), so the final codegen of the same kernel, in
+    this process or its compile workers, runs the config that was measured
+    instead of autotuning again."""
+    from torch._dynamo.device_interface import get_interface_for_device
+
     from ..codecache import PyCodeCache
     from ..runtime.benchmarking import benchmarker
     from ..runtime.triton_heuristics import generate_lookup_hash_from_source_code
 
-    with V.graph.set_current_device(device):
-        mod = PyCodeCache.load(_sequence_source(launches, device))
-        args = mod.get_args()
-        try:
-            mod.call(args)
-        except Exception as e:
-            log.debug("schedule_tree: arbiter: a sequence does not run: %s", e)
-            return float("inf"), 0
-        ms = benchmarker.benchmark(lambda: mod.call(args), device=device)
-    spills = 0
-    for i in range(len(launches)):
-        autotuner = getattr(mod, f"triton_{i}")
-        launchers = getattr(autotuner, "launchers", None) or []
-        if launchers:
-            spills = max(spills, int(getattr(launchers[0], "n_spills", 0) or 0))
-            cfg = launchers[0].config
-            key = generate_lookup_hash_from_source_code(
-                str(autotuner.size_hints), autotuner.fn.src
+    iface = get_interface_for_device(device.type)
+    index = device.index if device.index is not None else iface.current_device()
+    try:
+        with iface.device(index), V.graph.set_current_device(device):
+            mod = PyCodeCache.load(_sequence_source(launches, device))
+            args = mod.get_args()
+            autotuners = [getattr(mod, f"triton_{i}") for i in range(len(launches))]
+
+            reset = (
+                getattr(mod, "reset", None) if getattr(mod, "RESET", False) else None
             )
+
+            def run() -> None:
+                # the restore of mutated state is part of the rep (do_bench
+                # times the whole callable); its own cost is measured apart
+                # and taken out below, as Inductor's benchmark_fused_nodes
+                # does for its clones
+                if reset is not None:
+                    reset(args)
+                mod.call(args)
+
+            def restore_ms(fn: Callable[[], float]) -> float:
+                return fn() if reset is not None else 0.0
+
+            if bound is not None:
+                for at in autotuners:
+                    if hasattr(at, "precompile"):
+                        at.precompile()
+                full = [list(getattr(at, "launchers", []) or []) for at in autotuners]
+                for at, ls in zip(autotuners, full):
+                    if len(ls) > 1:
+                        at.launchers = ls[:1]
+                run()
+                iface.synchronize(index)
+                screen = benchmarker.benchmark_gpu(run, warmup=1, rep=5) - restore_ms(
+                    lambda: benchmarker.benchmark_gpu(
+                        lambda: reset(args), warmup=1, rep=5
+                    )  # type: ignore[misc]
+                )
+                for at, ls in zip(autotuners, full):
+                    if len(ls) > 1:
+                        at.launchers = ls
+                if screen > bound and screen >= ARBITER_ABORT_FLOOR_MS:
+                    return Timing(
+                        screen,
+                        _max_spills(autotuners),
+                        aborted=True,
+                        kernels=_kernel_stats(autotuners),
+                    )
+            run()  # compiles and autotunes the survivors
+            iface.synchronize(index)
+            ms = benchmarker.benchmark(run, device=device) - restore_ms(
+                lambda: benchmarker.benchmark(lambda: reset(args), device=device)  # type: ignore[misc]
+            )
+            iface.synchronize(index)
+    except Exception as e:
+        if _poisons_context(e):
+            raise
+        log.debug("schedule_tree: arbiter: a sequence does not run: %s", e)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return Timing(float("inf"), 0, failed=_internal_text(e)[:300])
+    for at in autotuners:
+        launchers = getattr(at, "launchers", None) or []
+        if launchers and hasattr(at, "fn"):
+            cfg = launchers[0].config
+            key = generate_lookup_hash_from_source_code(str(at.size_hints), at.fn.src)
             config.autotune_lookup_table.setdefault(
                 key,
                 {
@@ -1540,7 +1872,16 @@ def _time_sequence(
                     "num_stages": cfg.num_stages,
                 },
             )
-    return ms, spills
+    return Timing(ms, _max_spills(autotuners), kernels=_kernel_stats(autotuners))
+
+
+def _max_spills(autotuners: list[Any]) -> int:
+    spills = 0
+    for at in autotuners:
+        launchers = getattr(at, "launchers", None) or []
+        if launchers:
+            spills = max(spills, int(getattr(launchers[0], "n_spills", 0) or 0))
+    return spills
 
 
 def arbitrate(
@@ -1548,20 +1889,25 @@ def arbitrate(
     alternatives: list[Alternative],
     reason: str = "",
     device: torch.device | None = None,
+    unsure: list[str] | None = None,
 ) -> Arbitration:
     """Pick among alternatives by measuring them, the first being the
     caller's default. Under config.triton.schedule_tree_arbiter and the
-    per-graph budget (schedule_tree_arbiter_budget sequences timed), each
-    alternative is timed once per compile (a cached one costs no budget);
-    an alternative that spills registers while another does not is
-    dropped; of the rest the fastest wins, and times within ARBITER_NOISE
-    of it are a tie the earliest in position takes, so an inconclusive
-    measurement keeps the default and the choice is a function of the
-    timings alone. The budget admits the default and then the best
-    predicted. `chosen` is None, with the reason, when the arbiter is off,
-    in deterministic mode (no timing-dependent decision), when the budget
-    leaves nothing to compare the default with, or when nothing timed
-    finite."""
+    per-graph budgets (schedule_tree_arbiter_budget kernels compiled for
+    timing, and a wall-clock cap), the default is timed first; each
+    candidate is screened on its primary config against ARBITER_ABORT of
+    the default's time and, surviving, timed in full; a sequence timed once
+    per compile (a cached one costs no budget). Of the eligible (ran, not
+    censored) the fastest wins; times within ARBITER_NOISE of it are a tie
+    the earliest in position takes; the default is re-timed after the
+    candidates and keeps its place when its two times disagree beyond the
+    noise (interference). Spills are diagnostic, not a veto. `chosen` is
+    None, with the reason, when the arbiter is off, in deterministic mode,
+    when the default was not admitted and timed (a budget never selects
+    without it), when the default failed (no comparison), when the
+    baseline was unstable, or in record-only mode. Every disposition is
+    recorded (the model's feedback), timed or not."""
+    unsure = list(unsure or [])
     if not config.triton.schedule_tree_arbiter:
         return Arbitration(None, {}, {}, "arbiter off")
     if len(alternatives) < 2:
@@ -1573,56 +1919,366 @@ def arbitrate(
             None, {}, {}, f"arbiter: deterministic mode, {alternatives[0].name} stands"
         )
     st = _arbiter_state()
+    t_start = time.time()
     device = device or scheduler.current_device or V.graph.get_current_device_or_throw()
+    default = alternatives[0]
     keys = {a.name: _sequence_key(a.launches, device) for a in alternatives}
+    st["offered"] += len(alternatives)
+
+    def declined(why: str, disposition: str) -> Arbitration:
+        log.debug("schedule_tree: %s", why)
+        _record_decision(
+            st, reason, unsure, alternatives, [], {}, None, disposition, why
+        )
+        st["wall_s"] += time.time() - t_start
+        return Arbitration(None, {}, {}, why)
+
     budget = config.triton.schedule_tree_arbiter_budget
+    cap_s = _wall_cap_s(st)
+    if st["wall_s"] > cap_s:
+        return declined(
+            f"arbiter: wall clock of {cap_s:.0f} s spent ({st['wall_s']:.0f} s): {default.name} stands",
+            "budget",
+        )
     room = budget - st["spent"]
-    order = alternatives[:1] + sorted(
+    cost_of = {
+        a.name: (0 if keys[a.name] in st["cache"] else len(a.launches))
+        for a in alternatives
+    }
+    if cost_of[default.name] > room:
+        return declined(
+            f"arbiter: budget of {budget} kernels spent ({st['spent']} used): {default.name} not timed, stands",
+            "budget",
+        )
+    room -= cost_of[default.name]
+    admitted = [default]
+    for a in sorted(
         alternatives[1:], key=lambda a: (a.predicted, alternatives.index(a))
-    )
-    admitted = []
-    for a in order:
-        if keys[a.name] not in st["cache"]:
-            if room < 1:
-                continue
-            room -= 1
+    ):
+        if cost_of[a.name] > room:
+            continue
+        room -= cost_of[a.name]
         admitted.append(a)
     if len(admitted) < 2:
-        why = f"arbiter: budget of {budget} timed sequences spent ({st['spent']} used): {alternatives[0].name} stands"
-        log.debug("schedule_tree: %s", why)
-        return Arbitration(None, {}, {}, why)
-    times: dict[str, float] = {}
-    spills: dict[str, int] = {}
-    for a in admitted:
+        return declined(
+            f"arbiter: budget of {budget} kernels spent ({st['spent']} used): {default.name} stands",
+            "budget",
+        )
+    timings: dict[str, Timing] = {}
+
+    def measure(a: Alternative, bound: float | None) -> Timing:
         if keys[a.name] not in st["cache"]:
-            st["cache"][keys[a.name]] = _time_sequence(scheduler, a.launches, device)
-            st["spent"] += 1
-        times[a.name], spills[a.name] = st["cache"][keys[a.name]]
-    pool = [a for a in alternatives if a in admitted]
-    finite = [a for a in pool if times[a.name] != float("inf")]
-    if not finite:
-        return Arbitration(None, times, spills, "arbiter: no alternative ran")
-    clean = [a for a in finite if spills[a.name] == 0]
-    finite = clean or finite  # spilling alternatives count only when all spill
-    best = min(times[a.name] for a in finite)
-    chosen = next(a for a in finite if times[a.name] <= best * (1 + ARBITER_NOISE))
+            st["cache"][keys[a.name]] = _as_timing(
+                _time_sequence(scheduler, a.launches, device, bound)
+            )
+            st["spent"] += len(a.launches)
+            st["timed"] += 1
+        return st["cache"][keys[a.name]]
+
+    timings[default.name] = measure(default, None)
+    t_default = timings[default.name].ms
+    if t_default == float("inf"):
+        failed = timings[default.name].failed or "did not run"
+        why = (
+            f"arbiter: {default.name} did not run ({failed}): no comparison, it stands"
+        )
+        log.debug("schedule_tree: %s", why)
+        _record_decision(
+            st,
+            reason,
+            unsure,
+            alternatives,
+            admitted,
+            timings,
+            None,
+            "default failed",
+            why,
+        )
+        st["wall_s"] += time.time() - t_start
+        return Arbitration(None, {}, {}, why)
+    for a in admitted[1:]:
+        timings[a.name] = measure(a, ARBITER_ABORT * t_default)
+    eligible = [
+        a
+        for a in admitted
+        if timings[a.name].ms != float("inf") and not timings[a.name].aborted
+    ]
+    best = min(timings[a.name].ms for a in eligible)
+    chosen = next(
+        a for a in eligible if timings[a.name].ms <= best * (1 + ARBITER_NOISE)
+    )
+    unstable = ""
+    if chosen is not default:
+        # bracket: the default once more after the candidates; a baseline
+        # that moved beyond the noise names interference, and stands
+        again = _as_timing(_time_sequence(scheduler, default.launches, device, None)).ms
+        if again == float("inf") or abs(again - t_default) > ARBITER_NOISE * min(
+            again, t_default
+        ):
+            unstable = f"{default.name} re-timed {again * 1e3:.1f} us against {t_default * 1e3:.1f}: unstable, it stands"
+            chosen = default
+    log.debug(
+        "schedule_tree: arbiter: %d sequences timed of %d alternatives offered this graph, %d candidates pruned by the model",
+        st["timed"],
+        st["offered"],
+        st["pruned"],
+    )
+    times = {n: t.ms for n, t in timings.items()}
+    spills = {n: t.spills for n, t in timings.items()}
     text = ", ".join(
-        f"{a.name} {times[a.name] * 1e3:.1f} us"
-        + (f" ({spills[a.name]} spills)" if spills[a.name] else "")
-        for a in pool
+        f"{a.name} {'>= ' if timings[a.name].aborted else ''}{timings[a.name].ms * 1e3:.1f} us"
+        + (" (aborted)" if timings[a.name].aborted else "")
+        + (f" (failed: {timings[a.name].failed})" if timings[a.name].failed else "")
+        + (f" ({timings[a.name].spills} spills)" if timings[a.name].spills else "")
+        for a in alternatives
+        if a in admitted
     )
     if skipped := [a.name for a in alternatives if a not in admitted]:
         text += f"; not timed (budget): {', '.join(skipped)}"
+    if unstable:
+        text += f"; {unstable}"
     why = f"arbiter{(' (' + reason + ')') if reason else ''}: {text} -> {chosen.name}"
     log.debug("schedule_tree: %s", why)
-    return Arbitration(chosen, times, spills, why)
+    disposition = "unstable" if unstable else "timed"
+    if config.triton.schedule_tree_arbiter_mode == "record":
+        disposition = "record-only"
+    _record_decision(
+        st, reason, unsure, alternatives, admitted, timings, chosen, disposition, why
+    )
+    st["wall_s"] += time.time() - t_start
+    if unstable:
+        return Arbitration(None, times, spills, why, timings)
+    if config.triton.schedule_tree_arbiter_mode == "record":
+        return Arbitration(
+            None, times, spills, f"{why} (record-only: not applied)", timings
+        )
+    return Arbitration(chosen, times, spills, why, timings)
+
+
+def _record_decision(
+    st: dict[str, Any],
+    reason: str,
+    unsure: list[str],
+    alternatives: list[Alternative],
+    admitted: list[Alternative],
+    timings: dict[str, Timing],
+    chosen: Alternative | None,
+    disposition: str,
+    why: str,
+) -> None:
+    """One structured record per arbitrated region, the feedback the model
+    is tuned on (the arbiter is a safety net and a data source, not the
+    decision maker), timed or not (`disposition`: timed, record-only,
+    unstable, budget, default failed; the prefilter and the shortlist write
+    their own through `record_disposition`, so no outcome is survivor
+    biased): the alternatives in the model's order with its verdicts and
+    predicted costs, the measured times (censored and failed ones marked),
+    the winner, the model's own choice (its first "take", else the
+    default), whether it agreed and by how much it was wrong when it did
+    not (beyond MARGIN of the winner's time), the regret terms (the missed
+    speedup when the model's choice lost, the regression the winner would
+    be over the default), every candidate timed at ARBITER_CATASTROPHIC of
+    the default or more flagged `catastrophic` and dumped beside the record
+    (its plan in words, kernel sources, compiled config / registers /
+    spills: a ready root-cause list per sweep), the unsure terms and the
+    compile's running totals. Written to trace_structured (artifact
+    "schedule_tree_arbiter", one JSON line each) and, under
+    config.triton.schedule_tree_arbiter_log, appended to that file."""
+    default = alternatives[0]
+    model = next((a for a in alternatives[1:] if a.verdict == "take"), default)
+    times = {n: t.ms for n, t in timings.items()}
+    agreed = chosen is model if chosen is not None else None
+    wrong_by = None
+    if (
+        chosen is not None
+        and not agreed
+        and model.name in times
+        and times[model.name] != float("inf")
+        and times[chosen.name] > 0
+    ):
+        wrong_by = round(times[model.name] / times[chosen.name], 3)
+    beyond = wrong_by is not None and wrong_by > cost.MARGIN
+    t_default = times.get(default.name)
+    finite_default = (
+        t_default is not None and t_default != float("inf") and t_default > 0
+    )
+    catastrophic = [
+        a.name
+        for a in alternatives[1:]
+        if a.name in times
+        and finite_default
+        and times[a.name] != float("inf")
+        and times[a.name] >= ARBITER_CATASTROPHIC * t_default
+    ]
+    tot = st.setdefault(
+        "totals",
+        {
+            "regions": 0,
+            "timed": 0,
+            "unsure": 0,
+            "agreed": 0,
+            "wrong_beyond_margin": 0,
+            "catastrophic": 0,
+            "budget": 0,
+        },
+    )
+    tot["regions"] += 1
+    tot["timed"] += disposition in ("timed", "record-only", "unstable")
+    tot["unsure"] += bool(unsure)
+    tot["agreed"] += bool(agreed)
+    tot["wrong_beyond_margin"] += beyond
+    tot["catastrophic"] += len(catastrophic)
+    tot["budget"] += disposition == "budget"
+    st["records"] += 1
+    missed = None
+    if (
+        chosen is not None
+        and model.name in times
+        and chosen.name in times
+        and times[chosen.name] > 0
+        and times[model.name] != float("inf")
+    ):
+        missed = round(times[model.name] / times[chosen.name], 3)
+    over_default = None
+    if (
+        chosen is not None
+        and finite_default
+        and chosen.name in times
+        and times[chosen.name] != float("inf")
+    ):
+        over_default = round(times[chosen.name] / t_default, 3)
+    rec = {
+        "kind": "decision",
+        "disposition": disposition,
+        "reason": reason,
+        "why": why[:600],
+        "unsure": list(unsure),
+        "default": default.name,
+        "model_choice": model.name,
+        "chosen": chosen.name if chosen is not None else None,
+        "model_agreed": agreed,
+        "model_wrong_by": wrong_by,
+        "model_wrong_beyond_margin": beyond,
+        # regret: the speedup the model's choice missed (its time over the
+        # winner's), and the winner's time over the default's
+        "missed_speedup": missed,
+        "winner_over_default": over_default,
+        "catastrophic": catastrophic,
+        "alternatives": [
+            {
+                "name": a.name,
+                "predicted": a.predicted,
+                "verdict": a.verdict,
+                "timed": a in admitted,
+                "time_ms": times.get(a.name),
+                "spills": timings[a.name].spills if a.name in timings else None,
+                "aborted": timings[a.name].aborted if a.name in timings else False,
+                "failed": timings[a.name].failed if a.name in timings else "",
+                "kernels": timings[a.name].kernels if a.name in timings else [],
+            }
+            for a in alternatives
+        ],
+        "budget": {k: st[k] for k in ("spent", "timed", "offered", "pruned")},
+        "wall_s": round(st["wall_s"], 2),
+        "compile_totals": dict(tot),
+    }
+    _write_record(rec)
+    for a in alternatives:
+        if a.name in catastrophic:
+            dump = {
+                "kind": "catastrophic",
+                "record": st["records"],
+                "reason": reason,
+                "name": a.name,
+                "verdict": a.verdict,
+                "predicted": a.predicted,
+                "time_ms": times[a.name],
+                "default_ms": t_default,
+                "ratio": round(times[a.name] / t_default, 2),
+                "aborted": timings[a.name].aborted,
+                "plan": a.describe,
+                "compiled": timings[a.name].kernels,
+                "sources": [l.src for l in a.launches],
+                "args": [l.args for l in a.launches],
+            }
+            _write_record(
+                dump,
+                suffix=f".catastrophic.{st['records']}.{alternatives.index(a)}.json",
+            )
+
+
+def record_disposition(kind: str, name: str, why: str, **more: Any) -> None:
+    """A candidate's fate outside a timing: pruned by the model's prefilter,
+    shortlisted out, declined by the model (the gate), excluded as not
+    comparable; one line each, so the feedback is not survivor biased."""
+    st = _arbiter_state()
+    st["records"] += 1
+    _write_record(
+        {
+            "kind": "disposition",
+            "disposition": kind,
+            "name": name,
+            "why": why[:600],
+            **more,
+        }
+    )
+
+
+def _write_record(rec: dict[str, Any], suffix: str = "") -> None:
+    import json
+
+    from torch._logging import trace_structured
+
+    line = json.dumps(rec, default=str)
+    name = "schedule_tree_arbiter" + ("_catastrophic" if suffix else "")
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {"name": name, "encoding": "json"},
+        payload_fn=lambda: line,
+    )
+    if path := config.triton.schedule_tree_arbiter_log:
+        if suffix:
+            with open(path + suffix, "w") as f:
+                f.write(line + "\n")
+        else:
+            with open(path, "a") as f:
+                f.write(line + "\n")
 
 
 def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
     _, call_args, signature, _ = kernel.args.python_argdefs()
     values = [_harness_value(n, sig, device) for n, sig in zip(call_args, signature)]
+    storage, views = [], {}
+    for n in call_args:
+        key, view = _storage_of(kernel, n)
+        storage.append(key)
+        if view is not None:
+            views[n] = view
+    arg_defs, _, _, _ = kernel.args.python_argdefs()
+    inner_to_call = {a.name: c for a, c in zip(arg_defs, call_args)}
+    mutated = []
+    try:
+        _, _, mutated_inner = kernel.kernel_signature()
+        mutated = [inner_to_call[m] for m in mutated_inner if m in inner_to_call]
+    except Exception:  # a kernel without the Triton signature (a test's fake)
+        pass
+    from ..codegen.common import WorkspaceArg, WorkspaceZeroMode
+
+    zeroed = [
+        n
+        for n, sig in zip(call_args, signature)
+        if isinstance(sig, WorkspaceArg)
+        and sig.zero_mode != WorkspaceZeroMode.UNINITIALIZED
+    ]
     return Launch(
-        src, list(call_args), values, list(kernel.kernel_benchmark_extra_args())
+        src,
+        list(call_args),
+        values,
+        list(kernel.kernel_benchmark_extra_args()),
+        storage,
+        views,
+        mutated,
+        zeroed,
     )
 
 
@@ -1667,8 +2323,28 @@ class Sides:
 
     def launches(self) -> list[Launch]:
         if self._launches is None:
-            self._launches = [_inductor_launch(self.scheduler, n) for n in self.nodes]
+            self._launches = [
+                l for n in self.nodes for l in _incumbent_launches(self.scheduler, n)
+            ]
         return self._launches
+
+
+def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
+    """A side as it will execute: a node the tree already fused in an
+    earlier round runs its own plan (ScheduleTreeFusedNode.plan), not
+    Inductor's codegen of its member nodes; a plan with wrapper finalize
+    work is not comparable yet (declined, the incumbent stands); any other
+    node runs as Inductor emits it."""
+    if isinstance(node, ScheduleTreeFusedNode):
+        if has_wrapper_finalize(node.plan) or node.absorbed:
+            raise NotImplementedError(
+                f"arbiter: the incumbent {node.get_name()} carries wrapper finalize work, not comparable yet"
+            )
+        device = node.get_device()
+        if device is None:
+            raise AssertionError(f"{node.get_name()}: no device")
+        return [_plan_launch(node.plan, device)]
+    return [_inductor_launch(scheduler, node)]
 
 
 def fusion_alternatives(
@@ -1680,25 +2356,55 @@ def fusion_alternatives(
     sides: Sides,
     scored: list[tuple[Candidate, Candidate, Realized, float]],
     device: torch.device,
-) -> tuple[list[Alternative], list[str]]:
+) -> tuple[list[Alternative], list[str], list[str]]:
     """The fusion decision's alternatives for the arbiter: Inductor's kernels
     first (the default), then each candidate that plans, in the model's
     order; a grid-reduce candidate with lowering-split members as its node
     form (the tree kernel plus the re-split finalizes as Inductor emits
     them) and as its wrapper form. A node form is undone once its launches
     are captured (one re-split at a time); the winner's is re-made. The
-    payload is (form, cand, rz, plan). Also the declines of the candidates
-    that did not plan."""
+    payload is (form, cand, rz, plan), the verdict the model's own. Also
+    the declines of the candidates that did not plan, and the terms the
+    model is unsure of over the candidates offered (cost.unsure, the
+    mix-order agent's definition; [] when none, or on a tree without it)."""
     alts = [Alternative("inductor", sides.launches(), 0.0, None)]
     whys: list[str] = []
+    unsure: list[str] = []
+    unsure_fn = getattr(cost, "unsure", None)
     wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
     by = {s.get_name(): s for s in snodes}
+    dev = cost.device_constants(device)
+    symbolic = any(
+        not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
+    )
     for cand, realized_as, rz, predicted in scored:
         if cand.chunk != realized_as.chunk:
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 whys.append(f"{cand}: {why}")
                 continue
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
+            kc = kc.with_chunk(cand.chunk)
+        d = cost.fusion_decision(base, kc, dev)
+        pruned = arbiter_prefilter(d)
+        if pruned is not None:
+            _arbiter_state()["pruned"] += 1
+            whys.append(f"{cand}: {pruned}")
+            record_disposition("pruned", str(cand), pruned, decision=d.text)
+            continue
+        verdict = "take" if d.profitable else "decline"
+        if verdict == "decline" and symbolic:
+            # confirm-only on symbolic shapes: a hint-size measurement is
+            # no proof over the guarded domain, so the arbiter may confirm
+            # the model's take, never override its decline
+            why = "declined by the model; confirm-only on symbolic shapes"
+            whys.append(f"{cand}: {why}")
+            record_disposition("confirm-only", str(cand), why, decision=d.text)
+            continue
+        if unsure_fn is not None:
+            unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
+        describe = _describe(cand, rz)
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(
                 scheduler, snodes, cand, rz, base, renames, pending, gate=False
@@ -1720,6 +2426,13 @@ def fusion_alternatives(
                         launches,
                         predicted,
                         ("node", cand, rz, None),
+                        verdict,
+                        dict(
+                            describe,
+                            form="node",
+                            kernel=plan.kernel.show(),
+                            moves=list(plan.kernel.moves),
+                        ),
                     )
                 )
             else:
@@ -1736,15 +2449,50 @@ def fusion_alternatives(
         if plan is None:
             whys.append(f"{cand}: {why}")
             continue
+        if has_wrapper_finalize(plan):
+            # the wrapper reduces its partials and writes absorbed finalizes
+            # after the kernel: work the sequence cannot carry yet
+            why = (
+                "wrapper form with finalize work outside the kernel, not comparable yet"
+            )
+            whys.append(f"{cand}: {why}")
+            record_disposition("excluded", str(cand), why)
+            continue
         alts.append(
             Alternative(
                 str(cand),
                 [_plan_launch(plan, device)],
                 predicted,
                 ("wrapper", cand, rz, plan),
+                verdict,
+                dict(
+                    describe,
+                    form="wrapper",
+                    kernel=plan.kernel.show(),
+                    moves=list(plan.kernel.moves),
+                ),
             )
         )
-    return alts, whys
+    return alts, whys, unsure
+
+
+def _describe(cand: Candidate, rz: Realized) -> dict[str, Any]:
+    """A candidate's realization in words, for the feedback and the
+    catastrophic dump: dims with extents, the grid (and chunks), the
+    looped dims, the lane, the blocks."""
+    real = rz.real
+    out: dict[str, Any] = {"candidate": str(cand)}
+    try:
+        out["dims"] = [(d.name, str(d.extent)) for d in real.dims]
+        out["grid"] = [(g.dim.name, str(g.dim.extent), g.chunk) for g in real.grid]
+        out["looped"] = [d.name for d in real.looped]
+        ind = getattr(real, "inductor", None)
+        out["blocks"] = dict(getattr(ind, "tile_blocks", {}) or {})
+        out["lane"] = str(getattr(ind, "lane", None))
+        out["generalized"] = getattr(ind, "generalized", None)
+    except Exception as e:  # a description must never fail a decision
+        out["error"] = str(e)[:200]
+    return out
 
 
 # the supplier of a fusion decision's alternatives; the decision's owner may rebind it
@@ -1763,13 +2511,14 @@ def _arbitrated(
     whys: list[str],
     device: torch.device,
 ) -> tuple[Plan | None, str]:
-    """The fusion decision by measurement (MIXORDER_FP_PLAN.md 4b'): one
-    finalist per region, the model's first candidate that plans, against
-    Inductor's kernels for the region; the model only shortlisted.
+    """The fusion decision by measurement (MIXORDER_FP_PLAN.md 4b'): the
+    model's finalist, its first candidate that plans, against Inductor's
+    kernels for the region, or its top few when it is unsure; the model only
+    shortlisted, and every decision is recorded as its feedback.
     Inductor's kernels stand when the budget is spent, the decline naming
     it, and when a side is no Triton kernel the arbiter can run."""
     try:
-        alts, more = FUSION_ALTERNATIVES(
+        alts, more, unsure = FUSION_ALTERNATIVES(
             scheduler, snodes, base, renames, pending, sides, scored, device
         )
     except NotImplementedError as e:
@@ -1779,15 +2528,73 @@ def _arbitrated(
         return None, Decline(
             f"estimate: {text}; {'; '.join(whys)}", kind_of(whys and whys[0])
         )
-    if len(alts) > 2:
-        whys.append(f"shortlisted out: {', '.join(a.name for a in alts[2:])}")
-        alts = alts[:2]
-    arb = arbitrate(scheduler, alts, "fusion decision", device)
-    if arb.chosen is None or arb.chosen.payload is None:
-        return None, Decline(
-            f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
+    model = next((a for a in alts[1:] if a.verdict == "take"), None)
+    gate = config.triton.schedule_tree_arbiter_gate
+    if (
+        gate == "unsure"
+        and not unsure
+        and config.triton.schedule_tree_arbiter_mode != "record"
+    ):
+        # the gate: a decision the model is sure of is the model's; the
+        # arbiter measures only where cost.unsure names a flipping term
+        record_disposition(
+            "model",
+            model.name if model else "inductor",
+            "the model is sure",
+            verdicts={a.name: a.verdict for a in alts[1:]},
         )
-    form, cand, rz, plan = arb.chosen.payload
+        if model is None:
+            return None, Decline(
+                f"model (sure): declined; estimate: {text}; {'; '.join(whys)}", "policy"
+            )
+        chosen = model
+        arb_why = f"model (sure): {model.name}"
+    else:
+        # one finalist unless the model is very unsure; then its top
+        # schedule_tree_arbiter_unsure_finalists (parked at 1 until the
+        # feedback shows hint-time shape decisions wrong)
+        sides_bytes = (
+            cost.base_bytes(base, cost.device_constants(device))[0] if base else 0.0
+        )
+        k = config.triton.schedule_tree_arbiter_unsure_finalists
+        keep = 1 + (k if very_unsure(unsure, alts, sides_bytes) else 1)
+        if len(alts) > keep:
+            out = ", ".join(a.name for a in alts[keep:])
+            whys.append(f"shortlisted out: {out}")
+            for a in alts[keep:]:
+                record_disposition(
+                    "shortlisted out",
+                    a.name,
+                    f"kept {keep - 1} finalist(s)",
+                    verdict=a.verdict,
+                    predicted=a.predicted,
+                )
+            alts = alts[:keep]
+        reason = "fusion decision" + (
+            f", unsure of {', '.join(unsure)}" if unsure else ""
+        )
+        arb = arbitrate(scheduler, alts, reason, device, unsure)
+        if config.triton.schedule_tree_arbiter_mode == "record":
+            # record-only: timed and logged, the decision the model's own
+            if model is None:
+                return None, Decline(
+                    f"{arb.why}; model: declined; estimate: {text}; {'; '.join(whys)}",
+                    "policy",
+                )
+            chosen, arb_why = model, f"{arb.why}; model: {model.name}"
+        else:
+            if arb.chosen is not None and arb.chosen.payload is None:
+                # Inductor's kernels won by measurement: they run the configs
+                # they were measured at, frozen by node set for their codegen
+                _freeze_sides(sides, arb.timings.get(arb.chosen.name))
+            if arb.chosen is None or arb.chosen.payload is None:
+                return None, Decline(
+                    f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
+                )
+            chosen, arb_why = arb.chosen, arb.why
+    form, cand, rz, plan = chosen.payload
+    timing = arb.timings.get(chosen.name) if "arb" in locals() else None
+    frozen = frozen_of(timing)
     if form == "node":
         plan, why, _ = _take_node_form(
             scheduler,
@@ -1798,13 +2605,80 @@ def _arbitrated(
             renames,
             pending,
             gate=False,  # type: ignore[arg-type]
+            frozen=frozen,
         )
         if plan is None:
             raise AssertionError(f"arbiter: {cand} node form does not re-plan: {why}")
-        plan.estimate = f"{arb.why}; {text}; {plan.estimate}"
+        plan.estimate = f"{arb_why}; {text}; {plan.estimate}"
+    elif frozen is not None:
+        # the wrapper form re-made as a codegen emission with its frozen config
+        remade, why = plan_or_decline(
+            scheduler,
+            snodes,
+            cand.split,
+            cand.grid_reduced,
+            renames=renames,
+            chunked=cand.chunked,
+            realized=rz,
+            frozen=frozen,
+        )
+        if remade is not None:
+            plan = remade
+        plan.estimate = f"{arb_why}; {text}"
     else:
-        plan.estimate = f"{arb.why}; {text}"
+        plan.estimate = f"{arb_why}; {text}"
+    _pin_check(chosen, plan, frozen)
     return plan, ""
+
+
+def _freeze_sides(sides: Sides, timing: Timing | None) -> None:
+    """Inductor's kernels, the arbiter's default, won: each side node's
+    kernel is frozen at the config it was measured at, by node set
+    (V.graph.frozen_node_configs, read by SIMDScheduling.codegen_node_schedule
+    and by the tree's parity emission), so both sides of a decision run
+    the measured identity. One launch per side node (an incumbent plan's
+    node is one launch too), so the kernels align with the nodes."""
+    if timing is None or len(timing.kernels) != len(sides.nodes):
+        return
+    table = getattr(V.graph, "frozen_node_configs", None)
+    if table is None:
+        return
+    for node, k in zip(sides.nodes, timing.kernels):
+        cfg = k.get("config_dict")
+        if cfg:
+            table[frozenset(n.get_name() for n in node.get_nodes())] = cfg
+
+
+def frozen_for_nodes(snodes: list[BaseSchedulerNode]) -> dict[str, Any] | None:
+    table = getattr(V.graph, "frozen_node_configs", None) or {}
+    return table.get(frozenset(s.get_name() for s in snodes))
+
+
+def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -> None:
+    """The measured kernel against the one that will run: the codegen
+    emission's function text must be the measured launch's (then the
+    frozen config is the measured identity); a miss (in-place reuse the
+    planning emission did not take, another emission) is recorded as the
+    feedback's `pin_hit` and logged, never raised."""
+    if not chosen.launches or plan.emitter is None:
+        return
+    measured = kernel_text(chosen.launches[0].src)
+    final = kernel_text(plan.src)
+    hit = measured == final
+    record_disposition(
+        "codegen",
+        chosen.name,
+        "pin hit: the codegen emission is the measured kernel"
+        if hit
+        else "pin miss: the codegen emission differs from the measured kernel",
+        pin_hit=hit,
+        frozen=frozen,
+    )
+    if not hit:
+        log.debug(
+            "schedule_tree: arbiter: %s: the codegen emission differs from the measured kernel",
+            chosen.name,
+        )
 
 
 def fuse_candidates(
@@ -2171,6 +3045,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         refined=node.plan.kernel.refined,
         chunked=chunked,
         held=node.plan.kernel.held,
+        frozen=node.plan.frozen,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -2271,7 +3146,12 @@ def codegen_node_via_tree(
         # Inductor-shaped (parity: realizer "inductor")
         take_all = config.triton.schedule_tree_mode == "take_all"
         plan, why = plan_or_decline(
-            scheduler, snodes, codegen=True, inductor_only=True, retile=take_all
+            scheduler,
+            snodes,
+            codegen=True,
+            inductor_only=True,
+            retile=take_all,
+            frozen=frozen_for_nodes(snodes),
         )
         if (
             take_all
@@ -2405,7 +3285,9 @@ def lone_kernel_alternatives(
         kw: dict[str, Any] = {"inductor_only": False, "partition": proposed}
         cut, why_part = plan_or_decline(scheduler, snodes, **kw)
         if cut is not None:
-            alts.append(Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, [])))
+            alts.append(
+                Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, []), "take")
+            )
         else:
             log.debug("schedule_tree: partition of %s declined: %s", names, why_part)
     kw = {"inductor_only": True, "retile": True}
@@ -2414,7 +3296,9 @@ def lone_kernel_alternatives(
         m.startswith("retile:") for m in retiled.kernel.moves
     ):
         alts.append(
-            Alternative("retile", [_plan_launch(retiled, device)], 0.0, (kw, []))
+            Alternative(
+                "retile", [_plan_launch(retiled, device)], 0.0, (kw, []), "take"
+            )
         )
     else:
         for cand, kw2, moves in _digit_candidates(
@@ -2422,7 +3306,9 @@ def lone_kernel_alternatives(
         ):
             name = moves[0] if moves else "digit retile"
             alts.append(
-                Alternative(name, [_plan_launch(cand, device)], 0.0, (kw2, moves))
+                Alternative(
+                    name, [_plan_launch(cand, device)], 0.0, (kw2, moves), "take"
+                )
             )
     return alts, ""
 
@@ -2445,12 +3331,15 @@ def _arbitrated_lone(
     if len(alts) < 2:
         return None, ""
     arb = arbitrate(scheduler, alts, "lone kernel", device)
-    kw, moves = (arb.chosen or alts[0]).payload
-    plan, why = plan_or_decline(scheduler, snodes, codegen=True, **kw)
+    chosen = arb.chosen or alts[0]
+    kw, moves = chosen.payload
+    frozen = frozen_of(arb.timings.get(chosen.name))
+    plan, why = plan_or_decline(scheduler, snodes, codegen=True, frozen=frozen, **kw)
     if plan is None:
         return None, why
     plan.kernel.moves.extend(m for m in moves if m not in plan.kernel.moves)
     plan.estimate = arb.why
+    _pin_check(chosen, plan, frozen)
     return plan, ""
 
 

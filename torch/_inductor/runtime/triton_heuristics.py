@@ -608,7 +608,11 @@ class CachingAutotuner(KernelInterface):
             [] if reset_to_zero_arg_names is None else reset_to_zero_arg_names
         )
         self.optimize_mem = optimize_mem
-        cached_config = lookup_autotune_config(size_hints, fn)
+        cached_config = (
+            None
+            if inductor_meta.get("frozen_config")
+            else lookup_autotune_config(size_hints, fn)
+        )
         self.configs = [cached_config] if cached_config else configs
 
         self.heuristic_type = heuristic_type
@@ -3641,6 +3645,15 @@ def cached_autotune(
     if len(configs) != 1 and not filename:
         raise AssertionError("filename required when multiple configs are provided")
 
+    # a frozen choice: a compile-time measurement (the schedule tree's
+    # arbiter) picked this kernel's config and serialized it into the
+    # kernel's text, so it is in the artifact and in every cache key; the
+    # one config runs, with no autotune, coordinate descent or RBLOCK scaling
+    if frozen := inductor_meta.get("frozen_config"):
+        frozen = dict(frozen)
+        configs = [Config(frozen, **_pop_config_kwargs(frozen))]
+        inductor_meta["coordinate_descent_tuning"] = False
+        inductor_meta["dynamic_scale_rblock"] = False
     device_prop = triton_meta.get("device")
     if not isinstance(device_prop, DeviceProperties):
         device_prop = None

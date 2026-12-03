@@ -7934,6 +7934,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
+        if frozen := getattr(self, "frozen_config", None):
+            # a config a compile-time measurement froze for this kernel
+            # (triton_heuristics.cached_autotune honors it)
+            inductor_meta["frozen_config"] = dict(frozen)
         for arg_num in equal_1_arg_indices(signature):  # type: ignore[index]
             triton_meta["constants"][signature[arg_num].name] = 1  # type: ignore[index,union-attr]
         return triton_meta, inductor_meta

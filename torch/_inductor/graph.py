@@ -548,6 +548,11 @@ class GraphLowering(torch.fx.Interpreter):
         # Side table for CuteDSL capture nodes (may include ReinterpretViews)
         self._cutedsl_capture_nodes: dict[str, ir.IRNode] = {}
         self.creation_time = time.time()
+        # a config a compile-time measurement froze for the kernel over a
+        # node set (the schedule tree's arbiter, when Inductor's own kernels
+        # won the comparison): codegen_node_schedule writes it into that
+        # kernel's text (inductor_meta["frozen_config"])
+        self.frozen_node_configs: dict[frozenset[str], dict[str, Any]] = {}
         self.name = name  # type: ignore[assignment]
         self.cpp_wrapper = cpp_wrapper
         self.fx_wrapper = fx_wrapper
