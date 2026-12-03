@@ -2483,6 +2483,10 @@ class triton:
     # schedule_tree.fusion.shadow_log, for the census, the catalog and the
     # tests. Off, a compile retains no IR.
     schedule_tree_shadow_log: bool = False
+    # The emission invariants (schedule_tree.invariants): static checks on
+    # every tree kernel, a failed one declines it by name. Off only for a
+    # test that forces the shape a check refuses.
+    schedule_tree_invariants: bool = True
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the

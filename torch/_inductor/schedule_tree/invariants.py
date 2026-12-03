@@ -1,0 +1,355 @@
+"""Emission invariants: static checks on every planned tree kernel, run by
+plan_kernel after lowering and emission (agent_space/INVARIANTS.md). Each
+check is a class of loss or crash a real graph showed first; a failed check
+declines the kernel by name (`invariant: <check>: <text>`, kind `invariant`,
+the caller falls back to Inductor) and is logged. The checks read sizes,
+slots, the realization's blocks and the emitted text: no timing.
+
+The three layout checks (wave, coalesced, block-1 loop) decline a generalized
+realization only: an Inductor-shaped kernel is Inductor's own layout, the
+parity baseline, and there they are logged as observations.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from typing import Any
+
+import sympy
+
+import torch
+from torch.utils._ordered_set import OrderedSet
+
+from .. import config
+from ..runtime.hints import DeviceProperties
+from ..utils import sympy_product
+from ..virtualized import V
+from . import configs
+from .loopir import Load, Program, Store
+from .lower import partial_dtype
+from .realization import _lane_accesses, Realization
+from .structure import contiguous_atom, Kernel, Member
+
+
+log = logging.getLogger(__name__)
+
+# every decline and observation, for the suites and the fuzzer:
+# (node names, check, text, declined)
+records: list[tuple[list[str], str, str, bool]] = []
+
+LARGE_FRACTION = 4  # an access is large at >= 1/4 of the kernel's largest access
+LARGE_MIN_BYTES = 1 << 16
+WAVE_LANES = 128  # a program of a wave: one 128-lane step
+# a program serially covering this many elements of a member's parallel extent
+# (eight 1024-lane pointwise blocks of Inductor's) while SMs idle is a collapse
+COLLAPSED_WORK = 8192
+INDEX_PREFIX = "i_"  # Index.sym names; a structure atom's symbol the program never bound
+
+
+def check(
+    kernel: Kernel,
+    real: Realization,
+    prog: Program | None,
+    src: str,
+    members: list[Member],
+    device: torch.device,
+) -> list[str]:
+    """The failed checks' texts (empty: the kernel passes). Without a
+    Program (before lowering and emission) only the realization checks run:
+    Inductor's own config assertions fire inside the emission (a block floor
+    of 10 reached TritonKernel.indexing's check_config from inductor_meta
+    before any post-emission check could see it), so what reads the
+    realization alone is checked first. A check that raises fails closed, as
+    a failure of its own."""
+    if not config.triton.schedule_tree_invariants:
+        return []
+    names = [m.name for m in members]
+    layout = bool(real.inductor.generalized)
+    out: list[str] = []
+    for name, fn, hard in CHECKS:
+        if (prog is None) != (name in REALIZATION_CHECKS):
+            continue
+        try:
+            found = fn(kernel, real, prog, src, members, device)
+        except Exception as e:  # noqa: BLE001
+            found = [f"check error {type(e).__name__}: {e}"]
+        for text in found:
+            declined = hard or layout
+            records.append((names, name, text, declined))
+            if declined:
+                out.append(f"{name}: {text}")
+            else:
+                log.debug("schedule_tree invariant (observed, inductor-shaped) %s: %s: %s", names, name, text)
+    if out:
+        log.warning("schedule_tree invariant declines %s: %s", names, "; ".join(out))
+    return out
+
+
+def _hint(e: Any) -> int:
+    return V.graph.sizevars.optimization_hint(sympy.sympify(e))
+
+
+def _statements(stmts: list[Any]) -> Any:
+    for s in stmts:
+        yield s
+        body = getattr(s, "body", None)
+        if isinstance(body, list):
+            yield from _statements(body)
+
+
+def _prefix(key: str) -> str:
+    # 'XBLOCK' -> 'x', 'R0_BLOCK' -> 'r0_'
+    return key[: -len("BLOCK")].lower()
+
+
+def _blocks(real: Realization) -> dict[str, list[int]]:
+    """prefix -> the blocks the realization names for it: the candidates'
+    (a generalized looped kernel), the tile blocks, the floors."""
+    out: dict[str, list[int]] = {}
+    plan = real.inductor
+    if plan.configs is not None:
+        for c in configs.candidates(plan.configs):
+            for k, v in c.items():
+                if k.endswith("BLOCK"):
+                    out.setdefault(_prefix(k), []).append(int(v))
+    for p, b in plan.tile_blocks.items():
+        out.setdefault(p, []).append(int(b))
+    for p, b in plan.min_blocks.items():
+        out.setdefault(p, []).append(int(b))
+    return out
+
+
+def _pinned_to_one(real: Realization, prefix: str) -> bool:
+    plan = real.inductor
+    if plan.no_x_dim and prefix == "x":
+        return True
+    if plan.configs is not None:
+        return any(p == prefix and pin == 1 for p, _, pin in plan.configs.grid)
+    return False
+
+
+# ---------------------------------------------------------------- the checks
+
+
+def blocks_pow2(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """Every block Triton is given is a power of two (tl.arange, the
+    integration sweep's R1_BLOCK = 10 / R0_BLOCK = 3)."""
+    out = []
+    for p, bs in _blocks(real).items():
+        for b in bs:
+            if b < 1 or b & (b - 1):
+                out.append(f"{p} block {b}")
+    chunks = [real.inductor.chunk, *(g.chunk for g in real.grid)]
+    for c in chunks:
+        if isinstance(c, int) and (c < 1 or c & (c - 1)):
+            out.append(f"chunk {c}")
+    return out
+
+
+def floors_fit(kernel: Kernel, real: Realization, prog: Any, src: str, members: list[Member], device: Any) -> list[str]:
+    """No block floor above its tree's extent or on the scalar grid (no_x_dim:
+    XBLOCK is 1 by construction; the fuzzer's seeds 57 / 235: the lane group's
+    second-atom line floor landed on it as XBLOCK 8 and Inductor's
+    check_config asserted inside the post-pass's costing)."""
+    plan = real.inductor
+    out = []
+    for key, b in {**plan.min_blocks, **{f"{p.upper()}BLOCK": v for p, v in plan.tile_blocks.items()}}.items():
+        p = _prefix(key)
+        if int(b) <= 1:
+            continue
+        if plan.no_x_dim and p == "x":
+            out.append(f"{key} floor {b} on the scalar grid")
+        elif p in plan.tiling and int(b) > _next_pow2(_hint(plan.tiling[p])):
+            out.append(f"{key} floor {b} above the {p} extent {plan.tiling[p]}")
+    return out
+
+
+def _next_pow2(n: int) -> int:
+    return 1 << max(0, (int(n) - 1).bit_length())
+
+
+def aranges_pow2(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """Every literal a tl.arange spans and every block constant the text
+    declares is a power of two (Triton: "arange's range must be a power of
+    2"; the BB gate's var_mean_mean_3a94a106616a / 3f4aa90365fa): the text
+    is the one place every source of a tile extent meets, whatever named it."""
+    out = []
+    for lit in re.findall(r"tl\.arange\(\s*0\s*,\s*(\d+)\s*\)", src):
+        n = int(lit)
+        if n < 1 or n & (n - 1):
+            out.append(f"tl.arange(0, {n})")
+    for name, lit in re.findall(r"^\s*(\w*BLOCK)\s*:\s*tl\.constexpr\s*=\s*(\d+)", src, re.M):
+        n = int(lit)
+        if n < 1 or n & (n - 1):
+            out.append(f"{name} = {n}")
+    return out
+
+
+def symbols_bound(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """No load or store index names an index symbol the program does not
+    bind, and the emitted text names none (the i_l0 leak of a split member's
+    second read, MOD_TILING.md 5b)."""
+    bound: OrderedSet[sympy.Symbol] = OrderedSet(ix.sym for ix in prog.indices)
+    bound.update(p.sym for p in prog.params if p.sym is not None)
+    bound.update(prog.indirect)
+    out = []
+    for s in _statements(prog.body):
+        index = getattr(s, "index", None)
+        if index is None:
+            continue
+        for sym in sympy.sympify(index).free_symbols:
+            if sym.name.startswith(INDEX_PREFIX) and sym not in bound:
+                out.append(f"{type(s).__name__.lower()} {s.buf.name}: {sym} is not bound")
+    leaked = sorted(OrderedSet(re.findall(rf"\b{INDEX_PREFIX}[A-Za-z]\w*\b", src)))
+    if leaked:
+        out.append(f"emitted text names {leaked}")
+    return out
+
+
+def storage_consistent(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """Params of one storage agree on the dtype; a split's workspace is its
+    partial's accumulation dtype (lower.partial_dtype: fp32 for a half
+    output, else the output's; a mean cross entropy's int64 count keeps
+    int64) and every store into or load from it carries that dtype; its
+    parts are the split grid dim's program count."""
+    out = []
+    by_storage: dict[str, OrderedSet[torch.dtype]] = {}
+    for p in prog.params:
+        if p.storage is not None and p.dtype is not None:
+            by_storage.setdefault(p.storage, OrderedSet()).add(p.dtype)
+    for st, dts in by_storage.items():
+        if len(dts) > 1:
+            out.append(f"storage {st} is {sorted(str(d) for d in dts)} across params")
+    for name, part in prog.partials.items():
+        ws = part.ws
+        if ws.role != "workspace":
+            out.append(f"{name}'s partial buffer {ws.name} has role {ws.role}")
+        want = partial_dtype(part.dtype)
+        if ws.dtype != want:
+            out.append(f"{name}'s workspace {ws.name} is {ws.dtype}, not its partial's {want}")
+        chunked = [g for g in prog.grid if g.chunk is not None]
+        if ws.shape and chunked:
+            g = chunked[0]
+            parts = -(-_hint(g.dim.extent) // _hint(g.chunk))
+            if _hint(ws.shape[0]) != parts:
+                out.append(f"{ws.name} has {ws.shape[0]} parts for {parts} programs of {g.dim.name}")
+    for s in _statements(prog.body):
+        if isinstance(s, Store) and s.buf.role == "workspace":
+            if s.value.dtype not in (None, s.buf.dtype):
+                out.append(f"store {s.buf.name}: {s.value.dtype} into a {s.buf.dtype} workspace")
+        if isinstance(s, Load) and s.buf.role == "workspace":
+            if s.out.dtype not in (None, s.buf.dtype):
+                out.append(f"load {s.buf.name}: {s.out.dtype} from a {s.buf.dtype} workspace")
+    return out
+
+
+def grid_not_collapsed(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """The launch is not under one program per SM while some member's
+    parallel extent gives each program COLLAPSED_WORK elements or more to
+    cover serially (a grid collapsed into a few programs' loops: DistilBert's
+    80x, the 4-program column sum of test_guard_occupancy_wave)."""
+    sms = DeviceProperties.create(device).multi_processor_count
+    programs = max(1, real.programs)
+    if programs >= sms:
+        return []
+    par = max(
+        (_hint(sympy_product(kernel.sizes[a] for a in m.parallel)) for m in members),
+        default=1,
+    )
+    if par >= sms * WAVE_LANES and par // programs >= COLLAPSED_WORK:
+        return [f"{programs} programs on {sms} SMs while a member is parallel over {par} ({par // programs} per program)"]
+    return []
+
+
+def coalesced(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """Each large access's stride-1 atom is the fastest digit of its dim
+    (divisor 1), and that dim has a block above one (Astra's rule, a_coal.txt:
+    a stride-1 coefficient on x // 1024 makes no run; BB sum_30fd5c612a69,
+    MODS_sum_sum_0bad56ceb78f)."""
+    grid = OrderedSet(prog.grid_dims)
+    looped = prog.loop_dims()
+    blocks = _blocks(real)
+    accs: list[tuple[Member, Any, int]] = []
+    for m in members:
+        for a in _lane_accesses(m, True):
+            if not a.terms or a.opaque or a.indirect:
+                continue
+            try:
+                elem = V.graph.get_dtype(a.buf).itemsize
+            except KeyError:
+                continue
+            spans = [(t.hi if t.hi is not None else m.ranges[t.var]) / t.lo for t in a.terms]
+            accs.append((m, a, _hint(sympy_product(spans)) * elem))
+    if not accs:
+        return []
+    top = max(b for _, _, b in accs)
+    out = []
+    seen: OrderedSet[str] = OrderedSet()
+    for m, a, b in accs:
+        if b * LARGE_FRACTION < top or b < LARGE_MIN_BYTES or a.buf in seen:
+            continue
+        atom = contiguous_atom(m, a)
+        if atom is None:
+            continue  # no stride-1 term: no layout coalesces this stream
+        ix = real.indices.get(atom)
+        if ix is None or _hint(ix.length) == 1:
+            continue
+        seen.add(a.buf)
+        where = f"{a.buf}'s stride-1 atom {atom} ({b >> 10} KB)"
+        if _hint(ix.divisor) != 1:
+            out.append(f"{where} is {ix.name} = {ix.dim.name} // {ix.divisor}, not the fastest digit")
+        elif ix.dim in grid and _pinned_to_one(real, ix.dim.name):
+            out.append(f"{where} is on grid tree {ix.dim.name}, pinned to block 1")
+        elif ix.dim in looped and blocks.get(ix.dim.name) and max(blocks[ix.dim.name]) == 1:
+            out.append(f"{where} is on looped tree {ix.dim.name} at block 1 in every candidate")
+    return out
+
+
+def no_block1_loop(kernel: Kernel, real: Realization, prog: Program, src: str, members: list[Member], device: Any) -> list[str]:
+    """No looped reduce tree at block 1 in every candidate while a block of
+    2 still fits the generator's own per-program state budget at the primary
+    grid block (configs._nest_state with the nest's live count: f2eb6784cabb's
+    784 one-row steps, BB_SLOW_ROWS.md 2). A nest whose live count fills the
+    budget at block 1 (a three-stage split welford, live 10, the fuzzer's
+    seed 161) is right at block 1 and passes."""
+    inp = real.inductor.configs
+    if inp is None or inp.persistent or not inp.nests:
+        return []
+    cands = configs.candidates(inp)
+    if not cands:
+        return []
+    c0 = cands[0]
+    ge = math.prod(c0.get(f"{p.upper()}BLOCK", 1) for p, _, _ in inp.grid)
+    out = []
+    for n in inp.nests:
+        if not n.loops:
+            continue
+        # the generator widens a nest's innermost seq tree alone; its outer
+        # loops are block 1 by construction
+        p = n.loops[-1]
+        key = f"{p.upper()}BLOCK"
+        if inp.hints.get(p, 1) < 2 or any(c.get(key, 1) > 1 for c in cands):
+            continue
+        state = configs._nest_state(ge, n, {p: 2}, inp)
+        if state <= configs.LOOP_STATE_BUDGET:
+            out.append(f"looped tree {p} (extent hint {inp.hints.get(p)}) at block 1 in every candidate while block 2 fits the state budget ({state} of {configs.LOOP_STATE_BUDGET} at grid block {ge}, live {n.live})")
+    return out
+
+
+# the checks that read the realization alone, run before lowering and emission
+REALIZATION_CHECKS = ("blocks_pow2", "floors_fit", "grid_not_collapsed", "no_block1_loop")
+
+# (name, check, hard): a hard check declines every kernel; the others decline
+# a generalized realization and are observed on an Inductor-shaped one
+CHECKS: list[tuple[str, Any, bool]] = [
+    ("blocks_pow2", blocks_pow2, True),
+    ("floors_fit", floors_fit, True),
+    ("aranges_pow2", aranges_pow2, True),
+    ("symbols_bound", symbols_bound, True),
+    ("storage_consistent", storage_consistent, True),
+    ("grid_not_collapsed", grid_not_collapsed, False),
+    ("coalesced", coalesced, False),
+    ("no_block1_loop", no_block1_loop, False),
+]

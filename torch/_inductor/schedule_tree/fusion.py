@@ -39,7 +39,7 @@ from ..scheduler import (
 )
 from ..utils import Placeholder, sympy_product
 from ..virtualized import V
-from . import cost
+from . import cost, invariants
 from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
@@ -762,6 +762,12 @@ def realize_candidate(
         return None, _why(str(e), members, "unsupported")
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
+    # the realization checks, before anything reads the realization (the
+    # post-pass costs it through autotune_candidates, where Inductor's
+    # check_config asserts on a floor the scalar grid cannot take)
+    bad = invariants.check(kernel, real, None, "", members, snodes[0].get_device())
+    if bad:
+        return None, Decline("invariant: " + "; ".join(bad), "invariant")
     return Realized(kernel, real, members, backend), ""
 
 
@@ -817,6 +823,9 @@ def plan_kernel(
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
             return None, f"{m.name}: lowering-split member is not a split partial"
+    device = snodes[0].get_device()
+    if device is None:
+        raise AssertionError(f"{snodes[0].get_name()}: no device")
     count = metrics.generated_kernel_count
     # a planning-time emission names no workspace of the graph: the
     # codegen emission numbers them as Inductor does, in kernel order
@@ -824,9 +833,6 @@ def plan_kernel(
     if ws_start is not None:
         V.graph.workspace_id = itertools.count(ws_start)
     try:
-        device = snodes[0].get_device()
-        if device is None:
-            raise AssertionError(f"{snodes[0].get_name()}: no device")
         with V.graph.set_current_device(device):
             # Inductor rewrites the body right before its codegen (int32
             # strength reduction, index_expr -> value_expr where the value
@@ -855,6 +861,9 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
+    bad = invariants.check(kernel, real, emitter.p, src, members, device)
+    if bad:
+        return None, Decline("invariant: " + "; ".join(bad), "invariant")
     plan = Plan(kernel, real, renames, emitter, src, frozen=frozen)
     return plan, ""
 
