@@ -1041,7 +1041,9 @@ def _realize_generalized_levels(
     lane = _lane_atom(members, lane_inputs)
     lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
     group = (
-        _lane_group(members, lane_atom, lane_inputs) if lane_atom is not None else []
+        _lane_group(members, lane_atom, lane_inputs, list(kernel.grid))
+        if lane_atom is not None
+        else []
     )
     if len(group) > 1 and group[0] != lane_atom:
         # the group's first atom is the lane (the access that made the group
@@ -1601,7 +1603,10 @@ def _lane_atom(
 
 
 def _lane_group(
-    members: list[Member], lane_atom: str, inputs: bool = False
+    members: list[Member],
+    lane_atom: str,
+    inputs: bool = False,
+    grid: list[str] | None = None,
 ) -> list[str]:
     """The lane's contiguity group, innermost first. Every parsed access has
     a chain: its stride-1 atom, then the atoms whose stride on it is the
@@ -1635,12 +1640,23 @@ def _lane_group(
                     break
                 run = sv.simplify(run * extent)
             chains.append((size, first, chain))
+    # with `grid`, an access counts as coalesced by the group only on the
+    # group's innermost grid atom or on a reduce atom of the group (a flat x
+    # makes one grid atom the fastest digit; a reduce atom's tile spans its
+    # run wherever it sits); without, on any atom of the group
+    grid_set = OrderedSet(grid or [])
+
+    def lanes_of(group: list[str]) -> OrderedSet[str]:
+        inner_grid = [a for a in group if a in grid_set][:1]
+        return OrderedSet([*inner_grid, *(a for a in group if a not in grid_set)])
+
     best: tuple[int, int, list[str]] | None = None
     for _, _, chain in chains:
         if len(chain) < 2:
             continue
         group = chain[:2]
-        score = sum(size for size, first, _ in chains if first in group)
+        lanes = lanes_of(group)
+        score = sum(size for size, first, _ in chains if first in lanes)
         key = (score, 1 if group[0] == lane_atom else 0, group)
         if best is None or key[:2] > best[:2]:
             best = key

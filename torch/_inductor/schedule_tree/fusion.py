@@ -1052,6 +1052,18 @@ def _held_candidates(
             if not (mine & OrderedSet(o.loop_atoms))
         ):
             continue
+        # a replicated member runs once per program of the hold's grid: one
+        # with a parallel extent of its own outside the held atoms (the BB
+        # maxGridSize row: a 128100-column sum beside a pad member's 128104
+        # columns, which unify as other atoms) would multiply the two into
+        # the grid (x ~ 2.6e14). The hold replicates row statistics and
+        # scalars, members parallel along the held atoms or none
+        if any(
+            OrderedSet(o.parallel) - mine
+            for o in others
+            if not (mine & OrderedSet(o.loop_atoms + o.grid_reduced))
+        ):
+            continue
         ranges = [sv.optimization_hint(m.ranges[v]) for v in m.iter_vars]
         tiled = (
             None
@@ -1792,6 +1804,36 @@ def _arbitrated(
     return plan, ""
 
 
+# a program covering this many elements of a member's parallel extent serially
+# (eight 1024-lane pointwise blocks of Inductor's) while SMs idle is a collapse
+COLLAPSED_WORK = 8192
+
+
+def _collapsed(rz: Realized, sms: int) -> str | None:
+    """A candidate whose launch is under one program per SM while some
+    member's parallel extent gives each program COLLAPSED_WORK elements or
+    more: the whole-tensor pointwise fused into a scalar reduction's one
+    program (the fuzzer's class 3: 15 of 600 seeds, DistilBert's 80x). Named
+    here, before the estimate prices it: the occupancy guard rejected every
+    such candidate the fuzzer produced, at the cost of realizing and costing
+    it, and a guard that depends on the cost model's constants is not a
+    guarantee."""
+    programs = max(1, rz.real.programs)
+    if programs >= sms:
+        return None
+    sv = V.graph.sizevars
+    par = max(
+        (
+            sv.optimization_hint(sympy_product(rz.kernel.sizes[a] for a in m.parallel))
+            for m in rz.members
+        ),
+        default=1,
+    )
+    if par // programs < COLLAPSED_WORK:
+        return None
+    return f"collapsed: {programs} programs on {sms} SMs, {par // programs} elements of a parallel extent of {par} per program"
+
+
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -1817,12 +1859,17 @@ def fuse_candidates(
         raise AssertionError(f"{snodes[0].get_name()}: no device")
     realized: list[tuple[Candidate, Realized]] = []
     whys: list[str] = []
+    sms = DeviceProperties.create(device).multi_processor_count
     for cand in propose(members):
         rz, why = realize_or_decline(scheduler, snodes, cand)
         if rz is None:
             whys.append(f"{cand}: {why}")
             if kind_of(why) == "internal":
                 return None, Decline("; ".join(whys), "internal")
+            continue
+        collapsed = _collapsed(rz, sms)
+        if collapsed is not None:
+            whys.append(f"{cand}: {collapsed}")
             continue
         realized.append((cand, rz))
     if not realized:
@@ -2323,7 +2370,7 @@ def _digit_candidates(
                         ],
                     )
         group = (
-            _lane_group(gen.kernel.members, lane[0], inputs=True)
+            _lane_group(gen.kernel.members, lane[0], inputs=True, grid=list(gen.kernel.grid))
             if gen is not None and lane is not None
             else []
         )
