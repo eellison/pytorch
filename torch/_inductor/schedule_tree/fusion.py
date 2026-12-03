@@ -1034,11 +1034,15 @@ def _held_candidates(
         )
         if tiled is not None and tiled not in out:
             out.append(tiled)
-        # the suffix holds behind the tile: the shortest suffix of whole vars
-        # leaving about a wave of programs, or the last var cut into
+        # the suffix holds behind the tile: every suffix of whole vars behind
+        # a prefix of about a wave of programs or more (the shortest first:
+        # the most rows held per program), and the last var cut into
         # (programs, rows). The realizer refuses the tile on some members (a
-        # three-var member's tile is five loop nests), and there the suffix
-        # hold is the fusion (Q_nvfp4_global's last step, 157 -> 47.5 us).
+        # three-var member's tile is five loop nests), and there a suffix
+        # hold is the fusion (Q_nvfp4_global's last step, 157 -> 47.5 us);
+        # the longer prefixes are the alternatives the priced decision and
+        # the arbiter choose among (case 7: one program per token holding
+        # heads x D, or a program per token and head holding D)
         sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
         target = max(min_programs, 4 * sms)
         programs = 1
@@ -1054,7 +1058,6 @@ def _held_candidates(
                 held = {(m.name, j): chunk}
             if held not in out:
                 out.append(held)
-            break
         log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-2:])
     return out
 

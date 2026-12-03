@@ -470,6 +470,89 @@ class TestScheduleTreeFusion(TestCase):
             whys,
         )
 
+    def test_chunked_realization_declines_dynamic_columns(self):
+        # the nested dynamic subset under take_all (the nested parity runner's
+        # mode): layernorm + block amax under dynamic=True, the sub-parent
+        # epilogue with a dynamic reduction axis, the materialized parent
+        # output with a dynamic batch. The chunked (mix-order) realization is
+        # persistent over the columns and a symbolic rnumel has no persistent
+        # RBLOCK: Inductor's apply_feature_required_overrides raised on the
+        # override ("cannot override persistent reduction with unknown
+        # dynamic rnumel") and the pair was an internal error on st-integ's
+        # tip. The chunked spelling declines by name instead; every graph
+        # compiles and matches, no pair is an internal decline
+        G = 16
+
+        def ln_amax(x):
+            y = F.layer_norm(x, (x.shape[-1],))
+            return y.reshape(x.shape[0], -1, G).abs().amax(dim=-1)
+
+        def sub_parent(x, weight):
+            batch, dim = x.shape
+            y = F.rms_norm(x, (dim,), weight)
+            yg = y.view(batch, dim // G, G)
+            scale = (yg.abs().amax(dim=-1) / 6.0).clamp(min=1e-12, max=448.0)
+            pairs = yg.view(batch, dim // G, G // 2, 2)
+            return (pairs[..., 0] + 2 * pairs[..., 1]) / scale.unsqueeze(-1)
+
+        def materialized(x):
+            n = x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)
+            return n, n.view(x.shape[0], 1024 // 32, 32).abs().amax(dim=-1)
+
+        def mark(tensors, dims):
+            for t, d in zip(tensors, dims):
+                torch._dynamo.mark_dynamic(t, d)
+            return tensors
+
+        cases = [
+            (
+                ln_amax,
+                True,
+                [(torch.randn(B, 4096, device=GPU_TYPE),) for B in (32, 64)],
+            ),
+            (
+                sub_parent,
+                False,
+                [
+                    mark(
+                        (
+                            torch.randn(4, D, device=GPU_TYPE),
+                            torch.randn(D, device=GPU_TYPE),
+                        ),
+                        (1, 0),
+                    )
+                    for D in (4096, 4608)
+                ],
+            ),
+            (
+                materialized,
+                False,
+                [
+                    mark((torch.randn(B, 1024, device=GPU_TYPE),), (0,))
+                    for B in (32, 48)
+                ],
+            ),
+        ]
+        for fn, dynamic, inputs in cases:
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.schedule_tree_mode": "take_all",
+                        "triton.nested_reduction": True,
+                    }
+                ),
+                self._declines() as declines,
+            ):
+                cfn = torch.compile(fn, dynamic=dynamic, fullgraph=True)
+                for args in inputs:
+                    self.assertEqual(cfn(*args), fn(*args), atol=1e-2, rtol=1e-2)
+            whys = [str(r.why) for r in fusion.shadow_log] + list(declines)
+            self.assertFalse(
+                [w for w in whys if "internal" in w or "cannot override" in w], whys
+            )
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
@@ -761,6 +844,42 @@ class TestScheduleTreeFusion(TestCase):
         rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
         self.assertIn("replicated=", rec.tree, rec.tree)
         self.assertGreaterEqual(rec.programs, 64, rec.tree)
+
+    def test_held_candidates_offer_every_prefix(self):
+        # case 7 (the config agent's note): the suffix holds were one, behind
+        # the shortest prefix of about a wave of programs, so a program per
+        # token holding heads x D was the only hold offered and the program
+        # per token and head (D held) never reached the decision. Every
+        # prefix from the first that reaches the target offers its suffix
+        # hold (the last var as a (programs, rows) cut), shortest first;
+        # the priced decision and the arbiter choose among them
+        # a (T, H, D) member: the token axis alone is a wave or more (1024
+        # programs), so the holds are "heads x D per token" and "D per token
+        # and head" (the last var's cut, 128 rows, is under the chunk floor)
+        x = torch.randn(1024, 32, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(128, device=GPU_TYPE)
+
+        def fn(x, w):
+            return x.float() * w.sum()
+
+        seen: list[list[dict[tuple[str, int], int]]] = []
+        real = fusion._held_candidates
+
+        def record(members, min_programs=1):
+            out = real(members, min_programs)
+            seen.append(out)
+            return out
+
+        with (
+            unittest.mock.patch.object(fusion, "_held_candidates", record),
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            torch.compile(fn)(x, w)
+        holds = [h for out in seen for h in out]
+        suffix = [h for h in holds if len(h) < 3]  # the tile holds all three
+        self.assertEqual([len(h) for h in suffix], [2, 1], holds)
+        self.assertEqual(sorted(suffix[0].values()), [32, 128], holds)
+        self.assertEqual(list(suffix[1].values()), [128], holds)
 
     def test_held_replicated_declines_on_traffic(self):
         # negative control for the held move: the member without the cast's
@@ -1413,14 +1532,15 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         out, names, fused, declined = self._decision(q5_sum_group_amax, (x,))
         self.assertEqual((len(names), fused), (2, []))
-        # the amax side runs 64 programs too, so occupancy is not the
+        # the amax side runs under a wave too, so occupancy is not the
         # difference (the guard is relative, section 3g): the wave factor
-        # prices the fused kernel's 32 MB at x2.1 against the sides' 32 MB
-        # at full occupancy, a negative saving, and its round trips fail
-        # the latency guard
-        self.assertTrue(declined and "x2.1 under a wave" in declined[0], declined)
-        self.assertIn("saved -27", declined[0].split("vs ")[1])
-        self.assertIn("fails latency (", declined[0])
+        # prices the fused kernel's 32 MB at x2.06 against the sum side's
+        # 32 MB at x1.03 (its fastest candidate, 128 programs of 32 rows),
+        # a negative saving under the margin; the register-state rounds of
+        # its two nests (each holds x and one accumulator) pass the guard
+        self.assertTrue(declined and "x2.06 waves" in declined[0], declined)
+        self.assertIn("saved -26.", declined[0].split("vs ")[1])
+        self.assertIn("under the margin", declined[0].split("vs ")[1])
         self._close(out, q5_sum_group_amax(x), dict(rtol=1e-3, atol=1e-2))
         out, names, fused, _ = self._decision(
             q5_sum_group_amax,
@@ -1471,12 +1591,10 @@ class TestScheduleTreeFusion(TestCase):
         # L2 rate, and on those bytes the fusion is under the margin: the
         # C1b table's open row (taken, 28.3 vs 24.2 us of GPU time) is
         # declined by the re-read's own cost (MIXORDER_FP_PLAN.md 3f).
-        # The control is the realized block: the cost reads the config
-        # generator's primary pick (without the realizer's floor the generator
-        # still picks XBLOCK 128 for the strip, a full sector; the old control
-        # declined on Inductor's table estimate of a block the generator never
-        # picks), so a primary of one lane along the program axis is the
-        # sub-sector strip the amplification guard names first.
+        # The control is the realized block: the cost prices the kernel at
+        # the fastest candidate of its autotune list (the generator's and
+        # Inductor's own), so a list of one-lane candidates along the program
+        # axis is the sub-sector strip the amplification guard names first.
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
         self.assertEqual((len(names), len(fused)), (1, 1))
@@ -1485,10 +1603,15 @@ class TestScheduleTreeFusion(TestCase):
         real_candidates = cost.candidates
 
         def one_lane(inp):
-            first, *rest = real_candidates(inp)
-            return [{**first, "XBLOCK": 1}, *rest]
+            # every candidate of the autotune list one lane along the
+            # program axis (the kernel is priced at its fastest candidate),
+            # and none of Inductor's own configs beside them
+            return [{**c, "XBLOCK": 1} for c in real_candidates(inp)]
 
-        with unittest.mock.patch.object(cost, "candidates", one_lane):
+        with (
+            unittest.mock.patch.object(cost, "candidates", one_lane),
+            unittest.mock.patch.object(cost, "_inductor_list", lambda *a: []),
+        ):
             out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
         self.assertEqual((len(names), fused), (2, []))
         self.assertTrue(declined and "amplification (" in declined[0], declined)
@@ -1552,8 +1675,11 @@ class TestScheduleTreeFusion(TestCase):
             fn, (), "additive", patch=patch, fullgraph=False
         )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        # the node form (blocked) or the split: which of the two forms the
+        # model ranks first is the arbiter's row (plan 3m), the take is not
         self.assertTrue(
-            any(m.startswith("blocked:") for m in fused[0].moves), fused[0].moves
+            any(m.startswith(("blocked:", "grid_reduce:")) for m in fused[0].moves),
+            fused[0].moves,
         )
 
     def test_profitability_l2_credit(self):
@@ -1567,11 +1693,12 @@ class TestScheduleTreeFusion(TestCase):
         dev = cost.Device(132, 60 * mb)  # window 16 MB
 
         def kernel(name, loads, stores):
+            # 8 whole waves of 132 SMs: no wave quantization in the bytes
             return cost.KernelCost(
                 name,
                 {b: (n * mb, 1.0) for b, n in loads.items()},
                 {b: (n * mb, 1.0) for b, n in stores.items()},
-                1024,
+                1056,
             )
 
         def extra(kernels):
@@ -1621,6 +1748,193 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(fused, [])
         # the saving bound cannot reach a 10x margin: pruned before planning
         self.assertTrue(declined and "saving bound" in declined[0], declined)
+
+    def test_guard_latency_in_flight(self):
+        # Little's law in bytes on hand-built costs: a kernel whose resident
+        # programs keep less in flight than the bandwidth-delay product
+        # (BANDWIDTH x STREAM_ROUND_SECONDS, 0.95 MB) streams at that
+        # fraction. 64 programs of 4 KB steps (Q5's shape) have 256 KB in
+        # flight, a 3.7x factor, and fail the guard; 1056 programs of 8 KB
+        # steps at 4 warps keep 4 KB each (1 KB a warp outstanding) and
+        # cover it; a cost with no step recorded keeps the register-state
+        # estimate
+        dev = cost.Device(132, 60 * 2**20)
+        mb = 2**20
+
+        def kernel(programs, step_kb, warps=4):
+            # two fp32 live values per element: the step's state is 2 x bytes
+            return cost.KernelCost(
+                "k",
+                {"x": (32 * mb, 1.0)},
+                {"y": (2 * mb, 1.0)},
+                programs,
+                numel=16 * mb,
+                live=2,
+                realized_tile=step_kb * 256,
+                realized_warps=warps,
+                step_bytes=step_kb * 1024,
+            )
+
+        starved = kernel(64, 4)
+        self.assertEqual(cost.resident_programs(starved, dev), 64)
+        self.assertAlmostEqual(cost.in_flight_bytes(starved, dev) / 1024, 256)
+        self.assertGreater(cost.starvation(starved, dev), 3)
+        self.assertGreater(cost.latency_bytes(starved, dev), 3 * starved.bytes)
+        fed = kernel(1056, 8)
+        self.assertEqual(cost.resident_programs(fed, dev), 1056)
+        self.assertAlmostEqual(cost.in_flight_bytes(fed, dev) / 2**20, 1056 * 4 / 1024)
+        self.assertEqual(cost.starvation(fed, dev), 1.0)
+        # a warp keeps 1 KB on the way: one warp's 8 KB step is 1 KB in flight
+        self.assertAlmostEqual(
+            cost.in_flight_bytes(kernel(1056, 8, warps=1), dev) / 2**20, 1056 / 1024
+        )
+        self.assertEqual(cost.latency_bytes(fed, dev), fed.bytes)
+        self.assertIn(" starved: ", " ".join(cost.guards(starved, dev)))
+        # tile quantization is in step_bytes (the active lanes' bytes); fill
+        # is the issue price's factor and does not discount the flight again
+        half = kernel(1056, 8)
+        half.fill = 0.5
+        self.assertEqual(
+            cost.in_flight_bytes(half, dev), cost.in_flight_bytes(fed, dev)
+        )
+        # wave quantization on SMs: 128 programs pay 1.03, 140 pay 2 waves
+        # (1.89), 64 under a wave pay 2.06; the occupancy guard is relative
+        self.assertAlmostEqual(cost.wave(kernel(128, 8), dev), 132 / 128)
+        self.assertAlmostEqual(cost.wave(kernel(140, 8), dev), 264 / 140)
+        self.assertAlmostEqual(cost.wave(kernel(64, 8), dev), 132 / 64)
+        d = cost.fusion_decision([kernel(4096, 8)], kernel(64, 8), dev)
+        self.assertTrue(
+            d.failed and d.failed[0].startswith("occupancy (64 programs: x2.06"),
+            d.failed,
+        )
+        d = cost.fusion_decision([kernel(64, 8), kernel(64, 8)], kernel(64, 8), dev)
+        self.assertFalse(any(g.startswith("occupancy") for g in d.failed), d.failed)
+        self.assertFalse(any(g.startswith("latency") for g in cost.guards(fed, dev)))
+        # the step's state bounds residency: a 64 KB state leaves 4 per SM
+        heavy = kernel(4096, 8)
+        heavy.realized_tile = 64 * 1024 // 8
+        self.assertEqual(cost.resident_programs(heavy, dev), 4 * 132)
+
+    def test_cost_allocated_state_vs_active_bytes(self):
+        # Astra #4: the state a program holds is the lanes the candidate
+        # allocates (a 32 x 9 fp32 tile sits in 32 x 16 lanes), the bytes it
+        # keeps in flight are the active lanes', counted once (not discounted
+        # by fill again): 1056 programs x 2 warps x 32 x 9 x 4 B of step
+        dev = cost.Device(132, 60 * 2**20)
+        k = cost.KernelCost(
+            "k",
+            {"x": (32 * 2**20, 1.0)},
+            {},
+            1056,
+            live=10,
+            realized_tile=32 * 16,
+            realized_warps=2,
+            step_bytes=32 * 9 * 4,
+            fill=9 / 16,
+        )
+        self.assertEqual(k.realized_state, 32 * 16 * 10 * 4)
+        self.assertEqual(cost.in_flight_bytes(k, dev), 1056 * 32 * 9 * 4)
+        # the issue price alone sees the padded lanes
+        d = cost.fusion_decision([k], dataclasses.replace(k, issue=1e-6), dev)
+        self.assertAlmostEqual(d.added, 1e-6 * cost.BANDWIDTH / (9 / 16), delta=1)
+
+    def test_cost_run_lanes_one_block_per_dim(self):
+        # Astra #3: a split var's two atoms on one dim (a digit split's low
+        # digit of 2 under its high digit of 4) consume the dim's XBLOCK 4
+        # between them: 4 contiguous lanes, not 2 x 4; a second var on its
+        # own dim joins while its stride is the span so far
+        block = {"x": 4, "y": 8}.get
+        self.assertEqual(cost.run_lanes([(1, [("x", 2), ("x", 4)])], block), 4)
+        self.assertEqual(cost.run_lanes([(1, [("x", 2)]), (2, [("y", 8)])], block), 16)
+        # a block under the inner atom's extent ends the run there
+        self.assertEqual(cost.run_lanes([(1, [("x", 16), ("y", 8)])], block), 4)
+        # a stride that is not the span so far is another run
+        self.assertEqual(cost.run_lanes([(1, [("x", 2)]), (4, [("y", 8)])], block), 2)
+        # an atom with no dim (a scalar slot) ends the run
+        self.assertEqual(cost.run_lanes([(1, [(None, 2)])], block), 1)
+
+    def test_cost_live_components(self):
+        # Astra #5: the fp32 values a reduction holds per element are its
+        # accumulator's components: a welford's three, an argreduce's two,
+        # one otherwise, none for a pointwise member
+        self.assertEqual(cost._components("welford_reduce"), 3)
+        self.assertEqual(cost._components("welford_combine"), 3)
+        self.assertEqual(cost._components("argmax"), 2)
+        self.assertEqual(cost._components("sum"), 1)
+        self.assertEqual(cost._components(None), 0)
+
+    def test_cost_unsure_band(self):
+        # the arbiter's band (plan 4b'): a decision that flips when one term
+        # moves by its declared error is confounded, named by the terms that
+        # flip it; a clear win is sure, a candidate under a wave that wins on
+        # bytes and loses on the wave factor is unsure on both, a kernel the
+        # amplification guard declines is no close call
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb)
+
+        def kernel(programs, loads, stores, **kw):
+            fields = dict(
+                numel=16 * mb,
+                live=2,
+                realized_tile=4096,
+                realized_warps=16,
+                step_bytes=16384,
+            )
+            fields.update(kw)
+            return cost.KernelCost(
+                "k",
+                {b: (n * mb, 1.0) for b, n in loads.items()},
+                {b: (n * mb, 1.0) for b, n in stores.items()},
+                programs,
+                **fields,
+            )
+
+        base = [kernel(1056, {"x": 32}, {"y": 32}), kernel(1056, {"y": 32}, {"z": 32})]
+        self.assertEqual(cost.unsure(base, kernel(1056, {"x": 32}, {"z": 32}), dev), [])
+        close = kernel(1056, {"x": 32}, {"z": 32, "w": 40})
+        self.assertEqual(cost.unsure(base, close, dev), ["bytes"])
+        under = kernel(64, {"x": 32}, {"z": 32})
+        self.assertEqual(cost.unsure(base, under, dev), ["bytes", "waves"])
+        # a starved stream (one warp, 1 KB steps): the round trip's spread
+        # decides it
+        starved = kernel(1056, {"x": 32}, {"z": 32}, realized_warps=1, step_bytes=1024)
+        self.assertIn("latency", cost.unsure(base, starved, dev))
+        amplified = cost.KernelCost(
+            "k",
+            {"x": (32 * mb, 1.0)},
+            {"z": (32 * mb, 4.0)},
+            1056,
+            numel=16 * mb,
+            live=2,
+            realized_tile=4096,
+            realized_warps=16,
+            step_bytes=16384,
+        )
+        self.assertEqual(cost.unsure(base, amplified, dev), [])
+
+    def test_cost_reread_footprint_not_volume(self):
+        # Astra #8: three passes over a 32 MiB buffer are 64 MiB of re-read
+        # volume with a 32 MiB footprint; at one program per SM that
+        # footprint sits in L2 (under L2_FRACTION x 60 MiB), charged at the
+        # L2 rate with no DRAM pass; the volume read as the footprint
+        # (a cost with none recorded) is from DRAM
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb)
+        k = cost.KernelCost(
+            "k",
+            {"x": (32 * mb, 1.0)},
+            {},
+            132,
+            live=2,
+            phases=3,
+            realized_tile=4096,
+            realized_warps=16,
+            reread_bytes=64 * mb,
+            reread_footprint=32 * mb,
+        )
+        self.assertEqual(cost.reread_cost(k, dev), (64 * mb / cost.L2_REREAD, 1))
+        dram = dataclasses.replace(k, reread_footprint=0.0)
+        self.assertEqual(cost.reread_cost(dram, dev), (64 * mb, 3))
 
     def test_guard_latency_t6_bf16(self):
         # T6 in bf16 (32768 x 768): the looped split construction's bytes
@@ -1803,7 +2117,15 @@ class TestScheduleTreeFusion(TestCase):
             self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
             return kernel_names(codes), fused[0], "\n".join(codes)
 
-        names, rec, code = run({"ST_WRAPPER_FINALIZE": "0"})
+        # The node form against the split is the arbiter's row (plan 3m):
+        # under the input fixes the latency guard names the node form's
+        # chunked kernel (Inductor's persistent list offers it one warp:
+        # x1.8 starved) and the split ranks first; with that soft guard
+        # lifted (ordering, not a veto) the node form's larger net saving
+        # ranks it first and the test checks the construction
+        soft = tuple(g for g in cost.GUARDS if g != "latency")
+        with unittest.mock.patch.object(cost, "GUARDS", soft):
+            names, rec, code = run({"ST_WRAPPER_FINALIZE": "0"})
         self.assertEqual(len(names), 4, names)
         self.assertIn("finalize {'chunk': 'node'}", rec.tree)
         self.assertIn("2 finalize kernels", rec.estimate)
@@ -1815,7 +2137,8 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertNotIn("ws_ptr", code)
         self.assertNotIn(".sum(dim=0)", code)
-        names, rec, code = run({"ST_WRAPPER_FINALIZE": "1"})
+        with unittest.mock.patch.object(cost, "GUARDS", soft):
+            names, rec, code = run({"ST_WRAPPER_FINALIZE": "1"})
         self.assertEqual(len(names), 2, names)
         self.assertIn("finalize {'chunk': 'wrapper'}", rec.tree)
         self.assertIn("2 finalizes", rec.estimate)
