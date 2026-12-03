@@ -418,7 +418,12 @@ class Emitter:
     assembles the kernel around the body, and emits the wrapper-side call."""
 
     def __init__(
-        self, prog: Program, nodes: list[Any], real: Realization, inplace: bool = False
+        self,
+        prog: Program,
+        nodes: list[Any],
+        real: Realization,
+        inplace: bool = False,
+        frozen: dict[str, Any] | None = None,
     ) -> None:
         self.p = prog
         # TritonKernel's outside_loop_vars: the CSE entries a loop close keeps
@@ -429,6 +434,9 @@ class Emitter:
         self.real = real
         self.inplace = inplace  # decide in-place updates (codegen, not planning)
         self.k = Adapter(prog, real)
+        # the config the arbiter measured this kernel at, frozen into its
+        # text (inductor_meta["frozen_config"]) for the codegen emission
+        self.k.frozen_config = frozen
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its

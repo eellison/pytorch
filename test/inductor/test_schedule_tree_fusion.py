@@ -727,7 +727,11 @@ class TestScheduleTreeFusion(TestCase):
         # Inductor's sequence for the region; whichever it picks, the
         # compiled function must be no slower than Inductor's own. Each timed
         # sequence is checked to carry its kernels' own text and Inductor's
-        # side to be more than one kernel.
+        # side to be more than one kernel; the feedback carries the decision
+        # and, when the tree won, the codegen pin hit with the frozen config.
+        import json
+        import tempfile
+
         from torch._inductor.runtime.benchmarking import benchmarker
 
         x = torch.randn(
@@ -764,18 +768,18 @@ class TestScheduleTreeFusion(TestCase):
         level = logger.level
         logger.setLevel(logging.DEBUG)
         times = {}
+        feedback = os.path.join(tempfile.mkdtemp(), "arbiter.jsonl")
+        arbiter = {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_arbiter": True,
+            "triton.schedule_tree_arbiter_budget": 16,
+            "triton.schedule_tree_arbiter_gate": "always",
+            "triton.schedule_tree_arbiter_log": feedback,
+        }
         try:
             for mode, patch in (
                 ("inductor", {"triton.schedule_tree_fusion": False}),
-                (
-                    "arbiter",
-                    {
-                        "triton.schedule_tree_mode": "take_all",
-                        "triton.schedule_tree_arbiter": True,
-                        "triton.schedule_tree_arbiter_budget": 16,
-                        "triton.schedule_tree_arbiter_gate": "always",
-                    },
-                ),
+                ("arbiter", arbiter),
             ):
                 torch._dynamo.reset()
                 fusion.shadow_log.clear()
@@ -803,25 +807,44 @@ class TestScheduleTreeFusion(TestCase):
         self.assertLessEqual(
             times["arbiter"], 1.05 * times["inductor"], (times, arbitrated)
         )
+        recs = [json.loads(ln) for ln in open(feedback)]
+        decided = [
+            r for r in recs if r["kind"] == "decision" and r["disposition"] == "timed"
+        ]
+        self.assertTrue(decided, recs)
+        if decided[0]["chosen"] != "inductor":
+            pins = [
+                r
+                for r in recs
+                if r["kind"] == "disposition" and r["disposition"] == "codegen"
+            ]
+            self.assertTrue(pins and pins[0]["pin_hit"], pins)
+            self.assertTrue(pins[0]["frozen"], pins)
 
     @unittest.skipUnless(IS_H100, "the catalog shape is an H100 measurement")
     def test_arbiter_pins_the_measured_config(self):
         # The arbiter times a kernel under a benchmark name; its final codegen
         # compiles the same text under its own and would autotune again (the
-        # 8-vs-1-warp flip seen across processes). The measured config is
-        # pinned in config.autotune_lookup_table under Inductor's name-agnostic
-        # key, so in each fresh process every final kernel the arbiter timed
-        # runs the config it measured (in the parent or its compile workers),
-        # and two processes agree on the plan and on the configs.
+        # 8-vs-1-warp flip seen across processes). A tree kernel the arbiter
+        # chose carries the measured config frozen in its own text
+        # (inductor_meta["frozen_config"]: one config, no autotune, no
+        # coordinate descent, no RBLOCK scaling), so it is in the artifact
+        # and every cache key; Inductor's own kernels keep the lookup-table
+        # pin. With caches ON and one cache dir, the first fresh process
+        # arbitrates and compiles, the second restores the graph from the
+        # FX cache without arbitrating: both run the frozen configs, and
+        # agree on the plan and on every kernel's config.
         import json
         import subprocess
         import sys
+        import tempfile
 
         script = textwrap.dedent(
             """
             import gc, json, re
             import torch, torch.nn.functional as F
             import torch._inductor.config as cfg
+            from torch._dynamo.utils import counters
             from torch._inductor.runtime.triton_heuristics import CachingAutotuner, generate_lookup_hash_from_source_code
             from torch._inductor.utils import run_and_get_code
             x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -832,11 +855,11 @@ class TestScheduleTreeFusion(TestCase):
                 y = F.layer_norm(x.float(), (4096,), w, b, 1e-5).to(x.dtype)
                 return torch.autograd.grad(y, (x, w, b), dy)
             patch = {"triton.schedule_tree_fusion": True, "triton.schedule_tree_mode": "take_all", "triton.mix_order_reduction": False,
-                     "triton.schedule_tree_arbiter": True, "triton.schedule_tree_arbiter_budget": 16, "triton.schedule_tree_arbiter_gate": "always", "force_disable_caches": True}
+                     "triton.schedule_tree_arbiter": True, "triton.schedule_tree_arbiter_budget": 16, "triton.schedule_tree_arbiter_gate": "always", "force_disable_caches": False}
             with cfg.patch(patch):
                 _, codes = run_and_get_code(torch.compile(fn, fullgraph=False))
             names = [m for c in codes for m in re.findall(r"(triton_\\w+)\\.run\\(", c)]
-            final, pinned = {}, 0
+            final, pinned, frozen = {}, 0, 0
             for at in gc.get_objects():
                 try:
                     if not isinstance(at, CachingAutotuner) or not at.launchers:
@@ -848,32 +871,54 @@ class TestScheduleTreeFusion(TestCase):
                     continue  # the arbiter's own benchmark modules
                 c = at.launchers[0].config
                 final[name] = [dict(c.kwargs), c.num_warps, c.num_stages]
+                fz = at.inductor_meta.get("frozen_config")
+                if fz:
+                    frozen += 1
+                    want = [{k: v for k, v in fz.items() if k not in ("num_warps", "num_stages")}, fz["num_warps"], fz["num_stages"]]
+                    assert want == final[name], ("frozen", name, final[name], fz)
+                    assert not at.configs or len(at.configs) == 1, (name, at.configs)  # the autotuner frees the list after precompile
                 pin = cfg.autotune_lookup_table.get(generate_lookup_hash_from_source_code(str(at.size_hints), at.fn.src))
-                if pin is not None:
+                if pin is not None and not fz:
                     pinned += 1
                     want = [{k: v for k, v in pin.items() if k not in ("num_warps", "num_stages")}, pin["num_warps"], pin["num_stages"]]
                     assert want == final[name], (name, final[name], pin)
-            print("RESULT " + json.dumps({"names": names, "final": final, "pinned": pinned, "pins": len(cfg.autotune_lookup_table)}))
+            print("RESULT " + json.dumps({"names": names, "final": final, "pinned": pinned, "frozen": frozen, "pins": len(cfg.autotune_lookup_table), "cache_hit": counters["inductor"]["fxgraph_cache_hit"]}))
             """
         )
         runs = []
-        for _ in range(2):
-            proc = subprocess.run(
-                [sys.executable, "-c", script],
-                capture_output=True,
-                text=True,
-                timeout=900,
-            )
-            lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
-            self.assertTrue(lines, proc.stderr[-3000:])
-            runs.append(json.loads(lines[0][len("RESULT ") :]))
+        with tempfile.TemporaryDirectory() as cache_dir:
+            env = {
+                **os.environ,
+                "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "0",
+                "TORCHINDUCTOR_CACHE_DIR": cache_dir,
+                "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+            }
+            for _ in range(2):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                    env=env,
+                )
+                lines = [
+                    ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")
+                ]
+                self.assertTrue(lines, proc.stderr[-3000:])
+                runs.append(json.loads(lines[0][len("RESULT ") :]))
         first, second = runs
         self.assertGreaterEqual(first["pins"], 2, first)
         self.assertGreaterEqual(
-            first["pinned"], 1, first
-        )  # the winner's kernels run the measured config
+            first["frozen"], 1, first
+        )  # the tree's winner runs its frozen config
         self.assertEqual(sorted(first["names"]), sorted(second["names"]))
         self.assertEqual(first["final"], second["final"])
+        # the second process restored the graph from the cache: no
+        # arbitration (no pins), the frozen configs from the artifact's text
+        self.assertGreaterEqual(second["cache_hit"], 1, second)
+        self.assertEqual(
+            (second["pins"], second["frozen"]), (0, first["frozen"]), second
+        )
 
     ARBITER_ON = {
         "triton.schedule_tree_mode": "take_all",
@@ -1515,6 +1560,56 @@ class TestScheduleTreeFusion(TestCase):
         node.plan = fake_plan({"buf3": object()}, {})
         with self.assertRaises(NotImplementedError):
             fusion.Sides(None, [node]).launches()
+
+    def test_arbiter_sequence_shares_storage(self):
+        # the sequence allocates one tensor per storage: an argument that
+        # shares a producer's storage (an in-place pair, a mutation's real
+        # buffer) is the producer's tensor; a view is as_strided over its
+        # base, the base allocated once even when it is no argument itself
+        class _Graph(_FakeGraph):
+            class device_ops:
+                @staticmethod
+                def import_get_raw_stream_as(name):
+                    return f"from torch._C import _cuda_getCurrentRawStream as {name}"
+
+                @staticmethod
+                def device_guard(index):
+                    return f"torch.cuda._DeviceGuard({index})"
+
+                @staticmethod
+                def set_device(index):
+                    return f"torch.cuda.set_device({index})"
+
+            def try_get_buffer(self, name):
+                return None
+
+        alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
+        launches = [
+            fusion.Launch("k0", ["buf0", "s0"], [alloc, "8"], ["8"], ["buf0", "s0"]),
+            fusion.Launch(
+                "k1",
+                ["buf1", "buf2"],
+                [alloc, alloc],
+                [],
+                ["buf0", "base"],
+                {"buf2": ([4], [1], 2)},
+            ),
+        ]
+        with V.set_graph_handler(_Graph()):
+            src = fusion._sequence_source(launches, torch.device(GPU_TYPE, 0))
+        lines = [
+            ln.strip()
+            for ln in src.splitlines()
+            if ln.strip().startswith(("a0 =", "a1 =", "a2 =", "a3 =", "triton_"))
+        ]
+        self.assertEqual(lines[0], f"a0 = {alloc}")
+        self.assertEqual(lines[1], "a1 = 8")
+        self.assertEqual(
+            lines[2], f"a2 = {alloc}"
+        )  # the view's base (no graph buffer here: the view's own allocation stands in)
+        self.assertEqual(lines[3], "a3 = a2.as_strided([4], [1], 2)")
+        self.assertIn("triton_0.run(args[0], args[1], 8, stream=stream)", src)
+        self.assertIn("triton_1.run(args[0], args[3], stream=stream)", src)
 
     def test_arbiter_budget_is_shared_across_decisions(self):
         # one graph, two decisions drawing on one per-graph budget (the same

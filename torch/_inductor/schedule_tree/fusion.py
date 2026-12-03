@@ -90,6 +90,10 @@ class Plan:
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
     estimate: str = ""  # the fusion decision's decision text (post-pass plans)
+    # the config the arbiter measured the kernel at: every emission of this
+    # plan (the codegen re-plan of a fused node included) writes it into
+    # the kernel's text
+    frozen: dict[str, Any] | None = None
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
@@ -739,11 +743,13 @@ def plan_kernel(
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
     retile: bool = False,
     generalized: bool = False,
+    frozen: dict[str, Any] | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
     realizes with Inductor's combo kwargs and emits the body alone onto the
-    combo's shared args."""
+    combo's shared args. `frozen`: the config the arbiter measured this
+    kernel at, written into the emission's text (no autotune at run)."""
     if realized is None:
         realized, why = realize_candidate(
             scheduler,
@@ -796,7 +802,7 @@ def plan_kernel(
                         raise AssertionError(f"{s.get_name()}: not a SchedulerNode")
                     backend._prepare_loop_body(s._body)
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
-            emitter = Emitter(prog, snodes, real, inplace=codegen)
+            emitter = Emitter(prog, snodes, real, inplace=codegen, frozen=frozen)
             if combo is None:
                 src = emitter.source()
             else:
@@ -810,7 +816,7 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
-    plan = Plan(kernel, real, renames, emitter, src)
+    plan = Plan(kernel, real, renames, emitter, src, frozen=frozen)
     return plan, ""
 
 
@@ -1257,6 +1263,7 @@ def _take_node_form(
     renames: dict[str, str],
     pending: dict[BaseSchedulerNode, SchedulerNode],
     gate: bool = True,
+    frozen: dict[str, Any] | None = None,
 ) -> tuple[Plan | None, str, Callable[[], None]]:
     """MO2: a taken grid-reduce candidate as the node form. Its column
     members, lowering-split pairs restored to their unsplit form for this
@@ -1311,7 +1318,12 @@ def _take_node_form(
             or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
         ):
             plan, why = plan_or_decline(
-                scheduler, snodes, renames=kept, chunked=node_cand.chunked, realized=rz2
+                scheduler,
+                snodes,
+                renames=kept,
+                chunked=node_cand.chunked,
+                realized=rz2,
+                frozen=frozen,
             )
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
@@ -1346,6 +1358,14 @@ class Launch:
     args: list[str]
     values: list[str]
     extra: list[str] = dataclasses.field(default_factory=list)
+    # per argument, the storage it shares (an in-place pair, a mutation's
+    # real buffer, a view's base): the sequence allocates one tensor per
+    # storage, so a consumer reads what its producer wrote; `views` names
+    # the (size, stride, offset) of an argument that is a view of its base
+    storage: list[str] | None = None
+    views: dict[str, tuple[list[int], list[int], int]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 @dataclasses.dataclass
@@ -1394,6 +1414,7 @@ class Arbitration:
     times_ms: dict[str, float]
     spills: dict[str, int]
     why: str
+    timings: dict[str, Timing] = dataclasses.field(default_factory=dict)
 
 
 ARBITER_NOISE = 0.03  # two times within this of the fastest are a tie
@@ -1527,6 +1548,48 @@ def _harness_value(name: str, sig: Any, device: torch.device) -> str:
     )
 
 
+def _base_value(name: str, device: torch.device) -> str | None:
+    """The allocation of a buffer that is only a view's base in the sequence."""
+    buf = V.graph.try_get_buffer(name)
+    if buf is None:
+        return None
+    sv = V.graph.sizevars
+    size = [sv.optimization_hint(x) for x in buf.get_size()]
+    stride = [sv.optimization_hint(x) for x in buf.get_stride()]
+    return f"rand_strided({size}, {stride}, device='{buf.get_device()}', dtype={buf.get_dtype()})"
+
+
+def _storage_of(
+    kernel: Any, name: str
+) -> tuple[str, tuple[list[int], list[int], int] | None]:
+    """The storage an argument shares and, for a view, its (size, stride,
+    offset): an in-place pair's first name (KernelArgs.inplace_buffers), a
+    mutation's real buffer (the scheduler's mutation_real_name), a
+    NonOwningLayout's base."""
+    key = name
+    inplaced = getattr(getattr(kernel, "args", None), "inplace_buffers", {}).get(name)
+    names = getattr(inplaced, "other_names", None)
+    if names:
+        key = names[0]
+    real = getattr(getattr(V.graph, "scheduler", None), "mutation_real_name", {})
+    key = real.get(key, key)
+    try:
+        buf = V.graph.try_get_buffer(key)
+        layout = buf.get_layout() if buf is not None else None
+        if isinstance(layout, ir.NonOwningLayout):
+            base = layout.view.data.get_name()  # type: ignore[union-attr]
+            sv = V.graph.sizevars
+            view = (
+                [sv.optimization_hint(x) for x in layout.size],
+                [sv.optimization_hint(x) for x in layout.stride],
+                sv.optimization_hint(layout.offset),
+            )
+            return base, view
+    except Exception:  # a storage fact must never fail a measurement
+        pass
+    return key, None
+
+
 def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     """One benchmark module for a sequence of kernels: each kernel's own
     text (renamed triton_<i>; the function's text is the codegen's, so
@@ -1544,13 +1607,30 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     ]
     for i, l in enumerate(launches):
         head.append(l.src.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"))
+    # one tensor per storage: an argument that shares a producer's storage
+    # (an in-place pair, a mutation's real buffer, a view's base) reads
+    # what the producer wrote; a view is as_strided over its base
     slots: dict[str, int] = {}
     defs: list[str] = []
+    base_of: dict[str, int] = {}
     for l in launches:
-        for name, value in zip(l.args, l.values):
-            if name not in slots:
-                slots[name] = len(slots)
+        storage = l.storage or l.args
+        for name, value, key in zip(l.args, l.values, storage):
+            if name in slots:
+                continue
+            view = l.views.get(name)
+            if key == name or (key not in base_of and view is None):
+                slots[name] = base_of[key] = len(defs)
                 defs.append(value)
+            elif view is None:
+                slots[name] = base_of[key]
+            else:
+                if key not in base_of:
+                    base_of[key] = len(defs)
+                    defs.append(_base_value(key, device) or value)
+                size, stride, offset = view
+                slots[name] = len(defs)
+                defs.append(f"a{base_of[key]}.as_strided({size}, {stride}, {offset})")
     body = ["", "", "def get_args():"]
     body += [f"    a{i} = {d}" for i, d in enumerate(defs)]
     body.append(f"    return [{', '.join(f'a{i}' for i in range(len(defs)))}]")
@@ -1592,12 +1672,37 @@ def _kernel_stats(autotuners: list[Any]) -> list[dict[str, Any]]:
             {
                 "kernel": getattr(getattr(at, "fn", None), "__name__", ""),
                 "config": str(cfg) if cfg is not None else None,
+                "config_dict": (
+                    {
+                        **cfg.kwargs,
+                        "num_warps": cfg.num_warps,
+                        "num_stages": cfg.num_stages,
+                    }
+                    if cfg is not None and hasattr(cfg, "kwargs")
+                    else None
+                ),
                 "n_regs": getattr(l, "n_regs", None),
                 "n_spills": getattr(l, "n_spills", None),
                 "size_hints": getattr(at, "size_hints", None),
             }
         )
     return out
+
+
+def frozen_of(timing: Timing | None, index: int = 0) -> dict[str, Any] | None:
+    """The config a measured sequence's kernel ran at, to freeze into its
+    codegen emission; None when the sequence was not timed or the kernel
+    has no config (a mocked timing)."""
+    if timing is None or index >= len(timing.kernels):
+        return None
+    return timing.kernels[index].get("config_dict")
+
+
+def kernel_text(src: str) -> str:
+    """A kernel source's function text (from @triton.jit on), the part the
+    measurement and the codegen must share."""
+    i = src.find("@triton.jit")
+    return src[i:] if i >= 0 else src
 
 
 def _time_sequence(
@@ -1857,10 +1962,12 @@ def arbitrate(
     )
     st["wall_s"] += time.time() - t_start
     if unstable:
-        return Arbitration(None, times, spills, why)
+        return Arbitration(None, times, spills, why, timings)
     if config.triton.schedule_tree_arbiter_mode == "record":
-        return Arbitration(None, times, spills, f"{why} (record-only: not applied)")
-    return Arbitration(chosen, times, spills, why)
+        return Arbitration(
+            None, times, spills, f"{why} (record-only: not applied)", timings
+        )
+    return Arbitration(chosen, times, spills, why, timings)
 
 
 def _record_decision(
@@ -2056,8 +2163,19 @@ def _write_record(rec: dict[str, Any], suffix: str = "") -> None:
 def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
     _, call_args, signature, _ = kernel.args.python_argdefs()
     values = [_harness_value(n, sig, device) for n, sig in zip(call_args, signature)]
+    storage, views = [], {}
+    for n in call_args:
+        key, view = _storage_of(kernel, n)
+        storage.append(key)
+        if view is not None:
+            views[n] = view
     return Launch(
-        src, list(call_args), values, list(kernel.kernel_benchmark_extra_args())
+        src,
+        list(call_args),
+        values,
+        list(kernel.kernel_benchmark_extra_args()),
+        storage,
+        views,
     )
 
 
@@ -2368,6 +2486,8 @@ def _arbitrated(
                 )
             chosen, arb_why = arb.chosen, arb.why
     form, cand, rz, plan = chosen.payload
+    timing = arb.timings.get(chosen.name) if "arb" in locals() else None
+    frozen = frozen_of(timing)
     if form == "node":
         plan, why, _ = _take_node_form(
             scheduler,
@@ -2378,13 +2498,57 @@ def _arbitrated(
             renames,
             pending,
             gate=False,  # type: ignore[arg-type]
+            frozen=frozen,
         )
         if plan is None:
             raise AssertionError(f"arbiter: {cand} node form does not re-plan: {why}")
         plan.estimate = f"{arb_why}; {text}; {plan.estimate}"
+    elif frozen is not None:
+        # the wrapper form re-made as a codegen emission with its frozen config
+        remade, why = plan_or_decline(
+            scheduler,
+            snodes,
+            cand.split,
+            cand.grid_reduced,
+            renames=renames,
+            chunked=cand.chunked,
+            realized=rz,
+            frozen=frozen,
+        )
+        if remade is not None:
+            plan = remade
+        plan.estimate = f"{arb_why}; {text}"
     else:
         plan.estimate = f"{arb_why}; {text}"
+    _pin_check(chosen, plan, frozen)
     return plan, ""
+
+
+def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -> None:
+    """The measured kernel against the one that will run: the codegen
+    emission's function text must be the measured launch's (then the
+    frozen config is the measured identity); a miss (in-place reuse the
+    planning emission did not take, another emission) is recorded as the
+    feedback's `pin_hit` and logged, never raised."""
+    if not chosen.launches or plan.emitter is None:
+        return
+    measured = kernel_text(chosen.launches[0].src)
+    final = kernel_text(plan.src)
+    hit = measured == final
+    record_disposition(
+        "codegen",
+        chosen.name,
+        "pin hit: the codegen emission is the measured kernel"
+        if hit
+        else "pin miss: the codegen emission differs from the measured kernel",
+        pin_hit=hit,
+        frozen=frozen,
+    )
+    if not hit:
+        log.debug(
+            "schedule_tree: arbiter: %s: the codegen emission differs from the measured kernel",
+            chosen.name,
+        )
 
 
 def fuse_candidates(
@@ -2751,6 +2915,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         refined=node.plan.kernel.refined,
         chunked=chunked,
         held=node.plan.kernel.held,
+        frozen=node.plan.frozen,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -3031,12 +3196,15 @@ def _arbitrated_lone(
     if len(alts) < 2:
         return None, ""
     arb = arbitrate(scheduler, alts, "lone kernel", device)
-    kw, moves = (arb.chosen or alts[0]).payload
-    plan, why = plan_or_decline(scheduler, snodes, codegen=True, **kw)
+    chosen = arb.chosen or alts[0]
+    kw, moves = chosen.payload
+    frozen = frozen_of(arb.timings.get(chosen.name))
+    plan, why = plan_or_decline(scheduler, snodes, codegen=True, frozen=frozen, **kw)
     if plan is None:
         return None, why
     plan.kernel.moves.extend(m for m in moves if m not in plan.kernel.moves)
     plan.estimate = arb.why
+    _pin_check(chosen, plan, frozen)
     return plan, ""
 
 
