@@ -1884,6 +1884,38 @@ class TestScheduleTreeFusion(TestCase):
         for r in fused:
             self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
 
+    def test_node_form_declines_without_chunked_grid_dim(self):
+        # integration's after-sweep: eleven BB repros raised StopIteration in
+        # _take_node_form, which opened with next(g for g in real.grid if
+        # g.chunk is not None) on a grid_reduce realized without a chunked
+        # grid dim. The node form declines by name there and the wrapper
+        # form stands. The shape is forced: the realization handed to the
+        # take loses its chunk slots (a copy; the wrapper form keeps its own)
+        fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
+        real_take = fusion._take_node_form
+
+        def unchunked(scheduler, snodes, cand, rz, *rest):
+            grid = [loopir.GridDim(g.dim, None) for g in rz.real.grid]
+            rz2 = dataclasses.replace(rz, real=dataclasses.replace(rz.real, grid=grid))
+            return real_take(scheduler, snodes, cand, rz2, *rest)
+
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        with (
+            unittest.mock.patch.object(fusion, "_take_node_form", unchunked),
+            inductor_config.patch({"triton.mix_order_reduction": False}),
+            mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "0"}),
+            self._declines(),
+        ):
+            out, _ = run_and_get_code(torch.compile(fn))
+        self._close(out, fn(), dict(rtol=1e-3, atol=1e-2))
+        # the node form declined by name (no exception), the wrapper form
+        # taken in its place
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [r.why for r in fusion.shadow_log])
+        self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
+        self.assertNotIn("finalize kernels", fused[0].estimate)
+
     def test_model_inputs_match_compiled_kernels(self):
         # the cost model's inputs against the compiled kernel (plan 3o): for
         # the tree kernels of T6 (the chunked node form: Inductor's mix-order

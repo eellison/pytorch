@@ -1291,7 +1291,14 @@ def _take_node_form(
     Limits: every column member is such a pair, the rows are static and a
     multiple of the chunk (the partial's loader has no tail); otherwise the
     wrapper form stands. Undone on any decline."""
-    chunked = next(g for g in rz.real.grid if g.chunk is not None)
+    chunked = next((g for g in rz.real.grid if g.chunk is not None), None)
+    if chunked is None:
+        # a grid_reduce realized without a chunked grid dim (the split
+        # spelling whose rows the realizer laid out as plain grid dims):
+        # the node form has no chunk slot to store the partials by; the
+        # wrapper form stands (11 BB repros raised StopIteration here)
+        grid = [g.dim.name for g in rz.real.grid]
+        return None, f"node form: no chunked grid dim in {grid} for {cand}"
     extent = V.graph.sizevars.simplify(chunked.dim.extent)
     if not extent.is_number or int(extent) % cand.chunk:
         return None, f"node form: {extent} rows are not a multiple of {cand.chunk}"
