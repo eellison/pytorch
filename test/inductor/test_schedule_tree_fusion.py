@@ -889,8 +889,13 @@ class TestScheduleTreeFusion(TestCase):
         for grouped_wins in (True, False):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
+            # the lane group derives no row from the flat var in a load;
+            # Inductor's 1-D tiling does (x0 % 1024), the grid order aside
             timer = self._lone_timer(
-                lambda src, w=grouped_wins: ("% 1024" not in src) == w
+                lambda src, w=grouped_wins: (
+                    re.search(r"tl\.load\([^\n]*% 1024", src) is None
+                )
+                == w
             )
             with mock.patch.object(fusion, "_time_sequence", timer):
                 out, _ = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
@@ -1104,7 +1109,12 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, ref)
         code = "\n".join(codes)
         self.assertIn("R0_BLOCK", code)
-        self.assertNotIn("% 1024", code)
+        # no load derives a row from the flat var any more, and the head
+        # digit h is the fastest x digit (the grid in the permuted operand's
+        # storage order: x % 8, then the 1024 digit, then c), so an XBLOCK
+        # covers whole (h, r) runs
+        self.assertNotRegex(code, r"tl\.load\([^\n]*% 1024")
+        self.assertIn("x0 = (xindex % 8)", code)
         self.assertTrue(
             any("retile:lane" in (r.tree or "") for r in fusion.shadow_log),
             [r.tree for r in fusion.shadow_log],
