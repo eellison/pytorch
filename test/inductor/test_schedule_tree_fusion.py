@@ -1022,7 +1022,7 @@ class TestScheduleTreeFusion(TestCase):
                 time.sleep(ms / 1e3)
 
             return types.SimpleNamespace(
-                get_args=lambda: [],
+                get_args=list,
                 call=call,
                 triton_0=types.SimpleNamespace(launchers=[]),
             )
@@ -1032,7 +1032,7 @@ class TestScheduleTreeFusion(TestCase):
                 raise RuntimeError(msg)
 
             return types.SimpleNamespace(
-                get_args=lambda: [],
+                get_args=list,
                 call=call,
                 triton_0=types.SimpleNamespace(launchers=[]),
             )
@@ -1610,6 +1610,169 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(lines[3], "a3 = a2.as_strided([4], [1], 2)")
         self.assertIn("triton_0.run(args[0], args[1], 8, stream=stream)", src)
         self.assertIn("triton_1.run(args[0], args[3], stream=stream)", src)
+
+    def test_arbiter_sequence_resets_mutated_state(self):
+        # a rep's changes are put back before the next: an argument a kernel
+        # mutates (an in-place output) is restored from a snapshot taken
+        # once, a zeroed workspace is zeroed again; the restore is its own
+        # function the timer runs with the rep and whose cost it takes out
+        import types
+
+        class _Graph(_FakeGraph):
+            class device_ops:
+                @staticmethod
+                def import_get_raw_stream_as(name):
+                    return f"from torch._C import _cuda_getCurrentRawStream as {name}"
+
+                @staticmethod
+                def device_guard(index):
+                    return f"torch.cuda._DeviceGuard({index})"
+
+                @staticmethod
+                def set_device(index):
+                    return f"torch.cuda.set_device({index})"
+
+            def try_get_buffer(self, name):
+                return None
+
+            def set_current_device(self, device):
+                return contextlib.nullcontext()
+
+        alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
+        launches = [
+            fusion.Launch(
+                "k0",
+                ["buf0", "ws", "buf1"],
+                [alloc, "torch.zeros(8, device='cuda:0', dtype=torch.float32)", alloc],
+                [],
+                None,
+                {},
+                ["buf0"],
+                ["ws"],
+            )
+        ]
+        with V.set_graph_handler(_Graph()):
+            src = fusion._sequence_source(launches, torch.device(GPU_TYPE, 0))
+        self.assertIn("RESET = True", src)
+        self.assertIn("SNAP[0] = a0.clone()", src)
+        self.assertIn("def reset(args):", src)
+        self.assertIn("args[0].copy_(SNAP[0])", src)
+        self.assertIn("args[1].zero_()", src)
+        self.assertNotIn("args[2].", src.split("def reset")[1])
+        # the timer runs the restore with every rep and subtracts its cost
+        calls = []
+
+        def fake_module():
+            def call(args):
+                calls.append("call")
+
+            def reset(args):
+                calls.append("reset")
+
+            return types.SimpleNamespace(
+                get_args=list,
+                call=call,
+                reset=reset,
+                RESET=True,
+                triton_0=types.SimpleNamespace(launchers=[]),
+            )
+
+        device = torch.device(GPU_TYPE, 0)
+        with (
+            V.set_graph_handler(_Graph()),
+            mock.patch.object(
+                fusion, "_sequence_source", lambda launches, device: "src"
+            ),
+            mock.patch(
+                "torch._inductor.codecache.PyCodeCache.load", lambda src: fake_module()
+            ),
+        ):
+            timing = fusion._time_sequence(self._FakeSched(), launches, device)
+        self.assertFalse(timing.aborted)
+        self.assertGreaterEqual(calls.count("reset"), calls.count("call"))
+        self.assertGreater(calls.count("call"), 1)
+
+    def test_arbiter_freezes_inductor_sides_when_they_win(self):
+        # Inductor's kernels winning by measurement run the configs they
+        # were measured at: frozen by node set in V.graph.frozen_node_configs
+        # (one launch per side node), which Inductor's codegen_node_schedule
+        # writes into the kernel's text as inductor_meta["frozen_config"],
+        # one config, no autotune
+        import types
+
+        class _Graph(_FakeGraph):
+            def __init__(self):
+                super().__init__()
+                self.frozen_node_configs = {}
+
+        def node(*names):
+            return types.SimpleNamespace(
+                get_nodes=lambda: [
+                    types.SimpleNamespace(get_name=lambda n=n: n) for n in names
+                ]
+            )
+
+        sides = fusion.Sides(None, [node("op1", "op2"), node("op3")])
+        timing = fusion.Timing(
+            1.0,
+            0,
+            kernels=[
+                {"config_dict": {"XBLOCK": 64, "num_warps": 4, "num_stages": 1}},
+                {
+                    "config_dict": {
+                        "XBLOCK": 1,
+                        "R0_BLOCK": 512,
+                        "num_warps": 8,
+                        "num_stages": 1,
+                    }
+                },
+            ],
+        )
+        g = _Graph()
+        with V.set_graph_handler(g):
+            fusion._freeze_sides(sides, timing)
+            self.assertEqual(
+                g.frozen_node_configs[frozenset({"op1", "op2"})],
+                {"XBLOCK": 64, "num_warps": 4, "num_stages": 1},
+            )
+            self.assertEqual(
+                fusion.frozen_for_nodes(
+                    [types.SimpleNamespace(get_name=lambda: "op3")]
+                ),
+                {"XBLOCK": 1, "R0_BLOCK": 512, "num_warps": 8, "num_stages": 1},
+            )
+            fusion._freeze_sides(
+                sides, fusion.Timing(1.0, 0, kernels=[{}])
+            )  # misaligned: nothing added
+            self.assertEqual(len(g.frozen_node_configs), 2)
+        # Inductor's own codegen honors the map: a pointwise kernel over op0
+        # frozen at XBLOCK 128 carries the key and runs that one config
+        from torch._inductor.graph import GraphLowering
+
+        orig = GraphLowering.__init__
+
+        def init(self, *a, **k):
+            orig(self, *a, **k)
+            self.frozen_node_configs[frozenset({"op0"})] = {
+                "XBLOCK": 128,
+                "num_warps": 4,
+                "num_stages": 1,
+            }
+
+        x = torch.randn(1 << 16, device=GPU_TYPE)
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch({"triton.schedule_tree_fusion": False}),
+            mock.patch.object(GraphLowering, "__init__", init),
+        ):
+            out, codes = run_and_get_code(
+                torch.compile(lambda x: x * 2 + 1, fullgraph=True), x
+            )
+        self.assertEqual(out, x * 2 + 1)
+        self.assertIn(
+            "'frozen_config': {'XBLOCK': 128, 'num_warps': 4, 'num_stages': 1}",
+            codes[0],
+        )
 
     def test_arbiter_budget_is_shared_across_decisions(self):
         # one graph, two decisions drawing on one per-graph budget (the same

@@ -1366,6 +1366,10 @@ class Launch:
     views: dict[str, tuple[list[int], list[int], int]] = dataclasses.field(
         default_factory=dict
     )
+    # the arguments the kernel mutates (in-place outputs), restored from a
+    # snapshot before every rep, and the workspaces it expects zeroed
+    mutated: list[str] = dataclasses.field(default_factory=list)
+    zeroed: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1631,9 +1635,28 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
                 size, stride, offset = view
                 slots[name] = len(defs)
                 defs.append(f"a{base_of[key]}.as_strided({size}, {stride}, {offset})")
-    body = ["", "", "def get_args():"]
+    # the state a rep changes is put back before the next: a mutated
+    # argument from a snapshot taken once, a workspace zeroed again
+    restored = sorted({slots[n] for l in launches for n in l.mutated if n in slots})
+    zeroed = sorted(
+        {slots[n] for l in launches for n in l.zeroed if n in slots} - set(restored)
+    )
+    body = [
+        "",
+        "",
+        "SNAP = {}",
+        f"RESET = {bool(restored or zeroed)}",
+        "",
+        "",
+        "def get_args():",
+    ]
     body += [f"    a{i} = {d}" for i, d in enumerate(defs)]
+    body += [f"    SNAP[{i}] = a{i}.clone()" for i in restored]
     body.append(f"    return [{', '.join(f'a{i}' for i in range(len(defs)))}]")
+    body += ["", "", "def reset(args):"]
+    body += [f"    args[{i}].copy_(SNAP[{i}])" for i in restored]
+    body += [f"    args[{i}].zero_()" for i in zeroed]
+    body.append("    pass")
     body += ["", "", "def call(args):", f"    with {ops.device_guard(device.index)}:"]
     body += [
         f"        {ops.set_device(device.index)}",
@@ -1739,8 +1762,21 @@ def _time_sequence(
             args = mod.get_args()
             autotuners = [getattr(mod, f"triton_{i}") for i in range(len(launches))]
 
+            reset = (
+                getattr(mod, "reset", None) if getattr(mod, "RESET", False) else None
+            )
+
             def run() -> None:
+                # the restore of mutated state is part of the rep (do_bench
+                # times the whole callable); its own cost is measured apart
+                # and taken out below, as Inductor's benchmark_fused_nodes
+                # does for its clones
+                if reset is not None:
+                    reset(args)
                 mod.call(args)
+
+            def restore_ms(fn: Callable[[], float]) -> float:
+                return fn() if reset is not None else 0.0
 
             if bound is not None:
                 for at in autotuners:
@@ -1752,7 +1788,11 @@ def _time_sequence(
                         at.launchers = ls[:1]
                 run()
                 iface.synchronize(index)
-                screen = benchmarker.benchmark_gpu(run, warmup=1, rep=5)
+                screen = benchmarker.benchmark_gpu(run, warmup=1, rep=5) - restore_ms(
+                    lambda: benchmarker.benchmark_gpu(
+                        lambda: reset(args), warmup=1, rep=5
+                    )  # type: ignore[misc]
+                )
                 for at, ls in zip(autotuners, full):
                     if len(ls) > 1:
                         at.launchers = ls
@@ -1765,7 +1805,9 @@ def _time_sequence(
                     )
             run()  # compiles and autotunes the survivors
             iface.synchronize(index)
-            ms = benchmarker.benchmark(run, device=device)
+            ms = benchmarker.benchmark(run, device=device) - restore_ms(
+                lambda: benchmarker.benchmark(lambda: reset(args), device=device)  # type: ignore[misc]
+            )
             iface.synchronize(index)
     except Exception as e:
         if _poisons_context(e):
@@ -2169,6 +2211,22 @@ def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
         storage.append(key)
         if view is not None:
             views[n] = view
+    arg_defs, _, _, _ = kernel.args.python_argdefs()
+    inner_to_call = {a.name: c for a, c in zip(arg_defs, call_args)}
+    mutated = []
+    try:
+        _, _, mutated_inner = kernel.kernel_signature()
+        mutated = [inner_to_call[m] for m in mutated_inner if m in inner_to_call]
+    except Exception:  # a kernel without the Triton signature (a test's fake)
+        pass
+    from ..codegen.common import WorkspaceArg, WorkspaceZeroMode
+
+    zeroed = [
+        n
+        for n, sig in zip(call_args, signature)
+        if isinstance(sig, WorkspaceArg)
+        and sig.zero_mode != WorkspaceZeroMode.UNINITIALIZED
+    ]
     return Launch(
         src,
         list(call_args),
@@ -2176,6 +2234,8 @@ def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
         list(kernel.kernel_benchmark_extra_args()),
         storage,
         views,
+        mutated,
+        zeroed,
     )
 
 
@@ -2480,6 +2540,10 @@ def _arbitrated(
                 )
             chosen, arb_why = model, f"{arb.why}; model: {model.name}"
         else:
+            if arb.chosen is not None and arb.chosen.payload is None:
+                # Inductor's kernels won by measurement: they run the configs
+                # they were measured at, frozen by node set for their codegen
+                _freeze_sides(sides, arb.timings.get(arb.chosen.name))
             if arb.chosen is None or arb.chosen.payload is None:
                 return None, Decline(
                     f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
@@ -2522,6 +2586,29 @@ def _arbitrated(
         plan.estimate = f"{arb_why}; {text}"
     _pin_check(chosen, plan, frozen)
     return plan, ""
+
+
+def _freeze_sides(sides: Sides, timing: Timing | None) -> None:
+    """Inductor's kernels, the arbiter's default, won: each side node's
+    kernel is frozen at the config it was measured at, by node set
+    (V.graph.frozen_node_configs, read by SIMDScheduling.codegen_node_schedule
+    and by the tree's parity emission), so both sides of a decision run
+    the measured identity. One launch per side node (an incumbent plan's
+    node is one launch too), so the kernels align with the nodes."""
+    if timing is None or len(timing.kernels) != len(sides.nodes):
+        return
+    table = getattr(V.graph, "frozen_node_configs", None)
+    if table is None:
+        return
+    for node, k in zip(sides.nodes, timing.kernels):
+        cfg = k.get("config_dict")
+        if cfg:
+            table[frozenset(n.get_name() for n in node.get_nodes())] = cfg
+
+
+def frozen_for_nodes(snodes: list[BaseSchedulerNode]) -> dict[str, Any] | None:
+    table = getattr(V.graph, "frozen_node_configs", None) or {}
+    return table.get(frozenset(s.get_name() for s in snodes))
 
 
 def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -> None:
@@ -3016,7 +3103,12 @@ def codegen_node_via_tree(
         # Inductor-shaped (parity: realizer "inductor")
         take_all = config.triton.schedule_tree_mode == "take_all"
         plan, why = plan_or_decline(
-            scheduler, snodes, codegen=True, inductor_only=True, retile=take_all
+            scheduler,
+            snodes,
+            codegen=True,
+            inductor_only=True,
+            retile=take_all,
+            frozen=frozen_for_nodes(snodes),
         )
         if (
             take_all
