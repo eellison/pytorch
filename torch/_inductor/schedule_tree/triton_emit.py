@@ -20,6 +20,7 @@ takes the schedule_tree decorator.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 from typing import Any, cast, TYPE_CHECKING
 
@@ -82,7 +83,7 @@ from .loopir import (
     values,
     walk,
 )
-from .realization import inductor_list, tensor_axes
+from .realization import tensor_axes
 from .structure import FINALIZE_OPS
 
 
@@ -154,6 +155,122 @@ class Env:
         for b in bufs:
             self.code.splice(b)
             b.clear()
+
+
+def kernel_meta_for_configs(
+    real: Realization, n_load: int, n_red: int
+) -> dict[str, Any]:
+    """The inductor_meta Inductor's config generators read, from the
+    realization alone (before the kernel exists): TritonKernel's common meta
+    (the autotune flags of config) and the per-kernel keys the lists depend
+    on, the reduction hint at the plan's tiling scores, the load and
+    reduction counts (the callers' own: the Program's at emission, the
+    members' at the decision), the scalar-accumulator hint, the chunked
+    spelling's RSPLIT_SIZE, the tiling scores, the block floors, the strict
+    rblock, and whether a persistent-RBLOCK config joins the list
+    (TritonKernel.wants_persistent_rblock on the plan's tiling)."""
+    plan = real.inductor
+    features = plan.kernel_kwargs.get("features")
+    scores = plan.kernel_kwargs.get("tiling_scores")
+    meta: dict[str, Any] = {
+        **TritonKernel.inductor_meta_common(),
+        "reduction_hint": features.get_reduction_hint(scores) if features else None,
+        "num_load": n_load,
+        "num_reduction": n_red,
+        "autotune_hints": (
+            (AutotuneHint.SCALAR_ACCUMULATORS,) if plan.scalar_accumulators else ()
+        ),
+        "no_x_dim": bool(plan.generalized and plan.no_x_dim),
+    }
+    chunk = next((g.chunk for g in real.grid if g.chunk is not None), None)
+    if chunk is not None and plan.kernel_kwargs.get("mix_order_reduction"):
+        meta["RSPLIT_SIZE"] = int(chunk)
+    if scores:
+        meta["tiling_scores"] = scores
+    if plan.min_blocks:
+        meta["min_blocks"] = dict(plan.min_blocks)
+    if plan.strict_rblock is not None:
+        meta["strict_reduction_rblock"] = plan.strict_rblock
+    if features is not None:
+        try:
+            persistent_rblock = TritonKernel.wants_persistent_rblock(
+                features, plan.tiling, scores, plan.persistent
+            )
+        except Exception:
+            # the rule reads Inductor's memory stats of the tiling, which a
+            # tiling of the tree's own (a peeled 1025-wide piece under a
+            # 1024 tile: CantSplit) does not have; no persistent-RBLOCK
+            # config then, as for the kernels Inductor's generator refuses
+            persistent_rblock = False
+        if persistent_rblock:
+            meta["add_persistent_rblock"] = True
+    return meta
+
+
+def inductor_union_configs(
+    real: Realization, device: Any, n_load: int, n_red: int
+) -> list[dict[str, int]]:
+    """The autotune list a generalized reduction kernel is emitted with: the
+    config generator's candidates (configs.candidates) and then Inductor's
+    own configs for the kernel's hints (its reduction or persistent
+    reduction generator on `kernel_meta_for_configs`), put through the
+    plan's floors (min_blocks and the tile constants, as the runtime
+    enforces them) with the tile kwargs dropped, less duplicates; [] of
+    Inductor's when its generator does not name the kernel's trees (a z
+    grid, a third reduce tree). `device` is a DeviceProperties or a torch
+    device."""
+    from ..runtime.hints import DeviceProperties
+    from ..runtime.triton_heuristics import (
+        _enforce_reduction_config_block_minimums,
+        _persistent_reduction_configs,
+        _reduction_configs,
+    )
+
+    plan = real.inductor
+    own = candidates(plan.configs) if plan.configs is not None else []
+    sv = V.graph.sizevars
+    hints = {
+        d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
+    }
+    if plan.persistent_hint is not None:
+        for p in [p for p in hints if prefix_is_reduction(p)]:
+            hints.pop(p)
+        hints["r0_"] = plan.persistent_hint
+    # Inductor's reduction generator names x and y blocks and r0_ / r1_
+    # (never ZBLOCK): with a z tree there is no list to be a superset of
+    if "z" in hints or any(
+        prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
+    ):
+        return own
+    meta = kernel_meta_for_configs(real, n_load, n_red)
+    if meta.get("no_x_dim"):
+        hints["x"] = 1
+    if not isinstance(device, DeviceProperties):
+        device = DeviceProperties.create(device)
+    triton_meta = {"device": device, "signature": {}}
+    if plan.persistent:
+        cfgs = _persistent_reduction_configs(
+            hints, meta["reduction_hint"], meta, triton_meta
+        )
+    else:
+        cfgs = _reduction_configs(
+            size_hints=hints, inductor_meta=meta, triton_meta=triton_meta
+        )
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    floors = {**plan.min_blocks, **tiles}
+    enforced: list[Any] = _enforce_reduction_config_block_minimums(
+        copy.deepcopy(cfgs), hints, {"min_blocks": floors}
+    )
+    theirs = [
+        {
+            **{k: v for k, v in c.kwargs.items() if k not in tiles},
+            "num_warps": c.num_warps,
+            "num_stages": c.num_stages,
+        }
+        for c in enforced
+    ]
+    seen = OrderedSet([tuple(sorted(c.items())) for c in own])
+    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
 
 
 class Adapter(TritonKernel):
@@ -329,7 +446,9 @@ class Adapter(TritonKernel):
         realization's candidates (configs.candidates) and, when Inductor's
         generator accepts the kernel's hints, the configs it would have
         produced, enforced with the same floors (a superset of the old list);
-        the runtime keeps its filters, floors, cache and rblock scaling."""
+        the runtime keeps its filters, floors, cache and rblock scaling. The
+        list is `inductor_union_configs`, the one the cost model prices, so
+        the model's candidates are the emitted ones by construction."""
         plan = self.real.inductor
         if plan.configs is None or not self.inside_reduction or self.fixed_config:
             return super().heuristics_decorator(
@@ -337,12 +456,13 @@ class Adapter(TritonKernel):
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
         own = candidates(plan.configs)
-        theirs = self._inductor_configs(
-            size_hints, reduction_hint, triton_meta, inductor_meta
+        loads = OrderedSet(
+            s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )
-        seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-        configs = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
-        self.tree_configs, self.inductor_configs = own, theirs
+        configs = inductor_union_configs(
+            self.real, triton_meta["device"], len(loads), self.prog.n_reductions
+        )
+        self.tree_configs, self.inductor_configs = own, configs[len(own) :]
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},
@@ -354,19 +474,6 @@ class Adapter(TritonKernel):
             )
             @triton.jit
         """
-
-    def _inductor_configs(
-        self,
-        size_hints: dict[str, int],
-        reduction_hint: Any,
-        triton_meta: Any,
-        inductor_meta: dict[str, Any],
-    ) -> list[dict[str, int]]:
-        """Inductor's configs under the floors (realization.inductor_list),
-        the list the decorator unions with the structural candidates."""
-        return inductor_list(
-            self.real.inductor, size_hints, reduction_hint, triton_meta, inductor_meta
-        )
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
     # constructed; here Emitter.prologue writes them, per dim, into its Env.
@@ -450,6 +557,10 @@ class Emitter:
         self.workspace: dict[
             Param, tuple[str, str, int]
         ] = {}  # workspace param -> (ptr arg, outer name, element offset)
+        # the pooled byte workspace of partials of several dtypes: param ->
+        # (byte offset, bytes), and the prologue's pointer casts
+        self.ws_bytes: dict[Param, tuple[sympy.Expr, sympy.Expr]] = {}
+        self.ws_casts: list[str] = []
         # loop-carried slots: the iter arg (and its init, when nothing else
         # reads it) are emitted under one `_accN` name; a Fold that is the
         # slot's yield and the iter arg's only use is written in place
@@ -558,11 +669,49 @@ class Emitter:
             k.tree_body = root.code
             return root.code.getvalue() if body_only else k.codegen_kernel()
 
+    def declare_workspaces(self) -> None:
+        """One KernelArgs.workspace call for every partial of the kernel
+        (Inductor holds one workspace per kernel: a second spec cannot join
+        it and its existing_arg assertion raises; each call names a new
+        workspace_N and the planner's wrapper numbers them once). Partials
+        of one dtype share a workspace of that dtype at element offsets;
+        partials of several dtypes (a mean cross entropy's fp32 loss sum
+        beside its int64 count, every HF LM loss) share a byte workspace,
+        each at a 16-byte-aligned byte offset behind a pointer the prologue
+        casts to its element type."""
+        k = self.k
+        ws = [q for q in self.p.params if q.role == "workspace"]
+        if any(q.dtype is None for q in ws):
+            raise AssertionError(f"workspace without a dtype among {ws}")
+        if len(OrderedSet(q.dtype for q in ws)) == 1:
+            total = sympy.Add(*[sympy.Mul(*q.shape) for q in ws])
+            ptr, outer, off = k.args.workspace(total, False, dtype=ws[0].dtype)
+            for q in ws:
+                self.workspace[q] = (ptr, outer, off)
+                off = off + sympy.Mul(*q.shape)
+            return
+        slots: list[tuple[Param, sympy.Expr, sympy.Expr]] = []
+        off = sympy.S.Zero
+        for q in ws:
+            nbytes = sympy.Mul(*q.shape) * cast(torch.dtype, q.dtype).itemsize
+            slots.append((q, off, nbytes))
+            off = FloorDiv(off + nbytes + 15, 16) * 16
+        ptr, outer, base = k.args.workspace(off, False, dtype=torch.uint8)
+        for i, (q, boff, nbytes) in enumerate(slots):
+            name = f"{ptr}_{i}"
+            at = k.index_to_str(base + boff)
+            tt = triton_type(cast(torch.dtype, q.dtype))
+            self.ws_casts.append(f"{name} = ({ptr} + {at}).to(tl.pointer_type({tt}))")
+            self.workspace[q] = (name, outer, 0)
+            self.ws_bytes[q] = (base + boff, nbytes)
+
     def prologue(self, env: Env) -> None:
         """TritonKernel's prologue, per dim: rnumel and RBLOCK, each dim's
         index and mask (a seq dim's base; its index is the loop body's), then
         the flattened reduction index."""
         k = self.k
+        for line in self.ws_casts:
+            env.header.writeline(line)
         if self.inner:
             TritonKernel.codegen_reduction_numels(k, env.header)
         for d in self.p.dims:
@@ -592,22 +741,8 @@ class Emitter:
         elif prm.role in ("out", "inout"):  # codespell:ignore inout
             self.ptr[prm] = k.args.output(prm.name)
         elif prm.role == "workspace":
-            # same-dtype workspaces share one allocation, at element offsets;
-            # one KernelArgs.workspace call for all of them (each call names a
-            # new workspace_N, and the planner's wrapper numbers them once)
             if prm not in self.workspace:
-                same = [
-                    q
-                    for q in self.p.params
-                    if q.role == "workspace" and q.dtype == prm.dtype
-                ]
-                total = sympy.Add(*[sympy.Mul(*q.shape) for q in same])
-                if prm.dtype is None:
-                    raise AssertionError(f"workspace {prm.name} has no dtype")
-                ptr, outer, off = k.args.workspace(total, False, dtype=prm.dtype)
-                for q in same:
-                    self.workspace[q] = (ptr, outer, off)
-                    off = off + sympy.Mul(*q.shape)
+                self.declare_workspaces()
         elif prm.role == "size":
             pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
@@ -704,13 +839,21 @@ class Emitter:
             size = sympy.Mul(*part.ws.shape)
             parts, numel = (sv(x) for x in part.ws.shape)
             op = FINALIZE_OPS[part.rtype]
-            nth = V.graph.sizevars.simplify(off / size)
-            if nth.is_Integer:
-                lo = f"{nth} * ({parts}) * ({numel})"
-                hi = f"({nth} + 1) * ({parts}) * ({numel})"
+            if part.ws in self.ws_bytes:
+                # the pooled byte workspace: the partial's bytes as its dtype
+                boff, nbytes = self.ws_bytes[part.ws]
+                slab = (
+                    f"{outer}[{sv(boff)} : {sv(boff + nbytes)}].view({part.ws.dtype})"
+                )
             else:
-                lo, hi = sv(off), sv(off + size)
-            reduced = f"{outer}[{lo} : {hi}].view({parts}, {numel}).{op}(dim=0)"
+                nth = V.graph.sizevars.simplify(off / size)
+                if nth.is_Integer:
+                    lo = f"{nth} * ({parts}) * ({numel})"
+                    hi = f"({nth} + 1) * ({parts}) * ({numel})"
+                else:
+                    lo, hi = sv(off), sv(off + size)
+                slab = f"{outer}[{lo} : {hi}]"
+            reduced = f"{slab}.view({parts}, {numel}).{op}(dim=0)"
             buffer = V.graph.get_buffer(part.buf)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(f"partial output {part.buf} is {type(buffer)}")

@@ -104,6 +104,12 @@ def inductor_draws_4x(member: Member) -> bool:
     return sum(not prefix_is_reduction(p) for p in tiling) == 1
 
 
+def partial_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The dtype a grid-reduced member's partial is accumulated and stored
+    in (its workspace slot's): fp32 for a half output, else the output's."""
+    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+
 @dataclasses.dataclass
 class Leaf:
     member: Member
@@ -842,7 +848,7 @@ class _Recorder(DefaultHandler):
         numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
         out = lw.renames.get(name, name)
         dtype = V.graph.get_dtype(out)
-        ws_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        ws_dtype = partial_dtype(dtype)
         parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
         ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
         lw.prog.params.append(ws)
@@ -863,6 +869,11 @@ class _Recorder(DefaultHandler):
             return self._partitioned_reduction(dtype, src_dtype, rtype, value)
         if self.leaf.partial_over is None:
             self.lw.prog.n_reductions += 1
+        elif not isinstance(dtype, (tuple, list)):
+            # a partial is stored in its workspace's dtype (the accumulator's:
+            # fp32 for a half output) and cast to the output's by the
+            # finalize, once; the same rule as partial_target's
+            dtype = partial_dtype(dtype)
         key = ("reduction", tuple(self.leaf.reduced), rtype, src_dtype, value)
         out = self.cse(key, lambda: self._reduction(dtype, src_dtype, rtype, value))
         # a result carried across a loop is defined after it: the member

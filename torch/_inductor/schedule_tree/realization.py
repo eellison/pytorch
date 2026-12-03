@@ -18,7 +18,6 @@ seed the planner refines the atom with.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import logging
 import math
@@ -36,18 +35,12 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import (
-    DeviceProperties,
-    get_warp_size,
-    ReductionHint,
-    TRITON_MAX_BLOCK,
-)
+from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
-    candidates,
     ConfigInputs,
     lane_floor,
     live_estimate,
@@ -674,94 +667,6 @@ def _inductor_shaped_configs(
         store_floor=store_floor,
     )
     return inputs, store_lane
-
-
-def inductor_list(
-    plan: InductorPlan,
-    size_hints: dict[str, int],
-    reduction_hint: Any,
-    triton_meta: Any,
-    inductor_meta: dict[str, Any],
-) -> list[dict[str, int]]:
-    """Inductor's generator on the hints the old path passed it (a
-    persistent kernel's one collapsed reduction hint), its configs put
-    through the old path's floors (chunk, lane, tiles); the tile kwargs go
-    (the tile is a body constant of that value); [] when the hints name
-    reduce trees Inductor's generator does not. The decorator unions this
-    list with the structural candidates (triton_emit.heuristics_decorator);
-    `autotune_candidates` offers the same union to the cost model."""
-    from ..runtime.triton_heuristics import (
-        _enforce_reduction_config_block_minimums,
-        _persistent_reduction_configs,
-        _reduction_configs,
-    )
-
-    hints = dict(size_hints)
-    if plan.persistent_hint is not None:
-        for p in [p for p in hints if prefix_is_reduction(p)]:
-            hints.pop(p)
-        hints["r0_"] = plan.persistent_hint
-    # Inductor's reduction generator names x and y blocks and r0_ / r1_
-    # (never ZBLOCK): with a z tree there is no list to be a superset of
-    if "z" in hints or any(
-        prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
-    ):
-        return []
-    meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
-    if meta.get("no_x_dim"):
-        hints["x"] = 1
-    cfgs: list[Any]
-    if plan.persistent:
-        cfgs = _persistent_reduction_configs(hints, reduction_hint, meta, triton_meta)
-    else:
-        num_dynamic = sum("ks" in k for k in triton_meta["signature"])
-        cfgs = _reduction_configs(
-            size_hints=hints,
-            inductor_meta=meta,
-            triton_meta=triton_meta,
-            num_dynamic=num_dynamic,
-        )
-    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
-    floors = {**plan.min_blocks, **tiles}
-    enforced: list[Any] = _enforce_reduction_config_block_minimums(
-        copy.deepcopy(cfgs), hints, {"min_blocks": floors}
-    )
-    return [
-        {
-            **{k: v for k, v in c.kwargs.items() if k not in tiles},
-            "num_warps": c.num_warps,
-            "num_stages": c.num_stages,
-        }
-        for c in enforced
-    ]
-
-
-def autotune_candidates(real: Realization) -> list[dict[str, int]]:
-    """The configs the autotuner picks among for a configured generalized
-    kernel, as the decorator lists them: the structural candidates first
-    (explicit configs, which the runtime runs as given: no floor or tile
-    budget rewrites them), then Inductor's own configs under the floors,
-    deduplicated. Its first entry is the realized primary the cost terms
-    read. Hints are the dims' power-of-two extents (a dynamic kernel's
-    signature is approximated as static: num_dynamic 0)."""
-    plan = real.inductor
-    if plan.configs is None:
-        return []
-    own = candidates(plan.configs)
-    hints = {d.name: next_power_of_2(_hint(d.extent)) for d in real.dims}
-    features = plan.kernel_kwargs.get("features")
-    reduction_hint = (
-        features.get_reduction_hint() if features is not None else ReductionHint.DEFAULT
-    )
-    meta = {"min_blocks": dict(plan.min_blocks), "no_x_dim": plan.no_x_dim}
-    # the generator reads the device's properties off triton_meta, as the
-    # decorator's triton_meta carries them; the signature is the static one
-    nodes = list(features.scheduler_nodes()) if features is not None else []
-    device = nodes[0].get_device() if nodes else V.graph.get_current_device_or_throw()
-    triton_meta = {"signature": {}, "device": DeviceProperties.create(device)}
-    theirs = inductor_list(plan, hints, reduction_hint, triton_meta, meta)
-    seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
 
 
 def _launch_axes(layout: list[Any]) -> list[tuple[int, str]]:

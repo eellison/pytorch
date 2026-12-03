@@ -354,6 +354,10 @@ class Access:
     # the piece of a partitioned var this access belongs to (None: the
     # whole var); a member's piece writes of one buffer are disjoint
     piece: int | None = None
+    # an opaque read's terms when its index does separate (a read that links
+    # no members, left opaque so it ties no vars): the cost model's
+    # coalescing reads them; structure, legality and unification do not
+    priced: list[Term] = dataclasses.field(default_factory=list)
 
 
 def _offset_outside(
@@ -614,11 +618,15 @@ class Member:
                 # a gather is opaque by construction: terms() would fold the
                 # data-dependent term into the constant and parse the rest
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True, True)
-            elif buf in linking:
+            else:
                 try:
                     acc = self._parse(buf, index, False)
                 except NotImplementedError:
                     acc = None
+                if acc is not None and buf not in linking:
+                    priced = acc.terms
+                    acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+                    acc.priced = priced
             if acc is None:
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
             reads.append(acc)
