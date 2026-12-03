@@ -129,3 +129,12 @@ is to be invented in their place.
     st-cfg2's realization.grid_collapse (the device wave, looped and tiled
     parallel levels) and st-invariants' grid_not_collapsed (8192). The config
     agent unifies them; the merges left all three as they are.
+
+16. Arbiter sequence fidelity (after the fast set): the isolated sequence is
+    not yet the graph's region. On BB sum_84a4b14c240d Inductor's two-kernel
+    sequence replays at 24.4 us where the whole graph in mode off replays at
+    18.1 us, and the tree's 0.76x there does not move the graph: the module's
+    random inputs at hint sizes (an 8192x768 bool mask into a `where`, random
+    bits where the graph's mask is not), allocation / alignment, and what the
+    graph's other kernels absorb. The instrument is settled (CUDA-graph
+    replay); the inputs and placement are the next step.

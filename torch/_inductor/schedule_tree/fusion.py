@@ -1469,6 +1469,9 @@ class Timing:
     # replayed under events: GPU time, no host enqueue in the sample) or
     # "do_bench" (events around the Python launches: the fallback)
     instrument: str = "do_bench"
+    # the input slots re-written before each replay (0: no rewrite, the
+    # signatures did not parse or the sequence reads nothing)
+    rewrite_inputs: int = 0
 
 
 def _as_timing(res: Any) -> Timing:
@@ -1716,6 +1719,13 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     inputs: list[int] = []
     for l in launches:
         m = re.search(r"def [\w.]+\((.*?)\):", l.src, re.DOTALL)
+        if m is None:
+            # no signature, no input slots from this kernel: its inputs are not
+            # re-written before the replays (Timing.rewrite_inputs says how many were)
+            log.debug(
+                "schedule_tree: arbiter: a launch's signature did not parse: %s",
+                l.src[:120].replace("\n", " "),
+            )
         names = (
             [
                 x.strip().split(":")[0].split("=")[0].strip()
@@ -1911,6 +1921,7 @@ def _time_sequence(
         with iface.device(index), V.graph.set_current_device(device):
             mod = PyCodeCache.load(_sequence_source(launches, device))
             args = mod.get_args()
+            n_inputs = len(getattr(mod, "INPUTS", []))
             autotuners = [getattr(mod, f"triton_{i}") for i in range(len(launches))]
 
             reset = (
@@ -1984,6 +1995,7 @@ def _time_sequence(
                         aborted=True,
                         kernels=_kernel_stats(autotuners),
                         instrument=instrument,
+                        rewrite_inputs=n_inputs,
                     )
             run()  # compiles and autotunes the survivors
             iface.synchronize(index)
@@ -2014,6 +2026,7 @@ def _time_sequence(
         _max_spills(autotuners),
         kernels=_kernel_stats(autotuners),
         instrument=instrument,
+        rewrite_inputs=n_inputs,
     )
 
 
@@ -2318,6 +2331,9 @@ def _record_decision(
                 "failed": timings[a.name].failed if a.name in timings else "",
                 "kernels": timings[a.name].kernels if a.name in timings else [],
                 "instrument": timings[a.name].instrument if a.name in timings else None,
+                "rewrite_inputs": timings[a.name].rewrite_inputs
+                if a.name in timings
+                else None,
             }
             for a in alternatives
         ],
