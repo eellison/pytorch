@@ -38,6 +38,11 @@ LOOP_STATE_BUDGET = 32768
 # above it (TRITON_MAX_BLOCK); the sink backward's sweep spilled at 512 with
 # three carries, under this cap by the budget already
 MAX_LANE_BLOCK = 2048
+
+# the device's grid per launch axis (cudaDeviceProp maxGridSize, as Inductor's
+# generators hold it): blocks along x, y and z
+MAX_GRID = {"x": 2**31 - 1, "y": 65535, "z": 65535}
+
 # programs per SM that keep a streaming program's bandwidth saturated: the
 # held move's persistent-grid candidate cuts its rows to this many programs
 # (an occupancy policy: with w waves of programs the tail wave idles at
@@ -181,11 +186,21 @@ def _ladder(start: int, limit: int, n: int = 4) -> list[int]:
     return out or [min(start, limit)]
 
 
+def grid_floor(prefix: str, hint: int) -> int:
+    """The smallest block of a grid dim whose program count fits the
+    device's grid (MAX_GRID per launch axis): ceil(hint / max) as a power
+    of two. The realizer declines a dim no admissible block fits
+    (realization.launch_exceeds); Inductor's generators scale their own
+    blocks the same way (_check_max_grid_x)."""
+    return next_power_of_2(-(-hint // MAX_GRID[prefix]))
+
+
 def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     """The grid block tuples: a pinned chunk is fixed, the lane grid dim takes
     its floor and up, the output lane's dim (a store whose run is shorter
     than a line) its floor, one other unpinned grid dim varies while two
-    waves of programs remain; the rest are 1. The floors hold together: the
+    waves of programs remain; the rest are 1, every dim at least the block
+    its extent needs to fit the device grid. The floors hold together: the
     band of the dim1 mxfp8 cast is the lane's 64 columns by the store's 4
     row groups in one program."""
     waves = max(1, inp.programs // (2 * inp.sms))
@@ -204,6 +219,7 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
             free.append((prefix, hint))
     if not free:
         return [fixed]
+    device_floor = {p: grid_floor(p, h) for p, h in free}
     hints = dict(free)
     if lane in hints:
         varying = lane
@@ -225,7 +241,7 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
             block = min(next_power_of_2(store[1]), h)
             while block > 1 and block * unit > MAX_PROGRAM_ELEMS:
                 block //= 2
-        fixed[p] = block
+        fixed[p] = max(block, device_floor[p])
     if inp.lane is not None and varying == lane:
         values = [inp.lane[1] * m for m in (1, 2, 4)]
     else:
@@ -237,6 +253,8 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
         while floor > 1 and floor * unit > MAX_PROGRAM_ELEMS:
             floor //= 2
         values = [v for v in values if v >= floor] or [floor]
+    floor = device_floor[varying]
+    values = [v for v in values if v >= floor] or [floor]
     kept = [v for v in values if v <= hint and (v <= waves or v == values[0])]
     # a floor above the dim's extent is the extent (the whole dim per program)
     return [{**fixed, varying: v} for v in kept or [hint]]
@@ -427,6 +445,7 @@ def step_live(reductions: list[str | None]) -> int:
 
 __all__ = [
     "BYTES_IN_FLIGHT_PER_WARP",
+    "MAX_GRID",
     "MAX_PROGRAM_ELEMS",
     "SECTOR_LINE",
     "ConfigInputs",
@@ -435,6 +454,7 @@ __all__ = [
     "persistent_fits",
     "REGS_PER_THREAD",
     "candidates",
+    "grid_floor",
     "held_tile",
     "lane_floor",
     "live_estimate",

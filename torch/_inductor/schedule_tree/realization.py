@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -44,6 +45,7 @@ from .configs import (
     ConfigInputs,
     lane_floor,
     live_estimate,
+    MAX_GRID,
     Nest,
     persistent_fits,
     SECTOR_LINE,
@@ -69,6 +71,8 @@ log = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from ..codegen.triton import TritonScheduling
 
 
@@ -172,6 +176,64 @@ def unconfigured(real: Realization) -> str | None:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
+    return None
+
+
+def launch_exceeds(hints: list[tuple[str, int]], pinned: dict[str, int]) -> str | None:
+    """A grid dim no admissible block fits into the device's grid
+    (configs.MAX_GRID blocks per launch axis): its extent hint over its
+    widest block (the pinned chunk, else Inductor's TRITON_MAX_BLOCK, as
+    Inductor's generators scale their blocks) is more programs than the
+    axis holds. BB sum_sum_f0e3bbdfb32f: a held plan replicated the column
+    sum along the pad members' column atoms, an x of 2.6e14, and Inductor's
+    generator asserted on it inside the cost model (maxGridSize); the launch
+    cannot exist, so the realization declines by name."""
+    for prefix, hint in hints:
+        block = pinned.get(prefix) or TRITON_MAX_BLOCK[prefix.upper()]
+        programs = -(-hint // block)
+        if programs > MAX_GRID[prefix]:
+            return (
+                f"{prefix} = {hint} is {programs} programs at block {block}, over"
+                f" the device grid's {MAX_GRID[prefix]} along {prefix}"
+            )
+    return None
+
+
+def grid_collapse(
+    kernel: Kernel, programs: int, absorbed: Collection[str], sms: int
+) -> str | None:
+    """A fused grid under a wave of the device while a reduction member's
+    own grid is not: the member's parallel atoms in `absorbed` (levels
+    another member reduces, realized inside the program as loops or tiles)
+    shrink the grid to the reducing member's (DISTILBERT_CE_80X.md: the
+    online-softmax stats of 32768 rows looped inside the NLL sum's 4
+    programs, 80x Inductor; Q5: the row sums' 4096 rows a 64-row tile under
+    the grouped amax's 64 programs, 0.35x; the cost model's occupancy guard
+    is relative to the sides, and those sides have 4 and 64 programs too).
+    A tile spreads the rows over the program's threads but not over the
+    SMs the member's own grid filled: the critical path is the same column
+    loop on a fraction of the machine. A program count is this module's,
+    the product of the parallel extents (Realization.programs). Only the
+    grid-reduce move puts such a level across programs; this realization
+    names the collapse and declines. A pointwise member's parallel atoms
+    inside a reduction's loop are Inductor's own prologue / epilogue fusion
+    (its lanes carry the work), priced by the cost model against the sides'
+    own grids. The decision's forced mode (ST_FUSION_DECISION_BYPASS, the
+    gate's and the tests' seam) takes the plan as it is, as it takes every
+    priced refusal."""
+    if programs >= sms or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
+        return None
+    for m in kernel.members:
+        if not m.is_reduction:
+            continue
+        inside = [a for a in m.parallel if a in absorbed]
+        own = programs * math.prod(_hint(kernel.sizes[a]) for a in inside)
+        if inside and own >= sms:
+            return (
+                f"{m.name} holds its parallel {', '.join(inside)} inside {programs}"
+                f" programs under a wave of {sms} SMs (its own grid {own}):"
+                " the grid-reduce move's shape"
+            )
     return None
 
 
@@ -572,6 +634,13 @@ def _realize_inductor_shaped(
         )
     indices = _entry_order(dims, slots, kernel)
     programs = math.prod(_hint(n) for _, n in pw_trees)
+    device = V.graph.get_current_device_or_throw()
+    sms = DeviceProperties.create(device).multi_processor_count
+    collapse = grid_collapse(kernel, programs, red, sms)
+    if collapse is not None:
+        return None, collapse
+    if (over := launch_exceeds([(p, _hint(n)) for p, n in pw_trees], {})) is not None:
+        return None, over
     kwargs.update(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
@@ -634,7 +703,7 @@ def _inductor_shaped_configs(
     lane_prefix = None
     if lane_atom is not None and lane_atom in slots and slots[lane_atom][1] == 1:
         lane_prefix = slots[lane_atom][0]
-    rtypes = [m.rtype for m in members if m.is_reduction]
+    rtypes = carried_rtypes(members)
     shared = loaded_tiles(members)
     r_hints = {p: next_power_of_2(_hint(n)) for p, n in r_trees}
     loops = () if persistent else tuple(p for p, _ in r_trees)
@@ -980,7 +1049,7 @@ def _realize_generalized_levels(
         # the lane level first (the contiguous dim gets the budget, the
         # others what is left), then outer to inner
         under = [m for m, p in placed if p == path[: len(p)]]
-        rtypes = [m.rtype for m in under if m.is_reduction]
+        rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the program's tile before any level is decided
         tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
@@ -1009,7 +1078,7 @@ def _realize_generalized_levels(
     # before that would keep the old tile product and miss the new loop
     for path in paths:
         under = [m for m, p in placed if p == path[: len(p)]]
-        rtypes = [m.rtype for m in under if m.is_reduction]
+        rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the grid's block (the generator's pinned YBLOCK), not
         # the nest's tile: counted in both, the split channel statistics'
@@ -1280,6 +1349,16 @@ def _realize_generalized_levels(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
     )
+    sms = DeviceProperties.create(device).multi_processor_count
+    if not chunked:
+        # the split move's chunked grid is the move's own program count
+        # (split_chunk), priced by the cost model's occupancy and state guards
+        collapse = grid_collapse(kernel, programs, list(roles_atom), sms)
+        if collapse is not None:
+            return None, collapse
+    grid_hints = [(p, _hint(n)) for p, n in pw_trees]
+    if (over := launch_exceeds(grid_hints, pinned)) is not None:
+        return None, over
     store_lane = _store_run(
         members, kernel, lane_atom, roles_atom, lo_atoms, grid, slots
     )
@@ -1310,7 +1389,7 @@ def _realize_generalized_levels(
             persistent=persistent,
             no_x_dim=scalar,
             programs=programs,
-            sms=DeviceProperties.create(device).multi_processor_count,
+            sms=sms,
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
             elem_bytes=lane_elem or 4,
             store_floor=store_floor_of(store_lane),
@@ -1392,6 +1471,34 @@ def _store_run(
             continue
         return f"{slots[extender][0].upper()}BLOCK", run_bytes, elem
     return None
+
+
+# the reduction types Inductor lowers to one node per output over one
+# accumulator set
+SHARED_ACCUMULATORS = ("welford_reduce", "welford_combine", "online_softmax_reduce")
+
+
+def carried_rtypes(members: list[Member]) -> list[str | None]:
+    """The reduction types whose accumulators a kernel carries, one per
+    accumulator set: a multi-output reduction (var_mean's welford: mean, m2
+    and weight; the online softmax's max and sum) is one scheduler node per
+    output, each a Member with the reduction type, and Inductor's codegen
+    reduces them in one CSE'd accumulator set. Counting the width per output
+    tripled a var_mean's live state (the fuzzer's seeds 161 / 327 / 523: the
+    looped tree held at block 1 with the budget spent on phantom carries)."""
+    out: list[str | None] = []
+    seen: OrderedSet[tuple[Any, ...]] = OrderedSet()
+    for m in members:
+        if not m.is_reduction:
+            continue
+        if m.rtype not in SHARED_ACCUMULATORS:
+            out.append(m.rtype)
+            continue
+        key = (m.rtype, tuple(sorted(m.read_bufs)), tuple(m.reduced), str(m.ranges))
+        if key not in seen:
+            seen.add(key)
+            out.append(m.rtype)
+    return out
 
 
 def loaded_tiles(members: list[Member]) -> int:

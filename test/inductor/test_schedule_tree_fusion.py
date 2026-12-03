@@ -6,6 +6,7 @@ import dataclasses
 import importlib
 import inspect
 import logging
+import math
 import os
 import re
 import tempfile
@@ -2614,10 +2615,14 @@ class TestScheduleTreeFusion(TestCase):
         with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
             out, codes = run_and_get_code(torch.compile(fn), *args)
         # the hook declines the grid-reduce plan by a named guard or under
-        # the margin (the lane segments' sectors are its amplification term)
+        # the margin (the lane segments' sectors are its amplification term),
+        # or the realizer names the plain plan's collapse first (the row
+        # sums' 32768 rows looped inside the sink grad's 16 programs) and
+        # the grid-reduce candidates decline on the shape
         self.assertTrue(
             any(
-                "grid_reduce" in m and ("fails" in m or "under the margin" in m)
+                ("grid_reduce" in m and ("fails" in m or "under the margin" in m))
+                or "under a wave of" in m
                 for m in cm.output
             ),
             [m[:300] for m in cm.output if "estimate" in m or "fused" in m][:4],
@@ -2934,21 +2939,24 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((len(names), fused), (2, []))
         # the amax side runs under a wave too, so occupancy is not the
         # difference (the guard is relative, section 3g): the wave factor
-        # prices the fused kernel's 32 MB at x2.06 against the sum side's
-        # 32 MB at x1.03 (its fastest candidate, 128 programs of 32 rows),
-        # a negative saving under the margin; the register-state rounds of
-        # its two nests (each holds x and one accumulator) pass the guard
-        self.assertTrue(declined and "x2.06 waves" in declined[0], declined)
-        self.assertIn("saved -26.", declined[0].split("vs ")[1])
-        self.assertIn("under the margin", declined[0].split("vs ")[1])
+        # the plain fusion holds the sum's 4096 rows inside the amax's 64
+        # programs (a 64-row tile under the column loop): the realizer names
+        # that collapse ahead of the decision (realization.grid_collapse),
+        # so only the grid-reduce candidate is priced, and declined
+        self.assertTrue(declined, declined)
+        self.assertIn("fuse: inductor realization: op0 ", declined[0])
+        self.assertIn("inside 64 programs under a wave of", declined[0])
         self._close(out, q5_sum_group_amax(x), dict(rtol=1e-3, atol=1e-2))
+        # the guards lifted and the margin at even: the collapse is not a
+        # guard, so the plain fusion is still not realized; whatever fuses
+        # is the grid-reduce move's
         out, names, fused, _ = self._decision(
             q5_sum_group_amax,
             (x,),
             attrs={"GUARDS": ("amplification", "state"), "MARGIN": 1.0},
         )
-        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
-        self.assertLessEqual(fused[0].programs, 64)
+        plain = [r for r in fused if not any("grid_reduce:" in m for m in r.moves)]
+        self.assertFalse(plain, [(r.programs, r.moves) for r in fused])
 
     def test_guard_occupancy_wave(self):
         # a row stat over 262144 columns and the column sum of the normalized
@@ -2981,6 +2989,130 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertLess(fused[0].programs, 64)
+
+    def test_grid_collapse_declines(self):
+        # DistilBert's masked-LM loss (heldout DISTILBERT_CE_80X.md): the
+        # row stats of the logits (32768 rows) and the NLL sum over the rows
+        # in 4 groups. The plain fusion's grid is the one atom both share,
+        # the 4 groups; the rows the NLL member reduces loop inside each
+        # program, so the stats' logits stream through 4 of 132 SMs (80x
+        # Inductor; the cost model's occupancy guard is relative to the
+        # sides and the NLL side has 4 programs too). The realizer names the
+        # collapse instead of realizing it, ahead of any decision; what
+        # fuses, if anything, is the grid-reduce move's kernel, the rows
+        # across programs
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        x = torch.randn(4, 8192, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        idx = torch.randint(0, 1024, (4, 8192, 1), device=GPU_TYPE)
+
+        def f(x, idx):
+            lse = torch.logsumexp(x.float(), -1)
+            picked = x.float().gather(-1, idx).squeeze(-1)
+            return (lse - picked).sum(1)
+
+        named = []
+        orig = realization.grid_collapse
+
+        def spy(*args):
+            why = orig(*args)
+            if why is not None:
+                named.append(why)
+            return why
+
+        patch = {"split_reductions": False}
+        with mock.patch.object(realization, "grid_collapse", spy):
+            out, names, fused, declined = self._decision(f, (x, idx), patch=patch)
+        self.assertTrue(any("under a wave of" in w for w in named), named)
+        sms = DeviceProperties.create(x.device).multi_processor_count
+        self.assertFalse([r.programs for r in fused if r.programs < sms])
+        self._close(out, f(x, idx), dict(rtol=1e-3, atol=1e-1))
+
+    @parametrize("seed", [161, 327, 523])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_fuzz_welford_outputs_share_one_accumulator(self, seed):
+        # the fuzzer's no_block1_loop seeds (st-ideal/invariants, 600-seed
+        # sweep): var_mean is one scheduler node per output (mean, m2,
+        # weight), each a welford member, and the live count took three
+        # accumulator sets where the codegen carries one; the looped tree
+        # was held at block 1 with 4 elements per thread while the budget
+        # was spent on the phantom carries. The check is the invariant's:
+        # no looped tree at block 1 in every candidate under 8 elements per
+        # thread per step of the primary
+        def s161(a0):
+            t1 = torch.sigmoid(a0)
+            t2_var, t2 = torch.var_mean(t1.float(), dim=[1, 2], keepdim=False)
+            return (t1, t2)
+
+        def s327(a0):
+            t0_var, t0 = torch.var_mean(a0.float(), dim=[0], keepdim=True)
+            t2_var, t2 = torch.var_mean(a0.float(), dim=[0], keepdim=True)
+            return (t0, t2)
+
+        def s523(a0, a1):
+            t0 = torch.nn.functional.pad(a0, (2, 0))
+            t1 = t0 * 2
+            t3_var, t3 = torch.var_mean(t1.float(), dim=[0, 2], keepdim=False)
+            return (t1, t3)
+
+        bf, hf = torch.bfloat16, torch.float16
+        cases = {
+            161: (s161, (torch.randn(2, 256, 256, 2, device=GPU_TYPE).to(bf),)),
+            327: (s327, (torch.randn(129, 33, device=GPU_TYPE).to(hf),)),
+            523: (
+                s523,
+                (
+                    torch.randn(96, 8, 256, device=GPU_TYPE),
+                    torch.randn(96, 8, 258, device=GPU_TYPE),
+                ),
+            ),
+        }
+        fn, args = cases[seed]
+        captured = []
+        orig = realization.realize_inductor
+
+        def hook(*a, **kw):
+            real, why = orig(*a, **kw)
+            if real is not None and real.inductor.configs is not None:
+                captured.append(real.inductor.configs)
+            return real, why
+
+        # the post-pass holds the name it imported
+        with (
+            mock.patch.object(realization, "realize_inductor", hook),
+            mock.patch.object(fusion, "realize_inductor", hook),
+        ):
+            out = torch.compile(fn, fullgraph=True)(*args)
+        self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+        self.assertTrue(captured)
+        if seed == 161:
+            # a split welford in up to three stages (reduce, combine,
+            # combine) in one kernel: one accumulator set per stage and the
+            # step's load, live 10 at most (28 with every output counted);
+            # at the corrected count the 512-row tile fits a persistent
+            # kernel, and looped it is budget-bound at block 1 on the
+            # per-thread budget too (a doubled block is 8 x 10 per thread)
+            live = max(n.live for i in captured for n in i.nests)
+            self.assertLessEqual(live, 10, [str(i)[:160] for i in captured])
+            return
+        looped = [i for i in captured if not i.persistent and i.hints]
+        self.assertTrue(looped, [str(i)[:120] for i in captured])
+
+        def block(c, p):
+            return c.get(f"{p.upper()}BLOCK", 1)
+
+        for inp in looped:
+            cands = configs.candidates(inp)
+            c0 = cands[0]
+            ge = math.prod(block(c0, p) for p, _, _ in inp.grid)
+            threads = 32 * c0["num_warps"]
+            for n in inp.nests:
+                if not n.loops:
+                    continue
+                step = ge * n.tile * math.prod(block(c0, p) for p in n.loops)
+                for p in [p for p in n.loops if inp.hints.get(p, 1) >= 2]:
+                    held = all(block(c, p) == 1 for c in cands)
+                    self.assertFalse(held and step / threads < 8, (inp, cands))
 
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
@@ -4519,8 +4651,10 @@ class TestScheduleTreeFusion(TestCase):
         # scaling of one 4096 x 4096 matrix. With min_programs = 1 the
         # column amax and the row-scaled store plan as one program (no grid
         # atom) looping 4096 x 32 x 4096 with blocks of 1 along the two
-        # non-lane trees: 25.7 ms against Inductor's 74 us. The hook's
-        # occupancy guard declines it by name; Inductor's three kernels stay
+        # non-lane trees: 25.7 ms against Inductor's 74 us. The realizer
+        # names the collapse (the column amax's 4096 columns looped inside
+        # one program) ahead of the hook's occupancy guard, which would
+        # decline it by name too; Inductor's three kernels stay
         def fn(x):
             xf = x.float()
             sr = xf.abs().amax(1, keepdim=True) / 448
@@ -4533,7 +4667,11 @@ class TestScheduleTreeFusion(TestCase):
         with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
         self.assertTrue(
-            any("fails" in m and "occupancy (1 programs" in m for m in cm.output),
+            any(
+                ("fails" in m and "occupancy (1 programs" in m)
+                or "inside 1 programs under a wave of" in m
+                for m in cm.output
+            ),
             [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
         )
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
@@ -7893,6 +8031,58 @@ class TestLoopIR(TestCase):
         )
         cfgs = candidates(dim1)
         self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        # the fuzzer's seed 523 (var_mean over (N, W) of a padded [96, 8, 258]
+        # tensor, 8 programs, the 512-wide (N, W) tile and the r1_ / r2_ loops):
+        # with the welford's three outputs counted as one accumulator set
+        # (live 7, not 13) the inner loop takes block 8, eight elements per
+        # thread at 16 warps; at 13 the budget held it at 4 (the
+        # no_block1_loop invariant's finding)
+        fuzz523 = ConfigInputs(
+            grid=[("x", 8, None)],
+            nests=[Nest(tile=512, loops=("r1_", "r2_"), live=7)],
+            hints={"r1_": 4, "r2_": 32},
+            lane=None,
+            persistent=False,
+            no_x_dim=True,
+            programs=8,
+            sms=132,
+        )
+        cfgs = candidates(fuzz523)
+        self.assertEqual((cfgs[0]["R2_BLOCK"], cfgs[0]["num_warps"]), (8, 16), cfgs)
+        # the device grid: a 2^33-wide x needs XBLOCK >= 4 for its programs to
+        # fit the 2^31 - 1 blocks of grid.x, in every candidate (BB
+        # sum_sum_f0e3bbdfb32f reached Inductor's generator with a grid it
+        # asserts on); a y of 2^17 needs YBLOCK >= 2 under 65535
+        wide = ConfigInputs(
+            grid=[("x", 1 << 33, None)],
+            nests=[Nest(tile=1, loops=("r0_",), live=2, floor=64)],
+            hints={"r0_": 4096},
+            lane=("x", 64),
+            persistent=False,
+            no_x_dim=False,
+            programs=1 << 33,
+            sms=132,
+        )
+        cfgs = candidates(wide)
+        self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        tall = ConfigInputs(
+            grid=[("x", 64, None), ("y", 1 << 17, None)],
+            nests=[Nest(tile=1, loops=("r0_",), live=2, floor=64)],
+            hints={"r0_": 4096},
+            lane=("x", 64),
+            persistent=False,
+            no_x_dim=False,
+            programs=64 << 17,
+            sms=132,
+        )
+        cfgs = candidates(tall)
+        self.assertTrue(all(c["YBLOCK"] >= 2 for c in cfgs), cfgs)
+        from torch._inductor.schedule_tree.realization import launch_exceeds
+
+        self.assertIsNone(launch_exceeds([("x", 1 << 33)], {}))
+        self.assertIn("x", launch_exceeds([("x", 262775289991200)], {}) or "")
+        self.assertIsNone(launch_exceeds([("y", 1 << 17)], {}))
+        self.assertIn("y", launch_exceeds([("y", 1 << 17)], {"y": 1}) or "")
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator
