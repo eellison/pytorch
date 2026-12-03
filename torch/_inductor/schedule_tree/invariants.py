@@ -322,6 +322,8 @@ def grid_not_collapsed(
     programs = max(1, real.programs)
     if programs >= sms:
         return []
+    if real.baseline_programs is not None and programs >= real.baseline_programs:
+        return []  # no fewer programs than Inductor's own kernel for these members
     for m in members:
         par = _hint(sympy_product(kernel.sizes[a] for a in m.parallel))
         own = par if m.is_reduction else par // WAVE_LANES

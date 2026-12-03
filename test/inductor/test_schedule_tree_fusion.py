@@ -2857,7 +2857,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @mock.patch.dict(
         os.environ,
-        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "grid_reduce"},
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
     )
     def test_split_move_pointwise_kernel_pins_the_chunk(self):
         # selu backward: a pointwise producer fused with the split partial of
@@ -4111,9 +4111,9 @@ class TestScheduleTreeFusion(TestCase):
     def test_split_partial_slice_over_reduced_dims(self):
         # GPT-OSS attention-sink softmax backward: the row sum runs over S+1
         # columns, the sink grad is a sum over (B, S) of column S. The post-pass
-        # fuses them with the S dim split onto the grid, so the partial's value
-        # is reduced over B (a tile dim) and defined after the column loop:
-        # its workspace slice spans H alone, not every non-chunked dim
+        # grid-reduces (B, S) without a chunk (the lane spelling): one partial
+        # per row in the workspace, addressed by the Store's own index, and
+        # the wrapper finalize sums the rows per head
         B, H, S = 2, 16, 1024
 
         def fn(scores, sinks, dy):
@@ -4136,10 +4136,13 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
             out, codes = run_and_get_code(torch.compile(fn), *args)
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
-        src = next(c for c in codes if "ws_ptr" in c)
-        self.assertIn("* xnumel + xindex, tmp", src)
-        self.assertNotIn("r1_numel + r1_index", src)
+        # the backward's record grid-reduces (B, S): two moves (the forward
+        # graph's loss sum is a split pair the post-pass fuses too)
+        counts = [sum(m.startswith("grid_reduce:") for m in r.moves) for r in fused]
+        self.assertIn(2, counts, [r.moves for r in fused])
+        src = next(c for c in codes if "softmax_backward" in c and "ws_ptr" in c)
+        self.assertEqual(src.count("tl.store(ws_ptr + ("), 1)
+        self.assertNotIn("tl.num_programs", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     def _peel_case(self, fn, args, n_kernels=1, peeled=True, tol=None):
@@ -4243,6 +4246,39 @@ class TestScheduleTreeFusion(TestCase):
                 small, (torch.randn(64, cols, device=GPU_TYPE), sink), tol=tol
             )
 
+    def test_peel_sink_backward_row_kernel(self):
+        # the sink attention backward (scores from q @ k^T, p @ v): the row
+        # sum over S+1 (dP zero past S) is cut to S and shares its domain
+        # with the dS pointwise, the sink grad grid-reduces (B, S) with one
+        # partial per row (the lane spelling); Inductor's four backward
+        # kernels become one row kernel plus the wrapper finalize
+        B, H, S, D = 2, 4, 1024, 64
+
+        def fn(q, k, v, sinks):
+            s = (q @ k.transpose(-1, -2)) * D**-0.5
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            x = x - x.amax(-1, keepdim=True).detach()
+            p = torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
+            return torch.autograd.grad((p @ v).float().sum(), (q, k, v, sinks))
+
+        def mk(*shape):
+            return torch.randn(
+                *shape, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
+            )
+
+        args = (mk(B, H, S, D), mk(B, H, S, D), mk(B, H, S, D), mk(H))
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        names = kernel_names(codes)
+        bwd = [n for n in names if "softmax_backward" in n]
+        self.assertEqual(len(bwd), 1, names)
+        src = next(c for c in codes if "ws_ptr" in c)
+        self.assertEqual(src.count("tl.store(ws_ptr + ("), 1)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertEqual(sum(m.startswith("grid_reduce:") for m in moves), 2, moves)
+        self.assertIn(".sum(dim=0)", src)
+        self._close(out, fn(*args), dict(rtol=2e-2, atol=2e-2))
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows x 96 columns, bf16: the post-pass's chunked kernel (512
