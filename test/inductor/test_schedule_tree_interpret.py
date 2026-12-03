@@ -1,0 +1,167 @@
+# Owner(s): ["module: inductor"]
+"""The LoopIR interpreter's facts on hand-built Programs (plan 3w): the
+expectations are computed by hand from the IR's meaning, not by the
+interpreter's formulas, so the two cannot agree on one bug."""
+
+import sympy
+
+import torch
+from torch._inductor.schedule_tree import interpret as I
+from torch._inductor.schedule_tree.loopir import (
+    Dim,
+    Fold,
+    GridDim,
+    Index,
+    Load,
+    Loop,
+    Op,
+    Param,
+    Program,
+    Store,
+    Value,
+)
+from torch.testing._internal.common_utils import run_tests, TestCase
+
+
+def _value(prog, dtype, dims):
+    return Value(prog.tick(), dtype, tuple(dims))
+
+
+class TestScheduleTreeInterpret(TestCase):
+    def test_even_odd_loads_request_every_sector_once_each(self):
+        # Q1's pack: two loads at 2i and 2i + 1 of a bf16 buffer of 2048
+        # elements over x[1024] (block 128, 8 programs). Each executes 1024
+        # lanes and touches 1024 distinct elements; under a layout with the
+        # 32 lanes along x each instruction spans 32 x 2 x 2 B = 128 B, 4
+        # sectors for 64 B requested: requested sectors twice the unique
+        # ones per load, and the pair together requests 256 sectors for the
+        # buffer's 128.
+        x = Dim("x", 1024)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.bfloat16, [2048])
+        b = Param("B", "out", torch.float32, [1024])
+        v0, v1 = _value(prog, torch.bfloat16, [x]), _value(prog, torch.bfloat16, [x])
+        s = _value(prog, torch.float32, [x])
+        prog.body = [
+            Load(a, 2 * ix.sym, None, 0.0, v0),
+            Load(a, 2 * ix.sym + 1, None, 0.0, v1),
+            Op("add", (v0, v1), {}, s),
+            Store(b, ix.sym, s, None),
+        ]
+        exe = I.Execution(
+            blocks={"x": 128}, axes=["x"], extents={"x": 1024}, programs=8
+        )
+        facts = I.interpret(prog, exe, numels={"A": 2048, "B": 1024})
+        loads = [f for f in facts.accesses if f.kind == "load"]
+        self.assertEqual([f.executions for f in loads], [1024, 1024])
+        self.assertEqual([f.unique for f in loads], [1024, 1024])
+        self.assertEqual([f.provenance for f in loads], ["exact", "exact"])
+        self.assertEqual([f.bytes for f in loads], [2048, 2048])
+        lay = I.contiguity_first_layout(prog, exe, loads[0])
+        self.assertEqual(lay.threads_per_warp, [32])
+        per, instructions = I.requested_sectors(prog, exe, loads[0], lay)
+        self.assertEqual(
+            (per, instructions), (4.0, 4)
+        )  # 128 lanes: 4 warps, 4 sectors each
+        total = I.total_requested_sectors(prog, exe, facts)
+        self.assertEqual(
+            total["A"], 2 * 4 * 4 * 8
+        )  # two loads x 4 instr x 4 sectors x 8 programs
+        self.assertEqual(sum(f.unique_bytes for f in loads) // I.SECTOR, 128)
+        store = next(f for f in facts.accesses if f.kind == "store")
+        self.assertEqual(
+            (store.executions, store.unique, store.bytes), (1024, 1024, 4096)
+        )
+        self.assertEqual(
+            total["B"], 4 * 4 * 8
+        )  # 32 lanes x 4 B = 128 B = 4 sectors an instruction
+
+    def test_gather_runs_per_lane_whatever_the_allocation(self):
+        # A[index[i]]: the address holds no index symbol of x, only the
+        # indirect one bound to a value over x; it executes once per lane and
+        # its distinct addresses are the data's: unknown, bounded by the
+        # lanes, and the allocation's size changes nothing but the bound.
+        x = Dim("x", 1024)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        idx = _value(prog, torch.int64, [x])
+        ind = sympy.Symbol("indirect0", integer=True)
+        prog.indirect = {ind: idx}
+        a = Param("A", "in", torch.float32, [1 << 30])
+        v = _value(prog, torch.float32, [x])
+        prog.body = [Load(a, ind, None, 0.0, v)]
+        exe = I.Execution(
+            blocks={"x": 256}, axes=["x"], extents={"x": 1024}, programs=4
+        )
+        for numel in (1 << 20, 1 << 30):
+            f = I.interpret(prog, exe, numels={"A": numel}).accesses[0]
+            self.assertEqual((f.dims, f.lanes, f.executions), (["x"], 256, 1024))
+            self.assertEqual((f.unique, f.provenance), (1024, "unknown"))
+
+    def test_loop_trips_steps_repeats_and_live_words(self):
+        # a row kernel: x[128] one row per program (a scalar grid dim, no
+        # tensor axis), r[500] looped in blocks of 64 (the one tensor axis).
+        # The row load A[500 x + r] executes 64000 elements, 64000 distinct;
+        # the per-row scalar S[x] inside the loop executes once per trip
+        # (8 trips) per row: 1024 times for 128 distinct. The loop: 8 trips,
+        # a 256-byte step, one carry. Issue: 64 + 1 + 64 + 64 a trip, x8,
+        # plus the store. Live words at the multiply: the carry (64), the
+        # row tile (64), the scalar (1) and the product (64): 193.
+        x, r = Dim("x", 128), Dim("r", 500)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [128, 500])
+        sc = Param("S", "in", torch.float32, [128])
+        b = Param("B", "out", torch.float32, [128])
+        init = _value(prog, torch.float32, [r])
+        acc = _value(prog, torch.float32, [r])
+        v = _value(prog, torch.float32, [r])
+        s = _value(prog, torch.float32, [])
+        m = _value(prog, torch.float32, [r])
+        acc2 = _value(prog, torch.float32, [r])
+        res = _value(prog, torch.float32, [r])
+        body = [
+            Load(a, 500 * ix.sym + ir.sym, None, 0.0, v),
+            Load(sc, ix.sym, None, 0.0, s),
+            Op("mul", (v, s), {}, m),
+            Fold("sum", acc, m, acc2),
+        ]
+        total = _value(prog, torch.float32, [])
+        prog.body = [
+            Loop(r, [acc], [init], body, [acc2], [res]),
+            Store(b, ix.sym, total, None),
+        ]
+        exe = I.Execution(
+            blocks={"x": 1, "r": 64},
+            axes=["r"],
+            extents={"x": 128, "r": 500},
+            programs=128,
+        )
+        facts = I.interpret(prog, exe, numels={"A": 64000, "S": 128, "B": 128})
+        row, scalar = facts.accesses[0], facts.accesses[1]
+        self.assertEqual(
+            (row.executions, row.unique, row.provenance), (64000, 64000, "exact")
+        )
+        self.assertEqual((row.lanes, row.trips), (64, 8))
+        self.assertEqual(
+            (scalar.executions, scalar.unique, scalar.lanes), (1024, 128, 1)
+        )
+        self.assertEqual(
+            (
+                facts.loops[0].dim,
+                facts.loops[0].trips,
+                facts.loops[0].step_bytes,
+                facts.loops[0].carries,
+            ),
+            ("r", 8, 256 + 4, 1),
+        )
+        self.assertEqual(facts.issue, (64 + 1 + 64 + 64) * 8 + 1)
+        self.assertEqual(facts.live_words, 193)
+
+
+if __name__ == "__main__":
+    run_tests()
