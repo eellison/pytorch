@@ -85,12 +85,22 @@ def inductor_draws_4x(member: Member) -> bool:
     from ..codegen.triton import TritonScheduling
 
     snode = member.snode
-    if snode is None or snode.is_reduction() or config.align_random_eager:
+    if snode is None or config.align_random_eager:
+        return False
+    # Inductor's kernel for the member is its fusion group before the tree's
+    # post-pass replaced it (fusion.fuse_post_pass keeps the snapshot); the
+    # member's own node when there is none
+    from .fusion import inductor_groups
+
+    scheduler = getattr(V.graph, "scheduler", None)
+    groups = inductor_groups.get(id(scheduler), {}) if scheduler is not None else {}
+    node: Any = groups.get(snode.get_name(), snode)
+    if node.is_reduction():
         return False
     if V.graph.get_current_device_or_throw().type != "cuda":
         return False
-    numel, rnumel = snode.group[1]
-    tiling = TritonScheduling.select_tiling(list(snode.get_nodes()), numel, rnumel)
+    numel, rnumel = node.group[1]
+    tiling = TritonScheduling.select_tiling(list(node.get_nodes()), numel, rnumel)
     return sum(not prefix_is_reduction(p) for p in tiling) == 1
 
 

@@ -20,7 +20,6 @@ takes the schedule_tree decorator.
 from __future__ import annotations
 
 import contextlib
-import copy
 import dataclasses
 from typing import Any, cast, TYPE_CHECKING
 
@@ -83,7 +82,7 @@ from .loopir import (
     values,
     walk,
 )
-from .realization import tensor_axes
+from .realization import inductor_list, tensor_axes
 from .structure import FINALIZE_OPS
 
 
@@ -363,58 +362,11 @@ class Adapter(TritonKernel):
         triton_meta: Any,
         inductor_meta: dict[str, Any],
     ) -> list[dict[str, int]]:
-        """Inductor's generator on the hints the old path passed it (a
-        persistent kernel's one collapsed reduction hint), its configs put
-        through the old path's floors (chunk, lane, tiles); the tile kwargs
-        go (the tile is a body constant of that value); [] when the hints
-        name reduce trees Inductor's generator does not."""
-        from ..runtime.triton_heuristics import (
-            _enforce_reduction_config_block_minimums,
-            _persistent_reduction_configs,
-            _reduction_configs,
+        """Inductor's configs under the floors (realization.inductor_list),
+        the list the decorator unions with the structural candidates."""
+        return inductor_list(
+            self.real.inductor, size_hints, reduction_hint, triton_meta, inductor_meta
         )
-
-        plan = self.real.inductor
-        hints = dict(size_hints)
-        if plan.persistent_hint is not None:
-            for p in [p for p in hints if prefix_is_reduction(p)]:
-                hints.pop(p)
-            hints["r0_"] = plan.persistent_hint
-        # Inductor's reduction generator names x and y blocks and r0_ / r1_
-        # (never ZBLOCK): with a z tree there is no list to be a superset of
-        if "z" in hints or any(
-            prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
-        ):
-            return []
-        meta: Any = {**inductor_meta, "reduction_hint": reduction_hint}
-        if meta.get("no_x_dim"):
-            hints["x"] = 1
-        cfgs: list[Any]
-        if plan.persistent:
-            cfgs = _persistent_reduction_configs(
-                hints, reduction_hint, meta, triton_meta
-            )
-        else:
-            num_dynamic = sum("ks" in k for k in triton_meta["signature"])
-            cfgs = _reduction_configs(
-                size_hints=hints,
-                inductor_meta=meta,
-                triton_meta=triton_meta,
-                num_dynamic=num_dynamic,
-            )
-        tiles = self._tile_constants()
-        floors = {**plan.min_blocks, **tiles}
-        enforced: list[Any] = _enforce_reduction_config_block_minimums(
-            copy.deepcopy(cfgs), hints, {"min_blocks": floors}
-        )
-        return [
-            {
-                **{k: v for k, v in c.kwargs.items() if k not in tiles},
-                "num_warps": c.num_warps,
-                "num_stages": c.num_stages,
-            }
-            for c in enforced
-        ]
 
     # TritonKernel writes rnumel/RBLOCK and the range-tree headers when it is
     # constructed; here Emitter.prologue writes them, per dim, into its Env.

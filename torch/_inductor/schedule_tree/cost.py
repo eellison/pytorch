@@ -42,8 +42,8 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..runtime.runtime_utils import next_power_of_2
 from ..virtualized import V
-from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
-from .realization import tensor_axes, TILE_ELEMS
+from .configs import ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
+from .realization import autotune_candidates, tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
 
 
@@ -716,6 +716,15 @@ def kernel_cost(
             own = [a for a in m.parallel if a not in kernel.grid]
             cols += math.prod(hint(kernel.sizes[a]) for a in own) if own else 1
 
+    # the autotuner's list for a configured realization
+    # (realization.autotune_candidates: the structural candidates, which the
+    # runtime runs as given, then Inductor's configs under the floors); its
+    # first entry is the primary the terms read. The autotuner may pick any
+    # entry: a term that depends on the block prices the primary, the one
+    # the generator sized by the nests' budgets
+    pickable = autotune_candidates(real)
+    primary = pickable[0] if pickable else {}
+
     def known_block(prefix: str) -> int | None:
         """The block the realization owns along a dim: a persistent tile's
         extent, a pinned block, the chunked spelling's XBLOCK from its chunk."""
@@ -1120,10 +1129,11 @@ def _emitted_configs(
     Inductor-shaped kernel's is Inductor's own list (its reduction,
     persistent reduction or pointwise heuristic); the empty config when no
     list applies (the realization's blocks and the table estimate stand)."""
-    own = candidates(plan.configs) if plan.configs is not None else []
-    theirs = _inductor_list(real, plan, extents, kernel)
-    seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-    out = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    # a configured kernel: the one list the decorator emits
+    # (realization.autotune_candidates: the structural candidates, then
+    # Inductor's configs under the floors); an Inductor-shaped kernel:
+    # Inductor's own list through the plan's floors
+    out = autotune_candidates(real) or _inductor_list(real, plan, extents, kernel)
     return out or [{}]
 
 

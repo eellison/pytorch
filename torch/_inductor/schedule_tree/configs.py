@@ -18,13 +18,10 @@ from typing import Any
 from torch.utils._ordered_set import OrderedSet
 
 from ..runtime.hints import DeviceProperties
-from ..runtime.runtime_utils import next_power_of_2
+from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..runtime.triton_heuristics import _num_warps
 
 
-# fp32 values per program: 32 KB of registers, eight resident programs in an
-# H100's 256 KB register file (four at A100's 64 K regs per SM)
-PERSISTENT_STATE_BUDGET = 8192
 # live fp32 values per thread of a persistent program: a quarter of the
 # register file at the generator's eight warps, four such blocks per SM. The
 # per-program budget above admitted a 4096-element tile at live 2 and refused
@@ -36,9 +33,16 @@ REGS_PER_THREAD = 64
 # with it; 64 regs per thread at 512 threads (the sink backward's lane 256 at
 # 16 warps fits, 512 spills: agent_space/sink/run_cfgs.log)
 LOOP_STATE_BUDGET = 32768
+# the widest lane block offered: the loop budget's own cap at 16 warps and
+# live 1 (32768 / 16), and the runtime's reduction tile budget halves blocks
+# above it (TRITON_MAX_BLOCK); the sink backward's sweep spilled at 512 with
+# three carries, under this cap by the budget already
 MAX_LANE_BLOCK = 2048
 # programs per SM that keep a streaming program's bandwidth saturated: the
 # held move's persistent-grid candidate cuts its rows to this many programs
+# (an occupancy policy: with w waves of programs the tail wave idles at
+# most 1/w of the device; eight is where the catalog's held rows stopped
+# gaining, Q_fp8_tensorwise_2k / Q_nvfp4_global)
 PERSISTENT_WAVES = 8
 
 # A streaming program's issue rate, in emitted statements per element per
@@ -150,12 +154,18 @@ def store_floor_of(store_lane: tuple[str, int, int] | None) -> tuple[str, int] |
     if store_lane is None:
         return None
     block, run_bytes, _ = store_lane
-    floor = -(-SECTOR_LINE // max(1, run_bytes))
+    # a Triton block is a power of two: a 48-byte run asks for 3 rows and
+    # gets 4 (the integration sweep's R1_BLOCK = 10 / R0_BLOCK = 3)
+    floor = next_power_of_2(-(-SECTOR_LINE // max(1, run_bytes)))
     prefix = block[: -len("BLOCK")].lower()
     return (prefix, floor) if floor > 1 else None
 
 
-BYTES_IN_FLIGHT = 16384  # per program and step: Little's law against ~1 us of latency
+# Little's law per program and step: the bandwidth-delay product of one SM
+# (H100: ~3 TB/s x 0.44 us round trip over 132 SMs, 10 KB) spread over the
+# warps that share it, measured at about 1 KB per warp by the mix-order
+# agent's streaming model; a step keeps warps x this many bytes in flight
+BYTES_IN_FLIGHT_PER_WARP = 1024
 # elements of one program's tile that an output-lane floor may ask for: the
 # dim1 cast's [128 x 64] band (16 per thread at 16 warps); the flat-grid dual
 # cast's floor of 64 tiles of 1024 (64 K elements per program) spilled to 15 ms
@@ -212,7 +222,7 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
             continue
         block = 1
         if store is not None and p == store[0]:
-            block = min(store[1], h)
+            block = min(next_power_of_2(store[1]), h)
             while block > 1 and block * unit > MAX_PROGRAM_ELEMS:
                 block //= 2
         fixed[p] = block
@@ -223,7 +233,7 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     if store is not None and store[0] == varying:
         # the output lane floor: the store's run per program fills a line,
         # cut to MAX_PROGRAM_ELEMS of tile per program
-        floor = store[1]
+        floor = next_power_of_2(store[1])
         while floor > 1 and floor * unit > MAX_PROGRAM_ELEMS:
             floor //= 2
         values = [v for v in values if v >= floor] or [floor]
@@ -256,7 +266,7 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     block under the budget, the grid block by bytes in flight), then per-nest
     and per-grid alternates, not their cross product."""
     grids = _grid_blocks(inp)
-    budget = PERSISTENT_STATE_BUDGET if inp.persistent else LOOP_STATE_BUDGET
+    budget = LOOP_STATE_BUDGET
     out: list[dict[str, int]] = []
     if inp.persistent:
         for g in grids:
@@ -268,20 +278,21 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
         tile = max((n.tile for n in inp.nests), default=1)
         elems = math.prod(grids[0].values()) * tile
-        if elems <= 1024:
-            # one warp reduces its tile in registers (no shared memory), as
-            # Inductor's persistent INNER pick
+        live = max((n.live for n in inp.nests), default=2)
+        if -(-elems // 32) * live <= REGS_PER_THREAD:
+            # the whole program fits one warp's registers: it reduces its
+            # tile there (no shared memory), as Inductor's persistent INNER pick
             out.append({**out[0], "num_warps": 1})
-        if elems >= 2048:
-            # a wide persistent tile with per-element work (the held move's
-            # stochastic-rounding cast: tl.rand per element at 8 warps was the
-            # only candidate; the dim1 band, best at 4 warps where the
-            # element count says 8) also offers half and double the warps
+        if elems // (32 * out[0]["num_warps"]) >= 8:
+            # eight or more elements per thread at the primary's warps: the
+            # per-element work (the held move's stochastic-rounding cast, the
+            # dim1 band best at 4 warps where the count says 8) may want half
+            # or double the warps
             for w in (out[0]["num_warps"] // 2, out[0]["num_warps"] * 2):
                 if 1 <= w <= 16:
                     out.append({**out[0], "num_warps": w})
         cap = 8 if inp.max_autotune else 6
-        return _unique(out)[:cap]
+        return _powers_of_two(_unique(out)[:cap])
     looped = [n for n in inp.nests if n.loops]
     lane_nest = max(looped, key=lambda n: n.floor * n.tile, default=None)
 
@@ -302,7 +313,10 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
         ge = math.prod(g.values())
         blocks = {p: 1 for n in looped for p in n.loops}
         for n in looped:
-            blocks[n.loops[-1]] = _widest(ge, n, inp, budget)
+            # a loop two nests share takes the block both budgets admit
+            inner = n.loops[-1]
+            widest = _widest(ge, n, inp, budget)
+            blocks[inner] = min(blocks[inner], widest) if blocks[inner] > 1 else widest
         if widen:
             blocks.update(widen)
         return blocks
@@ -318,8 +332,9 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
         warps = _num_warps(step // 128, max_num_warps=16, min_num_warps=2)
         return {**_kw({**g, **blocks}), "num_warps": warps, "num_stages": stages}
 
-    # the primary grid block: the smallest whose lane step keeps BYTES_IN_FLIGHT
-    # per program (Little's law), within the wave rule; else the largest
+    # the primary grid block: the smallest whose lane step keeps the flight
+    # target of its warps in flight (Little's law), within the wave rule;
+    # else the largest
     primary_g = grids[0]
     for g in grids:
         ge = math.prod(g.values())
@@ -328,7 +343,8 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             break
         step = ge * lane_nest.tile * math.prod(b[p] for p in lane_nest.loops)
         primary_g = g
-        if step * inp.elem_bytes >= BYTES_IN_FLIGHT:
+        warps = _num_warps(step // 128, max_num_warps=16, min_num_warps=2)
+        if step * inp.elem_bytes >= warps * BYTES_IN_FLIGHT_PER_WARP:
             break
     primary_blocks = blocks_for(primary_g)
     out.append(config(primary_g, primary_blocks))
@@ -352,17 +368,32 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
         (ge * n.tile * math.prod(primary_blocks[p] for p in n.loops) for n in looped),
         default=ge,
     )
-    if step <= 4096:
+    live = max((n.live for n in looped), default=2)
+    if -(-step // 128) * live <= 2 * REGS_PER_THREAD:
+        # the step fits four warps' registers at half the file per thread
+        # (the autotuner judges the rest): 1 / 2 / 4 warps as an axis, what
+        # torchao autotunes for its dim1 kernel
         for w in (1, 2, 4):
             if w != out[0]["num_warps"]:
                 out.append({**out[0], "num_warps": w})
-    out = _unique(out)
+    out = _powers_of_two(_unique(out))
     cap = 16 if inp.max_autotune else 8
     return out[:cap]
 
 
 def _kw(blocks: dict[str, int]) -> dict[str, int]:
     return {f"{p.upper()}BLOCK": b for p, b in blocks.items()}
+
+
+def _powers_of_two(configs: list[dict[str, int]]) -> list[dict[str, int]]:
+    """Every block the realization emits is a power of two (Triton's blocks
+    are): checked here, the one exit of the generator, so a floor or a cut
+    that breaks it is a bug named at its source, not a Triton error later."""
+    for c in configs:
+        for k, v in c.items():
+            if k.endswith("BLOCK") and not is_power_of_2(int(v)):
+                raise AssertionError(f"block {k} = {v} is not a power of two in {c}")
+    return configs
 
 
 def _unique(configs: list[dict[str, int]]) -> list[dict[str, int]]:
@@ -395,13 +426,12 @@ def step_live(reductions: list[str | None]) -> int:
 
 
 __all__ = [
-    "BYTES_IN_FLIGHT",
+    "BYTES_IN_FLIGHT_PER_WARP",
     "MAX_PROGRAM_ELEMS",
     "SECTOR_LINE",
     "ConfigInputs",
     "Nest",
     "LOOP_STATE_BUDGET",
-    "PERSISTENT_STATE_BUDGET",
     "persistent_fits",
     "REGS_PER_THREAD",
     "candidates",

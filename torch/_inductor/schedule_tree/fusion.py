@@ -2033,9 +2033,18 @@ def _drop_from_container(
     return nodes[:i] + [node] + nodes[i + 1 :]
 
 
+# scheduler id -> Inductor's fusion groups (name -> fused node) as they stood
+# when the post-pass began, for the members' "Inductor's kernel" questions
+inductor_groups: dict[int, dict[str, Any]] = {}
+
+
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
+    # Inductor's own fusion groups, before the tree's replace them: what
+    # Inductor's kernel for a member would have been (the random draw's
+    # four-per-round rule reads it, lower.inductor_draws_4x)
+    inductor_groups.setdefault(id(scheduler), dict(scheduler.name_to_fused_node))
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}

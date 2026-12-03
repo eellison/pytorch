@@ -1534,6 +1534,20 @@ class Kernel:
             ]
             if m.replicated:
                 self.moves.append(f"replicate:{m.name}.{{{', '.join(m.replicated)}}}")
+        # a replicated member writes from one program; a member mutating that
+        # storage writes it from every program, and the kernel orders nothing
+        # across programs (sum_sum_019999975a39: a `full` replicated to program
+        # 0 beside the copy overwriting part of it, the fill landing after)
+        mutated = {real: o.name for o in self.members for real in o.mutates.values()}
+        for m in self.members:
+            for b in m.write_bufs if m.replicated else ():
+                real = m.storage(b)
+                if real in mutated and mutated[real] != m.name:
+                    self.error = (
+                        f"replicated {m.name} writes {b}, which {mutated[real]} mutates:"
+                        " no order across programs"
+                    )
+                    return
         self.replan(grid)
         if self.chunked is not None:
             # MO2's node form: the chunk index is a grid atom and the rows are
