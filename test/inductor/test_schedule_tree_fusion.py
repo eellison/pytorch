@@ -618,7 +618,12 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, ref)
         code = "\n".join(codes)
         self.assertIn("R0_BLOCK", code)
-        self.assertNotIn("% 1024", code)
+        # no load derives a row from the flat var any more, and the head
+        # digit h is the fastest x digit (the grid in the permuted operand's
+        # storage order: x % 8, then the 1024 digit, then c), so an XBLOCK
+        # covers whole (h, r) runs
+        self.assertNotRegex(code, r"tl\.load\([^\n]*% 1024")
+        self.assertIn("x0 = (xindex % 8)", code)
         self.assertTrue(
             any("retile:lane" in (r.tree or "") for r in fusion.shadow_log),
             [r.tree for r in fusion.shadow_log],

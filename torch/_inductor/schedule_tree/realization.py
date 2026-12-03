@@ -1093,6 +1093,18 @@ def _realize_generalized_levels(
     # from every path's accesses, falling back to one tree per grid atom (x
     # the stride-1 one) when Inductor's split does not cut at the atoms
     scores: dict[str, sympy.Expr] | None = None
+    # _slots fills the trees from the last atom (the fastest digit of a flat
+    # tree, the x of a (y, x) pair): the grid atoms in the storage order of
+    # the heaviest accesses, the lane's last. Passed in min-stride order (lane
+    # first) the lane became the slowest digit of a flat x and a channels-last
+    # kernel read a sector per element (BB_SLOW_ROWS.md 3, sum_sum_0bad56ceb78f:
+    # 1766 us for 95 + 5 of Inductor's); min strides over the linked accesses
+    # alone put T5's permuted operand's head digit in the middle
+    heavy = _dominant_strides(members, lane_inputs)
+    outer_first = sorted(grid, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
+    log.debug(
+        "schedule_tree grid order %s from heavy %s (grid %s)", outer_first, heavy, grid
+    )
     scalar = any_tile and len(grid) <= 1 and not chunked and lane_atom not in grid
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
     if not scalar and not chunked:
@@ -1104,7 +1116,7 @@ def _realize_generalized_levels(
                 for p, n in tiling.items()
                 if not prefix_is_reduction(p)
             ]
-            pw_slots, split = _slots(kernel, grid, pw_trees)
+            pw_slots, split = _slots(kernel, outer_first, pw_trees)
             if pw_slots is None and split is not None:
                 return split, f"tiling {tiling} does not fit the grid atoms"
             if pw_slots is None:
@@ -1120,9 +1132,7 @@ def _realize_generalized_levels(
         # the rows in the storage order of the heaviest accesses (the
         # min-stride order puts a per-row scalar's atom first)
         scores = None
-        heavy = _dominant_strides(members)
-        order = sorted(grid, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
-        flat, _ = _slots(kernel, order, [("x", grid_numel)])
+        flat, _ = _slots(kernel, outer_first, [("x", grid_numel)])
         if flat is None:
             return None, f"{len(grid)} grid atoms do not flatten into one tree"
         pw_trees = [("x", grid_numel)]
@@ -1155,7 +1165,7 @@ def _realize_generalized_levels(
         # kernel over one flat grid tree is Inductor's 1-D tiling of it (the
         # dual cast at 4096 gets x alone from the scores, at 16384 y and x).
         flat_slots, _ = (
-            _slots(kernel, grid, [("x", numel)]) if not pinned else (None, None)
+            _slots(kernel, outer_first, [("x", numel)]) if not pinned else (None, None)
         )
         if flat_slots is None:
             return None, "sibling tile levels under a blocked grid"
@@ -1411,12 +1421,15 @@ def access_row_aligned(acc: Any, elem_bytes: int) -> bool:
     return not outer or (min(outer) * elem_bytes) % 32 == 0
 
 
-def _dominant_strides(members: list[Member]) -> dict[str, sympy.Expr]:
-    """atom -> its stride in the heaviest access (bytes) that touches it."""
+def _dominant_strides(
+    members: list[Member], inputs: bool = False
+) -> dict[str, sympy.Expr]:
+    """atom -> its stride in the heaviest access (bytes) that touches it; with
+    `inputs`, the opaque input reads count too (_lane_accesses)."""
     cmp = Cmp()
     best: dict[str, tuple[int, sympy.Expr]] = {}
     for m in members:
-        for a in m.accesses:
+        for a in _lane_accesses(m, inputs):
             if not a.terms:
                 continue
             try:
@@ -1430,7 +1443,7 @@ def _dominant_strides(members: list[Member]) -> dict[str, sympy.Expr]:
             for t in a.terms:
                 hi = t.hi if t.hi is not None else m.ranges[t.var]
                 for p, _ in m.var_splits.get(t.var, []):
-                    if cmp.leq(t.lo, p) and cmp.leq(p, hi):
+                    if cmp.leq(t.lo, p) and cmp.lt(p, hi):
                         atom = m.split_atom[(t.var, p)]
                         stride = cmp.sv.simplify(t.stride * cmp.div(p, t.lo))
                         if atom not in best or weight > best[atom][0]:
