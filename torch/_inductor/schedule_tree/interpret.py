@@ -29,7 +29,17 @@ import sympy
 
 from torch.utils._ordered_set import OrderedSet
 
-from .loopir import Load, Loop, Masked, Program, reads, Reduce, Store, Value
+from .loopir import (
+    live_statements,
+    Load,
+    Loop,
+    Masked,
+    Program,
+    reads,
+    Reduce,
+    Store,
+    Value,
+)
 
 
 SECTOR = 32  # bytes
@@ -124,6 +134,15 @@ class KernelFacts:
     unknowns: list[str]
 
 
+def _plain(expr: sympy.Expr) -> sympy.Expr:
+    """The index without Inductor's Identity wrappers (a sympy printer
+    dispatches on the class name and writes Identity(x) as the matrix I in
+    lambdify's code: amax_sum_bf7830302e6d raised NameError on it)."""
+    from torch.utils._sympy.functions import Identity
+
+    return expr.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+
+
 def _dims_of(prog: Program, expr: sympy.Expr) -> list[str]:
     """The dims an address spans: the dims of its index symbols and, for an
     indirect symbol, the dims of the value it is bound to (a gather runs
@@ -151,7 +170,9 @@ def _enumerate(
     if domain > ENUMERATE_CAP or _gathered(prog, expr):
         return None
     slots = [ix for ix in prog.indices if ix.sym in expr.free_symbols]
-    fn = sympy.lambdify([ix.sym for ix in slots], expr, modules=_INDEX_FUNCTIONS)
+    fn = sympy.lambdify(
+        [ix.sym for ix in slots], _plain(expr), modules=_INDEX_FUNCTIONS
+    )
     seen: OrderedSet[int] = OrderedSet()
     for coords in itertools.product(*(range(exe.extents[d]) for d in dims)):
         at = dict(zip(dims, coords))
@@ -292,13 +313,15 @@ def _live_words(prog: Program, exe: Execution) -> int:
             if isinstance(outs, (tuple, list))
             else ([outs] if outs is not None else [])
         )
-        for v in (
-            list(outs)
-            + list(getattr(s, "results", []))
-            + list(getattr(s, "iter_args", []))
-        ):
+        for v in list(outs) + list(getattr(s, "iter_args", [])):
             if isinstance(v, Value):
                 defined_at.setdefault(v, i)
+        if isinstance(s, Loop):
+            # a loop's results are defined after its body
+            end = i + len(_flatten(s.body))
+            for v in s.results:
+                if isinstance(v, Value):
+                    defined_at.setdefault(v, end)
         for v in (
             reads(s) + tuple(getattr(s, "yields", [])) + tuple(getattr(s, "inits", []))
         ):
@@ -334,8 +357,12 @@ def _flatten(stmts: list[Any]) -> list[Any]:
 
 
 def _issue(prog: Program, exe: Execution) -> int:
-    """Statement elements one program issues: each statement at the lanes of
-    its value's dims, times the trips of its enclosing loops."""
+    """Statement elements one program issues: each statement that reaches a
+    surviving store (loopir.live_statements, the stores the emission drops
+    excluded: Triton's DCE), at the lanes of its value's dims, times the
+    trips of its enclosing loops."""
+    stored = OrderedSet(s.buf.name for s in _flatten(prog.body) if isinstance(s, Store))
+    live = live_statements(prog, stored - exe.removed)
 
     def trips_of(dim: str) -> int:
         extent = exe.chunks.get(dim, exe.extents[dim])
@@ -349,6 +376,8 @@ def _issue(prog: Program, exe: Execution) -> int:
                 continue
             if isinstance(s, Masked):
                 total += count(s.body, trips)
+                continue
+            if id(s) not in live:
                 continue
             out = getattr(s, "out", None)
             vals = out if isinstance(out, (tuple, list)) else [out]
@@ -405,6 +434,7 @@ def contiguity_first_layout(
 
 def _address_delta(prog: Program, expr: sympy.Expr, dim: str) -> int:
     """The address change for one step along a dim (at the origin)."""
+    expr = _plain(expr)
     zero = {ix.sym: 0 for ix in prog.indices}
     one = dict(zero)
     for ix in prog.indices:
@@ -433,7 +463,7 @@ def requested_sectors(
             by_axis.setdefault(exe.axes.index(ix.dim.name), []).append(ix)
         else:
             uniform[ix.sym] = 0
-    expr = access.index.subs(uniform)
+    expr = _plain(access.index).subs(uniform)
     syms = [ix for axis in by_axis.values() for ix in axis]
     fn = sympy.lambdify([ix.sym for ix in syms], expr, modules=_INDEX_FUNCTIONS)
 

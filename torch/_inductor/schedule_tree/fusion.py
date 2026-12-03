@@ -43,6 +43,7 @@ from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
     Fold,
+    live_statements,
     Load,
     Loop,
     Masked,
@@ -961,6 +962,18 @@ def _program_alone(
     return cache[key]
 
 
+def _emitted_stores(plan: Plan | None) -> OrderedSet[str] | None:
+    """The buffers a planned kernel stores (its emitter's output and in-out
+    arguments): the stores the emission kept; None when the plan was not
+    emitted."""
+    if plan is None or plan.emitter is None:
+        return None
+    args = plan.emitter.k.args
+    return OrderedSet(getattr(args, "output_buffers", {}).keys()) | OrderedSet(
+        getattr(args, "inplace_buffers", {}).keys()
+    )
+
+
 def _facts_alone(
     scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
 ) -> dict[str, Any] | None:
@@ -984,13 +997,7 @@ def _facts_alone(
         real = cache.get(("real", id(node)))
         plan = cache.get(("plan", id(node)))
         if kc is not None and prog is not None and real is not None:
-            emitted = None
-            if plan is not None and plan.emitter is not None:
-                args = plan.emitter.k.args
-                emitted = OrderedSet(
-                    getattr(args, "output_buffers", {}).keys()
-                ) | OrderedSet(getattr(args, "inplace_buffers", {}).keys())
-            exe = _interpret.execution_of(prog, real, kc.config, emitted)
+            exe = _interpret.execution_of(prog, real, kc.config, _emitted_stores(plan))
             numels = {
                 prm.name: int(
                     V.graph.sizevars.optimization_hint(V.graph.get_numel(prm.name))
@@ -1017,12 +1024,16 @@ def _facts_alone(
     return facts
 
 
-def issue_elements(prog: Program) -> int:
+def issue_elements(prog: Program, emitted: OrderedSet[str] | None = None) -> int:
     """Statement-elements a Program issues: every Op, Load, Store, Reduce and
-    Fold, times the extents of the dims it runs over (its value's own, the
-    loops enclosing it, and the grid: every program runs it)."""
+    Fold that reaches a surviving store (loopir.live_statements; Triton's
+    DCE drops the rest: Q_nvfp4_block's dead full-tile encode was 6 us of
+    issue beyond the sides), times the extents of the dims it runs over
+    (its value's own, the loops enclosing it, and the grid: every program
+    runs it). `emitted`: the kernel's own output and in-out buffers."""
     sv = V.graph.sizevars
     grid = OrderedSet(g.dim for g in prog.grid)
+    live = live_statements(prog, emitted)
 
     def span(dims: OrderedSet[Any]) -> int:
         n = 1
@@ -1038,6 +1049,8 @@ def issue_elements(prog: Program) -> int:
                 total += count(st.body, inner)
                 continue
             if not isinstance(st, (Op, Load, Store, Reduce, Fold)):
+                continue
+            if id(st) not in live:
                 continue
             vals = defs(st) or reads(st)
             dims = OrderedSet(d for v in vals for d in getattr(v, "dims", ()))
@@ -1385,10 +1398,10 @@ def _issue_decision(
     ):
         return None
     sides = side_programs()
-    if any(p is None for p in sides):
+    if any(p is None for p, _ in sides):
         return None
-    fused = issue_elements(plan.emitter.p)
-    alone = sum(issue_elements(p) for p in sides if p is not None)
+    fused = issue_elements(plan.emitter.p, _emitted_stores(plan))
+    alone = sum(issue_elements(p, e) for p, e in sides if p is not None)
     dev = cost.device_constants(device)
     kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
     kc = dataclasses.replace(kc, issue=cost.issue_seconds(max(0, fused - alone), dev))
@@ -1639,8 +1652,12 @@ def try_fuse(
         for f in absorbed
     }
 
-    def side_programs() -> list[Program | None]:
-        return [_program_alone(scheduler, n, cache) for n in (a, b)]
+    def side_programs() -> list[tuple[Program | None, OrderedSet[str] | None]]:
+        out = []
+        for n in (a, b):
+            prog = _program_alone(scheduler, n, cache)
+            out.append((prog, _emitted_stores(cache.get(("plan", id(n))))))
+        return out
 
     why = ""
     if pending:

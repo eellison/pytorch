@@ -804,6 +804,80 @@ def materialized(prog: Program) -> OrderedSet[str]:
     return stored & loaded
 
 
+def live_statements(
+    prog: Program, emitted: OrderedSet[str] | None = None
+) -> OrderedSet[int]:
+    """The statements that reach a surviving store, by id: Triton's DCE drops
+    the rest (Q_nvfp4_block's dead full-tile encode counted as 6 us of issue
+    beyond the sides). Roots: the Stores whose buffer the kernel emits
+    (`emitted`: the kernel's own output and in-out arguments; None: every
+    Store). Backwards: a statement is live when a live one reads one of its
+    outputs; a Loop when its body holds a live statement or its results are
+    read, and then its yields, iter args and inits root the body; a Masked's
+    result roots its body and its predicate; an indirect symbol in a live
+    Load's address roots the value it is bound to."""
+    order = list(walk(prog.body))
+    producer: dict[Value, Any] = {}
+    parent: dict[int, Any] = {}
+
+    def register(stmts: list[Any], up: Any) -> None:
+        for st in stmts:
+            parent[id(st)] = up
+            for v in defs(st):
+                producer.setdefault(v, st)
+            if isinstance(st, Loop):
+                for v in st.results + st.iter_args:
+                    producer.setdefault(v, st)
+                register(st.body, st)
+            elif isinstance(st, Masked):
+                if st.result is not None:
+                    producer.setdefault(st.result, st)
+                register(st.body, st)
+
+    register(prog.body, None)
+    live: OrderedSet[int] = OrderedSet()
+    work: list[Any] = [
+        st
+        for st in order
+        if isinstance(st, Store) and (emitted is None or st.buf.name in emitted)
+    ]
+    while work:
+        st = work.pop()
+        if id(st) in live:
+            continue
+        live.add(id(st))
+        # the regions a live statement sits in are live
+        up = parent.get(id(st))
+        while up is not None and id(up) not in live:
+            live.add(id(up))
+            if isinstance(up, Loop):
+                work.extend(producer[v] for v in up.yields + up.inits if v in producer)
+            elif isinstance(up, Masked):
+                if up.pred in producer:
+                    work.append(producer[up.pred])
+            up = parent.get(id(up))
+        needed: list[Value] = list(reads(st))
+        if isinstance(st, Loop):
+            needed += list(st.yields) + list(st.inits)
+        elif isinstance(st, Masked):
+            needed.append(st.pred)
+            if st.result is not None:
+                needed.append(st.result)
+        if isinstance(st, (Load, Store)):
+            for sym in st.index.free_symbols:
+                v = prog.indirect.get(sym)
+                if v is not None:
+                    needed.append(v)
+        for v in needed:
+            src = producer.get(v)
+            if src is not None and id(src) not in live:
+                work.append(src)
+            if src is st and isinstance(st, Loop):
+                # a loop's own results: its body's yields define them
+                work.extend(producer[y] for y in st.yields if y in producer)
+    return live
+
+
 def uses(stmts: list[Any]) -> Counter[Value]:
     """How many times each Value is read in `stmts` (nested regions included)."""
     return Counter(v for s in walk(stmts) for v in reads(s))
@@ -1360,6 +1434,7 @@ __all__ = [
     "default_other",
     "defs",
     "index_derived",
+    "live_statements",
     "lanes",
     "materialized",
     "ranges",

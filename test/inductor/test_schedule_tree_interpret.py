@@ -109,7 +109,7 @@ class TestScheduleTreeInterpret(TestCase):
         # the per-row scalar S[x] inside the loop executes once per trip
         # (8 trips) per row: 1024 times for 128 distinct. The loop: 8 trips,
         # a 256-byte step, one carry. Issue: 64 + 1 + 64 + 64 a trip, x8,
-        # plus the store. Live words at the multiply: the carry (64), the
+        # plus the store of the carry. Live words at the multiply: the carry (64), the
         # row tile (64), the scalar (1) and the product (64): 193.
         x, r = Dim("x", 128), Dim("r", 500)
         prog = Program("k", [x, r], grid=[GridDim(x)])
@@ -131,10 +131,9 @@ class TestScheduleTreeInterpret(TestCase):
             Op("mul", (v, s), {}, m),
             Fold("sum", acc, m, acc2),
         ]
-        total = _value(prog, torch.float32, [])
         prog.body = [
             Loop(r, [acc], [init], body, [acc2], [res]),
-            Store(b, ix.sym, total, None),
+            Store(b, ix.sym, res, None),
         ]
         exe = I.Execution(
             blocks={"x": 1, "r": 64},
@@ -160,7 +159,8 @@ class TestScheduleTreeInterpret(TestCase):
             ),
             ("r", 8, 256 + 4, 1),
         )
-        self.assertEqual(facts.issue, (64 + 1 + 64 + 64) * 8 + 1)
+        # the store writes the 64-lane carry: 64 lanes issued, not one
+        self.assertEqual(facts.issue, (64 + 1 + 64 + 64) * 8 + 64)
         self.assertEqual(facts.live_words, 193)
 
     def test_floor_div_index_of_a_chunked_row_tile(self):
@@ -169,7 +169,9 @@ class TestScheduleTreeInterpret(TestCase):
         # over x[32768] in programs of 16 rows and r[768] in blocks of 64.
         # One program's load covers its 16 rows x 768 columns, 49152
         # elements, distinct; the kernel's 32768 x 768, exact.
-        from torch.utils._sympy.functions import FloorDiv
+        # Inductor wraps a term in Identity to keep it from simplifying; a
+        # sympy printer writes it as the matrix I (amax_sum_bf7830302e6d)
+        from torch.utils._sympy.functions import FloorDiv, Identity
 
         x, r = Dim("x", 32768), Dim("r", 768)
         prog = Program("k", [x, r], grid=[GridDim(x, 16)])
@@ -180,7 +182,7 @@ class TestScheduleTreeInterpret(TestCase):
         prog.body = [
             Load(
                 a,
-                768 * FloorDiv(ix.sym, 16) * 16 + 768 * (ix.sym % 16) + ir.sym,
+                768 * FloorDiv(ix.sym, 16) * 16 + 768 * Identity(ix.sym % 16) + ir.sym,
                 None,
                 0.0,
                 v,
@@ -237,6 +239,39 @@ class TestScheduleTreeInterpret(TestCase):
         self.assertEqual(
             I.total_requested_sectors(prog, exe, facts)["A"] * 32, 32768 * 768 * 4
         )
+
+    def test_dead_statements_do_not_issue(self):
+        # a load and an op whose only consumer is a store the emission drops
+        # (Q_nvfp4_block's dead full-tile encode) issue nothing; the live
+        # chain (load, op, store) does: 3 statements x 256 lanes
+        from torch.utils._ordered_set import OrderedSet
+
+        x = Dim("x", 1024)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [1024])
+        b = Param("B", "out", torch.float32, [1024])
+        dead = Param("D", "out", torch.float32, [1024])
+        v, w = _value(prog, torch.float32, [x]), _value(prog, torch.float32, [x])
+        v2, w2 = _value(prog, torch.float32, [x]), _value(prog, torch.float32, [x])
+        prog.body = [
+            Load(a, ix.sym, None, 0.0, v),
+            Op("exp", (v,), {}, w),
+            Store(b, ix.sym, w, None),
+            Load(a, 2 * ix.sym, None, 0.0, v2),
+            Op("sin", (v2,), {}, w2),
+            Store(dead, ix.sym, w2, None),
+        ]
+        exe = I.Execution(
+            blocks={"x": 256}, axes=["x"], extents={"x": 1024}, programs=4
+        )
+        facts = I.interpret(prog, exe, numels={"A": 1024, "B": 1024, "D": 1024})
+        self.assertEqual(facts.issue, 6 * 256)
+        exe.removed = OrderedSet(["D"])
+        facts = I.interpret(prog, exe, numels={"A": 1024, "B": 1024, "D": 1024})
+        self.assertEqual(facts.issue, 3 * 256)
+        self.assertEqual([f.buf for f in facts.accesses], ["A", "B", "A"])
 
 
 if __name__ == "__main__":
