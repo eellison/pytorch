@@ -202,8 +202,41 @@ class TestScheduleTreeInterpret(TestCase):
         per, instructions = I.requested_sectors(prog, exe, f, lay)
         # 16 lanes x 4 fp32 contiguous along r (256 B, 8 sectors) on each of
         # 2 rows: 16 sectors for 512 B, no amplification; the tile's 1024
-        # lanes are 8 such instructions (the Program has no loop: one trip)
-        self.assertEqual((per, instructions), (16.0, 8))
+        # lanes are 8 such instructions a trip, and r's 768 in blocks of 64
+        # is the range tree's own loop of 12 trips (no Loop statement)
+        self.assertEqual((per, instructions), (16.0, 8 * 12))
+
+    def test_inductor_shaped_reduction_loops_implicitly(self):
+        # Inductor's own column sum (T6's side): x[768] grid in blocks of 64,
+        # r[32768] a reduce dim in blocks of 8 with no Loop statement (the
+        # range tree's loop is the kernel's); the load A[768 r + x] executes
+        # the whole matrix once, and a program issues its 64 x 8 tile 4096
+        # times: with 16 lanes x 4 fp32 along x per instruction (and 2 rows),
+        # 4 instructions a trip (512 lanes over 128 a warp), 16384 a program,
+        # 16 sectors each.
+        x, r = Dim("x", 768), Dim("r", 32768)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [32768, 768])
+        v = _value(prog, torch.float32, [x, r])
+        prog.body = [Load(a, 768 * ir.sym + ix.sym, None, 0.0, v)]
+        exe = I.Execution(
+            blocks={"x": 64, "r": 8},
+            axes=["x", "r"],
+            extents={"x": 768, "r": 32768},
+            programs=12,
+        )
+        facts = I.interpret(prog, exe, numels={"A": 32768 * 768})
+        f = facts.accesses[0]
+        self.assertEqual((f.lanes, f.trips, f.executions), (512, 4096, 32768 * 768))
+        self.assertEqual([(lp.dim, lp.trips) for lp in facts.loops], [("r", 4096)])
+        lay = I.contiguity_first_layout(prog, exe, f)
+        per, instructions = I.requested_sectors(prog, exe, f, lay)
+        self.assertEqual((per, instructions), (16.0, 4 * 4096))
+        self.assertEqual(
+            I.total_requested_sectors(prog, exe, facts)["A"] * 32, 32768 * 768 * 4
+        )
 
 
 if __name__ == "__main__":

@@ -180,6 +180,23 @@ def interpret(
             return -(-extent // exe.chunks[dim])
         return -(-extent // max(1, exe.blocks.get(dim, 1)))
 
+    # an Inductor-shaped Program iterates a reduce dim in the range tree's
+    # own loop, no Loop statement: a non-grid dim whose block is under its
+    # extent is an implicit loop (T6's column sum: R0_BLOCK 8 over 32768
+    # rows read as one trip gave 8 MB of sectors for 97)
+    explicit = OrderedSet(
+        st.dim.name for st in _flatten(prog.body) if isinstance(st, Loop)
+    )
+    implicit = [
+        d
+        for d in exe.extents
+        if d not in grid_dims
+        and d not in explicit
+        and exe.blocks.get(d, exe.extents[d]) < exe.extents[d]
+    ]
+    for d in implicit:
+        loops.append(LoopFacts(d, trips_of(d), 0, 0))
+
     def visit(stmts: list[Any], enclosing: list[str], pred: bool) -> None:
         for s in stmts:
             if isinstance(s, (Load, Store)):
@@ -188,14 +205,16 @@ def interpret(
                     continue
                 dims = _dims_of(prog, s.index)
                 lanes = exe.lanes(dims)
-                trips = math.prod(trips_of(d) for d in enclosing)
+                trips = math.prod(trips_of(d) for d in enclosing + implicit)
                 # every program issues it, every trip of its loops: the
                 # spanned dims cover their extents once between them, the
                 # others repeat the access
                 spanned = math.prod(exe.extents[d] for d in dims)
                 repeats = math.prod(
                     programs_along(d) for d in grid_dims if d not in dims
-                ) * math.prod(trips_of(d) for d in enclosing if d not in dims)
+                ) * math.prod(
+                    trips_of(d) for d in enclosing + implicit if d not in dims
+                )
                 executions = spanned * repeats
                 notes = []
                 provenance = "exact"
@@ -478,7 +497,12 @@ def total_requested_sectors(
     return out
 
 
-def execution_of(prog: Program, real: Any, config: dict[str, int]) -> Execution:
+def execution_of(
+    prog: Program,
+    real: Any,
+    config: dict[str, int],
+    emitted: OrderedSet[str] | None = None,
+) -> Execution:
     """The Execution of a realization under one autotune config: a grid
     dim's lanes are its block (its chunk's rows go to `chunks`), a loop
     dim's its block, a tile dim's its extent; the tensor axes are the
@@ -517,10 +541,19 @@ def execution_of(prog: Program, real: Any, config: dict[str, int]) -> Execution:
             ((n, a) for n, a in axes_of.items() if a is not None), key=lambda t: t[1]
         )
     ]
+    # the stores the emission drops: those not among the kernel's own
+    # output and in-out arguments when given, else the graph's removed
+    # buffers (a workspace store is the partials', always emitted)
     removed = OrderedSet(
         s.buf.name
         for s in _flatten(prog.body)
-        if isinstance(s, Store) and s.buf.name in V.graph.removed_buffers
+        if isinstance(s, Store)
+        and s.buf.role != "workspace"
+        and (
+            s.buf.name not in emitted
+            if emitted is not None
+            else s.buf.name in V.graph.removed_buffers
+        )
     )
     return Execution(
         blocks,
