@@ -45,6 +45,7 @@ from .configs import (
     ConfigInputs,
     lane_floor,
     live_estimate,
+    MAX_GRID,
     Nest,
     persistent_fits,
     SECTOR_LINE,
@@ -175,6 +176,26 @@ def unconfigured(real: Realization) -> str | None:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
+    return None
+
+
+def launch_exceeds(hints: list[tuple[str, int]], pinned: dict[str, int]) -> str | None:
+    """A grid dim no admissible block fits into the device's grid
+    (configs.MAX_GRID blocks per launch axis): its extent hint over its
+    widest block (the pinned chunk, else Inductor's TRITON_MAX_BLOCK, as
+    Inductor's generators scale their blocks) is more programs than the
+    axis holds. BB sum_sum_f0e3bbdfb32f: a held plan replicated the column
+    sum along the pad members' column atoms, an x of 2.6e14, and Inductor's
+    generator asserted on it inside the cost model (maxGridSize); the launch
+    cannot exist, so the realization declines by name."""
+    for prefix, hint in hints:
+        block = pinned.get(prefix) or TRITON_MAX_BLOCK[prefix.upper()]
+        programs = -(-hint // block)
+        if programs > MAX_GRID[prefix]:
+            return (
+                f"{prefix} = {hint} is {programs} programs at block {block}, over"
+                f" the device grid's {MAX_GRID[prefix]} along {prefix}"
+            )
     return None
 
 
@@ -614,6 +635,8 @@ def _realize_inductor_shaped(
     collapse = grid_collapse(kernel, programs, () if persistent else red, sms)
     if collapse is not None:
         return None, collapse
+    if (over := launch_exceeds([(p, _hint(n)) for p, n in pw_trees], {})) is not None:
+        return None, over
     kwargs.update(
         override_persistent_reduction=persistent,
         override_cooperative_reduction=False,
@@ -676,7 +699,7 @@ def _inductor_shaped_configs(
     lane_prefix = None
     if lane_atom is not None and lane_atom in slots and slots[lane_atom][1] == 1:
         lane_prefix = slots[lane_atom][0]
-    rtypes = [m.rtype for m in members if m.is_reduction]
+    rtypes = carried_rtypes(members)
     shared = loaded_tiles(members)
     r_hints = {p: next_power_of_2(_hint(n)) for p, n in r_trees}
     loops = () if persistent else tuple(p for p, _ in r_trees)
@@ -1022,7 +1045,7 @@ def _realize_generalized_levels(
         # the lane level first (the contiguous dim gets the budget, the
         # others what is left), then outer to inner
         under = [m for m, p in placed if p == path[: len(p)]]
-        rtypes = [m.rtype for m in under if m.is_reduction]
+        rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the program's tile before any level is decided
         tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
@@ -1051,7 +1074,7 @@ def _realize_generalized_levels(
     # before that would keep the old tile product and miss the new loop
     for path in paths:
         under = [m for m, p in placed if p == path[: len(p)]]
-        rtypes = [m.rtype for m in under if m.is_reduction]
+        rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the grid's block (the generator's pinned YBLOCK), not
         # the nest's tile: counted in both, the split channel statistics'
@@ -1330,6 +1353,9 @@ def _realize_generalized_levels(
         collapse = grid_collapse(kernel, programs, seq_atoms, sms)
         if collapse is not None:
             return None, collapse
+    grid_hints = [(p, _hint(n)) for p, n in pw_trees]
+    if (over := launch_exceeds(grid_hints, pinned)) is not None:
+        return None, over
     store_lane = _store_run(
         members, kernel, lane_atom, roles_atom, lo_atoms, grid, slots
     )
@@ -1442,6 +1468,34 @@ def _store_run(
             continue
         return f"{slots[extender][0].upper()}BLOCK", run_bytes, elem
     return None
+
+
+# the reduction types Inductor lowers to one node per output over one
+# accumulator set
+SHARED_ACCUMULATORS = ("welford_reduce", "welford_combine", "online_softmax_reduce")
+
+
+def carried_rtypes(members: list[Member]) -> list[str | None]:
+    """The reduction types whose accumulators a kernel carries, one per
+    accumulator set: a multi-output reduction (var_mean's welford: mean, m2
+    and weight; the online softmax's max and sum) is one scheduler node per
+    output, each a Member with the reduction type, and Inductor's codegen
+    reduces them in one CSE'd accumulator set. Counting the width per output
+    tripled a var_mean's live state (the fuzzer's seeds 161 / 327 / 523: the
+    looped tree held at block 1 with the budget spent on phantom carries)."""
+    out: list[str | None] = []
+    seen: OrderedSet[tuple[Any, ...]] = OrderedSet()
+    for m in members:
+        if not m.is_reduction:
+            continue
+        if m.rtype not in SHARED_ACCUMULATORS:
+            out.append(m.rtype)
+            continue
+        key = (m.rtype, tuple(sorted(m.read_bufs)), tuple(m.reduced), str(m.ranges))
+        if key not in seen:
+            seen.add(key)
+            out.append(m.rtype)
+    return out
 
 
 def loaded_tiles(members: list[Member]) -> int:

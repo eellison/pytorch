@@ -6,6 +6,7 @@ import dataclasses
 import importlib
 import inspect
 import logging
+import math
 import os
 import re
 import tempfile
@@ -3026,6 +3027,89 @@ class TestScheduleTreeFusion(TestCase):
         sms = DeviceProperties.create(x.device).multi_processor_count
         self.assertFalse([r.programs for r in fused if r.programs < sms])
         self._close(out, f(x, idx), dict(rtol=1e-3, atol=1e-1))
+
+    @parametrize("seed", [161, 327, 523])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_fuzz_welford_outputs_share_one_accumulator(self, seed):
+        # the fuzzer's no_block1_loop seeds (st-ideal/invariants, 600-seed
+        # sweep): var_mean is one scheduler node per output (mean, m2,
+        # weight), each a welford member, and the live count took three
+        # accumulator sets where the codegen carries one; the looped tree
+        # was held at block 1 with 4 elements per thread while the budget
+        # was spent on the phantom carries. The check is the invariant's:
+        # no looped tree at block 1 in every candidate under 8 elements per
+        # thread per step of the primary
+        def s161(a0):
+            t1 = torch.sigmoid(a0)
+            t2_var, t2 = torch.var_mean(t1.float(), dim=[1, 2], keepdim=False)
+            return (t1, t2)
+
+        def s327(a0):
+            t0_var, t0 = torch.var_mean(a0.float(), dim=[0], keepdim=True)
+            t2_var, t2 = torch.var_mean(a0.float(), dim=[0], keepdim=True)
+            return (t0, t2)
+
+        def s523(a0, a1):
+            t0 = torch.nn.functional.pad(a0, (2, 0))
+            t1 = t0 * 2
+            t3_var, t3 = torch.var_mean(t1.float(), dim=[0, 2], keepdim=False)
+            return (t1, t3)
+
+        bf, hf = torch.bfloat16, torch.float16
+        cases = {
+            161: (s161, (torch.randn(2, 256, 256, 2, device=GPU_TYPE).to(bf),)),
+            327: (s327, (torch.randn(129, 33, device=GPU_TYPE).to(hf),)),
+            523: (
+                s523,
+                (
+                    torch.randn(96, 8, 256, device=GPU_TYPE),
+                    torch.randn(96, 8, 258, device=GPU_TYPE),
+                ),
+            ),
+        }
+        fn, args = cases[seed]
+        captured = []
+        orig = realization.realize_inductor
+
+        def hook(*a, **kw):
+            real, why = orig(*a, **kw)
+            if real is not None and real.inductor.configs is not None:
+                captured.append(real.inductor.configs)
+            return real, why
+
+        # the post-pass holds the name it imported
+        with (
+            mock.patch.object(realization, "realize_inductor", hook),
+            mock.patch.object(fusion, "realize_inductor", hook),
+        ):
+            out = torch.compile(fn, fullgraph=True)(*args)
+        self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+        looped = [i for i in captured if not i.persistent and i.hints]
+        self.assertTrue(looped, [str(i)[:120] for i in captured])
+        if seed == 161:
+            # a split welford in three stages (reduce, combine, combine) in
+            # one kernel: one accumulator set per stage and the step's load,
+            # live 10 (28 with every output counted); the 512-row tile at
+            # that count is budget-bound at block 1, on the per-thread
+            # budget too (a doubled block is 8 x 10 values per thread)
+            self.assertLessEqual(max(n.live for n in looped[0].nests), 10, looped)
+            return
+
+        def block(c, p):
+            return c.get(f"{p.upper()}BLOCK", 1)
+
+        for inp in looped:
+            cands = configs.candidates(inp)
+            c0 = cands[0]
+            ge = math.prod(block(c0, p) for p, _, _ in inp.grid)
+            threads = 32 * c0["num_warps"]
+            for n in inp.nests:
+                if not n.loops:
+                    continue
+                step = ge * n.tile * math.prod(block(c0, p) for p in n.loops)
+                for p in [p for p in n.loops if inp.hints.get(p, 1) >= 2]:
+                    held = all(block(c, p) == 1 for c in cands)
+                    self.assertFalse(held and step / threads < 8, (inp, cands))
 
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
@@ -7944,6 +8028,58 @@ class TestLoopIR(TestCase):
         )
         cfgs = candidates(dim1)
         self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        # the fuzzer's seed 523 (var_mean over (N, W) of a padded [96, 8, 258]
+        # tensor, 8 programs, the 512-wide (N, W) tile and the r1_ / r2_ loops):
+        # with the welford's three outputs counted as one accumulator set
+        # (live 7, not 13) the inner loop takes block 8, eight elements per
+        # thread at 16 warps; at 13 the budget held it at 4 (the
+        # no_block1_loop invariant's finding)
+        fuzz523 = ConfigInputs(
+            grid=[("x", 8, None)],
+            nests=[Nest(tile=512, loops=("r1_", "r2_"), live=7)],
+            hints={"r1_": 4, "r2_": 32},
+            lane=None,
+            persistent=False,
+            no_x_dim=True,
+            programs=8,
+            sms=132,
+        )
+        cfgs = candidates(fuzz523)
+        self.assertEqual((cfgs[0]["R2_BLOCK"], cfgs[0]["num_warps"]), (8, 16), cfgs)
+        # the device grid: a 2^33-wide x needs XBLOCK >= 4 for its programs to
+        # fit the 2^31 - 1 blocks of grid.x, in every candidate (BB
+        # sum_sum_f0e3bbdfb32f reached Inductor's generator with a grid it
+        # asserts on); a y of 2^17 needs YBLOCK >= 2 under 65535
+        wide = ConfigInputs(
+            grid=[("x", 1 << 33, None)],
+            nests=[Nest(tile=1, loops=("r0_",), live=2, floor=64)],
+            hints={"r0_": 4096},
+            lane=("x", 64),
+            persistent=False,
+            no_x_dim=False,
+            programs=1 << 33,
+            sms=132,
+        )
+        cfgs = candidates(wide)
+        self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        tall = ConfigInputs(
+            grid=[("x", 64, None), ("y", 1 << 17, None)],
+            nests=[Nest(tile=1, loops=("r0_",), live=2, floor=64)],
+            hints={"r0_": 4096},
+            lane=("x", 64),
+            persistent=False,
+            no_x_dim=False,
+            programs=64 << 17,
+            sms=132,
+        )
+        cfgs = candidates(tall)
+        self.assertTrue(all(c["YBLOCK"] >= 2 for c in cfgs), cfgs)
+        from torch._inductor.schedule_tree.realization import launch_exceeds
+
+        self.assertIsNone(launch_exceeds([("x", 1 << 33)], {}))
+        self.assertIn("x", launch_exceeds([("x", 262775289991200)], {}) or "")
+        self.assertIsNone(launch_exceeds([("y", 1 << 17)], {}))
+        self.assertIn("y", launch_exceeds([("y", 1 << 17)], {"y": 1}) or "")
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator

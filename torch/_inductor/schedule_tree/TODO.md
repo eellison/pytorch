@@ -83,6 +83,13 @@ is to be invented in their place.
 - `realization.unconfigured`'s looped-tree arms are retired (every looped
   tree has an owned block); its one-program pinned arm stays for plans of
   another realizer's (this realizer caps every floor at the extent).
+- `realization.launch_exceeds` declines a grid dim the device cannot launch
+  (BB sum_sum_f0e3bbdfb32f / aad9b35ce285: a held plan replicated the
+  column sum along the pad members' column atoms, 128100 x 128104 x 16013
+  programs). The decline is right on any device; the plan itself is the
+  held / replicate planner's to refuse (a pure member replicated along
+  atoms another member's padded view of the same axis names), on the
+  fusion side.
 
 ## Not started
 
