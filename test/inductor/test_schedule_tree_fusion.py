@@ -1102,7 +1102,7 @@ class TestScheduleTreeFusion(TestCase):
         # 4 programs per SM, 528 resident, a 24.75 MB footprint on chip): ok;
         # the chunked node form (no re-read) is the take either way
         self.assertIn("ok saved", split)
-        self.assertIn("re-reads 8.7 MB on chip", split)
+        self.assertIn("re-reads 8.8 MB on chip", split)
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
 
@@ -1845,6 +1845,71 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost._components("argmax"), 2)
         self.assertEqual(cost._components("sum"), 1)
         self.assertEqual(cost._components(None), 0)
+
+    def test_cost_read_back_slab_times_resident_programs(self):
+        # the on-chip credit for a buffer stored and read back in one kernel
+        # is decided on the program's slab times the programs resident at
+        # once, not on the slab alone: 64 MB fp32 stored by 256 programs of
+        # 16 rows (256 KB each, all resident in one wave) is read back from
+        # DRAM; the same 64 MB by 4096 one-row programs (16 KB each, ~1000
+        # resident) stays in L2 (Q_ln_fp8 against Inductor's row kernel)
+        dev = cost.Device(132, 60 * 2**20)
+        mb = 2**20
+        chunked = cost.KernelCost(
+            "k",
+            {"x": (32 * mb, 1.0)},
+            {"y": (64 * mb, 1.0)},
+            256,
+            realized_warps=16,
+            realized_tile=16 * 256,
+            live=4,
+            phases=3,
+            reread_bytes=64 * mb,
+            reread_footprint=64 * mb,
+        )
+        rows = dataclasses.replace(
+            chunked, programs=4096, realized_warps=8, realized_tile=2048
+        )
+        self.assertEqual(cost.reread_cost(chunked, dev), (64 * mb, 3))
+        charged, passes = cost.reread_cost(rows, dev)
+        self.assertEqual(passes, 1)
+        self.assertLess(charged, 8 * mb)
+        self.assertGreater(
+            cost.total_bytes(chunked, dev) - cost.total_bytes(rows, dev), 50 * mb
+        )
+
+    def test_read_back_of_a_chunked_grid_is_priced_from_dram(self):
+        # Q_ln_fp8_row_and_col: LayerNorm feeding a rowwise and a colwise fp8
+        # cast. The grid-reduce candidate (16-row chunks, 256 programs) stores
+        # the normalized rows in fp32 (64 MB) and reads them back after the
+        # row amax to quantize; its slab times its resident programs (256 KB
+        # x 256, one wave) is the whole 64 MB, over L2: a DRAM re-read the
+        # bytes must price (measured: the fused kernel 100 us against 58 for
+        # Inductor's row kernel, whose 16 KB slabs stay in L2). The pair
+        # declines; the sides keep Inductor's four kernels.
+        e4 = torch.float8_e4m3fn
+
+        def fn(x, w, b):
+            y = F.layer_norm(x.float(), (x.shape[-1],), w, b, 1e-5)
+            sr = y.abs().amax(1, keepdim=True) / 448
+            sc = y.abs().amax(0, keepdim=True) / 448
+            return (y / sr).to(e4), (y / sc).to(e4).t().contiguous()
+
+        args = (
+            torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(4096, device=GPU_TYPE),
+            torch.randn(4096, device=GPU_TYPE),
+        )
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "additive"}),
+            self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as logs,
+        ):
+            self._check(fn, args, 0, 4, tol=dict(rtol=0.5, atol=0.0), ref=fn(*args))
+        rejected = [
+            l for l in logs.output if "rejected" in l and "grid_reduce ['op6']" in l
+        ]
+        self.assertTrue(rejected, logs.output)
+        self.assertIn("re-reads 96.0 MB from DRAM), 256 programs", rejected[0])
 
     def test_cost_unsure_band(self):
         # the arbiter's band (plan 4b', Elias): one quantity, the predicted

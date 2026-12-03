@@ -893,7 +893,23 @@ def kernel_costs(
             return False
         wc = defined_in(w)
         rc = tuple(lp for lp, _ in region_of.get(m.name, ()))
-        return rc[: len(wc)] != wc
+        if rc[: len(wc)] != wc:
+            return True
+        # the reader also consumes the result of a reduction folded in the
+        # writer's nest: it runs after that nest closes (the lowering opens
+        # a sibling nest for it) and the writer's value, held per element
+        # inside the nest, is read back (Q_ln_fp8: the normalized row is
+        # stored beside the row amax and reloaded to quantize)
+        wn = region_of.get(w.name, ())
+        return any(
+            (r := writer_of.get(a.buf)) is not None
+            and r is not w
+            and r.is_reduction
+            and bool(r.reduced)
+            and region_of.get(r.name, ()) == wn
+            for a in m.accesses
+            if not a.is_write
+        )
 
     def domain(m: Member, acc: Any) -> int:
         """The elements an access spans: the ranges of the member vars in its
@@ -1119,6 +1135,14 @@ def kernel_costs(
         # its size is read again (pigeonhole: two nests over disjoint halves
         # re-read nothing, two over the whole buffer re-read it once)
         touched: dict[str, dict[tuple[int, ...], int]] = {}
+        # a buffer the kernel stores and reads back behind a barrier: the
+        # read-back's volume and the buffer's bytes (its footprint between
+        # the passes), priced by `reread_cost` where the program's slab
+        # times the programs resident decides on chip or DRAM (Q_ln_fp8:
+        # 256 KB x 256 programs at once is DRAM; Inductor's one-row
+        # programs keep 16 KB each in L2)
+        read_back_bytes = 0.0
+        read_back_footprint: dict[str, int] = {}
         for m in members:
             for acc in m.accesses:
                 buf = acc.buf
@@ -1140,6 +1164,11 @@ def kernel_costs(
                     sl = step_lanes(m, acc)
                     if sl is not None:
                         load_lanes[buf] = max(load_lanes.get(buf, 0), sl)
+                if kept:
+                    itemsize = V.graph.get_dtype(buf).itemsize
+                    read_back_bytes += elems * itemsize * a
+                    read_back_footprint[buf] = hint(V.graph.get_numel(buf)) * itemsize
+                    continue
                 if m.replicated and not acc.is_write:
                     # the held move: a member replicated along the grid reads
                     # its inputs once per program along its replicated atoms,
@@ -1216,8 +1245,8 @@ def kernel_costs(
         # a persistent kernel loads its elements once; the looped generalized
         # one passes over them once per reduction level
         phases = n_red if looped_general else 1
-        reread = 0.0
-        footprint = 0.0
+        reread = read_back_bytes
+        footprint = float(sum(read_back_footprint.values()))
         for buf, per_nest in touched.items():
             numel = hint(V.graph.get_numel(buf))
             extra = sum(per_nest.values()) - numel
@@ -1301,7 +1330,7 @@ def kernel_costs(
         step_bytes = float(
             sum(
                 min(active, load_lanes.get(b, active)) * V.graph.get_dtype(b).itemsize
-                for b in loads
+                for b in [*loads, *read_back_footprint]
             )
         )
         programs = (
