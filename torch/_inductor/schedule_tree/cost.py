@@ -1307,8 +1307,19 @@ def kernel_costs(
         programs = (
             math.prod(programs_along(g.dim.name) for g in real.grid) if real.grid else 1
         )
+        # a program's steps: each looped dim's extent over its block; a
+        # chunked grid dim's loop runs over the program's chunk of rows
         trips = math.prod(
-            -(-extents[d] // max(1, block(d))) for d in looped if d in extents
+            -(
+                -(
+                    chunk
+                    if chunked is not None and chunked.dim.name == d
+                    else extents[d]
+                )
+                // max(1, block(d))
+            )
+            for d in looped
+            if d in extents
         )
         kc = KernelCost(
             name,

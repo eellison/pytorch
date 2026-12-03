@@ -142,6 +142,10 @@ class ShadowRecord:
     # programs, allocated tile, warps, step bytes): what modelcheck compares
     # with the compiled kernel's winning config and launch
     model: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # the LoopIR interpreter's facts per autotune candidate, in `model`'s
+    # order (interpret.summary): bytes executed, unique bytes, requested
+    # sectors, loops, live words, issue; shadow, no decision reads it
+    interp: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
     # maps the compiled kernel's loads and stores back to the buffers
     args: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -283,6 +287,28 @@ def _shadow_tree_record(
             log.debug(
                 "schedule_tree: no model facts for %s", kernel_name, exc_info=True
             )
+    interp: list[dict[str, Any]] = []
+    if model and plan.emitter is not None:
+        try:
+            from . import interpret as _interpret
+
+            prog = plan.emitter.p
+            numels = {
+                prm.name: int(
+                    V.graph.sizevars.optimization_hint(V.graph.get_numel(prm.name))
+                )
+                for prm in prog.params
+                if prm.role in ("in", "out", "inout")  # codespell:ignore inout
+            }
+            for entry in model:
+                exe = _interpret.execution_of(prog, real, entry["config"])
+                interp.append(_interpret.summary(prog, exe, numels))
+        except Exception:
+            log.debug(
+                "schedule_tree: no interpreter facts for %s", kernel_name, exc_info=True
+            )
+            if os.environ.get("ST_COST_DEBUG"):
+                traceback.print_exc()
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
@@ -291,6 +317,7 @@ def _shadow_tree_record(
         realizer=realizer,
         fingerprint=fingerprint,
         model=model,
+        interp=interp,
         args=args,
         tree=plan.kernel.show(),
         program=plan.emitter.p,

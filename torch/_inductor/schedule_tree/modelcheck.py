@@ -107,6 +107,11 @@ def _ints(text: str) -> list[int]:
     return [int(t) for t in text.split(",") if t.strip()]
 
 
+def _text(path: str) -> str:
+    with open(path) as fh:
+        return fh.read()
+
+
 def ttgir_text(autotuner: Any, launcher: Any) -> str:
     """The compiled kernel's TTGIR for the launcher's config: Inductor's
     compile result keeps the asm; else Triton's cache directory does."""
@@ -139,7 +144,7 @@ def ttgir_text(autotuner: Any, launcher: Any) -> str:
             continue
         hit = [f for f in files if os.path.basename(os.path.dirname(f)) == folder]
         if hit:
-            return open(hit[0]).read()
+            return _text(hit[0])
     # else the config's blocks: every tl.arange(0, BLOCK) is a make_range
     # whose end is that block, so an artifact with every block the config
     # names, and no other make_range end beyond them, is the config's
@@ -148,7 +153,7 @@ def ttgir_text(autotuner: Any, launcher: Any) -> str:
     )
     matched = []
     for f in files:
-        text = open(f).read()
+        text = _text(f)
         ends = OrderedSet(
             [int(e) for e in re.findall(r"tt\.make_range \{end = (\d+)", text)]
         )
@@ -456,6 +461,25 @@ def compare(records: list[Any], facts: dict[str, dict[str, Any]]) -> list[str]:
                 f"{rec.kernel_name}: {spills} spills, the model's state {m['state_bytes'] // 1024} KB"
                 f" under the register file"
             )
+        # the interpreter's unique bytes beside the model's priced bytes
+        # (plan 3w, shadow): a disagreement beyond 2x on a buffer of a
+        # megabyte or more is a note for the residual table, not a verdict
+        interp = (
+            rec.interp[rec.model.index(m)] if rec.interp and m in rec.model else None
+        )
+        if interp:
+            for buf, nbytes in m.get("bytes", {}).items():
+                fact = interp["accesses"].get(buf)
+                if fact is None or nbytes < 2**20 or not fact["unique_bytes"]:
+                    continue
+                ratio = nbytes / fact["unique_bytes"]
+                if not (0.5 <= ratio <= 2.0):
+                    out.append(
+                        f"note: {rec.kernel_name}: {buf} priced at {nbytes / 2**20:.1f} MB,"
+                        f" the interpreter's unique {fact['unique_bytes'] / 2**20:.1f} MB"
+                        f" ({fact['provenance']}; {fact['bytes'] / 2**20:.1f} MB executed,"
+                        f" {fact['sectors'] * 32 / 2**20:.1f} MB of sectors requested)"
+                    )
         # the byte bound per access (the coordinator, Dec 3): a buffer's
         # priced bytes within its accesses' index domains (a gather of 8192
         # lanes from a 4 GB buffer is 8192 elements, not 4 GB), and a dense

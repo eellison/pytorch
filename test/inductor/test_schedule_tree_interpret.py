@@ -60,7 +60,8 @@ class TestScheduleTreeInterpret(TestCase):
         self.assertEqual([f.provenance for f in loads], ["exact", "exact"])
         self.assertEqual([f.bytes for f in loads], [2048, 2048])
         lay = I.contiguity_first_layout(prog, exe, loads[0])
-        self.assertEqual(lay.threads_per_warp, [32])
+        # a stride-2 address: no contiguous axis, no vector, 32 lanes along x
+        self.assertEqual((lay.size_per_thread, lay.threads_per_warp), ([1], [32]))
         per, instructions = I.requested_sectors(prog, exe, loads[0], lay)
         self.assertEqual(
             (per, instructions), (4.0, 4)
@@ -161,6 +162,48 @@ class TestScheduleTreeInterpret(TestCase):
         )
         self.assertEqual(facts.issue, (64 + 1 + 64 + 64) * 8 + 1)
         self.assertEqual(facts.live_words, 193)
+
+    def test_floor_div_index_of_a_chunked_row_tile(self):
+        # T6's node form spells a row's address with Inductor's FloorDiv:
+        # 768 * (x // 16) + r for 16 rows a program (x the chunk slot digit),
+        # over x[32768] in programs of 16 rows and r[768] in blocks of 64.
+        # One program's load covers its 16 rows x 768 columns, 49152
+        # elements, distinct; the kernel's 32768 x 768, exact.
+        from torch.utils._sympy.functions import FloorDiv
+
+        x, r = Dim("x", 32768), Dim("r", 768)
+        prog = Program("k", [x, r], grid=[GridDim(x, 16)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [32768, 768])
+        v = _value(prog, torch.float32, [x, r])
+        prog.body = [
+            Load(
+                a,
+                768 * FloorDiv(ix.sym, 16) * 16 + 768 * (ix.sym % 16) + ir.sym,
+                None,
+                0.0,
+                v,
+            )
+        ]
+        exe = I.Execution(
+            blocks={"x": 16, "r": 64},
+            axes=["x", "r"],
+            extents={"x": 32768, "r": 768},
+            programs=2048,
+            chunks={"x": 16},
+        )
+        facts = I.interpret(prog, exe, numels={"A": 32768 * 768})
+        f = facts.accesses[0]
+        self.assertEqual((f.lanes, f.executions), (16 * 64, 32768 * 768))
+        self.assertEqual(f.provenance, "bound")  # 25M addresses: beyond the enumeration
+        lay = I.contiguity_first_layout(prog, exe, f)
+        self.assertEqual((lay.size_per_thread, lay.threads_per_warp), ([1, 4], [2, 16]))
+        per, instructions = I.requested_sectors(prog, exe, f, lay)
+        # 16 lanes x 4 fp32 contiguous along r (256 B, 8 sectors) on each of
+        # 2 rows: 16 sectors for 512 B, no amplification; the tile's 1024
+        # lanes are 8 such instructions (the Program has no loop: one trip)
+        self.assertEqual((per, instructions), (16.0, 8))
 
 
 if __name__ == "__main__":

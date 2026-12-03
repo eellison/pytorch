@@ -34,6 +34,17 @@ from .loopir import Load, Loop, Masked, Program, reads, Reduce, Store, Value
 
 SECTOR = 32  # bytes
 ENUMERATE_CAP = 1 << 16  # addresses enumerated exactly per access, else bounded
+# the index functions Inductor's sympy carries (FloorDiv, ModularIndexing),
+# as integer arithmetic for lambdify
+_INDEX_FUNCTIONS = [
+    {
+        "FloorDiv": lambda a, b: a // b,
+        "ModularIndexing": lambda a, b, c: (a // b) % c,
+        "Mod": lambda a, b: a % b,
+        "floor": math.floor,
+    },
+    "math",
+]
 
 
 @dataclasses.dataclass
@@ -140,7 +151,7 @@ def _enumerate(
     if domain > ENUMERATE_CAP or _gathered(prog, expr):
         return None
     slots = [ix for ix in prog.indices if ix.sym in expr.free_symbols]
-    fn = sympy.lambdify([ix.sym for ix in slots], expr, modules="math")
+    fn = sympy.lambdify([ix.sym for ix in slots], expr, modules=_INDEX_FUNCTIONS)
     seen: OrderedSet[int] = OrderedSet()
     for coords in itertools.product(*(range(exe.extents[d]) for d in dims)):
         at = dict(zip(dims, coords))
@@ -339,10 +350,13 @@ def contiguity_first_layout(
 ) -> Layout:
     """The blocked layout Triton's coalescing pass would pick for one access
     on its own (Coalesce.cpp: the axis the address is most contiguous along
-    runs fastest; ties to the later axis): a warp's 32 lanes along that
-    axis, each holding a vector of up to 4 contiguous elements within the
-    block, the other axes one element a thread. A family member, not a
-    fact: the compiled layout is the fact where the kernel exists."""
+    runs fastest; ties to the later axis): along that axis each thread
+    holds a vector of up to 16 bytes of contiguous elements and the warp's
+    lanes follow, the remaining lanes along the other axes, one element a
+    thread there. A family member, not a fact: the compiled layout is the
+    fact where the kernel exists (sum_281f's split kernel: 16-byte vectors
+    along a 4-wide run, 32 lanes along the rows, coalesced; without the
+    vectors the family read it x16)."""
     n = len(exe.axes)
     strides = []
     for a, d in enumerate(exe.axes):
@@ -357,7 +371,7 @@ def contiguity_first_layout(
     tpw = [1] * n
     block = exe.blocks.get(exe.axes[fastest], 1)
     if strides[fastest] == 1:
-        spt[fastest] = max(1, min(4, block // 32 if block >= 32 else 1))
+        spt[fastest] = max(1, min(block, 16 // max(1, access.itemsize)))
     tpw[fastest] = max(1, min(32, block // spt[fastest]))
     rest = 32 // tpw[fastest]
     for a in sorted(range(n), key=lambda a: -a):
@@ -402,7 +416,7 @@ def requested_sectors(
             uniform[ix.sym] = 0
     expr = access.index.subs(uniform)
     syms = [ix for axis in by_axis.values() for ix in axis]
-    fn = sympy.lambdify([ix.sym for ix in syms], expr, modules="math")
+    fn = sympy.lambdify([ix.sym for ix in syms], expr, modules=_INDEX_FUNCTIONS)
 
     def address(point: dict[int, int]) -> int:
         vals = []
@@ -464,6 +478,100 @@ def total_requested_sectors(
     return out
 
 
+def execution_of(prog: Program, real: Any, config: dict[str, int]) -> Execution:
+    """The Execution of a realization under one autotune config: a grid
+    dim's lanes are its block (its chunk's rows go to `chunks`), a loop
+    dim's its block, a tile dim's its extent; the tensor axes are the
+    realization's (tensor_axes); the launch is the grid's extents over
+    their blocks or chunks; the stores the emission drops are the graph's
+    removed buffers."""
+    from ..virtualized import V
+    from .realization import tensor_axes
+
+    hint = V.graph.sizevars.optimization_hint
+    axes_of = tensor_axes(real)
+    looped = OrderedSet(d.name for d in real.looped)
+    grid = {g.dim.name: g for g in real.grid}
+    extents = {d.name: int(hint(d.extent)) for d in real.dims}
+    blocks: dict[str, int] = {}
+    chunks: dict[str, int] = {}
+    for d in real.dims:
+        cfg_block = config.get(f"{d.name.upper()}BLOCK")
+        if d.name in grid:
+            g = grid[d.name]
+            if g.chunk is not None:
+                chunks[d.name] = int(hint(g.chunk))
+            blocks[d.name] = int(cfg_block) if cfg_block is not None else 1
+        elif d.name in looped:
+            blocks[d.name] = int(cfg_block) if cfg_block is not None else 1
+        else:
+            blocks[d.name] = extents[d.name]
+        blocks[d.name] = max(1, min(blocks[d.name], extents[d.name]))
+    programs = 1
+    for name in grid:
+        per = chunks.get(name, blocks[name])
+        programs *= -(-extents[name] // max(1, per))
+    axes = [
+        name
+        for name, _ in sorted(
+            ((n, a) for n, a in axes_of.items() if a is not None), key=lambda t: t[1]
+        )
+    ]
+    removed = OrderedSet(
+        s.buf.name
+        for s in _flatten(prog.body)
+        if isinstance(s, Store) and s.buf.name in V.graph.removed_buffers
+    )
+    return Execution(
+        blocks,
+        axes,
+        extents,
+        programs,
+        int(config.get("num_warps", 4) or 4),
+        chunks,
+        removed,
+    )
+
+
+def summary(
+    prog: Program, exe: Execution, numels: dict[str, int] | None = None
+) -> dict[str, Any]:
+    """The facts of a Program under an execution, compact, for the shadow
+    record: per buffer the bytes executed, the unique bytes, the sectors
+    requested under the contiguity-first layout family, the provenance;
+    the loops, the live words, the issue, the unknowns. No price."""
+    facts = interpret(prog, exe, numels)
+    sectors = total_requested_sectors(prog, exe, facts)
+    per_buf: dict[str, dict[str, Any]] = {}
+    for acc in facts.accesses:
+        d = per_buf.setdefault(
+            acc.buf,
+            {
+                "kind": acc.kind,
+                "bytes": 0,
+                "unique_bytes": 0,
+                "provenance": acc.provenance,
+            },
+        )
+        d["bytes"] += acc.bytes
+        d["unique_bytes"] = max(d["unique_bytes"], acc.unique_bytes)
+        if acc.provenance != "exact":
+            d["provenance"] = acc.provenance
+        d["sectors"] = sectors.get(acc.buf, 0.0)
+    return {
+        "programs": facts.programs,
+        "warps": exe.warps,
+        "accesses": per_buf,
+        "loops": [dataclasses.asdict(lp) for lp in facts.loops],
+        "live_words": facts.live_words,
+        "issue": facts.issue,
+        "unknowns": facts.unknowns,
+        "bytes": sum(d["bytes"] for d in per_buf.values()),
+        "unique_bytes": sum(d["unique_bytes"] for d in per_buf.values()),
+        "sector_bytes": SECTOR * sum(sectors.values()),
+    }
+
+
 __all__ = [
     "AccessFacts",
     "Execution",
@@ -471,7 +579,9 @@ __all__ = [
     "Layout",
     "LoopFacts",
     "contiguity_first_layout",
+    "execution_of",
     "interpret",
     "requested_sectors",
+    "summary",
     "total_requested_sectors",
 ]
