@@ -38,6 +38,7 @@ from .loopir import (
     active_dims,
     Barrier,
     default_other,
+    derive_cache_hints,
     Dim,
     Fold,
     Index,
@@ -1476,6 +1477,16 @@ def scan_rtype(combine_fn: Any, arity: int) -> str | None:
     return None
 
 
+def l2_cache_bytes() -> int:
+    """The device's L2 in bytes (the threshold of the streaming-store hint);
+    50 MB when the device does not say."""
+    try:
+        props = torch.cuda.get_device_properties(V.graph.get_current_device_or_throw())
+        return int(getattr(props, "L2_cache_size", 0)) or 50 * 2**20
+    except Exception:
+        return 50 * 2**20
+
+
 class Lowering:
     """One tree walk: seq atoms open Loops, tile atoms add tensor axes, every
     member body runs once under _Recorder with its vars expressed in the dims."""
@@ -1826,6 +1837,7 @@ class Lowering:
             raise AssertionError(
                 f"schedule_tree: loops {self.prog.loop_dims()} != {self.looped}"
             )
+        derive_cache_hints(self.prog, l2_cache_bytes())
         return self.prog
 
     def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:

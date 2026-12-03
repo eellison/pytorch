@@ -4416,6 +4416,56 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(q5_sum_group_amax, (x,), 0, 2)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_cache_hints_follow_the_program_reuse(self):
+        # the MLA indexer (t7_mla): one generalized kernel whose LayerNorm
+        # reads the row x in two nests (the stats, then the normalized rot /
+        # pass outputs) and the weights and RoPE tables once per program. The
+        # IR derives the hints (loopir.derive_cache_hints): every load of x but
+        # the last evict_last (reuse is of the buffer), the per-program loads
+        # evict_last (broadcast across the body's dims / shared across
+        # programs), and the emitter spells the IR 1:1, so the kernel's text
+        # carries exactly the derived policies; the small outputs stream
+        # nothing
+        from collections import Counter
+
+        from torch._inductor.schedule_tree import lower
+
+        def loads_of(stmts):
+            for st in stmts:
+                if isinstance(st, loopir.Load):
+                    yield st
+                elif isinstance(st, (loopir.Loop, loopir.Masked)):
+                    yield from loads_of(st.body)
+
+        derived = []
+        orig = lower.derive_cache_hints
+
+        def spy(prog, l2):
+            orig(prog, l2)
+            derived.append([(ld.buf.name, ld.eviction) for ld in loads_of(prog.body)])
+
+        args = _mla_args(64)
+        fusion.shadow_log.clear()
+        with mock.patch.object(lower, "derive_cache_hints", spy):
+            out, codes = run_and_get_code(torch.compile(t7_mla, fullgraph=True), *args)
+        self._close(out, t7_mla(*args), dict(rtol=1e-3, atol=1e-3))
+        self.assertTrue(derived, "no program was lowered through the tree")
+        loads = derived[-1]  # the codegen emission's program
+        by_buf = Counter(b for b, _ in loads)
+        row = by_buf.most_common(1)[0][0]
+        row_loads = [e for b, e in loads if b == row]
+        self.assertGreaterEqual(len(row_loads), 2, loads)
+        self.assertTrue(all(e == "evict_last" for e in row_loads[:-1]), loads)
+        src = codes[0]
+        kernel = src[src.index("@triton.jit") :]
+        self.assertEqual(
+            Counter(re.findall(r"eviction_policy='(\w+)'", kernel)),
+            Counter(e for _, e in loads if e),
+            (loads, kernel[:2000]),
+        )
+        self.assertNotIn("cache_modifier", src)
+
     def test_t7_mla_indexer(self):
         self._check(t7_mla, _mla_args(64), 1, 1, tol=dict(rtol=1e-3, atol=1e-3))
 
@@ -5387,6 +5437,110 @@ class TestScheduleTreeLegality(TestCase):
             x5 = 2 * s5 - 3 * FloorDiv(s5 + 1, 2)
             self.assertTrue(cmp.leq(1, x5))
             self.assertEqual(cmp.norm(TMax(1, x5)), x5)
+
+    def test_derive_cache_hints_two_pass_program(self):
+        # a synthetic program: pass 1 loads x[r, d] in a loop over d and keeps
+        # a stat; pass 2 loads the same address again and stores a big
+        # output; a second output is read back by a third pass. Rule: the
+        # first load of a re-read address evict_last, its last load
+        # evict_first, a never-re-read store above the L2 streams, the
+        # read-back one does not, a once-loaded address carries nothing
+        from torch._inductor.schedule_tree.loopir import (
+            derive_cache_hints,
+            Dim,
+            Load,
+            Loop,
+            Param,
+            Program,
+            Store,
+            Value,
+        )
+
+        r, d = Dim("r", 8192), Dim("d", 50257)
+        x = Param("x", "in", torch.bfloat16, [8192, 50257])
+        w = Param("w", "in", torch.float32, [50257])
+        big = Param("g", "out", torch.bfloat16, [8192, 50257])
+        small = Param("s", "out", torch.float32, [8192])
+        ir = sympy.Symbol("i_r", integer=True, nonnegative=True)
+        idx = sympy.Symbol("i_d", integer=True, nonnegative=True)
+        addr = ir * 50257 + idx
+        v = [Value(i) for i in range(8)]
+        l1 = Load(x, addr, None, 0.0, v[0])
+        lw = Load(w, idx, None, 0.0, v[1])
+        l2 = Load(x, addr, None, 0.0, v[2])
+        lw2 = Load(w, idx, None, 0.0, v[3])
+        s_small = Store(small, ir, v[4], None)
+        s_big = Store(big, addr, v[5], None)
+        l3 = Load(small, ir, None, 0.0, v[6])
+        from torch._inductor.schedule_tree.loopir import GridDim, Index
+
+        ixr, ixd = Index("r", r), Index("d", d)
+        prog = Program(
+            "p",
+            [r, d],
+            [x, w, big, small],
+            indices=[ixr, ixd],
+            body=[
+                Loop(d, body=[l1, lw]),
+                s_small,
+                Loop(d, body=[l2, lw2, s_big]),
+                l3,
+            ],
+            grid=[GridDim(r)],
+        )
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual((l1.eviction, l2.eviction), ("evict_last", "evict_first"))
+        # the weight row's address has no grid dim: every program reads it,
+        # so both its loads keep evict_last (cross-program reuse beats the
+        # in-program last-read rule)
+        self.assertEqual((lw.eviction, lw2.eviction), ("evict_last", "evict_last"))
+        # the row's own slot, read once at the program's top: its address does
+        # not move along the body's d (TritonKernel's broadcast rule): evict_last
+        self.assertEqual(l3.eviction, "evict_last")
+        # reuse is by buffer: a row read whole in one loop and in slices in
+        # another (the MLA indexer) keeps the whole read, the partial last
+        # read carries nothing; a load a loop does not move (its index has no
+        # loop dim) is read every iteration and keeps too
+        y = Param("y", "in", torch.bfloat16, [8192, 50257])
+        c = Param("c", "in", torch.float32, [8192])
+        ly1 = Load(y, addr, None, 0.0, Value(10))
+        ly2 = Load(y, ir * 50257 + 64 + idx, None, 0.0, Value(11))
+        lc = Load(c, ir, None, 0.0, Value(12))
+        prog.body.extend([Loop(d, body=[ly1, lc]), Loop(d, body=[ly2])])
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual(
+            (ly1.eviction, ly2.eviction, lc.eviction),
+            ("evict_last", None, "evict_last"),
+        )
+        del prog.body[-2:]
+        # a sibling nest's dim the address does not move along (the MLA
+        # indexer's weight loads beside the row's second nest): read again
+        # along it, evict_last, whether the load sits in a loop or not
+        e = Dim("e", 64)
+        prog.dims.append(e)
+        prog.indices.append(Index("e", e))
+        lz = Load(c, ir + 1, None, 0.0, Value(13))
+        prog.body.append(lz)
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual(lz.eviction, "evict_last")
+        prog.body.pop()
+        prog.dims.pop()
+        prog.indices.pop()
+        # an address with no unit stride along any dim (a strided walk on
+        # both) keeps evict_last on its own; one with unit stride along a
+        # dim, even the grid's, is coalesced (TritonKernel's rule, derived)
+        lcol = Load(x, idx * 8192 + ir * 2, None, 0.0, Value(9))
+        prog.body.append(lcol)
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual(lcol.eviction, "evict_last")
+        prog.body.pop()
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual(s_big.cache_modifier, ".cs")  # 823 MB, never loaded
+        self.assertIsNone(s_small.cache_modifier)  # read back by the program
+        # an output under the L2 streams nothing
+        s_big.buf = Param("g2", "out", torch.bfloat16, [1024, 1024])
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertIsNone(s_big.cache_modifier)
 
     def test_padded_write_identity(self):
         # pyhpc / BERT: read back at the write's own index; identity map on

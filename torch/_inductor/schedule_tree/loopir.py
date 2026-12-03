@@ -178,6 +178,11 @@ class Load:  # masked-off lanes do not access memory and read `other`
     out: Value
     in_reduction: bool = True  # issued inside a reduction's iteration space
     loc: int = -1  # record position (Program.tick); the first out's id by default
+    # the cache hint the program's own reuse derives (derive_cache_hints):
+    # 'evict_last' on a load whose address the program loads again later,
+    # 'evict_first' on the last load of such an address, None otherwise.
+    # The emitter spells it 1:1 and applies no rule of its own
+    eviction: str | None = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:
@@ -196,6 +201,9 @@ class Store:
     # every range tree (TritonKernel.inside_reduction), else the grid trees
     in_reduction: bool = True
     loc: int = -1  # record position (Program.tick), set by the lowering
+    # '.cs' on a store of a buffer the program never loads and whose bytes
+    # exceed the L2 (a streamed output), else None (derive_cache_hints)
+    cache_modifier: str | None = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -455,6 +463,102 @@ def split_tail(prog: Program) -> list[Loop]:
 
     walk(prog.body)
     return out
+
+
+def derive_cache_hints(prog: Program, l2_bytes: int) -> None:
+    """Cache hints from the program's own reuse, in program order (the
+    order the emitter walks: statements, then a Loop's body, then a Masked's).
+    Reuse is a fact of the buffer: two loads of one buffer in a program
+    touch the same lines in whole (a pass-1 read re-read in pass 2 at the
+    same index) or in part (a row read whole in one loop and in slices in
+    another: the MLA indexer, the QK-norm + RoPE; keyed by exact address
+    these lost their hints and 30% of their speed). Every load of a buffer
+    but the last gets `evict_last`; the last gets `evict_first` when an
+    earlier load has its very index (the address is done), nothing when
+    the overlap is partial; a buffer loaded once gets no hint. A load whose
+    address does not move along some dim of the program's body (a loop it
+    sits in, a sibling nest's dim, a lane: TritonKernel's is_broadcasted
+    rule, derived) is read again along that dim by another step or lane:
+    `evict_last` (the MLA indexer's weight loads beside the row's second
+    nest measured 7% without it). A Store of a
+    non-workspace buffer the program never loads, whose bytes exceed the L2,
+    gets `.cs` (a streamed output); an output that is read back, or that fits
+    the L2, gets none. Loads inside a Loop are visited once: the hint
+    describes the loop's reuse across passes, not across iterations (the
+    emitter's loop body is one text).
+
+    Reuse across programs is a fact of the index: a load whose address does
+    not vary along some grid dim is read again by every program along it
+    (a weight row, a cos/sin table), and an address with no unit stride
+    along any dim re-touches its sectors from neighbouring lanes and steps;
+    both keep `evict_last`, before the in-program rule."""
+    loads: list[tuple[Load, tuple[Dim, ...]]] = []
+    stores: list[Store] = []
+    loaded_bufs: OrderedSet[Param] = OrderedSet()
+    sym_dim = {ix.sym: ix.dim for ix in prog.indices}
+    grid_dims = OrderedSet(g.dim for g in prog.grid)
+
+    def dims_of(index: sympy.Expr) -> OrderedSet[Dim]:
+        return OrderedSet(sym_dim[s] for s in index.free_symbols if s in sym_dim)
+
+    def shared_across_programs(index: sympy.Expr) -> bool:
+        ds = dims_of(index)
+        return bool(grid_dims) and any(g not in ds for g in grid_dims)
+
+    def coalesced(index: sympy.Expr) -> bool:
+        if not index.free_symbols & OrderedSet(sym_dim):
+            return True  # a scalar address: nothing to coalesce
+        return any(
+            sympy.sympify(index).diff(s) == 1
+            for s in index.free_symbols
+            if s in sym_dim
+        )
+
+    def walk(stmts: list[Any], loops: tuple[Dim, ...]) -> None:
+        for st in stmts:
+            if isinstance(st, Load):
+                loads.append((st, loops))
+                loaded_bufs.add(st.buf)
+            elif isinstance(st, Store):
+                stores.append(st)
+            elif isinstance(st, Loop):
+                walk(st.body, loops + (st.dim,))
+            elif isinstance(st, Masked):
+                walk(st.body, loops)
+
+    walk(prog.body, ())
+    by_buf: dict[Param, list[Load]] = {}
+    for ld, _ in loads:
+        ld.eviction = None
+        by_buf.setdefault(ld.buf, []).append(ld)
+    for group in by_buf.values():
+        if len(group) < 2:
+            continue
+        for ld in group[:-1]:
+            ld.eviction = "evict_last"
+        if any(ld.index == group[-1].index for ld in group[:-1]):
+            group[-1].eviction = "evict_first"
+    body_dims = OrderedSet(d for d in prog.dims if d not in grid_dims)
+    for ld, loops in loads:
+        if ld.index.is_number:
+            continue  # a scalar load (one element, every program): the emitter broadcasts it
+        ds = dims_of(ld.index)
+        broadcast = bool(body_dims - ds) or (
+            bool(loops) and not (ds & OrderedSet(loops))
+        )
+        if broadcast or shared_across_programs(ld.index) or not coalesced(ld.index):
+            ld.eviction = "evict_last"
+    for st in stores:
+        st.cache_modifier = None
+        if st.buf.role == "workspace" or st.mode is not None or st.buf in loaded_bufs:
+            continue
+        if st.buf.dtype is None or not st.buf.shape:
+            continue
+        numel = sympy.Mul(*[sympy.sympify(d) for d in st.buf.shape])
+        if not numel.is_number:
+            continue  # a symbolic size: no claim about the L2
+        if int(numel) * torch.empty((), dtype=st.buf.dtype).element_size() > l2_bytes:
+            st.cache_modifier = ".cs"
 
 
 @dataclasses.dataclass(frozen=True)
