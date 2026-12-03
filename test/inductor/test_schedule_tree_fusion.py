@@ -759,6 +759,8 @@ class TestScheduleTreeFusion(TestCase):
                     kernel.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"), src
                 )
                 self.assertIn(f"triton_{i}.run(", src)
+            self.assertIn("def rewrite(args, srcs):", src)
+            self.assertIn("INPUTS = [", src)
             lengths.append(len(launches))
             return src
 
@@ -814,6 +816,15 @@ class TestScheduleTreeFusion(TestCase):
             r for r in recs if r["kind"] == "decision" and r["disposition"] == "timed"
         ]
         self.assertTrue(decided, recs)
+        # each timed sequence was captured and replayed (no host enqueue in
+        # the sample); do_bench is the fallback for a sequence that does not capture
+        instruments = [
+            a["instrument"] for a in decided[0]["alternatives"] if a["timed"]
+        ]
+        self.assertTrue(
+            instruments and all(i == "graph_replay" for i in instruments),
+            decided[0]["alternatives"],
+        )
         if decided[0]["chosen"] != "inductor":
             pins = [
                 r

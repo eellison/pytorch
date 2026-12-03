@@ -14,6 +14,7 @@ import dataclasses
 import itertools
 import logging
 import os
+import re
 import time
 import traceback
 from collections.abc import Callable, Iterator
@@ -1464,6 +1465,10 @@ class Timing:
     aborted: bool = False
     failed: str = ""
     kernels: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # how the time was taken: "graph_replay" (the sequence captured once and
+    # replayed under events: GPU time, no host enqueue in the sample) or
+    # "do_bench" (events around the Python launches: the fallback)
+    instrument: str = "do_bench"
 
 
 def _as_timing(res: Any) -> Timing:
@@ -1705,11 +1710,29 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
         OrderedSet([slots[n] for l in launches for n in l.zeroed if n in slots])
         - OrderedSet(restored)
     )
+    # the region's inputs (the in_ptr / in_out_ptr positions of each kernel's
+    # signature): the state a producer in the graph writes just before the
+    # region runs, re-written before every timed replay
+    inputs: list[int] = []
+    for l in launches:
+        m = re.search(r"def [\w.]+\((.*?)\):", l.src, re.DOTALL)
+        names = (
+            [
+                x.strip().split(":")[0].split("=")[0].strip()
+                for x in m.group(1).split(",")
+            ]
+            if m
+            else []
+        )
+        for sig, name in zip(names, l.args):
+            if sig.startswith(("in_ptr", "in_out_ptr")) and slots[name] not in inputs:
+                inputs.append(slots[name])
     body = [
         "",
         "",
         "SNAP = {}",
         f"RESET = {bool(restored or zeroed)}",
+        f"INPUTS = {inputs}",
         "",
         "",
         "def get_args():",
@@ -1721,6 +1744,17 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     body += [f"    args[{i}].copy_(SNAP[{i}])" for i in restored]
     body += [f"    args[{i}].zero_()" for i in zeroed]
     body.append("    pass")
+    body += [
+        "",
+        "",
+        "def snapshot(args):",
+        "    return [args[i].clone() for i in INPUTS]",
+        "",
+        "",
+        "def rewrite(args, srcs):",
+        "    for i, s in zip(INPUTS, srcs):",
+        "        args[i].copy_(s)",
+    ]
     body += ["", "", "def call(args):", f"    with {ops.device_guard(device.index)}:"]
     body += [
         f"        {ops.set_device(device.index)}",
@@ -1792,6 +1826,59 @@ def kernel_text(src: str) -> str:
     return src[i:] if i >= 0 else src
 
 
+def _replay_ms(
+    mod: Any,
+    args: list[Any],
+    reset: Callable[..., Any] | None,
+    device: torch.device,
+    reps: int,
+) -> float:
+    """The sequence's GPU time: `call` captured once in a CUDA graph after a
+    warmup and replayed under events, the median of `reps`. Before every
+    replay, outside the events, the mutated state is put back (`reset`) and
+    the region's inputs are re-written from a snapshot (`rewrite`: the
+    producer's write the graph runs behind). Events around the Python
+    launches (do_bench) time the host's enqueue for a sequence of
+    microsecond kernels, so fewer launches looked faster whatever the GPU
+    did (BB arbiter rows: a 2 -> 1 kernel "win" of 0.72-0.86x by do_bench,
+    0.93-1.00x by replay, the graph unchanged); the replay has no host
+    enqueue in the sample. Raises when the sequence does not capture: the
+    caller falls back to do_bench."""
+    import statistics
+
+    srcs = mod.snapshot(args) if hasattr(mod, "snapshot") else []
+
+    def pre() -> None:
+        if reset is not None:
+            reset(args)
+        if srcs:
+            mod.rewrite(args, srcs)
+
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            pre()
+            mod.call(args)
+    torch.cuda.current_stream(device).wait_stream(side)
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        mod.call(args)
+    torch.cuda.synchronize(device)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    samples = []
+    for _ in range(reps):
+        pre()
+        start.record()
+        graph.replay()
+        end.record()
+        torch.cuda.synchronize(device)
+        samples.append(start.elapsed_time(end))
+    return statistics.median(samples)
+
+
 def _time_sequence(
     scheduler: Scheduler,
     launches: list[Launch],
@@ -1842,6 +1929,40 @@ def _time_sequence(
             def restore_ms(fn: Callable[[], float]) -> float:
                 return fn() if reset is not None else 0.0
 
+            instrument = "do_bench"
+
+            def timed(reps: int, short: bool) -> float:
+                """GPU time of the sequence: the replay, else do_bench (a
+                sequence that does not capture: a device without graphs, an
+                unsupported op), the restore's own cost taken out there."""
+                nonlocal instrument
+                # the replay is for the sequence modules this file generates
+                # (they carry INPUTS / snapshot / rewrite); any other callable
+                # (a test's host-side fake) is timed as before
+                if device.type == "cuda" and hasattr(mod, "snapshot"):
+                    try:
+                        ms = _replay_ms(mod, args, reset, device, reps)
+                        instrument = "graph_replay"
+                        return ms
+                    except Exception as e:
+                        if _poisons_context(e):
+                            raise
+                        log.debug(
+                            "schedule_tree: arbiter: replay unavailable (%s): do_bench",
+                            e,
+                        )
+                        torch.cuda.synchronize(device)
+                instrument = "do_bench"
+                if short:
+                    return benchmarker.benchmark_gpu(run, warmup=1, rep=5) - restore_ms(
+                        lambda: benchmarker.benchmark_gpu(
+                            lambda: reset(args), warmup=1, rep=5
+                        )  # type: ignore[misc]
+                    )
+                return benchmarker.benchmark(run, device=device) - restore_ms(
+                    lambda: benchmarker.benchmark(lambda: reset(args), device=device)  # type: ignore[misc]
+                )
+
             if bound is not None:
                 for at in autotuners:
                     if hasattr(at, "precompile"):
@@ -1852,11 +1973,7 @@ def _time_sequence(
                         at.launchers = ls[:1]
                 run()
                 iface.synchronize(index)
-                screen = benchmarker.benchmark_gpu(run, warmup=1, rep=5) - restore_ms(
-                    lambda: benchmarker.benchmark_gpu(
-                        lambda: reset(args), warmup=1, rep=5
-                    )  # type: ignore[misc]
-                )
+                screen = timed(reps=5, short=True)
                 for at, ls in zip(autotuners, full):
                     if len(ls) > 1:
                         at.launchers = ls
@@ -1866,12 +1983,11 @@ def _time_sequence(
                         _max_spills(autotuners),
                         aborted=True,
                         kernels=_kernel_stats(autotuners),
+                        instrument=instrument,
                     )
             run()  # compiles and autotunes the survivors
             iface.synchronize(index)
-            ms = benchmarker.benchmark(run, device=device) - restore_ms(
-                lambda: benchmarker.benchmark(lambda: reset(args), device=device)  # type: ignore[misc]
-            )
+            ms = timed(reps=40, short=False)
             iface.synchronize(index)
     except Exception as e:
         if _poisons_context(e):
@@ -1893,7 +2009,12 @@ def _time_sequence(
                     "num_stages": cfg.num_stages,
                 },
             )
-    return Timing(ms, _max_spills(autotuners), kernels=_kernel_stats(autotuners))
+    return Timing(
+        ms,
+        _max_spills(autotuners),
+        kernels=_kernel_stats(autotuners),
+        instrument=instrument,
+    )
 
 
 def _max_spills(autotuners: list[Any]) -> int:
@@ -2196,6 +2317,7 @@ def _record_decision(
                 "aborted": timings[a.name].aborted if a.name in timings else False,
                 "failed": timings[a.name].failed if a.name in timings else "",
                 "kernels": timings[a.name].kernels if a.name in timings else [],
+                "instrument": timings[a.name].instrument if a.name in timings else None,
             }
             for a in alternatives
         ],
