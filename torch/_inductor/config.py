@@ -2494,10 +2494,34 @@ class triton:
     schedule_tree_arbiter: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER", "0") == "1"
     )
-    # sequences the arbiter may time per graph (their Triton compiles and a
-    # do_bench each; a repeat is cached); past it Inductor's kernels stand
+    # kernels the arbiter may compile for timing per graph (a sequence
+    # costs its kernels; a repeat is cached); past it Inductor's kernels
+    # stand, and a budget never selects a candidate the default was not
+    # timed against
     schedule_tree_arbiter_budget: int = int(
-        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_BUDGET", "8")
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_BUDGET", "16")
+    )
+    # the arbiter's wall clock per graph, as a fraction of the compile's
+    # elapsed time when it first runs (at least 5 s)
+    schedule_tree_arbiter_wall_fraction: float = float(
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_WALL_FRACTION", "1.0")
+    )
+    # "unsure": the arbiter measures only a fusion decision cost.unsure
+    # names a flipping term for, the model deciding the rest; "always":
+    # every decision with a candidate is measured
+    schedule_tree_arbiter_gate: Literal["unsure", "always"] = os.environ.get(  # type: ignore[assignment]
+        "TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_GATE", "unsure"
+    )
+    # "decide": the measurement decides; "record": it is timed and logged,
+    # the model's own verdict applied (a sweep's data source)
+    schedule_tree_arbiter_mode: Literal["decide", "record"] = os.environ.get(  # type: ignore[assignment]
+        "TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_MODE", "decide"
+    )
+    # finalists timed beside the default when the model is very unsure
+    # (fusion.very_unsure); parked at 1 until the feedback shows hint-time
+    # shape decisions wrong
+    schedule_tree_arbiter_unsure_finalists: int = int(
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_UNSURE_FINALISTS", "1")
     )
     # a file the arbiter appends one JSON record per decision to (the model's
     # predicted order and verdicts, the measured times, the winner, whether
