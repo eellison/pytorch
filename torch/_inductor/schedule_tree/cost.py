@@ -215,6 +215,10 @@ class KernelCost:
     # generalized lowering's one nest per reduction level); priced by
     # `reread_cost` from where the row sits between the passes
     reread_bytes: float = 0.0
+    # the lane spelling's partial slots (a slot per lane along the
+    # grid-reduced atoms, times the column member's output): fixed by the
+    # structure, not by the blocks a config puts in a program
+    partial_elems: int = 0
 
     @property
     def bytes(self) -> float:
@@ -231,6 +235,8 @@ class KernelCost:
 
     @property
     def partial_bytes(self) -> int:
+        if self.partial_elems:
+            return self.partial_elems * 4
         return self.programs * self.cols * 4 if self.rows else 0
 
     @property
@@ -805,6 +811,24 @@ def kernel_costs(
             if not acc.is_write and acc.buf in written and read_back(m, acc.buf):
                 materialized[acc.buf] = True
 
+    # the blocked rows: the chunked dim's extent, or the lane spelling's
+    # grid-reduced lanes (one partial slot per program along them)
+    lane_dims = OrderedSet(
+        [d for a in kernel.lane_reduced if (d := _dim_of(a)) is not None]
+    )
+    if chunked is not None:
+        rows = extents[chunked.dim.name]
+    else:
+        rows = math.prod(extents[d] for d in lane_dims) if lane_dims else 0
+    partial_elems = 0
+    if kernel.lane_reduced:
+        for m in members:
+            if m.grid_reduced:
+                slots = math.prod(hint(kernel.sizes[a]) for a in m.grid_reduced)
+                partial_elems += slots * math.prod(
+                    hint(kernel.sizes[a]) for a in m.parallel
+                )
+
     def cost_under(cfg: dict[str, int]) -> KernelCost:
         def block(prefix: str) -> int:
             """The realized block along a dim: the candidate's when it names
@@ -1078,7 +1102,7 @@ def kernel_costs(
             stores,
             programs,
             cols,
-            extents[chunked.dim.name] if chunked is not None else 0,
+            rows,
             chunk,
             out_bytes,
             0 if node else len(partial_bufs),
@@ -1097,6 +1121,7 @@ def kernel_costs(
             persistent=bool(plan.persistent),
             finalize_launches=len(partial_bufs) if node else 0,
             reread_bytes=reread,
+            partial_elems=partial_elems,
         )
 
     costs = [cost_under(c) for c in configs]
