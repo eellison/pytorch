@@ -1059,6 +1059,18 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 scattered = gathered(s.index, prog) or s.mode is not None
                 if s.mode not in (None, "atomic_add"):
                     problems.append(f"store {s.buf.name}: mode {s.mode}")
+                if (
+                    s.buf.role == "workspace"
+                    and s.value.dtype is not None
+                    and s.value.dtype != s.buf.dtype
+                ):
+                    # a partial is stored in its slot's dtype; the finalize
+                    # casts to the output's (a bf16 value in an fp32 slot
+                    # was rounded before the cross-program sum)
+                    problems.append(
+                        f"store {s.buf.name}: a {s.value.dtype} partial in a "
+                        f"{s.buf.dtype} workspace"
+                    )
                 for sym in s.index.free_symbols:
                     if (
                         symbol_is_type(sym, SymT.INDIRECT)

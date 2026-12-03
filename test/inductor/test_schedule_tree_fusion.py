@@ -1319,7 +1319,57 @@ class TestScheduleTreeFusion(TestCase):
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
         self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
         self.assertTrue(any("ws_ptr" in c for c in codes))
+        # the bf16 sum's partial is accumulated and stored in fp32, the
+        # workspace's dtype (loopir.verify's rule); the finalize casts
+        for r in fused:
+            self.assertEqual(loopir.verify(r.program, parity=True), [])
+        self.assertTrue(
+            any("ws_ptr" in c and ".to(torch.bfloat16)" in c for c in codes)
+        )
         self._close(out, fn(x, w), dict(rtol=1e-2, atol=1e-2))
+
+    def test_split_partials_of_two_dtypes(self):
+        # heldout DISTILBERT_CE_80X.md's second defect, every HF LM loss with
+        # a mean cross entropy (28 of 60 held-out graphs): the pair of the
+        # per-token online-softmax stats and the per-group NLL sum (fp32)
+        # beside the `target != -100` count (int64); the grid-reduce split
+        # form stores both as partials, and Emitter.declare asked
+        # KernelArgs.workspace for a second workspace of the other dtype (one
+        # workspace per kernel: its existing_arg assertion raised). Forced
+        # through the seam (the decision is the arbiter's): one byte
+        # workspace, each partial behind a pointer cast to its dtype
+        def fn(logits, target):
+            lf = logits.float()
+            m = lf.amax(-1, keepdim=True)
+            lse = (lf - m).exp().sum(-1, keepdim=True).log() + m
+            picked = lf.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            valid = target != -100
+            nll = torch.where(valid, lse.squeeze(-1) - picked, torch.zeros_like(picked))
+            return nll.sum(-1), valid.sum(-1)
+
+        G, T, Vv = 4, 8192, 1024
+        logits = torch.randn(G, T, Vv, device=GPU_TYPE, dtype=torch.bfloat16)
+        target = torch.randint(0, Vv, (G, T), device=GPU_TYPE)
+        target[:, ::7] = -100
+        seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"}
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.dict(os.environ, seam),
+        ):
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn), logits, target)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(
+            any("grid_reduce:" in m for r in fused for m in r.moves),
+            [(r.status, r.moves, r.why) for r in fusion.shadow_log],
+        )
+        for r in fused:
+            self.assertEqual(loopir.verify(r.program, parity=True), [])
+        src = "\n".join(codes)
+        self.assertIn("to(tl.pointer_type(tl.float32))", src)
+        self.assertIn("to(tl.pointer_type(tl.int64))", src)
+        self.assertIn(".view(torch.int64)", src)
+        self._close(out, fn(logits, target), dict(rtol=1e-3, atol=1e-2))
 
     @mock.patch.dict(
         os.environ,

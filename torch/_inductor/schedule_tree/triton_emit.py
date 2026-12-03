@@ -557,6 +557,10 @@ class Emitter:
         self.workspace: dict[
             Param, tuple[str, str, int]
         ] = {}  # workspace param -> (ptr arg, outer name, element offset)
+        # the pooled byte workspace of partials of several dtypes: param ->
+        # (byte offset, bytes), and the prologue's pointer casts
+        self.ws_bytes: dict[Param, tuple[sympy.Expr, sympy.Expr]] = {}
+        self.ws_casts: list[str] = []
         # loop-carried slots: the iter arg (and its init, when nothing else
         # reads it) are emitted under one `_accN` name; a Fold that is the
         # slot's yield and the iter arg's only use is written in place
@@ -665,11 +669,49 @@ class Emitter:
             k.tree_body = root.code
             return root.code.getvalue() if body_only else k.codegen_kernel()
 
+    def declare_workspaces(self) -> None:
+        """One KernelArgs.workspace call for every partial of the kernel
+        (Inductor holds one workspace per kernel: a second spec cannot join
+        it and its existing_arg assertion raises; each call names a new
+        workspace_N and the planner's wrapper numbers them once). Partials
+        of one dtype share a workspace of that dtype at element offsets;
+        partials of several dtypes (a mean cross entropy's fp32 loss sum
+        beside its int64 count, every HF LM loss) share a byte workspace,
+        each at a 16-byte-aligned byte offset behind a pointer the prologue
+        casts to its element type."""
+        k = self.k
+        ws = [q for q in self.p.params if q.role == "workspace"]
+        if any(q.dtype is None for q in ws):
+            raise AssertionError(f"workspace without a dtype among {ws}")
+        if len(OrderedSet(q.dtype for q in ws)) == 1:
+            total = sympy.Add(*[sympy.Mul(*q.shape) for q in ws])
+            ptr, outer, off = k.args.workspace(total, False, dtype=ws[0].dtype)
+            for q in ws:
+                self.workspace[q] = (ptr, outer, off)
+                off = off + sympy.Mul(*q.shape)
+            return
+        slots: list[tuple[Param, sympy.Expr, sympy.Expr]] = []
+        off = sympy.S.Zero
+        for q in ws:
+            nbytes = sympy.Mul(*q.shape) * cast(torch.dtype, q.dtype).itemsize
+            slots.append((q, off, nbytes))
+            off = FloorDiv(off + nbytes + 15, 16) * 16
+        ptr, outer, base = k.args.workspace(off, False, dtype=torch.uint8)
+        for i, (q, boff, nbytes) in enumerate(slots):
+            name = f"{ptr}_{i}"
+            at = k.index_to_str(base + boff)
+            tt = triton_type(cast(torch.dtype, q.dtype))
+            self.ws_casts.append(f"{name} = ({ptr} + {at}).to(tl.pointer_type({tt}))")
+            self.workspace[q] = (name, outer, 0)
+            self.ws_bytes[q] = (base + boff, nbytes)
+
     def prologue(self, env: Env) -> None:
         """TritonKernel's prologue, per dim: rnumel and RBLOCK, each dim's
         index and mask (a seq dim's base; its index is the loop body's), then
         the flattened reduction index."""
         k = self.k
+        for line in self.ws_casts:
+            env.header.writeline(line)
         if self.inner:
             TritonKernel.codegen_reduction_numels(k, env.header)
         for d in self.p.dims:
@@ -699,22 +741,8 @@ class Emitter:
         elif prm.role in ("out", "inout"):  # codespell:ignore inout
             self.ptr[prm] = k.args.output(prm.name)
         elif prm.role == "workspace":
-            # same-dtype workspaces share one allocation, at element offsets;
-            # one KernelArgs.workspace call for all of them (each call names a
-            # new workspace_N, and the planner's wrapper numbers them once)
             if prm not in self.workspace:
-                same = [
-                    q
-                    for q in self.p.params
-                    if q.role == "workspace" and q.dtype == prm.dtype
-                ]
-                total = sympy.Add(*[sympy.Mul(*q.shape) for q in same])
-                if prm.dtype is None:
-                    raise AssertionError(f"workspace {prm.name} has no dtype")
-                ptr, outer, off = k.args.workspace(total, False, dtype=prm.dtype)
-                for q in same:
-                    self.workspace[q] = (ptr, outer, off)
-                    off = off + sympy.Mul(*q.shape)
+                self.declare_workspaces()
         elif prm.role == "size":
             pass  # rename_indexing registers size symbols on use, as TritonKernel
         else:
@@ -811,13 +839,21 @@ class Emitter:
             size = sympy.Mul(*part.ws.shape)
             parts, numel = (sv(x) for x in part.ws.shape)
             op = FINALIZE_OPS[part.rtype]
-            nth = V.graph.sizevars.simplify(off / size)
-            if nth.is_Integer:
-                lo = f"{nth} * ({parts}) * ({numel})"
-                hi = f"({nth} + 1) * ({parts}) * ({numel})"
+            if part.ws in self.ws_bytes:
+                # the pooled byte workspace: the partial's bytes as its dtype
+                boff, nbytes = self.ws_bytes[part.ws]
+                slab = (
+                    f"{outer}[{sv(boff)} : {sv(boff + nbytes)}].view({part.ws.dtype})"
+                )
             else:
-                lo, hi = sv(off), sv(off + size)
-            reduced = f"{outer}[{lo} : {hi}].view({parts}, {numel}).{op}(dim=0)"
+                nth = V.graph.sizevars.simplify(off / size)
+                if nth.is_Integer:
+                    lo = f"{nth} * ({parts}) * ({numel})"
+                    hi = f"({nth} + 1) * ({parts}) * ({numel})"
+                else:
+                    lo, hi = sv(off), sv(off + size)
+                slab = f"{outer}[{lo} : {hi}]"
+            reduced = f"{slab}.view({parts}, {numel}).{op}(dim=0)"
             buffer = V.graph.get_buffer(part.buf)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(f"partial output {part.buf} is {type(buffer)}")
