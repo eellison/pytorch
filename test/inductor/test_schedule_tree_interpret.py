@@ -14,9 +14,11 @@ from torch._inductor.schedule_tree.loopir import (
     Index,
     Load,
     Loop,
+    Masked,
     Op,
     Param,
     Program,
+    Reduce,
     Store,
     Value,
 )
@@ -276,3 +278,306 @@ class TestScheduleTreeInterpret(TestCase):
 
 if __name__ == "__main__":
     run_tests()
+
+
+class TestScheduleTreeInterpretCheck(TestCase):
+    """The interpreter against the small-domain checker (interpret_check:
+    the IR executed lane by lane, nothing shared): executions, distinct
+    elements and sectors per warp instruction must agree on shapes the
+    checker can enumerate."""
+
+    def _agree(self, prog, exe, numels, indirect=None, tol=0.0):
+        from torch._inductor.schedule_tree import interpret_check as C
+
+        facts = I.interpret(prog, exe, numels)
+        layouts = {}
+
+        def layout_for(st):
+            key = (st.buf.name, st.loc)
+            if key not in layouts:
+                acc = next(
+                    f
+                    for f in facts.accesses
+                    if f.buf == st.buf.name and f.index == st.index
+                )
+                layouts[key] = I.contiguity_first_layout(prog, exe, acc)
+            return layouts[key]
+
+        touched = C.run(prog, exe, layout_for, indirect)
+        for acc in facts.accesses:
+            t = next(
+                (
+                    t
+                    for (buf, kind, _), t in touched.items()
+                    if buf == acc.buf and kind == acc.kind
+                ),
+                None,
+            )
+            self.assertIsNotNone(t, acc.buf)
+            # under a data-dependent predicate the interpreter counts every
+            # lane: a bound on the lanes the predicate lets through
+            predicated = any("predicate" in n for n in acc.notes)
+            (self.assertGreaterEqual if predicated else self.assertEqual)(
+                acc.executions, t.executions, (acc.buf, "executions")
+            )
+            if acc.provenance == "exact":
+                self.assertEqual(acc.unique, t.unique, (acc.buf, "unique"))
+            else:
+                self.assertGreaterEqual(acc.unique, t.unique, (acc.buf, "bound"))
+            lay = I.contiguity_first_layout(prog, exe, acc)
+            per, instructions = I.requested_sectors(prog, exe, acc, lay)
+            # the interpreter's figure is a full warp instruction's; a tail
+            # instruction (lanes past the extent) requests fewer sectors
+            tail = any(n % exe.blocks.get(d, n) for d, n in exe.extents.items())
+            (self.assertGreaterEqual if tail or predicated else self.assertEqual)(
+                per, t.sectors(), (acc.buf, "sectors per instruction")
+            )
+            self.assertEqual(
+                instructions * exe.programs,
+                len(t.per_instruction),
+                (acc.buf, "instructions"),
+            )
+        return facts, touched
+
+    def test_even_odd_pair_agrees(self):
+        x = Dim("x", 256)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.bfloat16, [512])
+        b = Param("B", "out", torch.float32, [256])
+        v0, v1, s = (
+            _value(prog, torch.bfloat16, [x]),
+            _value(prog, torch.bfloat16, [x]),
+            _value(prog, torch.float32, [x]),
+        )
+        prog.body = [
+            Load(a, 2 * ix.sym, None, 0.0, v0),
+            Load(a, 2 * ix.sym + 1, None, 0.0, v1),
+            Op("add", (v0, v1), {}, s),
+            Store(b, ix.sym, s, None),
+        ]
+        exe = I.Execution(blocks={"x": 64}, axes=["x"], extents={"x": 256}, programs=4)
+        self._agree(prog, exe, {"A": 512, "B": 256})
+
+    def test_tail_agrees(self):
+        # an extent not a multiple of its block: the last program's lanes
+        # past the extent touch nothing
+        x = Dim("x", 200)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [200])
+        b = Param("B", "out", torch.float32, [200])
+        v = _value(prog, torch.float32, [x])
+        prog.body = [Load(a, ix.sym, None, 0.0, v), Store(b, ix.sym, v, None)]
+        exe = I.Execution(blocks={"x": 64}, axes=["x"], extents={"x": 200}, programs=4)
+        facts, touched = self._agree(prog, exe, {"A": 200, "B": 200})
+        self.assertEqual(facts.accesses[0].executions, 200)
+
+    def test_implicit_loop_and_floor_div_agree(self):
+        from torch.utils._sympy.functions import FloorDiv, Identity
+
+        x, r = Dim("x", 32), Dim("r", 48)
+        prog = Program("k", [x, r], grid=[GridDim(x, 8)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [32 * 48])
+        v = _value(prog, torch.float32, [x, r])
+        prog.body = [
+            Load(
+                a,
+                48 * FloorDiv(ix.sym, 8) * 8 + 48 * Identity(ix.sym % 8) + ir.sym,
+                None,
+                0.0,
+                v,
+            )
+        ]
+        exe = I.Execution(
+            blocks={"x": 8, "r": 16},
+            axes=["x", "r"],
+            extents={"x": 32, "r": 48},
+            programs=4,
+            chunks={"x": 8},
+        )
+        self._agree(prog, exe, {"A": 32 * 48})
+
+    def test_constant_offsets_agree(self):
+        # A[16 x] and A[16 x + 8]: two strided loads whose constant offsets
+        # keep them disjoint; one sector per lane for each
+        x = Dim("x", 128)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [2048])
+        v0, v1 = _value(prog, torch.float32, [x]), _value(prog, torch.float32, [x])
+        prog.body = [
+            Load(a, 16 * ix.sym, None, 0.0, v0),
+            Load(a, 16 * ix.sym + 8, None, 0.0, v1),
+        ]
+        exe = I.Execution(blocks={"x": 32}, axes=["x"], extents={"x": 128}, programs=4)
+        facts, touched = self._agree(prog, exe, {"A": 2048})
+        t0, t1 = touched.values()
+        self.assertEqual(len(set(t0.addresses) | set(t1.addresses)), 256)
+        self.assertEqual([a.unique for a in facts.accesses], [128, 128])
+        self.assertEqual(t0.sectors(), 32.0)
+
+    def test_masked_predicate_agrees(self):
+        # a load under ops.masked's predicate x < 100: the checker runs the
+        # predicate and sees 100 lanes touch memory; the interpreter counts
+        # all 128 and says so
+        x = Dim("x", 128)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [128])
+        i, c = _value(prog, torch.int32, [x]), _value(prog, torch.int32, [])
+        p, v = _value(prog, torch.bool, [x]), _value(prog, torch.float32, [x])
+        prog.body = [
+            Op("index_expr", (ix.sym, torch.int32), {}, i),
+            Op("constant", (100, torch.int32), {}, c),
+            Op("lt", (i, c), {}, p),
+            Masked(p, [Load(a, ix.sym, None, 0.0, v)], v),
+        ]
+        exe = I.Execution(blocks={"x": 32}, axes=["x"], extents={"x": 128}, programs=4)
+        facts, touched = self._agree(prog, exe, {"A": 128})
+        t = next(iter(touched.values()))
+        self.assertEqual((t.executions, t.unique), (100, 100))
+        self.assertEqual(
+            (facts.accesses[0].executions, facts.accesses[0].provenance),
+            (128, "unknown"),
+        )
+
+    def test_a_load_spelled_twice_agrees(self):
+        # the same address loaded by two statements: two accesses, each
+        # executed and each requesting its sectors
+        x = Dim("x", 256)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [256])
+        b = Param("B", "out", torch.float32, [256])
+        v0, v1, s = (_value(prog, torch.float32, [x]) for _ in range(3))
+        prog.body = [
+            Load(a, ix.sym, None, 0.0, v0),
+            Load(a, ix.sym, None, 0.0, v1),
+            Op("add", (v0, v1), {}, s),
+            Store(b, ix.sym, s, None),
+        ]
+        exe = I.Execution(blocks={"x": 64}, axes=["x"], extents={"x": 256}, programs=4)
+        facts, touched = self._agree(prog, exe, {"A": 256, "B": 256})
+        self.assertEqual([t.executions for t in touched.values()], [256, 256, 256])
+        self.assertEqual(len(touched), 3)
+
+    def test_replicated_reads_agree(self):
+        # a weight W[r] read by every row program: 128 x 64 executions of
+        # 64 distinct elements, and the interpreter knows it exactly
+        x, r = Dim("x", 128), Dim("r", 64)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        w = Param("W", "in", torch.float32, [64])
+        a = Param("A", "in", torch.float32, [128, 64])
+        b = Param("B", "out", torch.float32, [128, 64])
+        wv, av, m = (_value(prog, torch.float32, [r]) for _ in range(3))
+        prog.body = [
+            Load(w, ir.sym, None, 0.0, wv),
+            Load(a, 64 * ix.sym + ir.sym, None, 0.0, av),
+            Op("mul", (wv, av), {}, m),
+            Store(b, 64 * ix.sym + ir.sym, m, None),
+        ]
+        exe = I.Execution(
+            blocks={"x": 1, "r": 64},
+            axes=["r"],
+            extents={"x": 128, "r": 64},
+            programs=128,
+        )
+        facts, touched = self._agree(prog, exe, {"W": 64, "A": 8192, "B": 8192})
+        w_facts = facts.accesses[0]
+        self.assertEqual(
+            (w_facts.executions, w_facts.unique, w_facts.provenance),
+            (8192, 64, "exact"),
+        )
+
+    def test_partial_store_of_a_chunked_grid_agrees(self):
+        # Q_ln_fp8's column partial: the program's 16-row chunk is the tile's
+        # x, r is looped in blocks of 64, and the x-reduced [r] value is
+        # stored at P[r + 256 (x // 16)], a program-uniform slot. The store
+        # moves 64 lanes a trip (the value's dims), not the tile's 16 x 64:
+        # 4 programs x 4 trips x 64 = 1024 executions of 1024 addresses
+        from torch.utils._sympy.functions import FloorDiv
+
+        x, r = Dim("x", 64), Dim("r", 256)
+        prog = Program("k", [x, r], grid=[GridDim(x, 16)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [64, 256])
+        p = Param("P", "workspace", torch.float32, [4, 256])
+        v, m = _value(prog, torch.float32, [x, r]), _value(prog, torch.float32, [r])
+        body = [
+            Load(a, 256 * ix.sym + ir.sym, None, 0.0, v),
+            Reduce("max", v, [x], m),
+            Store(p, ir.sym + 256 * FloorDiv(ix.sym, 16), m, None),
+        ]
+        prog.body = [Loop(r, [], [], body, [], [])]
+        exe = I.Execution(
+            blocks={"x": 16, "r": 64},
+            axes=["x", "r"],
+            extents={"x": 64, "r": 256},
+            programs=4,
+            chunks={"x": 16},
+        )
+        facts, touched = self._agree(prog, exe, {"A": 64 * 256, "P": 1024})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual(
+            (store.executions, store.unique, store.sectors()), (1024, 1024, 8.0)
+        )
+        load, part = facts.accesses
+        self.assertEqual(
+            (load.executions, load.unique, load.lanes), (16384, 16384, 1024)
+        )
+        self.assertEqual(
+            (part.executions, part.unique, part.lanes, part.provenance),
+            (1024, 1024, 64, "exact"),
+        )
+
+    def test_mixed_dtypes_agree(self):
+        # an fp32 row and an int64 row of the same lanes: 16-byte vectors
+        # seat 32 threads at 2 elements each for both, 8 and 16 sectors an
+        # instruction
+        x = Dim("x", 256)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [256])
+        j = Param("J", "in", torch.int64, [256])
+        va, vj = _value(prog, torch.float32, [x]), _value(prog, torch.int64, [x])
+        prog.body = [Load(a, ix.sym, None, 0.0, va), Load(j, ix.sym, None, 0, vj)]
+        exe = I.Execution(blocks={"x": 64}, axes=["x"], extents={"x": 256}, programs=4)
+        facts, touched = self._agree(prog, exe, {"A": 256, "J": 256})
+        self.assertEqual([t.sectors() for t in touched.values()], [8.0, 16.0])
+
+    def test_gather_agrees_with_a_concrete_index(self):
+        x = Dim("x", 128)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        idx = _value(prog, torch.int64, [x])
+        ind = sympy.Symbol("indirect0", integer=True)
+        prog.indirect = {ind: idx}
+        a = Param("A", "in", torch.float32, [1 << 20])
+        v = _value(prog, torch.float32, [x])
+        prog.body = [Load(a, ind, None, 0.0, v)]
+        exe = I.Execution(blocks={"x": 32}, axes=["x"], extents={"x": 128}, programs=4)
+        facts = I.interpret(prog, exe, {"A": 1 << 20})
+        from torch._inductor.schedule_tree import interpret_check as C
+
+        # the data: every lane reads the same 7 addresses (x % 7): 128
+        # executions, 7 distinct; the interpreter knows the executions and
+        # bounds the distinct ones by the lanes
+        touched = C.run(prog, exe, None, {ind: lambda at: at["x"] % 7})
+        t = next(iter(touched.values()))
+        self.assertEqual((t.executions, t.unique), (128, 7))
+        self.assertEqual(facts.accesses[0].executions, 128)
+        self.assertGreaterEqual(facts.accesses[0].unique, 7)
+        self.assertEqual(facts.accesses[0].provenance, "unknown")

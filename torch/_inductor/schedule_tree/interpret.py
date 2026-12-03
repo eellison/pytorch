@@ -104,6 +104,10 @@ class AccessFacts:
     unique: int  # distinct elements touched over the kernel
     provenance: str  # "exact" | "bound" | "unknown"
     notes: list[str] = dataclasses.field(default_factory=list)
+    # the dims of the tensor the op moves (the lanes), a subset of `dims`:
+    # a chunked grid dim reached only through its program-uniform slot
+    # i_x // chunk adds addresses per program, not lanes
+    lane_dims: list[str] | None = None
 
     @property
     def bytes(self) -> int:
@@ -141,6 +145,13 @@ def _plain(expr: sympy.Expr) -> sympy.Expr:
     from torch.utils._sympy.functions import Identity
 
     return expr.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+
+
+def _moved_dims(s: Any) -> list[str]:
+    """The dims of the tensor a memory op moves: a store's value, a load's
+    out (Triton loads the pointer tensor's shape and broadcasts after)."""
+    v = s.value if isinstance(s, Store) else s.out
+    return [d.name for d in v.dims]
 
 
 def _dims_of(prog: Program, expr: sympy.Expr) -> list[str]:
@@ -225,16 +236,18 @@ def interpret(
                     unknowns.append(f"store {s.buf.name} not emitted")
                     continue
                 dims = _dims_of(prog, s.index)
-                lanes = exe.lanes(dims)
+                moved = _moved_dims(s)
+                lane_dims = [d for d in dims if d in moved]
+                lanes = exe.lanes(lane_dims)
                 trips = math.prod(trips_of(d) for d in enclosing + implicit)
                 # every program issues it, every trip of its loops: the
-                # spanned dims cover their extents once between them, the
+                # lane dims cover their extents once between them, the
                 # others repeat the access
-                spanned = math.prod(exe.extents[d] for d in dims)
+                spanned = math.prod(exe.extents[d] for d in lane_dims)
                 repeats = math.prod(
-                    programs_along(d) for d in grid_dims if d not in dims
+                    programs_along(d) for d in grid_dims if d not in lane_dims
                 ) * math.prod(
-                    trips_of(d) for d in enclosing + implicit if d not in dims
+                    trips_of(d) for d in enclosing + implicit if d not in lane_dims
                 )
                 executions = spanned * repeats
                 notes = []
@@ -244,8 +257,8 @@ def interpret(
                     notes.append("under a data-dependent predicate")
                 unique = _enumerate(prog, s.index, exe, dims)
                 if unique is None:
-                    numel = numels.get(s.buf.name, spanned)
-                    unique = min(numel, spanned)
+                    addressed = math.prod(exe.extents[d] for d in dims)
+                    unique = min(numels.get(s.buf.name, addressed), addressed)
                     provenance = "unknown" if _gathered(prog, s.index) else "bound"
                     notes.append("addresses bounded by the spanned extents")
                 accesses.append(
@@ -261,13 +274,15 @@ def interpret(
                         unique,
                         provenance,
                         notes,
+                        lane_dims,
                     )
                 )
             elif isinstance(s, Loop):
                 step = 0
                 for inner in s.body:
                     if isinstance(inner, Load):
-                        dims = _dims_of(prog, inner.index)
+                        moved = _moved_dims(inner)
+                        dims = [d for d in _dims_of(prog, inner.index) if d in moved]
                         itemsize = inner.buf.dtype.itemsize if inner.buf.dtype else 4
                         step += exe.lanes(dims) * itemsize
                 loops.append(
@@ -406,10 +421,15 @@ def contiguity_first_layout(
     along a 4-wide run, 32 lanes along the rows, coalesced; without the
     vectors the family read it x16)."""
     n = len(exe.axes)
+    lane_dims = access.lane_dims if access.lane_dims is not None else access.dims
+
+    def blk(a: int) -> int:
+        return exe.blocks.get(exe.axes[a], 1) if exe.axes[a] in lane_dims else 1
+
     strides = []
     for a, d in enumerate(exe.axes):
         strides.append(
-            abs(_address_delta(prog, access.index, d)) if d in access.dims else 0
+            abs(_address_delta(prog, access.index, d)) if d in lane_dims else 0
         )
     fastest = max(
         range(n),
@@ -417,17 +437,29 @@ def contiguity_first_layout(
     )
     spt = [1] * n
     tpw = [1] * n
-    block = exe.blocks.get(exe.axes[fastest], 1)
-    if strides[fastest] == 1:
-        spt[fastest] = max(1, min(block, 16 // max(1, access.itemsize)))
-    tpw[fastest] = max(1, min(32, block // spt[fastest]))
-    rest = 32 // tpw[fastest]
-    for a in sorted(range(n), key=lambda a: -a):
-        if a == fastest or rest == 1:
-            continue
-        t = max(1, min(rest, exe.blocks.get(exe.axes[a], 1)))
-        tpw[a] = t
-        rest //= t
+    block = blk(fastest)
+    vec = (
+        max(1, min(block, 16 // max(1, access.itemsize)))
+        if strides[fastest] == 1
+        else 1
+    )
+    while True:
+        tpw = [1] * n
+        tpw[fastest] = max(1, min(32, block // vec))
+        rest = 32 // tpw[fastest]
+        for a in sorted(range(n), key=lambda a: -a):
+            if a == fastest or rest == 1:
+                continue
+            t = max(1, min(rest, blk(a)))
+            tpw[a] = t
+            rest //= t
+        # a warp is 32 threads: when the axes cannot seat them at this
+        # vector width, the vector shrinks (a 64-wide fp32 row seats 32
+        # threads at 2 elements each, not 16 at 4)
+        if rest == 1 or vec == 1:
+            break
+        vec //= 2
+    spt[fastest] = vec
     order = [fastest] + [a for a in sorted(range(n), reverse=True) if a != fastest]
     return Layout(spt, tpw, order)
 
