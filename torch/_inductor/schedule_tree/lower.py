@@ -223,6 +223,16 @@ class _Recorder(DefaultHandler):
     def partitioned(self) -> bool:
         return bool(self.leaf.member.partition) and not self.recomputing
 
+    @property
+    def folding(self) -> bool:
+        """Decided predicates are recorded as constants: under a partition's
+        replays those the piece's range decides, elsewhere in a generalized
+        kernel only comparisons of constants (a pad column's `1024 < 1024`;
+        a range-decided one keeps Inductor's spelling, so the issue term
+        prices a recompute as Inductor's kernels run it). A parity kernel
+        keeps Inductor's spelling throughout, its dead loads included."""
+        return self.partitioned or self.lw.real.inductor.generalized
+
     def begin_piece(self, sym: sympy.Symbol, c: sympy.Expr) -> None:
         c = sympy.sympify(c)
         self.piece, self.calls = (sym, c), 0
@@ -380,7 +390,7 @@ class _Recorder(DefaultHandler):
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         args = tuple(self.canon(a) for a in args)
-        if self.partitioned:
+        if self.folding:
             folded = self._fold_predicate(name, args)
             if folded is not None:
                 return folded
@@ -420,10 +430,10 @@ class _Recorder(DefaultHandler):
         return bound_sympy(expr, ranges)
 
     def _fold_predicate(self, name: str, args: tuple[Any, ...]) -> Any:
-        """Under a partition's replays: a comparison of an index expression
-        with a constant decided by the piece's range, and the logic and
-        selects on it, record as constants (the piece's loads lose their
-        predicate; a dead arm is never emitted). Undecided ones stay."""
+        """A comparison of an index expression with a constant decided by
+        the vars' ranges (a piece's range under a partition's replays), and
+        the logic and selects on it, record as constants (the loads lose
+        their predicate; a dead arm is never emitted). Undecided ones stay."""
         lw = self.lw
         if name in ("index_expr", "value_expr"):
             out = lw.op(self.region, name, args, {})
@@ -442,6 +452,8 @@ class _Recorder(DefaultHandler):
         if name in ("lt", "le", "gt", "ge", "eq", "ne") and len(args) == 2:
             x, y = self._bounds(args[0]), self._bounds(args[1])
             if x is None or y is None:
+                return None
+            if not self.partitioned and not (x.is_singleton() and y.is_singleton()):
                 return None
             decided = {
                 "lt": (x.upper < y.lower, x.lower >= y.upper),
@@ -582,14 +594,19 @@ class _Recorder(DefaultHandler):
                     or should_unwrap_unspec_arg(arg.args[1])
                 ):
                     direct = False
-        if self.partitioned and isinstance(self.lw.expr_of.get(mask), bool):
+        if self.folding and isinstance(self.lw.expr_of.get(mask), bool):
             if self.lw.expr_of[mask]:
                 return body()  # the piece is inside the mask: no predicate
+            # outside it: the body never runs (its loads are not reads of this
+            # kernel), the value is `other`: a direct body's load dtype, else
+            # the dtype `other` spells (TritonKernel's full(other) tile)
             if direct:
-                # outside it: the body's load never happens, the value is `other`
                 (node,) = outs
                 dtype = V.graph.get_dtype(node.args[0].args[1])
-                return self._default("constant", (other, dtype), {})
+            else:
+                of_other = {bool: torch.bool, int: torch.int64}
+                dtype = of_other.get(type(other), torch.float32)
+            return self._default("constant", (other, dtype), {})
         pred = self.conj([mask, self.pred])
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
@@ -641,6 +658,7 @@ class _Recorder(DefaultHandler):
         lw = self.lw
         index = self.canon(index)
         name = self.leaf.member.renamed_reads.get(name, name)
+        lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
         defined = lw.defs.get(name)
         reload = False
         if defined is not None and defined[2] not in self.region.chain():
@@ -847,21 +865,21 @@ class _Recorder(DefaultHandler):
         if not splittable(rtype):
             raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
         parts_each, slots = [], []
+        lane_dims = OrderedSet(lw.real.indices[a].dim for a in lw.kernel.lane_reduced)
         for h in his:
             chunk = lw.prog.chunk_of(h.dim)
             if chunk is None:
-                parts_each.append(h.length)
-                slots.append(h.sym)
-        lane_dims = OrderedSet(lw.real.indices[a].dim for a in lw.kernel.lane_reduced)
-            else:
-                n = V.graph.sizevars.simplify((h.dim.extent + chunk - 1) // chunk)
-                parts_each.append(n)
                 if h.dim not in lane_dims:
                     # the split spelling's level is its chunked grid dim; a
                     # bare level elsewhere has no slot
                     raise NotImplementedError(
                         f"schedule_tree: partial over unchunked {h.dim}"
                     )
+                parts_each.append(h.length)
+                slots.append(h.sym)
+            else:
+                n = V.graph.sizevars.simplify((h.dim.extent + chunk - 1) // chunk)
+                parts_each.append(n)
                 slots.append(FloorDiv(lw.real.indices[h.dim.name].sym, chunk))
         if lw.kernel.finalize.get("chunk") == "node":
             if len(his) != 1 or lw.prog.chunk_of(his[0].dim) is None:

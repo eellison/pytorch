@@ -2966,7 +2966,6 @@ def fuse_candidates(
         raise AssertionError(f"{snodes[0].get_name()}: no device")
     realized: list[tuple[Candidate, Realized]] = []
     whys: list[str] = []
-    sms = DeviceProperties.create(device).multi_processor_count
     # a move's cut of the members first (the peel: a looped piecewise row cut
     # so its largest piece is one tile, which then shares its domain with a
     # pointwise member over the row), then the members whole; the decision
