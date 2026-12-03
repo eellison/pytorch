@@ -10,6 +10,7 @@ A mismatch is a wrong input of the decision, named.
 
 from __future__ import annotations
 
+import base64
 import glob
 import itertools
 import math
@@ -117,7 +118,47 @@ def ttgir_text(autotuner: Any, launcher: Any) -> str:
     name = autotuner.fn.__name__
     root = os.path.expanduser(os.environ.get("TRITON_CACHE_DIR", "~/.triton/cache"))
     files = glob.glob(os.path.join(root, "*", name + ".ttgir"))
-    return open(max(files, key=os.path.getmtime)).read() if files else ""
+    if not files:
+        return ""
+    # the artifact of the launcher's own compiled kernel: the cache keeps
+    # one directory per compiled config, named by the base32 of the
+    # kernel's sha256 (Inductor's launcher carries it as cache_hash, the
+    # compile result's kernel as hash); the newest file is some config's
+    # (Q2b's losing R0_BLOCK 2048 candidate read as the winner, x16 on a
+    # 2.5 TB/s kernel)
+    digests = [getattr(launcher, "cache_hash", None)]
+    for r in autotuner.compile_results:
+        if getattr(r, "config", None) is launcher.config:
+            digests.append(getattr(getattr(r, "kernel", None), "hash", None))
+    for digest in digests:
+        if not isinstance(digest, str) or len(digest) != 64:
+            continue
+        try:
+            folder = base64.b32encode(bytes.fromhex(digest)).decode().rstrip("=")
+        except ValueError:
+            continue
+        hit = [f for f in files if os.path.basename(os.path.dirname(f)) == folder]
+        if hit:
+            return open(hit[0]).read()
+    # else the config's blocks: every tl.arange(0, BLOCK) is a make_range
+    # whose end is that block, so an artifact with every block the config
+    # names, and no other make_range end beyond them, is the config's
+    blocks = OrderedSet(
+        [int(v) for k, v in launcher.config.kwargs.items() if k.endswith("BLOCK")]
+    )
+    matched = []
+    for f in files:
+        text = open(f).read()
+        ends = OrderedSet(
+            [int(e) for e in re.findall(r"tt\.make_range \{end = (\d+)", text)]
+        )
+        if (
+            blocks
+            and blocks <= ends | OrderedSet([1])
+            and ends <= blocks | OrderedSet([1])
+        ):
+            matched.append(text)
+    return matched[0] if len(matched) == 1 else ""
 
 
 def ttgir_accesses(text: str) -> list[dict[str, Any]]:
@@ -197,8 +238,9 @@ def warp_sectors(
     lay = access["layout"]
     spt, tpw, order = lay["sizePerThread"], lay["threadsPerWarp"], lay["order"]
     n = len(spt)
-    if not order or len(tpw) != n:
-        return 1.0
+    if not order or len(tpw) != n or any(a >= n for a in syms):
+        access["unbound"] = [f"layout rank {n} for axes {sorted(syms)}"]
+        return None
     itemsize = _ITEMSIZE.get(access["dtype"])
     if itemsize is None:
         return None
@@ -207,20 +249,41 @@ def warp_sectors(
     unbound = [
         sym for sym in index.free_symbols if sym not in known and sym not in uniform
     ]
-    access["unbound"] = unbound
-    if unbound or any(
-        not (ix.divisor.is_number and ix.length.is_number)
+    symbolic = [
+        f"{ix.sym}: {ix.divisor} % {ix.length}"
         for axis in syms.values()
         for ix in axis
-    ):
+        if not (ix.divisor.is_number and ix.length.is_number)
+    ]
+    access["unbound"] = unbound + symbolic
+    if unbound or symbolic:
         # a size symbol the layout does not bind: no reading (the zero that
         # stood in for it read i * stride as one sector); a loop dim's or a
         # scalar grid dim's index is one value for the whole instruction and
         # reads as 0
         return None
     index = index.subs(dict.fromkeys(uniform, 0))
-    vec = spt[order[0]]
-    regs = [range(spt[a]) if a != order[0] else range(1) for a in range(n)]
+    fast = order[0]
+
+    def address(point: dict[int, int]) -> Any:
+        elem = {}
+        for a in range(n):
+            for ix in syms.get(a, []):
+                elem[ix.sym] = (point.get(a, 0) // int(ix.divisor)) % int(ix.length)
+        return index.subs(elem)
+
+    # a thread's sizePerThread along the fastest axis is one vector
+    # instruction only when the address runs contiguous along that axis
+    # (the backend vectorizes on pointer contiguity, Astra); along a strided
+    # axis each register element is its own instruction (Q2b: 8 rows a
+    # thread along r0_ at 8 KB apart read as one 16-sector vector, x16)
+    a0, a1 = address({}), address({fast: 1})
+    if not (a0.is_number and a1.is_number):
+        return None
+    vec = spt[fast] if int(a1 - a0) == 1 else 1
+    regs = [
+        range(spt[a]) if not (a == fast and vec > 1) else range(1) for a in range(n)
+    ]
     total_sectors = 0.0
     total_bytes = 0.0
     for reg in itertools.product(*regs):
@@ -232,12 +295,11 @@ def warp_sectors(
                 coord[a] = rem % tpw[a]
                 rem //= tpw[a]
             for v in range(vec):
-                elem = {}
-                for a in range(n):
-                    e = coord[a] * spt[a] + (v if a == order[0] else reg[a])
-                    for ix in syms.get(a, []):
-                        elem[ix.sym] = (e // int(ix.divisor)) % int(ix.length)
-                addr = index.subs(elem)
+                point = {
+                    a: coord[a] * spt[a] + (v if (a == fast and vec > 1) else reg[a])
+                    for a in range(n)
+                }
+                addr = address(point)
                 if not addr.is_number:
                     return None
                 sectors.add(int(addr) * itemsize // 32)
@@ -272,17 +334,27 @@ def emitted_amps(record: Any, autotuner: Any, launcher: Any) -> dict[str, float]
             return positional[n] if n < len(positional) else None
         return arg
 
-    axis_of = {d[0]: int(d[3]) for d in dims}
-    syms: dict[int, list[Any]] = {}
-    # the index symbols of dims with no tensor axis (loops, a scalar grid):
-    # one value per instruction
-    uniform: OrderedSet[Any] = OrderedSet()
-    for ix in prog.indices:
-        a = axis_of.get(ix.dim.name)
-        if a is not None:
-            syms.setdefault(a, []).append(ix)
-        else:
-            uniform.add(ix.sym)
+    # the tensor axes as the realization numbers them; a dim the launcher's
+    # config blocks at 1 (YBLOCK 1) Triton may keep as a size-1 axis (Q2b's
+    # winner: tensor<1x64x32>) or fold away (a candidate of the same kernel
+    # compiled rank 2): the layout's rank says which, per access
+    kwargs = getattr(getattr(launcher, "config", None), "kwargs", {}) or {}
+    full = sorted(dims, key=lambda d: int(d[3]))
+    kept = [d for d in full if kwargs.get(f"{d[0].upper()}BLOCK", 2) != 1]
+
+    def bind(order: list[Any]) -> tuple[dict[int, list[Any]], OrderedSet[Any]]:
+        axis_of = {d[0]: i for i, d in enumerate(order)}
+        syms: dict[int, list[Any]] = {}
+        uniform: OrderedSet[Any] = OrderedSet()  # loops, a scalar grid, a folded axis
+        for ix in prog.indices:
+            a = axis_of.get(ix.dim.name)
+            if a is not None:
+                syms.setdefault(a, []).append(ix)
+            else:
+                uniform.add(ix.sym)
+        return syms, uniform
+
+    by_rank = {len(full): bind(full), len(kept): bind(kept)}
     spelling: dict[str, Any] = {}
     for stmt in walk(prog.body):
         if isinstance(stmt, (Load, Store)) and stmt.buf.name not in spelling:
@@ -294,6 +366,8 @@ def emitted_amps(record: Any, autotuner: Any, launcher: Any) -> dict[str, float]
         buf = record.args.get(name) if name else None
         if buf is None or buf not in spelling:
             continue
+        rank = len(acc["layout"]["sizePerThread"])
+        syms, uniform = by_rank.get(rank, by_rank[len(full)])
         probe = {**acc, "uniform": uniform}
         amp = warp_sectors(spelling[buf], syms, probe)
         if amp is None:
