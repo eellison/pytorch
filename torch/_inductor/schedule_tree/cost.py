@@ -572,14 +572,63 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
 STREAM_ROUND_ERROR = 1.0e-6 / STREAM_ROUND_SECONDS
 
 
-def unsure(base: list[KernelCost], cand: KernelCost, dev: Device) -> list[str]:
-    """The terms the decision is not sure of (the arbiter's band, plan 4b'):
-    a decision that flips when one term moves by its declared error is
+def predicted_ratio(base: list[KernelCost], cand: KernelCost, dev: Device) -> float:
+    """The candidate's predicted time against the sides', in bytes at the
+    bandwidth: each side at its bytes (its wave factor in) or its round
+    trips, whichever is longer (`time_bytes`), plus the launches the
+    candidate saves; the candidate at its bytes or its round trips plus
+    what it adds (partials, finalizes, issue beyond the sides, its own
+    extra launches), as fusion_decision prices them. Below 1 the candidate
+    is predicted faster."""
+    d = fusion_decision(base, cand, dev)
+    launches = len(base) - 1 - sum(k.epilogue for k in base)
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
+    mine = max(d.bytes, latency_bytes(cand, dev)) + d.added
+    return mine / max(sides, 1.0)
+
+
+def unsure(
+    base: list[KernelCost],
+    cand: KernelCost,
+    dev: Device,
+    *,
+    plan_change: bool = False,
+    symbolic: bool = False,
+    novel: bool = False,
+) -> list[str]:
+    """The arbiter's band (plan 4b', Elias): one quantity, the predicted
+    time ratio of the candidate to the sides, unsure inside the model's
+    error band either way (1 / MARGIN to MARGIN; MARGIN now, the band
+    calibrated from the arbiter's feedback later), and the effects the
+    model does not represent, named by the caller: a storage or in-place
+    plan change, symbolic shapes, a candidate kind with no history. [] when
+    the ratio is outside the band and nothing else is flagged, or when a
+    hard guard declines on its own (an amplified stream or a spilling tile
+    is not a close call). The per-term breakdown is `unsure_terms`, for the
+    feedback record only."""
+    d = fusion_decision(base, cand, dev)
+    if any(f.startswith(("amplification", "state")) for f in d.failed):
+        return []
+    out = []
+    ratio = predicted_ratio(base, cand, dev)
+    if 1 / MARGIN <= ratio <= MARGIN:
+        out.append(f"ratio {ratio:.2f}")
+    if plan_change:
+        out.append("plan change")
+    if symbolic:
+        out.append("symbolic shapes")
+    if novel:
+        out.append("no history")
+    return out
+
+
+def unsure_terms(base: list[KernelCost], cand: KernelCost, dev: Device) -> list[str]:
+    """The terms the decision is not sure of, for the feedback record: a
+    decision that flips when one term moves by its declared error is
     confounded, the terms disagreeing inside their errors; the names of the
     terms that flip it, [] when none does (or the guards decline it on
-    their own: an amplified store or a spilling tile is not a close call).
-    Each term is moved on the candidate against the sides as priced: the
-    bytes and the wave factor by MARGIN (the sides' way and the
+    their own). Each term is moved on the candidate against the sides as
+    priced: the bytes and the wave factor by MARGIN (the sides' way and the
     candidate's), the stream round trip by its measured spread, the re-read
     charge from the L2 rate to DRAM, the issue price by MARGIN."""
     d0 = fusion_decision(base, cand, dev)

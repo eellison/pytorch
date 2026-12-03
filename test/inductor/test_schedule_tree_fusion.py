@@ -1822,11 +1822,15 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost._components(None), 0)
 
     def test_cost_unsure_band(self):
-        # the arbiter's band (plan 4b'): a decision that flips when one term
-        # moves by its declared error is confounded, named by the terms that
-        # flip it; a clear win is sure, a candidate under a wave that wins on
-        # bytes and loses on the wave factor is unsure on both, a kernel the
-        # amplification guard declines is no close call
+        # the arbiter's band (plan 4b', Elias): one quantity, the predicted
+        # time ratio of the candidate to the sides, unsure inside the
+        # model's error band either way; a clear win is sure, a close
+        # candidate and a candidate under a wave (its wave factor in its
+        # predicted time) are unsure by the ratio, a starved stream by its
+        # round trips, a kernel the amplification guard declines is no
+        # close call; the effects the model does not represent are the
+        # caller's flags; the per-term breakdown (unsure_terms) is the
+        # feedback record's
         mb = 2**20
         dev = cost.Device(132, 60 * mb)
 
@@ -1848,15 +1852,33 @@ class TestScheduleTreeFusion(TestCase):
             )
 
         base = [kernel(1056, {"x": 32}, {"y": 32}), kernel(1056, {"y": 32}, {"z": 32})]
-        self.assertEqual(cost.unsure(base, kernel(1056, {"x": 32}, {"z": 32}), dev), [])
-        close = kernel(1056, {"x": 32}, {"z": 32, "w": 40})
-        self.assertEqual(cost.unsure(base, close, dev), ["bytes"])
+        clear = kernel(1056, {"x": 32}, {"z": 32})
+        self.assertLess(cost.predicted_ratio(base, clear, dev), 1 / cost.MARGIN)
+        self.assertEqual(cost.unsure(base, clear, dev), [])
+        band = (1 / cost.MARGIN, cost.MARGIN)
+
+        def in_band(k):
+            r = cost.predicted_ratio(base, k, dev)
+            self.assertTrue(band[0] <= r <= band[1], r)
+            return [f"ratio {r:.2f}"]
+
+        close = kernel(1056, {"x": 32}, {"z": 32, "w": 48})
+        self.assertEqual(cost.unsure(base, close, dev), in_band(close))
+        self.assertEqual(cost.unsure_terms(base, close, dev), ["bytes"])
         under = kernel(64, {"x": 32}, {"z": 32})
-        self.assertEqual(cost.unsure(base, under, dev), ["bytes", "waves"])
-        # a starved stream (one warp, 1 KB steps): the round trip's spread
-        # decides it
+        self.assertEqual(cost.unsure(base, under, dev), in_band(under))
+        self.assertEqual(cost.unsure_terms(base, under, dev), ["bytes", "waves"])
+        # a starved stream (one warp, 1 KB steps) predicted a clear win on
+        # its bytes: sure by the one band (the round trip's spread, which
+        # the breakdown names, is the band's calibration to come)
         starved = kernel(1056, {"x": 32}, {"z": 32}, realized_warps=1, step_bytes=1024)
-        self.assertIn("latency", cost.unsure(base, starved, dev))
+        self.assertLess(cost.predicted_ratio(base, starved, dev), band[0])
+        self.assertEqual(cost.unsure(base, starved, dev), [])
+        self.assertIn("latency", cost.unsure_terms(base, starved, dev))
+        flags = cost.unsure(
+            base, clear, dev, plan_change=True, symbolic=True, novel=True
+        )
+        self.assertEqual(flags, ["plan change", "symbolic shapes", "no history"])
         amplified = cost.KernelCost(
             "k",
             {"x": (32 * mb, 1.0)},
