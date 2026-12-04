@@ -1953,6 +1953,28 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, fn(x, w))
         self.assertIn("size_hints={'y': 2048, 'x': 4096}", "\n".join(codes))
 
+    def test_retile_transposed_copy_kept_1d(self):
+        # a lone transposed copy Inductor keeps 1-D (triton.max_tiles=1; the
+        # catalog agent's fuzz row): the 1-D load requests a sector per
+        # element, the 2-D tiling coalesces it. retile priced the two the
+        # same (46.6 us both) because Inductor's tiling names r0_ = 1 on a
+        # pointwise kernel and that read as a tiled reduction, whose y group
+        # is no lane; measured 33.0 us 1-D against 14.2 us 2-D
+        x = torch.randn(1024, 4096, device=GPU_TYPE)
+
+        def fn(x):
+            return x.t().contiguous()
+
+        with inductor_config.patch(
+            {"triton.schedule_tree_mode": "take_all", "triton.max_tiles": 1}
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(out, fn(x))
+        self.assertIn("size_hints={'y': 4096, 'x': 1024}", "\n".join(codes))
+        recs = fusion.shadow_log[self._shadow_start :]
+        rec = next(r for r in recs if r.status != "fallback")
+        self.assertTrue(any(m.startswith("retile:") for m in rec.moves), rec.moves)
+
     def test_retile_keeps_inductor_tiled_reduction(self):
         # a permuted view reshaped into a reduction's rows: Inductor's view
         # lowering keeps the two digits apart and tiles y x x x r itself, and
