@@ -30,11 +30,13 @@ shapes.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import itertools
 import math
 import os
+from collections.abc import Iterator
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -427,14 +429,36 @@ def critical_path_bytes(k: KernelCost, dev: Device) -> float:
     once) times a program's trips, each the fixed trip cost plus the
     resident programs' steps at what they stream together (their CTA
     bandwidths, no more than the SM's share). 0 while CRITICAL_PATH is off."""
-    if not CRITICAL_PATH or k.programs <= 0 or not k.step_bytes:
+    if not (CRITICAL_PATH or _shadow_chain) or k.programs <= 0 or not k.step_bytes:
         return 0.0
     warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
     per_sm = min(resident_per_sm(k, dev), max(1, -(-k.programs // dev.sms)))
-    waves = math.ceil(k.programs / max(1, dev.sms * per_sm))
-    streamed = min(SM_SHARE_BANDWIDTH, per_sm * cta_bandwidth(warps))
-    trip = TRIP_FIXED_SECONDS + per_sm * k.step_bytes / streamed
-    return waves * k.trips * trip * BANDWIDTH
+    rounds = math.ceil(k.programs / max(1, dev.sms * per_sm))
+    # one program's own chain: its trips, once per pass (a looped
+    # generalized kernel opens one nest per reduction level over the same
+    # range), each the fixed cost plus its step at what one CTA streams;
+    # the programs resident together overlap their chains (a round takes
+    # one chain), and where their streams add up to more than the SM's
+    # share the bytes term is the longer one
+    trip = TRIP_FIXED_SECONDS + k.step_bytes / cta_bandwidth(warps)
+    return rounds * k.trips * k.phases * trip * BANDWIDTH
+
+
+_shadow_chain = False
+
+
+@contextlib.contextmanager
+def shadow_chain() -> Iterator[None]:
+    """Price with the per-program chain on, for the shadow verdict the
+    decision records beside its own (the term is off until the held-out
+    run reads those verdicts)."""
+    global _shadow_chain
+    prev = _shadow_chain
+    _shadow_chain = True
+    try:
+        yield
+    finally:
+        _shadow_chain = prev
 
 
 def time_bytes(k: KernelCost, dev: Device) -> float:

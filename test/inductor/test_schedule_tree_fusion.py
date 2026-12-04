@@ -3528,6 +3528,52 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost._components("sum"), 1)
         self.assertEqual(cost._components(None), 0)
 
+    def test_cost_chain_is_rounds_of_one_programs_trips(self):
+        # plan 3aa group B, shadowed: a program's chain is its trips, once per
+        # pass, each the fixed trip cost plus its step at one CTA's bandwidth;
+        # the residents overlap, so the kernel pays rounds = programs over
+        # the resident programs. 128 programs x 14 trips of 16.6 KB at 16
+        # warps (mean_var_mean_dfa4): one round, 14 x (0.2 us + 16.6 KB /
+        # 15.5 GB/s) = 17.8 us of chain against 7 us of bytes; 2048 programs
+        # of 28 short trips (T6) are one round of 6 us under 44 of bytes. Off
+        # unless CRITICAL_PATH or the shadow context says so.
+        dev = cost.Device(132, 60 * 2**20)
+        mb = 2**20
+        few = cost.KernelCost(
+            "k",
+            {"x": (15 * mb, 1.0)},
+            {},
+            128,
+            live=3,
+            realized_tile=4096,
+            realized_warps=16,
+            trips=14,
+            step_bytes=16.6 * 1024,
+        )
+        many = dataclasses.replace(
+            few, loads={"x": (96 * mb, 1.0)}, programs=2048, trips=28, step_bytes=3072.0
+        )
+        self.assertEqual(cost.critical_path_bytes(few, dev), 0.0)
+        with cost.shadow_chain():
+            chain = cost.critical_path_bytes(few, dev) / cost.BANDWIDTH
+            self.assertAlmostEqual(
+                chain * 1e6, 14 * (0.2 + 16.6 * 1024 / 15.5e3), delta=0.5
+            )
+            self.assertGreater(
+                cost.time_bytes(few, dev), 2 * cost.total_bytes(few, dev)
+            )
+            self.assertEqual(
+                cost.time_bytes(many, dev),
+                cost.total_bytes(many, dev) * cost.wave(many, dev),
+            )
+            # a looped generalized kernel walks its trips once per pass
+            passes = dataclasses.replace(few, phases=3)
+            self.assertAlmostEqual(
+                cost.critical_path_bytes(passes, dev),
+                3 * cost.critical_path_bytes(few, dev),
+            )
+        self.assertEqual(cost.critical_path_bytes(few, dev), 0.0)
+
     def test_cost_read_back_slab_times_resident_programs(self):
         # the on-chip credit for a buffer stored and read back in one kernel
         # is decided on the program's slab times the programs resident at
@@ -3592,6 +3638,8 @@ class TestScheduleTreeFusion(TestCase):
         ]
         self.assertTrue(rejected, logs.output)
         self.assertIn("re-reads 96.0 MB from DRAM), 256 programs", rejected[0])
+        # the shadowed chain's verdict rides along for the held-out run
+        self.assertIn("[chain shadow: decline", rejected[0])
 
     def test_cost_unsure_band(self):
         # the arbiter's band (plan 4b', Elias): one quantity, the predicted
