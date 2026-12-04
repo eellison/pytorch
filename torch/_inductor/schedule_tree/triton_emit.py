@@ -1625,6 +1625,16 @@ class Emitter:
             if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
         )
         spans.update(d for d in self.p.index_dims(s.index) if k.axis[d] is not None)
+        # and a dim only the mask spans (a replicated member's owner predicate
+        # `x == 0` over a store addressed by r alone): the pointer must take
+        # the mask's shape too, else Triton refuses the store
+        mask_v = None if s.mask is None else self.val[s.mask]
+        if mask_v is not None and getattr(mask_v, "shape", None) is not None:
+            spans.update(
+                d
+                for d in self.p.dims
+                if k.axis[d] is not None and str(mask_v.shape[k.axis[d]]) != "1"
+            )
         saved = k.active
         if k.parity:
             # as TritonKernel: a store inside the reduction sees every tree (an
