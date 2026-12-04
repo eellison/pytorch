@@ -1481,6 +1481,8 @@ class Timing:
     # replayed under events: GPU time, no host enqueue in the sample) or
     # "do_bench" (events around the Python launches: the fallback)
     instrument: str = "do_bench"
+    # why the replay was unavailable when the instrument is do_bench
+    fallback_reason: str = ""
     # the input slots re-written before each replay (0: no rewrite, the
     # signatures did not parse or the sequence reads nothing)
     rewrite_inputs: int = 0
@@ -1490,7 +1492,8 @@ def _as_timing(res: Any) -> Timing:
     if isinstance(res, Timing):
         return res
     ms, spills, *rest = res  # a test's timer: (ms, spills[, aborted])
-    return Timing(ms, spills, bool(rest and rest[0]))
+    # a mocked timer stands for the measurement itself
+    return Timing(ms, spills, bool(rest and rest[0]), instrument="graph_replay")
 
 
 @dataclasses.dataclass
@@ -1963,16 +1966,21 @@ def _time_sequence(
                 return fn() if reset is not None else 0.0
 
             instrument = "do_bench"
+            fallback_reason = ""
 
             def timed(reps: int, short: bool) -> float:
                 """GPU time of the sequence: the replay, else do_bench (a
                 sequence that does not capture: a device without graphs, an
                 unsupported op), the restore's own cost taken out there."""
-                nonlocal instrument
+                nonlocal instrument, fallback_reason
                 # the replay is for the sequence modules this file generates
                 # (they carry INPUTS / snapshot / rewrite); any other callable
                 # (a test's host-side fake) is timed as before
-                if device.type == "cuda" and hasattr(mod, "snapshot"):
+                if device.type != "cuda":
+                    fallback_reason = f"no CUDA graphs on {device.type}"
+                elif not hasattr(mod, "snapshot"):
+                    fallback_reason = "not a generated sequence module"
+                else:
                     try:
                         ms = _replay_ms(mod, args, reset, device, reps)
                         instrument = "graph_replay"
@@ -1980,6 +1988,7 @@ def _time_sequence(
                     except Exception as e:
                         if _poisons_context(e):
                             raise
+                        fallback_reason = f"{type(e).__name__}: {str(e)[:120]}"
                         log.debug(
                             "schedule_tree: arbiter: replay unavailable (%s): do_bench",
                             e,
@@ -2017,6 +2026,7 @@ def _time_sequence(
                         aborted=True,
                         kernels=_kernel_stats(autotuners),
                         instrument=instrument,
+                        fallback_reason=fallback_reason,
                         rewrite_inputs=n_inputs,
                     )
             run()  # compiles and autotunes the survivors
@@ -2048,6 +2058,7 @@ def _time_sequence(
         _max_spills(autotuners),
         kernels=_kernel_stats(autotuners),
         instrument=instrument,
+        fallback_reason=fallback_reason,
         rewrite_inputs=n_inputs,
     )
 
@@ -2175,6 +2186,39 @@ def arbitrate(
         return Arbitration(None, {}, {}, why)
     for a in admitted[1:]:
         timings[a.name] = measure(a, ARBITER_ABORT * t_default)
+    # a decision is made on one instrument: a sequence timed by do_bench (the
+    # replay unavailable: a capture the device or the kernels refused) is
+    # logged for the record but never compared, since do_bench times the
+    # host's enqueue for short sequences (the launch-count bias the replay
+    # removed) and two instruments do not compare; the default stands
+    not_replayed = [
+        a
+        for a in admitted
+        if timings[a.name].ms != float("inf")
+        and timings[a.name].instrument != "graph_replay"
+    ]
+    if not_replayed:
+        reasons = "; ".join(
+            f"{a.name}: {timings[a.name].fallback_reason or 'do_bench'}"
+            for a in not_replayed
+        )
+        why = f"arbiter: unmeasurable: replay unavailable ({reasons}): {default.name} stands"
+        log.debug("schedule_tree: %s", why)
+        _record_decision(
+            st,
+            reason,
+            unsure,
+            alternatives,
+            admitted,
+            timings,
+            None,
+            "unmeasurable",
+            why,
+        )
+        st["wall_s"] += time.time() - t_start
+        times = {n: t.ms for n, t in timings.items()}
+        spills = {n: t.spills for n, t in timings.items()}
+        return Arbitration(None, times, spills, why, timings)
     eligible = [
         a
         for a in admitted
@@ -2188,8 +2232,12 @@ def arbitrate(
     if chosen is not default:
         # bracket: the default once more after the candidates; a baseline
         # that moved beyond the noise names interference, and stands
-        again = _as_timing(_time_sequence(scheduler, default.launches, device, None)).ms
-        if again == float("inf") or abs(again - t_default) > ARBITER_NOISE * min(
+        again_t = _as_timing(_time_sequence(scheduler, default.launches, device, None))
+        again = again_t.ms
+        if again_t.instrument != "graph_replay" and again != float("inf"):
+            unstable = f"{default.name} re-timed without the replay ({again_t.fallback_reason or 'do_bench'}): unmeasurable, it stands"
+            chosen = default
+        elif again == float("inf") or abs(again - t_default) > ARBITER_NOISE * min(
             again, t_default
         ):
             unstable = f"{default.name} re-timed {again * 1e3:.1f} us against {t_default * 1e3:.1f}: unstable, it stands"
@@ -2353,6 +2401,9 @@ def _record_decision(
                 "failed": timings[a.name].failed if a.name in timings else "",
                 "kernels": timings[a.name].kernels if a.name in timings else [],
                 "instrument": timings[a.name].instrument if a.name in timings else None,
+                "fallback_reason": timings[a.name].fallback_reason
+                if a.name in timings
+                else None,
                 "rewrite_inputs": timings[a.name].rewrite_inputs
                 if a.name in timings
                 else None,

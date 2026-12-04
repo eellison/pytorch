@@ -594,6 +594,55 @@ class TestScheduleTreeFusion(TestCase):
         ):
             return fusion.arbitrate(self._FakeSched(), alts)
 
+    def test_arbiter_keeps_the_default_when_a_sequence_was_not_replayed(self):
+        # a sequence the replay could not capture is timed by do_bench for the
+        # record, and a decision is never made on it: do_bench times the host's
+        # enqueue for short sequences (the launch-count bias the replay
+        # removed) and two instruments do not compare. The candidate's
+        # do_bench time is the faster one; the default stands, the record says
+        # "unmeasurable" with the reason and both times
+        import json
+        import tempfile
+
+        feedback = os.path.join(tempfile.mkdtemp(), "arbiter.jsonl")
+        alts = [
+            fusion.Alternative(n, [fusion.Launch(n, [], [])], pred)
+            for n, pred in (("inductor", 1.0), ("fuse", 0.5))
+        ]
+
+        def timer(scheduler, launches, device, bound=None):
+            if launches[0].src == "fuse":
+                return fusion.Timing(
+                    0.5, 0, fallback_reason="RuntimeError: capture refused"
+                )
+            return fusion.Timing(1.0, 0, instrument="graph_replay")
+
+        cfg = {
+            "triton.schedule_tree_arbiter": True,
+            "triton.schedule_tree_arbiter_budget": 100,
+            "triton.schedule_tree_arbiter_log": feedback,
+        }
+        with (
+            V.set_graph_handler(_FakeGraph()),
+            inductor_config.patch(cfg),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            arb = fusion.arbitrate(self._FakeSched(), alts)
+        self.assertIsNone(arb.chosen)
+        self.assertIn(
+            "unmeasurable: replay unavailable (fuse: RuntimeError: capture refused)",
+            arb.why,
+        )
+        self.assertEqual(arb.times_ms, {"inductor": 1.0, "fuse": 0.5})
+        recs = [json.loads(ln) for ln in open(feedback)]
+        decision = next(r for r in recs if r["kind"] == "decision")
+        self.assertEqual(decision["disposition"], "unmeasurable")
+        self.assertIsNone(decision["chosen"])
+        by_name = {a["name"]: a for a in decision["alternatives"]}
+        self.assertEqual(by_name["fuse"]["instrument"], "do_bench")
+        self.assertEqual(by_name["fuse"]["time_ms"], 0.5)
+        self.assertEqual(by_name["inductor"]["instrument"], "graph_replay")
+
     def test_arbiter_deterministic_choice(self):
         # the fastest wins
         arb = self._arbitrate(
@@ -1558,6 +1607,7 @@ class TestScheduleTreeFusion(TestCase):
                             "n_spills": 0,
                         }
                     ],
+                    instrument="graph_replay",  # a mocked timer stands for the measurement
                 )
 
             with (
