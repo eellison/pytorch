@@ -6132,6 +6132,24 @@ class TestScheduleTreeLegality(TestCase):
             self.assertTrue(cmp.leq(2 * FloorDiv(s, 2), s))
             self.assertFalse(cmp.leq(s, 2 * FloorDiv(s, 2)))
 
+    def test_pair_key_folds_slice_offsets(self):
+        # a tower's slice offset is folded to its alignment class; sizes
+        # under a function and coefficients stay
+        fold = fusion._fold_offsets
+        self.assertEqual(
+            fold("index0 = 240768*p0 + p1 + 1024"), "index0 = 240768*p0 + p1 + 0"
+        )
+        self.assertEqual(
+            fold("index1 = 30818304*p0 + p1 + 240768*p2 + 512"),
+            "index1 = 30818304*p0 + p1 + 240768*p2 + 0",
+        )
+        self.assertEqual(fold("index2 = p1 + 1536 + 7"), "index2 = p1 + 0 + 7")
+        self.assertEqual(
+            fold("index3 = 64*ModularIndexing(p0 + 256, 1, 256) + 2048"),
+            "index3 = 64*ModularIndexing(p0 + 256, 1, 256) + 0",
+        )
+        self.assertEqual(fold("var_ranges = {p0: 2048}"), "var_ranges = {p0: 2048}")
+
     def test_cmp_relax_admissible_substitutions(self):
         with V.set_graph_handler(_FakeGraph()):
             cmp = Cmp()

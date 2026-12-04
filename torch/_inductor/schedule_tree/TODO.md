@@ -59,14 +59,14 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    declined reuses its decline (fusion._pair_key), and Cmp memoizes its
    symbolic questions per graph; heavyweight_ctr_instagram full_graph_003's
    post-pass went 232 s -> 10 s (compile 282 -> 59 s against 53 s off).
-   Still open: the post-pass re-plans every window pair after each taken
-   fusion (a worklist would re-plan only the fused node's window), and a
-   taken plan's structure is not reused across identical towers (a plan is
-   its nodes'; a structural plan template would need re-binding).
-6. Correctness fixes from the BetterBenchmark sweep (`eellison/st-bbfix`):
-   split-reduction workspace store indexing, 3D pointwise grid without ZBLOCK,
-   a column-sum finalize producing wrong values, an illegal memory access,
-   load-mask mismatches.
+   Then: a pair of unchanged nodes is not re-planned after a taken fusion
+   (the identity set in fuse_post_pass), a tower's slice offset is folded
+   out of the pair key, and the cost model enumerates a step's sectors
+   once per access shape (ig_stories 003: the post-pass's 60%). Still
+   open: a taken plan's structure is not reused across identical towers
+   (a plan is its nodes'; a structural plan template would need
+   re-binding), and a tree kernel's autotune list compiled at first call
+   (omni_retrieval 037: a 13-entry list on one kernel, ~2 s over off).
 
 ## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
 
