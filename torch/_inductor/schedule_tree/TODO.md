@@ -70,12 +70,12 @@ Named declines the per-nest budgets do not replace; each goes when the
 arbiter (`eellison/st-arbiter`) prices the plan it holds back. No threshold
 is to be invented in their place.
 
-- `realization._realize_generalized_levels`: "N sibling levels of pointwise
-  members (no cost model)" (pointwise members on three or more sibling
-  levels). Lifted with per-nest scoping and the per-thread budget in place,
-  A_rope_packed_qkv went 106 -> 3985 us on the catalog's remote run
-  (st-cfg2 val1, 2026-12-02); no priced input explains it. The arbiter
-  prices a pointwise program over sibling tiles; the decline goes then.
+- `realization._realize_generalized_levels`'s "N sibling levels of pointwise
+  members (no cost model)" is gone (MIXORDER_FP_PLAN.md 3ag): A_rope with it
+  lifted is a 1.07x win on this tip (105.7 against 107.3 us); the 106 -> 3985
+  us of st-cfg2 val1 was a kernel-wide state price (262144 x live for tensors
+  of 8192 and 2048), which the per-value contract no longer charges. Its
+  other candidates are refused by the collapse rule or the estimate.
 - The serial-steps cap (> 1024 dependent loop steps per program) retired
   on the integration branch into the cost model's latency term
   (cost.py `latency_bytes`, GUARDS "latency"); T4b_Q4_row_col_fp8_minprog1
