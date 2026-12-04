@@ -82,6 +82,11 @@ def t6_rms_col(x, w):
     return (x * torch.rsqrt(x.pow(2).mean(1, keepdim=True)) * w).sum(0)
 
 
+def t6_rms_col_epilogue(x, w):
+    # the column sum's finalize with an epilogue Inductor fuses into it
+    return t6_rms_col(x, w) * 2 + 1
+
+
 def t6_softmax_col(x):
     return x.softmax(1).sum(0)
 
@@ -2992,6 +2997,29 @@ class TestScheduleTreeFusion(TestCase):
             for n in (16000, 100):  # ragged, and fewer rows than one chunk
                 alt = (args[0][:n], args[1])
                 self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    def test_node_form_refreshes_the_finalize_container(self):
+        # ig_stories_tray 003 under the wave-time predicate: the node form
+        # re-split a lowering-split pair in place (the finalize over 1024
+        # parts), but the finalize sat in one of Inductor's fused nodes with
+        # its epilogue, grouped at the lowering's 128 parts; Inductor's
+        # codegen of that container split the finalize's ranges against the
+        # stale group ("expected dynamic shapes when split fails"). Here the
+        # column sum's finalize carries a pointwise epilogue (x 2 + 1) that
+        # Inductor fuses into it; the node form is taken (32768 rows, a
+        # multiple of the chunk) and the container is rebuilt
+        args = (
+            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        fusion.shadow_log.clear()
+        cfn = torch.compile(t6_rms_col_epilogue, fullgraph=True)
+        out, codes = run_and_get_code(cfn, *args)
+        self._close(out, t6_rms_col_epilogue(*args), dict(rtol=1e-3, atol=1e-2))
+        tree = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(tree, [(r.status, str(r.why)[:80]) for r in fusion.shadow_log])
+        names = kernel_names(codes)
+        self.assertEqual(len(names), 2, names)
 
     @parametrize("rows", [32768, 30001])
     def test_t6_presplit_column_sum(self, rows):
