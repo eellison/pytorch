@@ -28,7 +28,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
@@ -1430,6 +1430,14 @@ class Emitter:
                 indexing.index
             )
             shape = k._broadcast_shape_with_masks(shape, indexing.mask_vars)
+            flat = None if k.parity else self._chain_flat(code, s, indexing)
+            if flat is not None:
+                flat_index, flat_mask = flat
+                flat_other = other if flat_mask != "None" else ""
+                line = (
+                    f"tl.reshape(tl.load({ptr} + ({flat_index}), {flat_mask}{ep}"
+                    f"{flat_other}), [{', '.join(map(str, shape))}])"
+                )
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
@@ -1470,6 +1478,81 @@ class Emitter:
         self.outside.add(v)  # TritonKernel.load's result_var (5425-5426)
         k.trace_ptr[name] = ptr
         k.record_op_trace("load", (name, index), {}, v)  # as CSEProxy.load
+
+    def _chain_flat(
+        self, code: IndentedBuffer, s: Load, indexing: Any
+    ) -> tuple[str, str] | None:
+        """A load dense across a chain of tile axes (stride 1 on d1, extent(d1)
+        on d2, ...; the axes adjacent in stride-descending order, each block
+        its power-of-two extent, so no tail): Triton's per-axis contiguity
+        sees only d1's run and vectorizes by it (a [X, 8, 2] bf16 tile loads
+        4 bytes a lane). Issued over the chain flattened onto d1's axis the
+        run is whole, and the tile is a register-only reshape of it (a
+        row-major split of a power-of-two axis stays a blocked layout).
+        Returns the flattened address and mask texts, or None."""
+        k, p = self.k, self.p
+        if k._load_mask is not None:
+            # a predicate's lanes are the tile's, not the flattened run's
+            return None
+        whole: dict[sympy.Symbol, Any] = {}
+        for ix, e in self.entry.items():
+            d = ix.dim
+            if (
+                k.axis[d] is None
+                or d in p.grid_dims
+                or p.is_loop(d)
+                or ix.divisor != 1
+                or ix.length != d.extent
+                or not d.extent.is_Integer
+                or not is_power_of_2(int(d.extent))
+            ):
+                continue
+            whole[e.symbol()] = d
+        # the prepared address (TritonKernel.indexing's simplification, the
+        # one index_str is printed from): its entries are the kernel's
+        address = indexing.index
+        syms = OrderedSet(whole)
+        if any(f.free_symbols & syms for f in address.atoms(FloorDiv, ModularIndexing)):
+            return None
+        addr = sympy.expand(address)
+        strides = []
+        for sym, d in whole.items():
+            st = addr.coeff(sym)
+            if addr.has(sym) and st.is_Integer and st > 0:
+                strides.append((int(st), d, sym))
+        strides.sort(key=lambda t: t[0])
+        chain: list[tuple[Any, sympy.Symbol]] = []
+        run = 1
+        for st, d, sym in strides:
+            if st != run or (chain and k.axis[d] != k.axis[chain[-1][0]] - 1):
+                break
+            chain.append((d, sym))
+            run *= int(d.extent)
+        if len(chain) < 2:
+            return None
+        ndim = k.triton_tensor_ndim()
+        axis = k.axis[chain[0][0]]
+        blocks = "*".join(self.block_name(d) for d, _ in chain)
+        shape = ["1"] * ndim
+        shape[axis] = blocks
+        brackets = ", ".join(":" if i == axis else "None" for i in range(ndim))
+        flat = k.cse.generate(
+            code,
+            f"tl.arange(0, {blocks})[{brackets}]",
+            dtype=torch.int32,
+            shape=tuple(shape),
+        )
+        subs: dict[sympy.Symbol, Any] = {sym: sympy.S.Zero for _, sym in chain}
+        subs[chain[0][1]] = sympy.Symbol(str(flat), integer=True, nonnegative=True)
+        # the chain's masks are whole (block == extent); the others are the
+        # tile's range-tree masks, which broadcast against the flattened run
+        own = OrderedSet(self.tree_of[d].mask_name() for d, _ in chain)
+        trees = OrderedSet(t.mask_name() for t in self.tree_of.values())
+        names = OrderedSet(n for m in indexing.mask_vars for n in str(m).split(" & "))
+        if names - trees:
+            return None
+        masks = sorted(names - own)
+        return k.index_to_str(address.xreplace(subs)), " & ".join(masks) or "None"
 
     def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
         """TritonKernel.indexing's masks for a load under a predicate against
