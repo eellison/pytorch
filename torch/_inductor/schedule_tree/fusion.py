@@ -33,6 +33,7 @@ from ..runtime.hints import DeviceProperties
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
+    init_group_node,
     MixOrderReduction,
     NodeUser,
     Scheduler,
@@ -526,6 +527,23 @@ def split_reduction_in_scheduler(
     return pnode
 
 
+def _refresh_container(snode: SchedulerNode) -> None:
+    """A node whose body the tree rewrote in place (the node form's re-split
+    of a lowering-split pair) may sit in one of Inductor's own fused nodes
+    with an epilogue; that container keeps the group, dependencies and
+    coalescing analysis it was built with. Inductor's codegen of the
+    container then splits its members' ranges against a stale group
+    (ig_stories_tray 003: the finalize re-split to 1024 parts inside a
+    container grouped at 128: "expected dynamic shapes when split fails").
+    Rebuild the container from its members, as its constructor does."""
+    container = snode.scheduler.name_to_fused_node.get(snode.get_name())
+    if not isinstance(container, FusedSchedulerNode) or container is snode:
+        return
+    init_group_node(container, container.scheduler, container.snodes)
+    container.group = max(container.snodes, key=lambda x: int(x.is_reduction())).group
+    type(container).get_coalesce_analysis.clear_cache(container)  # type: ignore[attr-defined]
+
+
 def resplit_lowering_pair(
     partial: SchedulerNode, finalize: SchedulerNode, parts: int
 ) -> Callable[[], None]:
@@ -552,6 +570,8 @@ def resplit_lowering_pair(
     fbuf.data = second(pbuf)
     _recompute(partial)
     _recompute(finalize)
+    _refresh_container(partial)
+    _refresh_container(finalize)
 
     pb: ir.ComputedBuffer = pbuf
     fb: ir.ComputedBuffer = fbuf
@@ -560,6 +580,8 @@ def resplit_lowering_pair(
         pb.data, pb.layout, pb._split_size, fb.data = saved
         for snode, state in zip((partial, finalize), states):
             _restore_node_state(snode, state)
+        _refresh_container(partial)
+        _refresh_container(finalize)
 
     return undo
 
