@@ -2765,20 +2765,11 @@ class TestScheduleTreeFusion(TestCase):
         fusion.shadow_log.clear()
         with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
             out, codes = run_and_get_code(torch.compile(fn), *args)
-        # the hook declines the grid-reduce plan by a named guard or under
-        # the margin (the lane segments' sectors are its amplification term),
-        # or the realizer names the plain plan's collapse first (the row
-        # sums' 32768 rows looped inside the sink grad's 16 programs:
-        # realization.grid_collapse, or the planner's fusion._collapsed) and
-        # the grid-reduce candidates decline on the shape
+        # the planner names the plain plan's collapse (the row sums' 32768
+        # rows inside the sink grad's 16 programs: realization.collapsed)
+        # and the grid-reduce candidates decline on the shape
         self.assertTrue(
-            any(
-                ("grid_reduce" in m and ("fails" in m or "under the margin" in m))
-                or "under a wave of" in m
-                or ("rejected" in m and "collapsed:" in m)
-                or ("rejected" in m and "invariant:" in m)
-                for m in cm.output
-            ),
+            any("rejected" in m and "collapsed: 16 programs" in m for m in cm.output),
             [
                 m[:300]
                 for m in cm.output
@@ -3102,12 +3093,11 @@ class TestScheduleTreeFusion(TestCase):
         # the amax side runs under a wave too, so occupancy is not the
         # difference (the guard is relative, section 3g): the wave factor
         # the plain fusion holds the sum's 4096 rows inside the amax's 64
-        # programs (a 64-row tile under the column loop): the realizer names
-        # that collapse ahead of the decision (realization.grid_collapse),
-        # so only the grid-reduce candidate is priced, and declined
+        # programs (a 64-row tile under the column loop): the planner names
+        # that collapse ahead of the decision (realization.collapsed), so
+        # only the grid-reduce candidate is priced, and declined
         self.assertTrue(declined, declined)
-        self.assertIn("fuse: inductor realization: op0 ", declined[0])
-        self.assertIn("inside 64 programs under a wave of", declined[0])
+        self.assertIn("fuse: collapsed: 64 programs on", declined[0])
         self._close(out, q5_sum_group_amax(x), dict(rtol=1e-3, atol=1e-2))
         # the guards lifted and the margin at even: the collapse is not a
         # guard, so the plain fusion is still not realized; whatever fuses
@@ -3141,19 +3131,17 @@ class TestScheduleTreeFusion(TestCase):
         out, names, fused, declined = self._decision(f, (x,), "additive", patch=patch)
         self.assertEqual(fused, [], [r.estimate for r in fused])
         self.assertTrue(
-            declined
-            and (
-                "occupancy (4 programs" in declined[0]
-                or "collapsed: 4 programs" in declined[0]
-            ),
+            declined and "collapsed: 4 programs" in declined[0],
             declined,
         )
         self._close(out, f(x), dict(rtol=1e-3, atol=1e-1))
         # the forced collapse: the guards and the margin lifted, the planner's
-        # own collapse rule (fusion._collapsed) out of the way, and the
-        # emission invariant that refuses a 4-program launch over 262144
-        # columns per member (grid_not_collapsed) off for this call alone
-        with mock.patch.object(fusion, "COLLAPSED_WORK", 1 << 62):
+        # collapse rule (realization.collapsed) out of the way, and the
+        # emission invariant that restates it for a 4-program launch over
+        # 262144 columns per member off, for this call alone; the decision
+        # itself still picks the candidate (its forced mode would take the
+        # first spelling, whose lowering is not this test's)
+        with mock.patch.object(fusion, "collapsed", lambda *a: None):
             out, names, fused, _ = self._decision(
                 f,
                 (x,),
@@ -3186,7 +3174,7 @@ class TestScheduleTreeFusion(TestCase):
             return (lse - picked).sum(1)
 
         named = []
-        orig = realization.grid_collapse
+        orig = realization.collapsed
 
         def spy(*args):
             why = orig(*args)
@@ -3195,9 +3183,11 @@ class TestScheduleTreeFusion(TestCase):
             return why
 
         patch = {"split_reductions": False}
-        with mock.patch.object(realization, "grid_collapse", spy):
+        with mock.patch.object(fusion, "collapsed", spy):
             out, names, fused, declined = self._decision(f, (x, idx), patch=patch)
-        self.assertTrue(any("under a wave of" in w for w in named), named)
+        self.assertTrue(
+            any(w.startswith("collapsed: 4 programs") for w in named), named
+        )
         sms = DeviceProperties.create(x.device).multi_processor_count
         self.assertFalse([r.programs for r in fused if r.programs < sms])
         self._close(out, f(x, idx), dict(rtol=1e-3, atol=1e-1))
@@ -3681,7 +3671,7 @@ class TestScheduleTreeFusion(TestCase):
         texts = [r.estimate for r in fused] + list(declined)
         # the grid-reduce spellings whose channel is the slowest digit of x
         # are named by the amplification guard, or the planner names the
-        # plain plan a collapse first (fusion._collapsed); none is taken
+        # plain plan a collapse first (realization.collapsed); none is taken
         self.assertTrue(
             any("amplification (" in t or "collapsed:" in t for t in texts), texts
         )
@@ -4843,16 +4833,10 @@ class TestScheduleTreeFusion(TestCase):
         fusion.shadow_log.clear()
         with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        # the occupancy guard's decline, or the planner's own naming of the
-        # one-program candidate before the estimate (fusion._collapsed)
+        # the planner names the one-program candidate a collapse before the
+        # estimate (realization.collapsed)
         self.assertTrue(
-            any(
-                ("fails" in m and "occupancy (1 programs" in m)
-                or "inside 1 programs under a wave of" in m
-                or "collapsed: 1 programs" in m
-                or "invariant: grid_not_collapsed: 1 programs" in m
-                for m in cm.output
-            ),
+            any("collapsed: 1 programs" in m for m in cm.output),
             [m[:300] for m in cm.output if "rejected" in m or "fused" in m][:4],
         )
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
@@ -5339,10 +5323,12 @@ class TestScheduleTreeFusion(TestCase):
         ref = f(*[a.clone() for a in args])
         torch._dynamo.reset()
         # the observable is the lowering of the one-program pair; the
-        # emission invariant that refuses that launch (grid_not_collapsed: 1
-        # program over 65536) is off for this compile alone
+        # planner's collapse rule (realization.collapsed: 1 program over
+        # 65536) is skipped by the decision's forced mode and the emission
+        # invariant that restates it is off, for this compile alone
         with (
             unittest.mock.patch.object(fusion, "realize_candidate", hook),
+            unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}),
             inductor_config.patch({"triton.schedule_tree_invariants": False}),
         ):
             out = torch.compile(f, fullgraph=True)(*[a.clone() for a in args])

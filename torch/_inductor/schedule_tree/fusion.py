@@ -60,6 +60,7 @@ from .realization import (
     _lane_atom,
     _lane_group,
     access_bytes,
+    collapsed,
     inductor_shape_reason,
     Realization,
     realize_inductor,
@@ -688,9 +689,12 @@ def realize_candidate(
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
     retile: bool = False,
     generalized: bool = False,
+    candidate: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
-    hook estimates. One realizer: an Inductor-shaped kernel takes Inductor's
+    hook estimates. `candidate` (a fusion candidate of the planner's, from
+    realize_or_decline): the collapse rule applies ahead of the estimate
+    and the invariants; a lone kernel's launch is its own. One realizer: an Inductor-shaped kernel takes Inductor's
     own realization (refining atoms its tiling splits), any other tree shape
     Inductor's rules per loop path (`realize_inductor`'s generalized branch).
     `inductor_only` (an Inductor-grouped node in replace mode) declines the
@@ -763,6 +767,13 @@ def realize_candidate(
         return None, _why(str(e), members, "unsupported")
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
+    if candidate and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
+        # the one collapse predicate (realization.collapsed), named before
+        # the estimate prices the kernel and before the invariants restate
+        # it; the decision's forced mode takes the plan as it is
+        sms = DeviceProperties.create(snodes[0].get_device()).multi_processor_count
+        if (why := collapsed(members, kernel.sizes, real.programs, sms)) is not None:
+            return None, Decline(why, "policy")
     # the realization checks, before anything reads the realization (the
     # post-pass costs it through autotune_candidates, where Inductor's
     # check_config asserts on a floor the scalar grid cannot take)
@@ -1202,6 +1213,7 @@ def realize_or_decline(
             cand.grid_reduced,
             chunked=cand.chunked,
             held=cand.held,
+            candidate=True,
         )
     except Exception as e:
         names = [s.get_name() for s in snodes]
@@ -2850,36 +2862,6 @@ def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -
         )
 
 
-# a program covering this many elements of a member's parallel extent serially
-# (eight 1024-lane pointwise blocks of Inductor's) while SMs idle is a collapse
-COLLAPSED_WORK = 8192
-
-
-def _collapsed(rz: Realized, sms: int) -> str | None:
-    """A candidate whose launch is under one program per SM while some
-    member's parallel extent gives each program COLLAPSED_WORK elements or
-    more: the whole-tensor pointwise fused into a scalar reduction's one
-    program (the fuzzer's class 3: 15 of 600 seeds, DistilBert's 80x). Named
-    here, before the estimate prices it: the occupancy guard rejected every
-    such candidate the fuzzer produced, at the cost of realizing and costing
-    it, and a guard that depends on the cost model's constants is not a
-    guarantee."""
-    programs = max(1, rz.real.programs)
-    if programs >= sms:
-        return None
-    sv = V.graph.sizevars
-    par = max(
-        (
-            sv.optimization_hint(sympy_product(rz.kernel.sizes[a] for a in m.parallel))
-            for m in rz.members
-        ),
-        default=1,
-    )
-    if par // programs < COLLAPSED_WORK:
-        return None
-    return f"collapsed: {programs} programs on {sms} SMs, {par // programs} elements of a parallel extent of {par} per program"
-
-
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -2912,10 +2894,6 @@ def fuse_candidates(
             whys.append(f"{cand}: {why}")
             if kind_of(why) == "internal":
                 return None, Decline("; ".join(whys), "internal")
-            continue
-        collapsed = _collapsed(rz, sms)
-        if collapsed is not None:
-            whys.append(f"{cand}: {collapsed}")
             continue
         realized.append((cand, rz))
     if not realized:

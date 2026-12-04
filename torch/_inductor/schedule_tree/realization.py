@@ -21,7 +21,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
-import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -71,8 +70,6 @@ log = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
-
     from ..codegen.triton import TritonScheduling
 
 
@@ -199,40 +196,41 @@ def launch_exceeds(hints: list[tuple[str, int]], pinned: dict[str, int]) -> str 
     return None
 
 
-def grid_collapse(
-    kernel: Kernel, programs: int, absorbed: Collection[str], sms: int
+# the elements one warp covers per step in Inductor's config generators
+# (num_warps = numel // 128: 32 lanes x 4 per thread): the smallest program
+# of a wave, the unit a pointwise member's parallel extent is counted in
+WAVE_LANES = 128
+
+
+def collapsed(
+    members: list[Member], sizes: dict[str, Any], programs: int, sms: int
 ) -> str | None:
-    """A fused grid under a wave of the device while a reduction member's
-    own grid is not: the member's parallel atoms in `absorbed` (levels
-    another member reduces, realized inside the program as loops or tiles)
-    shrink the grid to the reducing member's (DISTILBERT_CE_80X.md: the
-    online-softmax stats of 32768 rows looped inside the NLL sum's 4
-    programs, 80x Inductor; Q5: the row sums' 4096 rows a 64-row tile under
-    the grouped amax's 64 programs, 0.35x; the cost model's occupancy guard
-    is relative to the sides, and those sides have 4 and 64 programs too).
-    A tile spreads the rows over the program's threads but not over the
-    SMs the member's own grid filled: the critical path is the same column
-    loop on a fraction of the machine. A program count is this module's,
-    the product of the parallel extents (Realization.programs). Only the
-    grid-reduce move puts such a level across programs; this realization
-    names the collapse and declines. A pointwise member's parallel atoms
-    inside a reduction's loop are Inductor's own prologue / epilogue fusion
-    (its lanes carry the work), priced by the cost model against the sides'
-    own grids. The decision's forced mode (ST_FUSION_DECISION_BYPASS, the
-    gate's and the tests' seam) takes the plan as it is, as it takes every
-    priced refusal."""
-    if programs >= sms or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
+    """The one collapse predicate (TODO.md 15): a launch under one program
+    per SM while some member's own grid is a wave or more and each program
+    holds more than one of the member's own programs. A member's own grid
+    is this module's program count: one program per element of its parallel
+    extent for a reduction (Realization.programs, Inductor's XBLOCK-1
+    reduction launch: a row is a program whether the kernel loops it or
+    tiles it), one per WAVE_LANES elements for a pointwise member
+    (Inductor's warp-step). DistilBert's CE (32768 rows of online-softmax
+    stats inside the NLL sum's 4 programs, 80x); the fuzzer's class 3 (a
+    whole-tensor pointwise inside a scalar reduction's one program); Q5
+    (4096 row sums as 64-row tiles under the grouped amax's 64 programs,
+    0.35x). Pure and device-derived; the forced mode's bypass is the
+    caller's policy (fusion.realize_candidate), so invariants.
+    grid_not_collapsed can still report. `programs` is the finest blocking's
+    count (every grid block 1): blocking only lowers the launch further, so
+    a collapse at the finest blocking is one at any."""
+    programs = max(1, programs)
+    if programs >= sms:
         return None
-    for m in kernel.members:
-        if not m.is_reduction:
-            continue
-        inside = [a for a in m.parallel if a in absorbed]
-        own = programs * math.prod(_hint(kernel.sizes[a]) for a in inside)
-        if inside and own >= sms:
+    for m in members:
+        par = _hint(sympy_product(sizes[a] for a in m.parallel))
+        own = par if m.is_reduction else par // WAVE_LANES
+        if own >= sms and own // programs >= 2:
             return (
-                f"{m.name} holds its parallel {', '.join(inside)} inside {programs}"
-                f" programs under a wave of {sms} SMs (its own grid {own}):"
-                " the grid-reduce move's shape"
+                f"collapsed: {programs} programs on {sms} SMs, {m.name} parallel"
+                f" over {par} ({own} programs of its own, {own // programs} per program)"
             )
     return None
 
@@ -634,11 +632,6 @@ def _realize_inductor_shaped(
         )
     indices = _entry_order(dims, slots, kernel)
     programs = math.prod(_hint(n) for _, n in pw_trees)
-    device = V.graph.get_current_device_or_throw()
-    sms = DeviceProperties.create(device).multi_processor_count
-    collapse = grid_collapse(kernel, programs, red, sms)
-    if collapse is not None:
-        return None, collapse
     if (over := launch_exceeds([(p, _hint(n)) for p, n in pw_trees], {})) is not None:
         return None, over
     kwargs.update(
@@ -1352,12 +1345,6 @@ def _realize_generalized_levels(
         for p, n in pw_trees
     )
     sms = DeviceProperties.create(device).multi_processor_count
-    if not chunked:
-        # the split move's chunked grid is the move's own program count
-        # (split_chunk), priced by the cost model's occupancy and state guards
-        collapse = grid_collapse(kernel, programs, list(roles_atom), sms)
-        if collapse is not None:
-            return None, collapse
     grid_hints = [(p, _hint(n)) for p, n in pw_trees]
     if (over := launch_exceeds(grid_hints, pinned)) is not None:
         return None, over
