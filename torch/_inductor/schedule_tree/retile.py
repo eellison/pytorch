@@ -94,8 +94,9 @@ def retile(
     # a pointwise 2-D tiling's configs give both groups a block of a sector or
     # more (32 x 32 and up), so the y group's last var coalesces too; a tiled
     # reduction's configs keep YBLOCK at 1 (triton_config_tiled_reduction),
-    # so there only the x group is a lane
-    y_is_lane = not red
+    # so there only the x group is a lane. Inductor's tiling names r0_ = 1 on
+    # a pointwise kernel: a reduction is an r entry wider than one
+    y_is_lane = not any(sv.optimization_hint(r) > 1 for r in red)
 
     def cost(k: int) -> float:
         # k = 0: the 1-D tiling; else y = pw[:k], x = pw[k:]
