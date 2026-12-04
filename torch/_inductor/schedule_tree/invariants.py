@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from typing import Any
 
@@ -29,7 +30,7 @@ from ..virtualized import V
 from . import configs
 from .loopir import Load, Program, Store
 from .lower import partial_dtype
-from .realization import _lane_accesses, Realization
+from .realization import _lane_accesses, Realization, WAVE_LANES
 from .structure import contiguous_atom, Kernel, Member
 
 
@@ -41,10 +42,6 @@ records: list[tuple[list[str], str, str, bool]] = []
 
 LARGE_FRACTION = 4  # an access is large at >= 1/4 of the kernel's largest access
 LARGE_MIN_BYTES = 1 << 16
-WAVE_LANES = 128  # a program of a wave: one 128-lane step
-# a program serially covering this many elements of a member's parallel extent
-# (eight 1024-lane pointwise blocks of Inductor's) while SMs idle is a collapse
-COLLAPSED_WORK = 8192
 INDEX_PREFIX = (
     "i_"  # Index.sym names; a structure atom's symbol the program never bound
 )
@@ -69,6 +66,10 @@ def check(
         return []
     names = [m.name for m in members]
     layout = bool(real.inductor.generalized)
+    # the decision's forced mode (the gate's and the tests' seam) takes a
+    # plan as it is: the layout checks, performance refusals, observe there
+    # as on an Inductor-shaped kernel; the hard checks decline regardless
+    forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
     out: list[str] = []
     for name, fn, hard in CHECKS:
         if (prog is None) != (name in REALIZATION_CHECKS):
@@ -78,13 +79,14 @@ def check(
         except Exception as e:
             found = [f"check error {type(e).__name__}: {e}"]
         for text in found:
-            declined = hard or layout
+            declined = hard or (layout and not forced)
             records.append((names, name, text, declined))
             if declined:
                 out.append(f"{name}: {text}")
             else:
                 log.debug(
-                    "schedule_tree invariant (observed, inductor-shaped) %s: %s: %s",
+                    "schedule_tree invariant (observed, %s) %s: %s: %s",
+                    "forced" if layout else "inductor-shaped",
                     names,
                     name,
                     text,
@@ -310,22 +312,23 @@ def grid_not_collapsed(
     members: list[Member],
     device: Any,
 ) -> list[str]:
-    """The launch is not under one program per SM while some member's
-    parallel extent gives each program COLLAPSED_WORK elements or more to
-    cover serially (a grid collapsed into a few programs' loops: DistilBert's
-    80x, the 4-program column sum of test_guard_occupancy_wave)."""
+    """The launch is not under one program per SM while a member's own grid
+    (one program per parallel element of a reduction, per WAVE_LANES of a
+    pointwise) is a wave or more and each program holds more than one of
+    them: the restatement of realization.collapsed, the planner's rule,
+    kept apart so it stays a check (DistilBert's 80x, the 4-program column
+    sum of test_guard_occupancy_wave)."""
     sms = DeviceProperties.create(device).multi_processor_count
     programs = max(1, real.programs)
     if programs >= sms:
         return []
-    par = max(
-        (_hint(sympy_product(kernel.sizes[a] for a in m.parallel)) for m in members),
-        default=1,
-    )
-    if par >= sms * WAVE_LANES and par // programs >= COLLAPSED_WORK:
-        return [
-            f"{programs} programs on {sms} SMs while a member is parallel over {par} ({par // programs} per program)"
-        ]
+    for m in members:
+        par = _hint(sympy_product(kernel.sizes[a] for a in m.parallel))
+        own = par if m.is_reduction else par // WAVE_LANES
+        if own >= sms and own // programs >= 2:
+            return [
+                f"{programs} programs on {sms} SMs while {m.name} is parallel over {par} ({own} programs of its own)"
+            ]
     return []
 
 

@@ -124,8 +124,12 @@ is to be invented in their place.
 14. Upstreaming: rebase `eellison/schedule-tree-stack` onto main. Four
     Inductor bug fixes in that stack (commits 2-5) need review on their own.
 
-15. Three collapse definitions coexist after the Dec 3 merges: st-weird4's
-    fusion._collapsed (COLLAPSED_WORK 8192 elements per program under a wave),
-    st-cfg2's realization.grid_collapse (the device wave, looped and tiled
-    parallel levels) and st-invariants' grid_not_collapsed (8192). The config
-    agent unifies them; the merges left all three as they are.
+15. One collapse predicate (eellison/st-collapse): realization.collapsed,
+    device-derived (programs under the SM count while a member's own grid,
+    one program per parallel element of a reduction or per WAVE_LANES of a
+    pointwise, is a wave or more and each program holds more than one of
+    them), called by the planner on every fusion candidate ahead of the
+    estimate (fusion.realize_candidate, the forced mode's bypass there);
+    invariants.grid_not_collapsed restates the same rule independently as
+    the backstop. st-weird4's _collapsed / COLLAPSED_WORK and st-cfg2's
+    grid_collapse are gone.
