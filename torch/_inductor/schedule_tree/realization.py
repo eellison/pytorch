@@ -41,12 +41,14 @@ from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normaliz
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
+    candidates,
     ConfigInputs,
     lane_floor,
     live_estimate,
     MAX_GRID,
     Nest,
     persistent_fits,
+    program_tile,
     SECTOR_LINE,
     step_live,
     store_floor_of,
@@ -178,6 +180,8 @@ def unconfigured(real: Realization) -> str | None:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
+    if plan.configs is not None and not candidates(plan.configs):
+        return "no candidate under the tile budget after its floors: not configured"
     return None
 
 
@@ -1052,6 +1056,7 @@ def _realize_generalized_levels(
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
+    tile_extents: dict[str, int] = {}  # tile atom -> padded extent, kernel-wide
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
         # member may reduce one level and be parallel along another, which a
@@ -1063,8 +1068,12 @@ def _realize_generalized_levels(
         under = [m for m, p in placed if p == path[: len(p)]]
         rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
-        # the chunk is the program's tile before any level is decided
-        tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
+        # the chunk is the program's tile before any level is decided; a
+        # tile is allocated kernel-wide (program_tile), so a level fits
+        # beside every tile decided so far, this path's or a sibling's (two
+        # sibling tiles of 2048 and 1024 each fit alone and are a 2M-element
+        # program together: the sink forward pair at 240 ms)
+        chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         rest = [a for a in path if a not in lo_atoms]
         for a in [a for a in rest if a == lane_atom] + [
             a for a in rest if a != lane_atom
@@ -1072,11 +1081,19 @@ def _realize_generalized_levels(
             extent = kernel.sizes[a]
             if a not in levels:
                 levels.append(a)
+            # the nest's state is the path's own tiles (program_tile: the
+            # chunk times each tile's padded extent); a sibling path's tile
+            # is a separate tensor in the emitted kernel (every value keeps
+            # the shape of the dims it spans), so it does not multiply in
+            own = {b: n for b, n in tile_extents.items() if b in path and b != a}
             tile = (
                 config.triton.persistent_reductions
                 and extent.is_Integer
                 and persistent_fits(
-                    grid_floor * tiles * next_power_of_2(int(extent)), nest_live
+                    program_tile(
+                        grid_floor * chunk, own, {a: next_power_of_2(int(extent))}
+                    ),
+                    nest_live,
                 )
             )
             role = "tile" if tile else "seq"
@@ -1084,7 +1101,9 @@ def _realize_generalized_levels(
             # always valid; a tile's block is its extent)
             roles_atom[a] = role if roles_atom.get(a, role) == role else "seq"
             if roles_atom[a] == "tile":
-                tiles *= next_power_of_2(int(extent))
+                tile_extents[a] = next_power_of_2(int(extent))
+            else:
+                tile_extents.pop(a, None)
     # the nests' specs from the final roles: a later path can turn a shared
     # level from tile to seq (a seq level is always valid), and a spec built
     # before that would keep the old tile product and miss the new loop
@@ -1386,6 +1405,16 @@ def _realize_generalized_levels(
                 )
                 for seq, tiles, loop_live, nest_live in nest_specs
             ],
+            tiles=(
+                {r_prefix[a]: n for a, n in tile_extents.items() if a in r_prefix}
+                if persistent
+                else {}
+            ),
+            floors={
+                k[: -len("BLOCK")].lower(): int(b)
+                for k, b in min_blocks.items()
+                if int(b) > 1
+            },
             hints={
                 p: next_power_of_2(_hint(numels[p]))
                 for p, r in roles.items()

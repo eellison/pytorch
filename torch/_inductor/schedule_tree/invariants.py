@@ -436,6 +436,91 @@ def no_block1_loop(
 
 
 # the checks that read the realization alone, run before lowering and emission
+def tile_within_budget(
+    kernel: Kernel,
+    real: Realization,
+    prog: Any,
+    src: str,
+    members: list[Member],
+    device: Any,
+) -> list[str]:
+    """A looped kernel's emitted step fits the generator's per-thread budget,
+    restated from the other end: the step is the widest tensor the Program
+    materializes (a load's out or a store's value at the blocks of the dims
+    it spans: the emitter keeps every value at its own span, so a sibling
+    tree's block does not multiply in), the blocks are the emitted text's
+    tile constants and each config's kwargs (the runtime's floors applied),
+    the live values per element the generator's own per-nest estimate (the
+    plan's config inputs; configs.step_live without them), the budget
+    LOOP_STATE_BUDGET at the config's own warps. The LN backward one-program kernel's {R2 8, R1 4} step (1024 x 8
+    x 4 x 3 live: 192 words a thread at 16 warps) fails it; T7's steps span
+    two of its four trees at a time and pass. A persistent kernel's tile is
+    not declined here: its policy (configs.persistent_fits with the model's
+    live estimate) names kernels ptxas compiles cleanly (a welford's three
+    components are not three tiles to it), so that comparison is
+    modelcheck's note until the register probe replaces the estimate."""
+    plan = real.inductor
+    if plan.persistent:
+        return []
+    consts = {
+        m.group(1).lower(): int(m.group(2))
+        for m in re.finditer(
+            r"^\s*([XYZR]\w*BLOCK): tl\.constexpr = (\d+)\s*$", src, re.MULTILINE
+        )
+    }
+    m = re.search(r"configs=\[(.*?)\],\n", src, re.DOTALL)
+    cfgs: list[dict[str, Any]] = []
+    if m is not None:
+        try:
+            cfgs = list(eval("[" + m.group(1) + "]"))  # the decorator's literal list
+        except Exception:
+            cfgs = []
+    if not cfgs:
+        cfgs = [{}]
+    # the live values per element the generator budgeted the nests with
+    # (one source for the two readings: the tile is restated here, the live
+    # count is the generator's own); a plan without config inputs falls back
+    # to the members' carries plus the step's loads
+    if plan.configs is not None and plan.configs.nests:
+        live = max(n.live for n in plan.configs.nests)
+    else:
+        rtypes = [mm.rtype for mm in members if mm.is_reduction]
+        live = configs.step_live(rtypes)
+    spans: list[list[str]] = []
+    if prog is not None:
+        by_sym = {ix.sym: ix.dim.name for ix in prog.indices}
+        for st in _statements(prog.body):
+            if isinstance(st, (Load, Store)):
+                moved = st.value if isinstance(st, Store) else st.out
+                dims = OrderedSet([d.name for d in moved.dims]) & OrderedSet(
+                    [by_sym[s] for s in st.index.free_symbols if s in by_sym]
+                )
+                spans.append([d.lower() + "block" for d in dims])
+    out = []
+    for c in cfgs:
+        blocks = {k.lower(): int(v) for k, v in c.items() if k.endswith("BLOCK")}
+        all_blocks = {**consts, **blocks}
+        if spans:
+            elems = max(
+                (math.prod(all_blocks.get(k, 1) for k in span) for span in spans),
+                default=0,
+            )
+        else:
+            elems = math.prod(all_blocks.values()) if all_blocks else 0
+        if not elems:
+            continue
+        threads = 32 * int(c.get("num_warps", 4))
+        words = -(-elems * live // threads)
+        if words > configs.LOOP_STATE_BUDGET_PER_THREAD:
+            out.append(
+                f"{elems} elements x {live} live per step, {words} words a thread"
+                f" over {configs.LOOP_STATE_BUDGET_PER_THREAD} ({threads} threads)"
+                f" under {c or consts}"
+            )
+            break
+    return out
+
+
 REALIZATION_CHECKS = (
     "blocks_pow2",
     "floors_fit",
@@ -451,6 +536,7 @@ CHECKS: list[tuple[str, Any, bool]] = [
     ("aranges_pow2", aranges_pow2, True),
     ("symbols_bound", symbols_bound, True),
     ("storage_consistent", storage_consistent, True),
+    ("tile_within_budget", tile_within_budget, True),
     ("grid_not_collapsed", grid_not_collapsed, False),
     ("coalesced", coalesced, False),
     ("no_block1_loop", no_block1_loop, False),
