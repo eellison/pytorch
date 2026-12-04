@@ -3224,6 +3224,64 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertLess(fused[0].programs, 64)
 
+    def test_repeated_pair_reuses_its_decline(self):
+        # the internal corpus repeats a tower's pair hundreds of times per
+        # graph, each re-planned to the same decline (TODO.md 5): two
+        # independent copies of Q5 (the row sums and the grouped amax of
+        # their results), sharing no buffer so Inductor's own fuser keeps
+        # them apart. The first pair's plain spelling is declined by the
+        # collapse rule on the structure's program count, before any
+        # realization, and its grid-reduce spellings by the estimate; the
+        # second pair has the first's key (the bodies with the buffers
+        # renamed, dtypes, outputs) and reuses the decline
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        y = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def f(x, y):
+            return q5_sum_group_amax(x), q5_sum_group_amax(y)
+
+        keys, planned, realized = [], [], []
+        orig_key, orig_try = fusion._pair_key, fusion._try_fuse
+        orig_real = fusion.realize_inductor
+
+        def spy_key(*a, **kw):
+            key = orig_key(*a, **kw)
+            keys.append(key)
+            return key
+
+        def spy_try(scheduler, a, b, *rest, **kw):
+            planned.append((a.get_name(), b.get_name()))
+            return orig_try(scheduler, a, b, *rest, **kw)
+
+        def spy_real(kernel, *a, **kw):
+            programs = realization.structure_programs(kernel)
+            realized.append((len(kernel.members), programs))
+            return orig_real(kernel, *a, **kw)
+
+        with (
+            mock.patch.object(fusion, "_pair_key", spy_key),
+            mock.patch.object(fusion, "_try_fuse", spy_try),
+            mock.patch.object(fusion, "realize_inductor", spy_real),
+            mock.patch.object(realization, "realize_inductor", spy_real),
+            self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm,
+        ):
+            out, names, fused, declined = self._decision(f, (x, y))
+        self._close(out, f(x, y), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual(fused, [], [r.estimate for r in fused])
+        # two pairs keyed, one key, one planned: the second reused the decline
+        self.assertEqual(len(keys), 2, keys)
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(planned), 1, planned)
+        reused = [m for m in cm.output if "rejected as" in m and " was: " in m]
+        self.assertTrue(reused, [m[:200] for m in cm.output if "rejected" in m][:6])
+        self.assertIn("collapsed: 64 programs", reused[0])
+        # no pair's plain spelling under a wave was realized: its decline is
+        # the structure's (a chunked spelling's count is the realization's)
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        under = [r for r in realized if r[0] >= 2 and r[1] is not None and r[1] < sms]
+        self.assertFalse(under, realized)
+
     def test_grid_collapse_declines(self):
         # DistilBert's masked-LM loss (heldout DISTILBERT_CE_80X.md): the
         # row stats of the logits (32768 rows) and the NLL sum over the rows

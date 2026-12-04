@@ -64,11 +64,19 @@ from .realization import (
     inductor_shape_reason,
     Realization,
     realize_inductor,
+    structure_programs,
     tensor_axes,
     unconfigured,
 )
 from .retile import group_gain
-from .structure import contiguous_atom, Kernel, Member, Partition, splittable
+from .structure import (
+    contiguous_atom,
+    Kernel,
+    Member,
+    Partition,
+    shared_cmp_memo,
+    splittable,
+)
 from .triton_emit import Emitter, TreeComboKernel
 
 
@@ -737,6 +745,16 @@ def realize_candidate(
     device = snodes[0].get_device()
     if device is None:
         raise AssertionError(f"{snodes[0].get_name()}: no device")
+    # the one collapse predicate (realization.collapsed) on the structure's
+    # program count, before the realizer's work for any of the candidate's
+    # spellings (the internal corpus's post-pass spent its time realizing
+    # pairs it then declined as collapsed); the forced mode takes the plan
+    forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    sms = DeviceProperties.create(device).multi_processor_count
+    programs = structure_programs(kernel) if candidate and not forced else None
+    if programs is not None:
+        if (why := collapsed(members, kernel.sizes, programs, sms)) is not None:
+            return None, Decline(why, "policy")
     try:
         with V.graph.set_current_device(device):
             real: Realization | None = None
@@ -772,11 +790,17 @@ def realize_candidate(
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
     real.baseline_programs = baseline_programs
-    if candidate and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
-        # the one collapse predicate (realization.collapsed), named before
-        # the estimate prices the kernel and before the invariants restate
-        # it; the decision's forced mode takes the plan as it is
-        sms = DeviceProperties.create(snodes[0].get_device()).multi_processor_count
+    if candidate and not forced:
+        # the realization's own count (a chunked kernel's, pinned there),
+        # named before the estimate and the invariants
+        if os.environ.get("ST_COLLAPSE_CHECK") and programs is not None:
+            if programs != real.programs:
+                log.warning(
+                    "schedule_tree: structure programs %s != realization %s for %s",
+                    programs,
+                    real.programs,
+                    [m.name for m in members],
+                )
         if (why := collapsed(members, kernel.sizes, real.programs, sms)) is not None:
             return None, Decline(why, "policy")
     # the realization checks, before anything reads the realization (the
@@ -3126,6 +3150,97 @@ def _dep_bytes(node: BaseSchedulerNode) -> tuple[dict[str, int], dict[str, int]]
     return reads, writes
 
 
+def _pair_key(
+    scheduler: Scheduler,
+    a: BaseSchedulerNode,
+    b: BaseSchedulerNode,
+    pending: list[tuple[BaseSchedulerNode, SchedulerNode]],
+    cache: dict[Any, Any],
+) -> tuple[Any, ...] | None:
+    """The structure of a pair, independent of its buffer names: what the
+    planner's decision is a function of. Per node, its members' bodies
+    (LoopBody.debug_str: ranges, index expressions, ops) with every buffer
+    renamed in order of first appearance, the reduction type, the group and
+    the mutation renames; per buffer, its dtype, whether it is a graph
+    output and whether a node outside the pair reads it (kernel_cost's
+    intermediate rule); the pending finalizes the unsplit attempt would
+    absorb, likewise. None when the pair is not keyed: a tree-fused side
+    (costed by its plan), a random draw (lower.inductor_draws_4x reads
+    Inductor's groups), a template or an opaque body. Pairs with one key
+    decide alike (TODO.md 5): the internal corpus repeats a tower's pair
+    hundreds of times per graph, each re-planned to the same decline."""
+    sides = [a, b] + [f for _, f in pending]
+    if any(isinstance(n, ScheduleTreeFusedNode) for n in sides):
+        return None
+    snodes = [s for n in sides for s in _members(n)]
+    bodies = []
+    for s in snodes:
+        body = getattr(s, "_body", None)
+        if body is None or body.has_op("load_seed"):
+            return None
+        # a node sits in every pair of its window: its text once per body
+        text_key = ("body_text", id(body))
+        if text_key not in cache:
+            cache[text_key] = body.debug_str()
+        bodies.append(cache[text_key])
+    text = "\n".join(bodies)
+    names: list[str] = []
+    for s in snodes:
+        for d in list(s.read_writes.reads) + list(s.read_writes.writes):
+            if d.name not in names:
+                names.append(d.name)
+        for out in s.get_outputs():
+            if out.get_name() not in names:
+                names.append(out.get_name())
+    names.sort(key=lambda n: (text.find(n) if n in text else len(text), n))
+    rename = {n: f"b{i}" for i, n in enumerate(names)}
+    canon = (
+        re.sub(
+            r"\b("
+            + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+            + r")\b",
+            lambda m: rename[m.group(1)],
+            text,
+        )
+        if names
+        else text
+    )
+    outputs = OrderedSet(V.graph.get_output_names())
+    pair_names = OrderedSet(s.get_name() for s in snodes)
+    bufs = []
+    for n in names:
+        sb = scheduler.name_to_buf.get(n)
+        dtype = None
+        try:
+            dtype = V.graph.get_dtype(n)
+        except Exception:  # an input or a removed buffer: no dtype to key
+            dtype = None
+        outside = (
+            any(not u.is_weak and u.node.get_name() not in pair_names for u in sb.users)
+            if sb is not None
+            else None
+        )
+        bufs.append((rename[n], str(dtype), n in outputs, outside))
+    nodes = tuple(
+        (
+            type(s).__name__,
+            str(s.node.get_reduction_type()) if s.is_reduction() else None,
+            tuple(str(g) for g in s.group[1])
+            if isinstance(s.group, tuple)
+            else str(s.group),
+            tuple(
+                sorted(
+                    (rename.get(k, k), rename.get(v, v))
+                    for k, v in dict(getattr(s, "mutation_renames", {})).items()
+                )
+            ),
+        )
+        for s in snodes
+    )
+    split = tuple(len(_members(n)) for n in sides)
+    return (canon, tuple(bufs), nodes, split, str(a.get_device()))
+
+
 def try_fuse(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
@@ -3179,6 +3294,37 @@ def try_fuse(
             bound / 2**20,
         )
         return None
+    # a pair of the structure of one already declined decides alike: its
+    # decline is reused, with the first pair's reason (a taken plan is its
+    # nodes' and is planned again)
+    key = _pair_key(scheduler, a, b, pending, cache)
+    memo = cache.setdefault("declined", {})
+    if key is not None and key in memo:
+        first, why = memo[key]
+        log.debug(
+            "schedule_tree: %s + %s rejected as %s was: %s",
+            a.get_name(),
+            b.get_name(),
+            first,
+            why,
+        )
+        return None
+    result = _try_fuse(scheduler, a, b, cache, finalizes, members, absorbed, pending)
+    if result is None and key is not None:
+        memo[key] = (f"{a.get_name()} + {b.get_name()}", cache.pop("last_why", ""))
+    return result
+
+
+def _try_fuse(
+    scheduler: Scheduler,
+    a: BaseSchedulerNode,
+    b: BaseSchedulerNode,
+    cache: dict[Any, Any],
+    finalizes: dict[BaseSchedulerNode, SchedulerNode],
+    members: list[BaseSchedulerNode],
+    absorbed: list[SchedulerNode],
+    pending: list[tuple[BaseSchedulerNode, SchedulerNode]],
+) -> tuple[Plan, list[SchedulerNode]] | None:
     # Inductor's choice, costed before any body changes: the two sides as
     # they are, then the finalizes the unsplit attempt would absorb
     base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
@@ -3204,6 +3350,7 @@ def try_fuse(
             b.get_name(),
             why,
         )
+        cache["last_why"] = f"no realization alone: {why}"
         return None
     renames = {
         next(iter(f.read_writes.reads)).name: f.get_outputs()[0].get_name()
@@ -3257,6 +3404,7 @@ def try_fuse(
             why,
             why2,
         )
+        cache["last_why"] = f"{why}{why2}"
         return None
     return plan, absorbed
 
@@ -3291,6 +3439,13 @@ def fuse_post_pass(
     # Inductor's kernel for a member would have been (the random draw's
     # four-per-round rule reads it, lower.inductor_draws_4x)
     inductor_groups.setdefault(id(scheduler), dict(scheduler.name_to_fused_node))
+    with shared_cmp_memo():
+        return _fuse_post_pass(scheduler, nodes)
+
+
+def _fuse_post_pass(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+) -> list[BaseSchedulerNode]:
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
