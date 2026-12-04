@@ -1495,21 +1495,30 @@ def select(
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
             continue
-        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
-        options = [kc]
-        if cand.kind == "grid_reduce" and kc.rows and cand.chunk:
-            options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
-        # chunks ascending: the first whose partials the saving carries
-        decisions = [(o, cost.fusion_decision(base, o, dev)) for o in options]
-        option, decision = next(
-            ((o, d) for o, d in decisions if d.profitable or bypass), decisions[0]
-        )
+
+        def decide() -> tuple[KernelCost, Decision]:
+            kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+            options = [kc]
+            if cand.kind == "grid_reduce" and kc.rows and cand.chunk:
+                options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
+            # chunks ascending: the first whose partials the saving carries
+            decisions = [(o, cost.fusion_decision(base, o, dev)) for o in options]
+            return next(
+                ((o, d) for o, d in decisions if d.profitable or bypass), decisions[0]
+            )
+
+        option, decision = decide()
+        # the per-program chain's verdict, recorded beside the decision's
+        # own while the term is off (the held-out run reads it out of sample)
+        with cost.shadow_chain():
+            _, shadow = decide()
+        chain = f" [chain shadow: {'take' if shadow.profitable else 'decline'}, saved {shadow.saved / 2**20:.1f} MB, added {shadow.added / 2**20:.1f} MB]"
         if not (decision.profitable or bypass):
-            notes.append(f"{cand}: {decision.text}")
+            notes.append(f"{cand}: {decision.text}{chain}")
             continue
         chosen = cand.with_chunk(option.chunk) if option.chunk else cand
         notes.append(
-            f"{chosen}: {'forced' if bypass and not decision.profitable else 'ok'} {decision.text}"
+            f"{chosen}: {'forced' if bypass and not decision.profitable else 'ok'} {decision.text}{chain}"
         )
         scored.append((chosen, cand, rz, -decision.net))
     # the forced mode's test seam: candidates whose text names ST_FUSION_DECISION_PREFER
