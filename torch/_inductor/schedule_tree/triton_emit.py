@@ -1492,12 +1492,17 @@ class Emitter:
         if k.tree_env is not None and k.tree_env.loop is None:
             self.outside.add(v)  # TritonKernel.store's outside value (5528-5529)
         # A store is as dense as its value: hide dims the value does not vary
-        # along so indexing() does not broadcast the pointer to the tile.
+        # along so indexing() does not broadcast the pointer to the tile. A
+        # dim the address spans stays active whatever the value spans (a
+        # dims-less constant stored across a tile: the pointer takes the tile
+        # and Triton broadcasts the value; hidden, indexing() broadcast the
+        # address to the value's [1, 1] with the tile's index tensors inside)
         spans = OrderedSet(
             d
             for d in self.p.dims
             if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
         )
+        spans.update(d for d in self.p.index_dims(s.index) if k.axis[d] is not None)
         saved = k.active
         if k.parity:
             # as TritonKernel: a store inside the reduction sees every tree (an

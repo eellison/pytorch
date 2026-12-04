@@ -2151,6 +2151,41 @@ class TestScheduleTreeFusion(TestCase):
             [(r.nodes, r.programs) for r in fusion.shadow_log if r.programs > numel]
         )
 
+    @parametrize("mode", ["additive", "take_all"])
+    def test_tile_constant_store_takes_the_tile(self, mode):
+        # Inductor's test_jvp_compile_backward under the tree: the jvp forward
+        # leaves a scalar zero (buf4: float32[]) and a [4, 32] zero fill, and
+        # the post-pass fuses them into one program whose pointwise dims are
+        # tile trees under the scalar grid (dims [x[1], r1_[4], r0_[32]]). The
+        # store's value is a dims-less constant, [1, 1]; the emitter activated
+        # only the trees the value spans, so indexing() broadcast the address
+        # to [1, 1] while it still carried r1_ and r0_'s index tensors
+        # (Triton: "Cannot broadcast ... ['4', '32'], [1, 1]"). A tree the
+        # store's index spans stays active whatever the value spans: the
+        # pointer takes the tile and Triton broadcasts the value to it
+        def jvp_fn(f, x):
+            return torch.func.jvp(f, (x.clone(),), (torch.ones_like(x),))[1]
+
+        def compute(f, x):
+            first, rest = x[..., :1], x[..., 1:]
+            return jvp_fn(lambda X: f(torch.cat([X, rest])), first)
+
+        net = torch.nn.Sequential(
+            torch.nn.Linear(4, 32), torch.nn.Linear(32, 32), torch.nn.Linear(32, 8)
+        ).to(GPU_TYPE)
+        x = torch.rand((4,), device=GPU_TYPE)
+        eager_out = compute(net, x).sum()
+        eager_out.backward()
+        eager_grads = [p.grad.clone() for p in net.parameters() if p.grad is not None]
+        net.zero_grad()
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+            compiled_out = torch.compile(compute)(net, x).sum()
+            compiled_out.backward()
+        self.assertEqual(eager_out, compiled_out)
+        for eg, cg in zip(eager_grads, [p.grad for p in net.parameters() if p.grad is not None]):
+            self.assertEqual(eg, cg)
+
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
         # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:
