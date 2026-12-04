@@ -1086,15 +1086,23 @@ def kernel_costs(
             7.5x the bytes in flight and hid the latency veto)."""
             if acc.indirect or not (acc.terms or acc.priced):
                 return None
-            _, dims = address_terms(m, acc)
+            terms, dims = address_terms(m, acc)
+            # the finest digit the address reads on a dim is its address
+            # granularity there: a per-row scalar spelled x // 128 inside a
+            # 1024-lane x block changes every 128 lanes, 8 lanes a step
+            grain: dict[str, int] = {}
+            for _, _, _, weights in terms:
+                for _, d, divisor, _ in weights:
+                    grain[d] = min(grain.get(d, divisor), max(1, divisor))
             lanes = 1
             for d in dims:
                 if prefix_is_reduction(d) and d not in looped:
-                    lanes *= extents[d]
+                    span = extents[d]
                 elif prefix_is_reduction(d):
-                    lanes *= min(extents[d], block(d))
+                    span = min(extents[d], block(d))
                 else:
-                    lanes *= min(extents[d], step_block(d))
+                    span = min(extents[d], step_block(d))
+                lanes *= -(-span // grain.get(d, 1))
             return lanes
 
         def sectors_of(m: Member, acc: Any) -> tuple[OrderedSet[int], int] | None:
