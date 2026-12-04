@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import logging
+import math
 import os
 import re
 import time
@@ -45,6 +46,7 @@ from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
     Fold,
+    live_statements,
     Load,
     Loop,
     Masked,
@@ -104,6 +106,9 @@ class Plan:
     # plan (the codegen re-plan of a fused node included) writes it into
     # the kernel's text
     frozen: dict[str, Any] | None = None
+    # the interpreter's facts for the sides the plan replaces (plan 3w,
+    # shadow): one summary per side, from each side's own Program
+    interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
@@ -160,6 +165,11 @@ class ShadowRecord:
     # programs, allocated tile, warps, step bytes): what modelcheck compares
     # with the compiled kernel's winning config and launch
     model: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # the LoopIR interpreter's facts per autotune candidate, in `model`'s
+    # order (interpret.summary): bytes executed, unique bytes, requested
+    # sectors, loops, live words, issue; shadow, no decision reads it
+    interp: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
     # maps the compiled kernel's loads and stores back to the buffers
     args: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -264,6 +274,29 @@ def _shadow_tree_record(
         args[str(getattr(arg, "inner_name", arg))] = buf
     model: list[dict[str, Any]] = []
     scheduler = getattr(V.graph, "scheduler", None)
+    # buf -> the bytes its accesses' index domains span (the product of the
+    # extents of the vars in each index, the whole buffer at most), whether
+    # some access is dense (every var of its member in its index, no
+    # gather), and the buffer's own bytes: modelcheck's byte bound
+    domains: dict[str, dict[str, Any]] = {}
+    try:
+        hint = V.graph.sizevars.optimization_hint
+        for m in plan.kernel.members:
+            for acc in m.accesses:
+                numel = hint(V.graph.get_numel(acc.buf))
+                itemsize = V.graph.get_dtype(acc.buf).itemsize
+                vs = [v for v in m.vars if v in acc.index.free_symbols]
+                span = math.prod(hint(m.ranges[v]) for v in vs) if vs else 1
+                if acc.opaque and not acc.indirect:
+                    span = numel
+                d = domains.setdefault(
+                    acc.buf, {"bound": 0, "dense": False, "buffer": numel * itemsize}
+                )
+                d["bound"] = min(numel * itemsize, d["bound"] + span * itemsize)
+                if not acc.indirect and not acc.opaque and len(vs) == len(m.vars):
+                    d["dense"] = True
+    except Exception:
+        log.debug("schedule_tree: no access domains for %s", kernel_name, exc_info=True)
     if scheduler is not None:
         try:
             model = [
@@ -275,8 +308,13 @@ def _shadow_tree_record(
                     "step_bytes": k.step_bytes,
                     "fill": k.fill,
                     "state_bytes": k.state_bytes,
-                    "amps": {b: a for b, (_, a) in {**k.loads, **k.stores}.items()},
+                    "trips": k.trips,
+                    "amps": {
+                        b: k.raw_amps.get(b, a)
+                        for b, (_, a) in {**k.loads, **k.stores}.items()
+                    },
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
+                    "domains": domains,
                 }
                 for k in cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
             ]
@@ -284,6 +322,33 @@ def _shadow_tree_record(
             log.debug(
                 "schedule_tree: no model facts for %s", kernel_name, exc_info=True
             )
+    interp: list[dict[str, Any]] = []
+    if model and plan.emitter is not None:
+        try:
+            from . import interpret as _interpret
+
+            prog = plan.emitter.p
+            numels = {
+                prm.name: int(
+                    V.graph.sizevars.optimization_hint(V.graph.get_numel(prm.name))
+                )
+                for prm in prog.params
+                if prm.role in ("in", "out", "inout")  # codespell:ignore inout
+            }
+            emitted = OrderedSet(
+                buf
+                for arg, buf in args.items()
+                if arg.startswith(("out_ptr", "in_out_ptr"))
+            )
+            for entry in model:
+                exe = _interpret.execution_of(prog, real, entry["config"], emitted)
+                interp.append(_interpret.summary(prog, exe, numels))
+        except Exception:
+            log.debug(
+                "schedule_tree: no interpreter facts for %s", kernel_name, exc_info=True
+            )
+            if os.environ.get("ST_COST_DEBUG"):
+                traceback.print_exc()
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
@@ -292,6 +357,8 @@ def _shadow_tree_record(
         realizer=realizer,
         fingerprint=fingerprint,
         model=model,
+        interp=interp,
+        interp_sides=list(plan.interp_sides),
         args=args,
         tree=plan.kernel.show(),
         program=plan.emitter.p,
@@ -951,6 +1018,7 @@ def _cost_alone(
                 return cache[id(node)]
             k, r = rz.kernel, rz.real
         cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
+        cache[("real", id(node))] = r
     return cache[id(node)]
 
 
@@ -965,17 +1033,86 @@ def _program_alone(
         if isinstance(node, ScheduleTreeFusedNode):
             plan = node.plan
         else:
-            plan, _ = plan_or_decline(scheduler, _members(node))
+            # as Inductor emits it: the generalized branch declined, an
+            # Inductor-grouped node's Program is Inductor-shaped
+            plan, _ = plan_or_decline(scheduler, _members(node), inductor_only=True)
         cache[key] = plan.emitter.p if plan is not None and plan.emitter else None
+        cache[("plan", id(node))] = plan
     return cache[key]
 
 
-def issue_elements(prog: Program) -> int:
+def _emitted_stores(plan: Plan | None) -> OrderedSet[str] | None:
+    """The buffers a planned kernel stores (its emitter's output and in-out
+    arguments): the stores the emission kept; None when the plan was not
+    emitted."""
+    if plan is None or plan.emitter is None:
+        return None
+    args = plan.emitter.k.args
+    return OrderedSet(getattr(args, "output_buffers", {}).keys()) | OrderedSet(
+        getattr(args, "inplace_buffers", {}).keys()
+    )
+
+
+def _facts_alone(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
+) -> dict[str, Any] | None:
+    """The interpreter's facts for a side as Inductor would emit it: its own
+    Program (_program_alone, inductor_only) under its own realization and
+    its fastest config (the cost's), the stores it emits read from its
+    emitter's argument map; marked with its source (the tree's lowering of
+    an Inductor-grouped node: the parity suite tolerates a duplicate
+    reduction Inductor merges and a dead where on a grid mask, so the
+    reduction count may differ by those, the loads do not). None when the
+    side has no Program."""
+    key = ("facts", id(node))
+    if key in cache:
+        return cache[key]
+    from . import interpret as _interpret
+
+    facts = None
+    try:
+        kc, _ = _cost_alone(scheduler, node, cache)
+        prog = _program_alone(scheduler, node, cache)
+        real = cache.get(("real", id(node)))
+        plan = cache.get(("plan", id(node)))
+        if kc is not None and prog is not None and real is not None:
+            exe = _interpret.execution_of(prog, real, kc.config, _emitted_stores(plan))
+            numels = {
+                prm.name: int(
+                    V.graph.sizevars.optimization_hint(V.graph.get_numel(prm.name))
+                )
+                for prm in prog.params
+                if prm.role in ("in", "out", "inout")  # codespell:ignore inout
+            }
+            facts = _interpret.summary(prog, exe, numels)
+            facts["node"] = node.get_name()
+            facts["config"] = dict(kc.config)
+            facts["source"] = (
+                "plan"
+                if isinstance(node, ScheduleTreeFusedNode)
+                else "tree lowering, inductor_only"
+            )
+            facts["n_reductions"] = prog.n_reductions
+    except Exception:
+        log.debug(
+            "schedule_tree: no interpreter facts for %s", node.get_name(), exc_info=True
+        )
+        if os.environ.get("ST_COST_DEBUG"):
+            traceback.print_exc()
+    cache[key] = facts
+    return facts
+
+
+def issue_elements(prog: Program, emitted: OrderedSet[str] | None = None) -> int:
     """Statement-elements a Program issues: every Op, Load, Store, Reduce and
-    Fold, times the extents of the dims it runs over (its value's own, the
-    loops enclosing it, and the grid: every program runs it)."""
+    Fold that reaches a surviving store (loopir.live_statements; Triton's
+    DCE drops the rest: Q_nvfp4_block's dead full-tile encode was 6 us of
+    issue beyond the sides), times the extents of the dims it runs over
+    (its value's own, the loops enclosing it, and the grid: every program
+    runs it). `emitted`: the kernel's own output and in-out buffers."""
     sv = V.graph.sizevars
     grid = OrderedSet(g.dim for g in prog.grid)
+    live = live_statements(prog, emitted)
 
     def span(dims: OrderedSet[Any]) -> int:
         n = 1
@@ -991,6 +1128,8 @@ def issue_elements(prog: Program) -> int:
                 total += count(st.body, inner)
                 continue
             if not isinstance(st, (Op, Load, Store, Reduce, Fold)):
+                continue
+            if id(st) not in live:
                 continue
             vals = defs(st) or reads(st)
             dims = OrderedSet(d for v in vals for d in getattr(v, "dims", ()))
@@ -1408,10 +1547,10 @@ def _issue_decision(
     ):
         return None
     sides = side_programs()
-    if any(p is None for p in sides):
+    if any(p is None for p, _ in sides):
         return None
-    fused = issue_elements(plan.emitter.p)
-    alone = sum(issue_elements(p) for p in sides if p is not None)
+    fused = issue_elements(plan.emitter.p, _emitted_stores(plan))
+    alone = sum(issue_elements(p, e) for p, e in sides if p is not None)
     dev = cost.device_constants(device)
     kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
     kc = dataclasses.replace(kc, issue=cost.issue_seconds(max(0, fused - alone), dev))
@@ -3357,8 +3496,12 @@ def _try_fuse(
         for f in absorbed
     }
 
-    def side_programs() -> list[Program | None]:
-        return [_program_alone(scheduler, n, cache) for n in (a, b)]
+    def side_programs() -> list[tuple[Program | None, OrderedSet[str] | None]]:
+        out = []
+        for n in (a, b):
+            prog = _program_alone(scheduler, n, cache)
+            out.append((prog, _emitted_stores(cache.get(("plan", id(n))))))
+        return out
 
     why = ""
     if pending:
@@ -3481,6 +3624,13 @@ def _fuse_post_pass(
                 if result is None:
                     continue
                 plan, absorbed = result
+                # the sides' facts from their own Programs, for the record
+                # (plan 3w, shadow): None for a side with no Program
+                plan.interp_sides = [
+                    f
+                    for n in (a, b)
+                    if (f := _facts_alone(scheduler, n, cache)) is not None
+                ]
                 node3 = ScheduleTreeFusedNode(
                     scheduler, _members(a) + _members(b), absorbed, plan
                 )
@@ -3539,6 +3689,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
     plan.estimate = node.plan.estimate
+    plan.interp_sides = list(node.plan.interp_sides)
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)

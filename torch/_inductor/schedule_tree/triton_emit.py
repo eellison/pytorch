@@ -208,6 +208,32 @@ def kernel_meta_for_configs(
     return meta
 
 
+def floored_candidates(plan: Any) -> list[dict[str, int]]:
+    """The config generator's candidates as the runtime runs them: every
+    block raised to the plan's floors (_enforce_reduction_config_block_
+    minimums on inductor_meta's min_blocks and the tile constants), the
+    tile keys dropped, duplicates folded. var_mean_84dec355d0a4: a
+    candidate of R1_BLOCK 4 under a lane floor of 16 was priced at 4 and
+    run at 16, a config in neither list."""
+    if plan.configs is None:
+        return []
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    floors = {**plan.min_blocks, **tiles}
+    out: list[dict[str, int]] = []
+    seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
+    for c in candidates(plan.configs):
+        floored = {
+            k: (max(v, floors[k]) if k in floors else v)
+            for k, v in c.items()
+            if k not in tiles
+        }
+        key = tuple(sorted(floored.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(floored)
+    return out
+
+
 def inductor_union_configs(
     real: Realization, device: Any, n_load: int, n_red: int
 ) -> list[dict[str, int]]:
@@ -228,7 +254,9 @@ def inductor_union_configs(
     )
 
     plan = real.inductor
-    own = candidates(plan.configs) if plan.configs is not None else []
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    floors = {**plan.min_blocks, **tiles}
+    own = floored_candidates(plan)
     sv = V.graph.sizevars
     hints = {
         d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
@@ -257,8 +285,6 @@ def inductor_union_configs(
         cfgs = _reduction_configs(
             size_hints=hints, inductor_meta=meta, triton_meta=triton_meta
         )
-    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
-    floors = {**plan.min_blocks, **tiles}
     enforced: list[Any] = _enforce_reduction_config_block_minimums(
         copy.deepcopy(cfgs), hints, {"min_blocks": floors}
     )
@@ -456,7 +482,7 @@ class Adapter(TritonKernel):
                 size_hints, signature, triton_meta, inductor_meta
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-        own = candidates(plan.configs)
+        own = floored_candidates(plan)
         loads = OrderedSet(
             s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )

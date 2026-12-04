@@ -668,8 +668,8 @@ class Member:
                 except NotImplementedError:
                     acc = None
                 if acc is not None and buf not in linking:
-                    priced = acc.terms
-                    acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
+                    priced, const = acc.terms, acc.const
+                    acc = Access(buf, index, [], [], const, False, (), True)
                     acc.priced = priced
             if acc is None:
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
