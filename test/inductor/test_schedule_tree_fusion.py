@@ -2285,6 +2285,187 @@ class TestScheduleTreeFusion(TestCase):
         ):
             self.assertEqual(eg, cg)
 
+    # ------------------------------------------------------------ forced spellings
+    # One test per spelling the planner can emit, on a small representative
+    # pair, the other candidates filtered out of propose() and the cost
+    # guards lifted so the spelling is taken whenever it plans: it must
+    # compile and match eager (the remote box's r0_index NameError was an
+    # emitter bug on a spelling only its decision took).
+
+    def _forced(self, fn, args, keep, want, mode="take_all", patch=None, tol=None):
+        orig = fusion.propose
+
+        def only(members):
+            cands = [c for c in orig(members) if keep(c)]
+            return cands
+
+        ref = fn(*args)
+        with unittest.mock.patch.object(fusion, "propose", only):
+            out, names, fused, declined = self._decision(
+                fn,
+                args,
+                mode,
+                attrs={"GUARDS": (), "MARGIN": 0.0},
+                patch=patch,
+            )
+        moves = [m for r in fused for m in r.moves]
+        taken = bool(fused) if want == "" else any(m.startswith(want) for m in moves)
+        self.assertTrue(
+            taken, (want, [(r.nodes, r.moves, r.realizer) for r in fused], declined[:3])
+        )
+        self._close(out, ref, tol or dict(rtol=1e-2, atol=1e-2))
+        return fused
+
+    def test_forced_plain_fuse(self):
+        # a realized producer read through a broadcast (Inductor keeps the
+        # pair apart: "memory deps did not match"; bucketize is realized so a
+        # broadcast consumer does not recompute it): the tree's plain fusion,
+        # the search once per element and the store broadcast in-kernel
+        def fn(inp, bounds):
+            return (
+                torch.bucketize(inp, bounds)
+                .unsqueeze(-1)
+                .expand(-1, -1, 64)
+                .contiguous()
+            )
+
+        inp = torch.rand(64, 64, device=GPU_TYPE) * 2 - 1
+        bounds = torch.tensor([-0.9, -0.8, 0.1, 0.2, 0.5, 0.9], device=GPU_TYPE)
+        fused = self._forced(
+            fn,
+            (inp, bounds),
+            lambda c: c.kind == "fuse",
+            "",
+            mode="additive",
+            tol=dict(rtol=0.0, atol=0.0),
+        )
+        self.assertTrue(fused, "no plain fusion taken")
+        self.assertTrue(
+            all(
+                not m.startswith(("grid_reduce:", "held:", "split:", "blocked:"))
+                for r in fused
+                for m in r.moves
+            ),
+            [r.moves for r in fused],
+        )
+
+    def test_forced_grid_reduce_chunked(self):
+        # the mix-order pair, the chunked (persistent) construction
+        def fn(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.randn(4096, 512, device=GPU_TYPE)
+        self._forced(
+            fn,
+            (x,),
+            lambda c: c.kind == "grid_reduce" and c.chunked is not None,
+            "blocked:",
+        )
+
+    def test_forced_grid_reduce_split(self):
+        # the same pair, the split (looped) construction with the workspace
+        # store; the planner's own mix-order hook out of the way so the pair
+        # reaches the post-pass, and enough rows for the split's programs
+        def fn(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.randn(32768, 64, device=GPU_TYPE)
+        # Inductor's own split reductions off: with them the split candidate
+        # is realized as the node form (test_forced_grid_reduce_node_form)
+        self._forced(
+            fn,
+            (x,),
+            lambda c: c.kind == "grid_reduce" and c.split is not None,
+            "split:",
+            patch={"triton.mix_order_reduction": False, "split_reductions": False},
+        )
+
+    def test_forced_grid_reduce_node_form(self):
+        # the split form under Inductor's own split reductions: the node form
+        def fn(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.randn(32768, 64, device=GPU_TYPE)
+        fused = self._forced(
+            fn,
+            (x,),
+            lambda c: c.kind == "grid_reduce" and c.split is not None,
+            "blocked:",
+            patch={"split_reductions": True, "triton.mix_order_reduction": False},
+        )
+        self.assertTrue(
+            any("'chunk': 'node'" in (r.tree or "") for r in fused),
+            [r.tree for r in fused],
+        )
+
+    def test_forced_held(self):
+        # a whole-tensor amax replicated into the cast it scales: the held move
+        def fn(x):
+            s = x.float().abs().amax() / 448.0
+            return (x.float() / s).to(torch.float8_e4m3fn), s
+
+        x = torch.randn(1024, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        self._forced(
+            fn, (x,), lambda c: c.kind == "held", "held:", tol=dict(rtol=0.0, atol=0.0)
+        )
+
+    def test_forced_peel(self):
+        # the 1025-wide softmax row (a lone kernel): the peel cuts it at 1024
+        # + 1; the cut is the arbiter's to take, its replay timing made to win
+        def fn(x):
+            return torch.softmax(x, -1)
+
+        x = torch.randn(4096, 1025, device=GPU_TYPE)
+        ref = fn(x)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        timer = self._lone_timer(lambda src: "persistent_reduction(" in src)
+        with (
+            inductor_config.patch(
+                {"triton.schedule_tree_mode": "take_all", **self.ARBITER_ON}
+            ),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            out = torch.compile(fn)(x)
+        recs = [r for r in fusion.shadow_log if r.status != "fallback"]
+        moves = [m for r in recs for m in r.moves]
+        self.assertTrue(
+            any(m.startswith("piece:") for m in moves),
+            [(r.status, r.moves, r.why) for r in fusion.shadow_log],
+        )
+        self._close(out, ref, dict(rtol=1e-2, atol=1e-2))
+
+    def test_forced_retile(self):
+        # the lone kernel's retile through the digit split: T5's amax_sum (the
+        # lane group (h, r) tiled innermost); a transposed copy Inductor holds
+        # 1-D (triton.max_tiles 1) does not re-tile today: retile() prices
+        # its 1-D and 2-D the same (46.6 us modeled both) although the 1-D
+        # load is a sector per element, a model finding kept out of this test
+        a = torch.randn(64, 1024, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(8, 1024, 1024, 8, device=GPU_TYPE).permute(0, 3, 1, 2)
+
+        def fn(a, b):
+            y = (a.view(8, 8, 1024, 1024) + b).to(torch.bfloat16)
+            return y.view(64, 1024, 1024), y.float().amax(-1)
+
+        # the reference is Inductor's own compile: the fused kernel reads the
+        # unrounded fp32 sum of a + b where Inductor's second kernel re-reads
+        # the bf16 (its own latitude, a one-ulp class)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(a, b)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out = torch.compile(fn, fullgraph=True)(a, b)
+        moves = [
+            m for r in fusion.shadow_log if r.status != "fallback" for m in r.moves
+        ]
+        self.assertTrue(
+            any(m.startswith("retile:") for m in moves),
+            [(r.nodes, r.moves, r.realizer) for r in fusion.shadow_log],
+        )
+        self._close(out, ref, dict(rtol=1e-2, atol=1e-2))
+
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
         # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:

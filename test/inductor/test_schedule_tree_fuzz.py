@@ -14,7 +14,15 @@ minimized by dropping statements, and grouped into classes.
 As a test (run_tests) it fuzzes SCHEDULE_TREE_FUZZ_CASES seeds (default 4,
 a smoke) from SCHEDULE_TREE_FUZZ_SEED and fails on any class; as a script:
 
-python test_schedule_tree_fuzz.py --cases 300 --seed 0 --out DIR [--repro SEED]
+python test_schedule_tree_fuzz.py --cases 300 --seed 0 --out DIR [--repro SEED] [--family F]
+
+Families (FAMILIES) seed each graph with the shapes the tree's spellings need
+(sibling and nested reduce trees, the held move, row + column sums, gathers
+and opaque views, cat / chunk offsets, a dynamic dim) before the op mix; a
+case also compares the tree's outputs with eager (numerics-vs-eager) and
+records the spellings taken (detail["taken"]: status, realizer, moves,
+programs per tree record). Nightly: on the remote runner,
+submit.sh WORKTREE BUNDLE "python $TORCH_ROOT/test/inductor/test_schedule_tree_fuzz.py --cases 600 --seed 0 --out $OUT".
 """
 
 import argparse
@@ -47,10 +55,24 @@ BINARY = ["torch.add", "torch.mul", "torch.sub", "torch.maximum"]
 REDUCE = ["sum", "amax", "mean", "var_mean", "softmax"]
 
 
-class Gen:
-    """Builds a graph as Python statements `tN = ...` over inputs `aK`."""
+FAMILIES = [
+    "mix",  # the generic op mix below
+    "sibling_reduce",  # reductions of one tensor over different dim subsets, consumed together
+    "nested_reduce",  # a reduction of a reduction, the first kept too (nested range trees)
+    "held",  # a whole-tensor statistic replicated into a large pointwise (the held move)
+    "rowcol",  # row and column sums of one tensor (grid-reduce / split, workspace stores)
+    "gather_view",  # gathers and opaque views: index_select, as_strided, pad + slice, flip
+    "cat_chunk",  # cat and chunk offsets read by reductions and pointwise
+    "dynamic",  # a dim marked dynamic on the input
+]
 
-    def __init__(self, seed, max_ops=6, max_elems=1 << 18):
+
+class Gen:
+    """Builds a graph as Python statements `tN = ...` over inputs `aK`; the
+    seed picks a family (FAMILIES) whose template seeds the statements the
+    tree's spellings need, then the generic op mix continues from them."""
+
+    def __init__(self, seed, max_ops=6, max_elems=1 << 18, family=None):
         self.r = random.Random(seed)
         self.max_ops = max_ops
         self.max_elems = max_elems
@@ -59,6 +81,8 @@ class Gen:
         self.dtypes = {}
         self.lines = []
         self.n = 0
+        self.family = family or self.r.choice(FAMILIES)
+        self.dynamic_dims = []  # (input name, dim) marked dynamic
 
     def pick_shape(self, ndim):
         for _ in range(50):
@@ -221,9 +245,93 @@ class Gen:
             return self.emit(f"{src} + 1", shape, dtype)
         return src
 
+    def template(self):
+        """The family's seed statements; the op mix continues from them."""
+        r, fam = self.r, self.family
+        if fam == "mix":
+            self.new_input()
+            return
+        nd = r.choice([2, 3, 3, 4])
+        a = self.new_input(self.pick_shape(nd), r.choice([torch.float32, torch.bfloat16]))
+        shape, dtype = self.shapes[a], self.dtypes[a]
+
+        def drop(dims):
+            return tuple(e for i, e in enumerate(shape) if i not in dims)
+
+        def keep1(dims):
+            return tuple(1 if i in dims else e for i, e in enumerate(shape))
+
+        if fam == "sibling_reduce":
+            d1, d2 = r.sample(range(nd), 2)
+            s1 = self.emit(f"{a}.float().sum(dim={d1})", drop({d1}), torch.float32)
+            s2 = self.emit(f"{a}.float().amax(dim={d2})", drop({d2}), torch.float32)
+            self.emit(f"{s1}.sum() + {s2}.sum()", (), torch.float32)
+        elif fam == "nested_reduce":
+            d1 = r.randrange(nd)
+            s1 = self.emit(f"{a}.float().sum(dim={d1}, keepdim=True)", keep1({d1}), torch.float32)
+            d2 = r.choice([i for i in range(nd) if i != d1])
+            s2 = self.emit(f"{s1}.amax(dim={d2}, keepdim=True)", keep1({d1, d2}), torch.float32)
+            self.emit(f"({a}.float() - {s2}) * {s1}", shape, torch.float32)
+        elif fam == "held":
+            stat = self.emit(f"{a}.float().abs().amax()", (), torch.float32)
+            self.emit(f"({a}.float() / ({stat} + 1e-6)).to({dtype})", shape, dtype)
+            if r.random() < 0.5:
+                rowd = r.randrange(nd)
+                rs = self.emit(f"{a}.float().sum(dim={rowd}, keepdim=True)", keep1({rowd}), torch.float32)
+                self.emit(f"{a}.float() - {rs}", shape, torch.float32)
+        elif fam == "rowcol":
+            a2 = a
+            if nd > 2:
+                m = shape[0] * shape[1]
+                a2 = self.emit(f"{a}.reshape({m}, -1)", (m, torch.Size(shape[2:]).numel()), dtype)
+            op = r.choice(["sum", "sum", "mean", "amax"])
+            s0 = self.emit(f"{a2}.float().{op}(dim=0)", (self.shapes[a2][1],), torch.float32)
+            s1 = self.emit(f"{a2}.float().sum(dim=1)", (self.shapes[a2][0],), torch.float32)
+            if r.random() < 0.5:
+                self.emit(f"{a2}.float() * {s0} + {s1}[:, None]", self.shapes[a2], torch.float32)
+        elif fam == "gather_view":
+            kind = r.choice(["index_select", "as_strided", "pad_slice", "flip"])
+            if kind == "index_select":
+                d = r.randrange(nd)
+                n = r.choice([1, 3, 7, shape[d]])
+                idx = self.new_input((n,), torch.int64)
+                g = self.emit(f"torch.index_select({a}, {d}, {idx})", tuple(n if i == d else e for i, e in enumerate(shape)), dtype)
+                self.emit(f"{g}.float().sum(dim={d})", tuple(e for i, e in enumerate(self.shapes[g]) if i != d), torch.float32)
+            elif kind == "as_strided" and torch.Size(shape).numel() >= 2 * shape[-1] + 2:
+                # a window at offset 2 of whole rows that fits the storage
+                flat = torch.Size(shape).numel()
+                rows = max(1, min(shape[0], (flat - 2) // max(1, shape[-1])))
+                g = self.emit(f"torch.as_strided({a}.contiguous(), ({rows}, {shape[-1]}), ({shape[-1]}, 1), 2)", (rows, shape[-1]), dtype)
+                self.emit(f"{g}.float() * 2", (rows, shape[-1]), torch.float32)
+            elif kind == "pad_slice":
+                lo, hi = r.choice([(1, 2), (0, 3), (2, 0)])
+                p = self.emit(f"torch.nn.functional.pad({a}, ({lo}, {hi}))", shape[:-1] + (shape[-1] + lo + hi,), dtype)
+                cut = r.randrange(1, 3)
+                g = self.emit(f"{p}[..., {cut}:]", shape[:-1] + (shape[-1] + lo + hi - cut,), dtype)
+                self.emit(f"{g}.float().sum(dim=-1)", shape[:-1], torch.float32)
+            else:
+                d = r.randrange(nd)
+                g = self.emit(f"torch.flip({a}, [{d}])", shape, dtype)
+                self.emit(f"{g}.float() + {a}.float()", shape, torch.float32)
+        elif fam == "cat_chunk":
+            d = r.randrange(nd)
+            b = self.new_input(shape[:d] + (r.choice([1, 3, shape[d]]),) + shape[d + 1:], dtype)
+            cs = shape[:d] + (shape[d] + self.shapes[b][d],) + shape[d + 1:]
+            c = self.emit(f"torch.cat([{a}, {b}], dim={d})", cs, dtype)
+            self.emit(f"{c}.float().sum(dim={d})", tuple(e for i, e in enumerate(cs) if i != d), torch.float32)
+            if shape[d] % 2 == 0 and shape[d] >= 2:
+                self.emit(f"{a}.chunk(2, dim={d})[1].float() * 3", shape[:d] + (shape[d] // 2,) + shape[d + 1:], torch.float32)
+        elif fam == "dynamic":
+            d = r.randrange(nd)
+            if shape[d] >= 2:
+                self.dynamic_dims.append((a, d))
+            red = r.randrange(nd)
+            s1 = self.emit(f"{a}.float().sum(dim={red}, keepdim=True)", keep1({red}), torch.float32)
+            self.emit(f"{a}.float() - {s1}", shape, torch.float32)
+
     def build(self):
-        self.new_input()
-        n_ops = self.r.randint(2, self.max_ops)
+        self.template()
+        n_ops = self.r.randint(1, max(1, self.max_ops - len(self.lines)))
         for _ in range(n_ops):
             self.step()
         return self.source()
@@ -250,6 +358,11 @@ def make_inputs(gen, seed):
     g = torch.Generator(device=DEV).manual_seed(seed)
     out = []
     for name, shape, dtype, layout in gen.inputs:
+        if dtype == torch.int64:
+            # an index input: valid for every dim of the first input
+            bound = max(1, min(gen.inputs[0][1]))
+            out.append(torch.randint(0, bound, shape, device=DEV, generator=g))
+            continue
         t = torch.randn(shape, device=DEV, dtype=torch.float32, generator=g).to(dtype)
         if layout == "cl" and len(shape) == 4:
             t = t.to(memory_format=torch.channels_last)
@@ -258,6 +371,10 @@ def make_inputs(gen, seed):
             perm[0], perm[-1] = perm[-1], perm[0]
             t = t.permute(perm).contiguous().permute(perm)
         out.append(t)
+    names = [i[0] for i in gen.inputs]
+    for name, d in gen.dynamic_dims:
+        # a hint, not a constraint: the op mix may tie the dim to a concrete shape
+        torch._dynamo.maybe_mark_dynamic(out[names.index(name)], d)
     return out
 
 
@@ -271,6 +388,7 @@ def compile_run(src, inputs, mode):
     patch = {"triton.schedule_tree_fusion": mode != "off"}
     if mode != "off":
         patch["triton.schedule_tree_mode"] = mode
+        patch["triton.schedule_tree_shadow_log"] = True  # the spellings taken
     with inductor_config.patch(patch):
         cfn = torch.compile(fn, fullgraph=True, dynamic=False)
         out = cfn(*inputs)
@@ -283,7 +401,13 @@ def compile_run(src, inputs, mode):
     ]
     declines = [(r[1], r[2]) for r in invariants.records if r[3]]
     observed = [(r[1], r[2]) for r in invariants.records if not r[3]]
-    return [o.detach() for o in out], internal, declines, observed
+    # the spellings taken: every tree record's status, realizer, moves, programs
+    taken = [
+        (r.status, r.realizer, list(getattr(r, "moves", []) or []), r.programs)
+        for r in fusion.shadow_log
+        if r.status != "fallback"
+    ]
+    return [o.detach() for o in out], internal, declines, observed, taken
 
 
 def close(a, b):
@@ -297,16 +421,30 @@ def close(a, b):
 def evaluate(src, gen, seed):
     """-> (classes: list[str], detail: dict)."""
     inputs = make_inputs(gen, seed)
-    classes, detail = [], {}
+    classes, detail = [], {"family": gen.family}
+    ns = {"torch": torch}
+    exec(src, ns)
     try:
-        ref, _, _, _ = compile_run(src, inputs, "off")
+        with torch.no_grad():
+            eager = [o.detach() for o in ns["fn"](*inputs)]
     except Exception as e:
-        return ["off-compile-error"], {"error": repr(e)[:300]}
+        return ["eager-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        out, internal, declines, observed = compile_run(src, inputs, "take_all")
+        ref, _, _, _, _ = compile_run(src, inputs, "off")
     except Exception as e:
-        detail["error"] = "".join(traceback.format_exception_only(type(e), e))[:400]
+        return ["off-compile-error"], {"error": repr(e)[:300], "family": gen.family}
+    try:
+        out, internal, declines, observed, taken = compile_run(src, inputs, "take_all")
+    except Exception as e:
+        text = "".join(traceback.format_exception_only(type(e), e))
+        # the Triton error sits at the end of a subprocess traceback: keep both ends
+        detail["error"] = text if len(text) <= 2000 else text[:600] + " ... " + text[-1400:]
         return [f"take_all-exception:{type(e).__name__}"], detail
+    detail["taken"] = [f"{st} {rz} {mv} programs={pg}" for st, rz, mv, pg in taken][:8]
+    bad_eager = [i for i, (a, b) in enumerate(zip(out, eager)) if not close(a, b)]
+    if bad_eager and all(close(a, b) for a, b in zip(ref, eager)):
+        classes.append("numerics-vs-eager")
+        detail["numerics_vs_eager"] = bad_eager
     if internal:
         classes.append("internal")
         detail["internal"] = [str(w)[:300] for w in internal[:3]]
@@ -354,6 +492,7 @@ def main():
         "--repro", type=int, default=None, help="run one seed and print its source"
     )
     ap.add_argument("--no-minimize", action="store_true")
+    ap.add_argument("--family", default=None, help="one of FAMILIES (default: the seed picks)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     seeds = [a.repro] if a.repro is not None else range(a.seed, a.seed + a.cases)
@@ -361,7 +500,7 @@ def main():
     log = open(os.path.join(a.out, "cases.jsonl"), "a")
     t0 = time.time()
     for seed in seeds:
-        gen = Gen(seed, a.max_ops)
+        gen = Gen(seed, a.max_ops, family=a.family)
         src = gen.build()
         if a.repro is not None:
             print(src)
@@ -380,7 +519,8 @@ def main():
         log.flush()
         for c in classes or ["ok"]:
             summary.setdefault(c, []).append(seed)
-        print(f"seed {seed}: {classes or 'ok'} ({rec['secs']}s)", flush=True)
+        summary.setdefault("family:" + gen.family, []).append(seed)
+        print(f"seed {seed} [{gen.family}]: {classes or 'ok'} ({rec['secs']}s)", flush=True)
     print(f"\n{len(list(seeds))} cases in {time.time() - t0:.0f}s")
     for c, ss in sorted(summary.items(), key=lambda kv: -len(kv[1])):
         print(f"  {c}: {len(ss)} {ss[:12]}")
@@ -388,22 +528,37 @@ def main():
 
 
 class TestScheduleTreeFuzz(TestCase):
-    def test_fuzz(self):
+    """The per-merge smoke: one seed per family (SCHEDULE_TREE_FUZZ_CASES
+    seeds per family, from SCHEDULE_TREE_FUZZ_SEED), time-boxed by
+    SCHEDULE_TREE_FUZZ_SECONDS (default 180). The full sweep is the script
+    (`--cases 600`), meant for the remote runner."""
+
+    def test_fuzz_smoke(self):
         if not HAS_GPU:
             self.skipTest("needs a GPU")
-        n = int(os.environ.get("SCHEDULE_TREE_FUZZ_CASES", "4"))
+        per_family = int(os.environ.get("SCHEDULE_TREE_FUZZ_CASES", "1"))
         seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
-        failures = {}
-        for seed in range(seed0, seed0 + n):
-            gen = Gen(seed)
-            src = gen.build()
-            classes, detail = evaluate(src, gen, seed)
-            if classes:
-                failures[seed] = (classes, detail, src)
-        self.assertEqual(
+        budget = float(os.environ.get("SCHEDULE_TREE_FUZZ_SECONDS", "180"))
+        t0 = time.time()
+        failures, ran = {}, 0
+        for k in range(per_family):
+            for fam in FAMILIES:
+                if time.time() - t0 > budget:
+                    break
+                seed = seed0 + k
+                gen = Gen(seed, family=fam)
+                src = gen.build()
+                classes, detail = evaluate(src, gen, seed)
+                ran += 1
+                if classes:
+                    failures[(fam, seed)] = (classes, detail, src)
+        self.assertTrue(ran >= len(FAMILIES) // 2, f"only {ran} seeds ran in {budget}s")
+        self.assertFalse(
             failures,
-            {},
-            "\n".join(f"seed {s}: {c}\n{src}" for s, (c, _, src) in failures.items()),
+            "\n".join(
+                f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (fam, sd), (c, d, src) in failures.items()
+            ),
         )
 
 
