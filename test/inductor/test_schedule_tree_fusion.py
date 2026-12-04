@@ -2285,6 +2285,37 @@ class TestScheduleTreeFusion(TestCase):
         ):
             self.assertEqual(eg, cg)
 
+    def test_replicated_store_under_an_owner_mask_takes_the_mask_shape(self):
+        # the fuzzer's seed 128 (held family): a whole-tensor amax scaling the
+        # input, a keepdim amax over (N, W) and its consumers, fused as a
+        # replicate plan (replicate:op2.{l1, l2} ...). The replicated member's
+        # result is stored once by its owner lanes: the mask is the owner
+        # predicate `x == 0` over the tile (spanning x), the address spans r0
+        # alone, and the emitter activated only the trees the value and the
+        # address span, so Triton saw a [1, 1, 1, R0] pointer under a
+        # [XBLOCK, 1, 1, R0] mask ("Expected pointer argument to have shape
+        # ..."). A tree the mask spans stays active too
+        a0 = torch.randn(64, 7, 256, 1, device=GPU_TYPE).to(memory_format=torch.channels_last)
+        a1 = torch.randn(1, 7, 2, 1, device=GPU_TYPE).to(memory_format=torch.channels_last)
+
+        def fn(a0, a1):
+            t0 = a0.float().abs().amax()
+            t1 = (a0.float() / (t0 + 1e-6)).to(torch.float32)
+            t2 = a0.amax(dim=[0, 2], keepdim=True)
+            t3 = torch.mul(a0, t2)
+            t4 = torch.where(t3 > 0, t3, torch.zeros((), device=t3.device, dtype=t3.dtype))
+            t5 = torch.cat([t2, a1], dim=2)
+            return t1, t4, t5
+
+        ref = fn(a0, a1)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out = torch.compile(fn, fullgraph=True)(a0, a1)
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-4))
+        moves = [m for r in fusion.shadow_log if r.status != "fallback" for m in r.moves]
+        self.assertTrue(any(m.startswith("replicate:") for m in moves), [(r.nodes, r.moves) for r in fusion.shadow_log if r.status != "fallback"])
+
     def test_retile_row_scale_stays_1d(self):
         # a per-row scale read as x // C per element costs nothing under a
         # bandwidth-bound stream (measured, agent_space/weird/micro_broadcast.py:
