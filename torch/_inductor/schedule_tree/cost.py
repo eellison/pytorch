@@ -36,7 +36,6 @@ import functools
 import itertools
 import math
 import os
-from collections.abc import Iterator
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -51,7 +50,7 @@ from .structure import contiguous_atom, Leaf
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from .realization import Realization
     from .structure import Kernel, Member

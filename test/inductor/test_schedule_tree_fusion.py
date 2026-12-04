@@ -3574,6 +3574,100 @@ class TestScheduleTreeFusion(TestCase):
             )
         self.assertEqual(cost.critical_path_bytes(few, dev), 0.0)
 
+    def test_program_tile_is_the_product_of_the_trees_after_floors(self):
+        # plan 3aa (a): the emitter allocates a program's tile as the product
+        # of its range trees (RBLOCK = R0_BLOCK * R1_BLOCK * ...), so one
+        # definition prices it everywhere: two sibling tiles of 2048 and
+        # 1024 are a 2M-element program (the sink forward pair, 240 ms); a
+        # 1024-tile beside loops of 8 and a floored 4 is 32K (the LN
+        # backward one-program kernel). The generator sizes a loop with the
+        # other loops at their floors and emits no candidate over the budget
+        self.assertEqual(configs.program_tile(16, {"r0_": 1024}, {}), 16384)
+        self.assertEqual(
+            configs.program_tile(1, {"r0_": 1024}, {"r2_": 8, "r1_": 1}, {"r1_": 4}),
+            32768,
+        )
+        self.assertFalse(
+            configs.persistent_fits(
+                configs.program_tile(1, {"r1_": 2048, "r0_": 1024}, {}), 2
+            )
+        )
+        inp = configs.ConfigInputs(
+            grid=[("x", 1, None)],
+            nests=[configs.Nest(tile=1024, loops=("r1_", "r2_"), live=3, floor=1)],
+            hints={"r1_": 16, "r2_": 256},
+            lane=None,
+            persistent=False,
+            no_x_dim=True,
+            programs=1,
+            sms=132,
+            tiles={"r0_": 1024},
+            floors={"r1_": 4},
+        )
+        cands = configs.candidates(inp)
+        self.assertTrue(cands, cands)
+        for c in cands:
+            tile = configs.program_tile(
+                1,
+                inp.tiles,
+                {"r1_": c.get("R1_BLOCK", 1), "r2_": c.get("R2_BLOCK", 1)},
+                inp.floors,
+            )
+            # at the primary's warps: the warps-axis alternates keep its state
+            self.assertLessEqual(
+                tile * 3,
+                configs.LOOP_STATE_BUDGET_PER_THREAD * 32 * cands[0]["num_warps"],
+                c,
+            )
+        # without the floor in the budget the same nest sized R2 to 8 beside R1 at 1
+        loose = dataclasses.replace(inp, floors={})
+        self.assertTrue(
+            any(c.get("R2_BLOCK") == 8 for c in configs.candidates(loose)),
+            configs.candidates(loose),
+        )
+
+    def test_invariant_tile_within_budget(self):
+        # the invariant restates the generator's per-thread budget from the
+        # emitted text: the body's tile constants times a config's block
+        # kwargs (the LN backward's 1024 x 8 x 4 step at 3 live values is
+        # 192 words a thread at 16 warps), one entry per failing config;
+        # a persistent kernel's tile is modelcheck's to compare
+        from types import SimpleNamespace
+
+        from torch._inductor.schedule_tree import invariants
+
+        members = [
+            SimpleNamespace(rtype="sum", is_reduction=True),
+            SimpleNamespace(rtype="sum", is_reduction=True),
+        ]
+        real = SimpleNamespace(inductor=SimpleNamespace(persistent=False, configs=None))
+        head = "    configs=[{'XBLOCK': 1, 'R2_BLOCK': %d, 'R1_BLOCK': %d, 'num_warps': 16, 'num_stages': 1}],\n"
+        body = "    XBLOCK: tl.constexpr = 1\n    R0_BLOCK: tl.constexpr = 1024\n"
+        bad = invariants.tile_within_budget(
+            None, real, None, head % (8, 4) + body, members, None
+        )
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn(
+            "32768 elements x 3 live per step, 192 words a thread over 128 (512 threads)",
+            bad[0],
+        )
+        self.assertEqual(
+            invariants.tile_within_budget(
+                None, real, None, head % (2, 4) + body, members, None
+            ),
+            [],
+        )
+        persistent = SimpleNamespace(
+            inductor=SimpleNamespace(persistent=True, configs=None)
+        )
+        src = "    configs=[{'XBLOCK': 1, 'num_warps': 8, 'num_stages': 1}],\n    XBLOCK: tl.constexpr = 1\n    R1_BLOCK: tl.constexpr = 2048\n    R0_BLOCK: tl.constexpr = 1024\n"
+        self.assertEqual(
+            invariants.tile_within_budget(
+                None, persistent, None, src, members[:1], None
+            ),
+            [],
+        )
+
     def test_cost_read_back_slab_times_resident_programs(self):
         # the on-chip credit for a buffer stored and read back in one kernel
         # is decided on the program's slab times the programs resident at
@@ -8347,7 +8441,22 @@ class TestLoopIR(TestCase):
         self.assertTrue(all(c["XBLOCK"] == 1 for c in cfgs))
         self.assertEqual(cfgs[0]["R0_BLOCK"], 2048)
         # a small-work step (2 x 2048 = 4096 elements) offers 1 / 2 / 4 warps
-        self.assertTrue({1, 2, 4} <= {c["num_warps"] for c in cfgs}, cfgs)
+        # the warps axis offers the counts whose per-thread state fits the
+        # budget (a 4096-element step of 3 live values at 1 warp is 384 words
+        # a thread: not offered; at 4 warps 96: offered)
+        warps = {c["num_warps"] for c in cfgs}
+        self.assertIn(4, warps, cfgs)
+        self.assertNotIn(1, warps, cfgs)
+        step = max(
+            cfgs[0].get("XBLOCK", 1)
+            * cfgs[0].get("YBLOCK", 1)
+            * cfgs[0].get("R0_BLOCK", 1),
+            1,
+        )
+        for c in cfgs:
+            self.assertLessEqual(
+                step * 3, configs.LOOP_STATE_BUDGET_PER_THREAD * 32 * c["num_warps"], c
+            )
         # the output lane floor: the mxfp8 dim1 cast's transposed fp8 store
         # writes 32 B per program along x; XBLOCK >= 4 fills a 128 B line
         from torch._inductor.schedule_tree.configs import store_floor_of
