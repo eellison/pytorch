@@ -117,9 +117,9 @@ class Leaf:
     vars: list[
         tuple[sympy.Symbol, sympy.Expr, list[Index]]
     ]  # (var, range, index slots outer..inner)
-    partial_over: Index | None = (
-        None  # the member's grid-reduced level: it writes a partial per program
-    )
+    # the member's grid-reduced levels (one slot each): it writes a partial
+    # per slot, the finalize reducing the slots
+    partial_over: list[Index] = dataclasses.field(default_factory=list)
     # the body runs on one placeholder symbol per var; `subs` is each one's
     # value in the program's indices (exprs())
     syms: list[sympy.Symbol] = dataclasses.field(default_factory=list)
@@ -129,10 +129,16 @@ class Leaf:
     def name(self) -> str:
         return self.member.name
 
+    # the dims of the lane slots: levels reduced across programs (the lane
+    # spelling, the split spelling's chunk level), one partial per lane, not
+    # reduce axes of the program (a chunked grid dim's rows stay ones)
+    lanes: OrderedSet[Dim] = dataclasses.field(default_factory=OrderedSet)
+
     @property
     def reduced(self) -> list[Dim]:
         slots = [ix for _, _, ixs in self.vars[self.member.n_iter :] for ix in ixs]
-        return list(OrderedSet(ix.dim for ix in slots))  # Dim is eq=False: by identity
+        # Dim is eq=False: by identity
+        return [d for d in OrderedSet(ix.dim for ix in slots) if d not in self.lanes]
 
     def exprs(self) -> list[sympy.Expr]:
         out = []
@@ -216,6 +222,16 @@ class _Recorder(DefaultHandler):
     @property
     def partitioned(self) -> bool:
         return bool(self.leaf.member.partition) and not self.recomputing
+
+    @property
+    def folding(self) -> bool:
+        """Decided predicates are recorded as constants: under a partition's
+        replays those the piece's range decides, elsewhere in a generalized
+        kernel only comparisons of constants (a pad column's `1024 < 1024`;
+        a range-decided one keeps Inductor's spelling, so the issue term
+        prices a recompute as Inductor's kernels run it). A parity kernel
+        keeps Inductor's spelling throughout, its dead loads included."""
+        return self.partitioned or self.lw.real.inductor.generalized
 
     def begin_piece(self, sym: sympy.Symbol, c: sympy.Expr) -> None:
         c = sympy.sympify(c)
@@ -374,7 +390,7 @@ class _Recorder(DefaultHandler):
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         args = tuple(self.canon(a) for a in args)
-        if self.partitioned:
+        if self.folding:
             folded = self._fold_predicate(name, args)
             if folded is not None:
                 return folded
@@ -414,10 +430,10 @@ class _Recorder(DefaultHandler):
         return bound_sympy(expr, ranges)
 
     def _fold_predicate(self, name: str, args: tuple[Any, ...]) -> Any:
-        """Under a partition's replays: a comparison of an index expression
-        with a constant decided by the piece's range, and the logic and
-        selects on it, record as constants (the piece's loads lose their
-        predicate; a dead arm is never emitted). Undecided ones stay."""
+        """A comparison of an index expression with a constant decided by
+        the vars' ranges (a piece's range under a partition's replays), and
+        the logic and selects on it, record as constants (the loads lose
+        their predicate; a dead arm is never emitted). Undecided ones stay."""
         lw = self.lw
         if name in ("index_expr", "value_expr"):
             out = lw.op(self.region, name, args, {})
@@ -436,6 +452,8 @@ class _Recorder(DefaultHandler):
         if name in ("lt", "le", "gt", "ge", "eq", "ne") and len(args) == 2:
             x, y = self._bounds(args[0]), self._bounds(args[1])
             if x is None or y is None:
+                return None
+            if not self.partitioned and not (x.is_singleton() and y.is_singleton()):
                 return None
             decided = {
                 "lt": (x.upper < y.lower, x.lower >= y.upper),
@@ -576,14 +594,19 @@ class _Recorder(DefaultHandler):
                     or should_unwrap_unspec_arg(arg.args[1])
                 ):
                     direct = False
-        if self.partitioned and isinstance(self.lw.expr_of.get(mask), bool):
+        if self.folding and isinstance(self.lw.expr_of.get(mask), bool):
             if self.lw.expr_of[mask]:
                 return body()  # the piece is inside the mask: no predicate
+            # outside it: the body never runs (its loads are not reads of this
+            # kernel), the value is `other`: a direct body's load dtype, else
+            # the dtype `other` spells (TritonKernel's full(other) tile)
             if direct:
-                # outside it: the body's load never happens, the value is `other`
                 (node,) = outs
                 dtype = V.graph.get_dtype(node.args[0].args[1])
-                return self._default("constant", (other, dtype), {})
+            else:
+                of_other = {bool: torch.bool, int: torch.int64}
+                dtype = of_other.get(type(other), torch.float32)
+            return self._default("constant", (other, dtype), {})
         pred = self.conj([mask, self.pred])
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
@@ -635,6 +658,7 @@ class _Recorder(DefaultHandler):
         lw = self.lw
         index = self.canon(index)
         name = self.leaf.member.renamed_reads.get(name, name)
+        lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
         defined = lw.defs.get(name)
         reload = False
         if defined is not None and defined[2] not in self.region.chain():
@@ -779,19 +803,21 @@ class _Recorder(DefaultHandler):
             # CSEProxy.store: an atomic add never seeds the store cache (the
             # memory holds the sum, not the value); a later load is a Load
             lw.defs[name] = (value, index, self.region)
-        if (hi := self.leaf.partial_over) is not None:
-            buf, index, _ = self.partial_target(name, index, value, hi)
+        his = self.leaf.partial_over
+        if his:
+            buf, index = self.partial_target(name, index, value, his)
         else:
             buf = lw.param(name, "out")
         lw.note_syms(index)
         # lanes along a dim the value spans but the index does not all write
         # one address: only the lanes inside that dim may
         dims = OrderedSet(self.index_dims(index)) | lw.span_of(value)
-        if hi is not None:
-            # the chunk slot is the program's index: no tail
-            dims.discard(hi.dim)
+        for h in his:
+            if lw.prog.chunk_of(h.dim) is not None:
+                # the chunk slot is the program's index: no tail
+                dims.discard(h.dim)
         owners = []
-        if hi is None and mode is None:
+        if not his and mode is None:
             # a replicated member computes the same value in every program
             # along its replicated atoms: the program at coordinate 0 writes it
             for a in self.leaf.member.replicated:
@@ -822,39 +848,58 @@ class _Recorder(DefaultHandler):
         self.region.stmts.append(st)
 
     def partial_target(
-        self, name: str, index: sympy.Expr, value: Any, hi: Index
-    ) -> tuple[Param, sympy.Expr, None]:
-        """Where a grid-reduced member's once-per-program store goes, at the
-        program's chunk slot of the chunked grid dim: the member's own
-        [P, cols] buffer when the finalize is a graph node (MO2; the slot
-        replaces the chunk-index digit of its address), else a workspace
-        slice the wrapper finalizes (`Partial`). The emitter spells the slot
-        as the program id either way."""
+        self, name: str, index: sympy.Expr, value: Any, his: list[Index]
+    ) -> tuple[Param, sympy.Expr]:
+        """Where a grid-reduced member's store goes: one slot per grid-reduced
+        level, row-major (a chunked grid dim's slot is its chunk, the
+        program; a plain one's the slot's own index, one partial per lane
+        along it). The member's own [P, cols] buffer when the finalize is a
+        graph node (MO2: the one chunked slot replaces the chunk-index digit
+        of its address), else a workspace slice [parts, numel] the wrapper
+        finalizes (`Partial`), the Store's index the flat slot times numel
+        plus the member's own index, so the emitter's generic path spells
+        it."""
         lw = self.lw
         ivars = self.leaf.vars[: self.leaf.member.n_iter]
         rtype = lw.rtype_of[value]
         if not splittable(rtype):
             raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
-        chunk = lw.prog.chunk_of(hi.dim)
-        if chunk is None:
-            raise NotImplementedError(f"schedule_tree: partial over unchunked {hi.dim}")
-        part = FloorDiv(lw.real.indices[hi.dim.name].sym, chunk)
+        parts_each, slots = [], []
+        lane_dims = OrderedSet(lw.real.indices[a].dim for a in lw.kernel.lane_reduced)
+        for h in his:
+            chunk = lw.prog.chunk_of(h.dim)
+            if chunk is None:
+                if h.dim not in lane_dims:
+                    # the split spelling's level is its chunked grid dim; a
+                    # bare level elsewhere has no slot
+                    raise NotImplementedError(
+                        f"schedule_tree: partial over unchunked {h.dim}"
+                    )
+                parts_each.append(h.length)
+                slots.append(h.sym)
+            else:
+                n = V.graph.sizevars.simplify((h.dim.extent + chunk - 1) // chunk)
+                parts_each.append(n)
+                slots.append(FloorDiv(lw.real.indices[h.dim.name].sym, chunk))
         if lw.kernel.finalize.get("chunk") == "node":
+            if len(his) != 1 or lw.prog.chunk_of(his[0].dim) is None:
+                raise NotImplementedError("schedule_tree: node form over lane slots")
+            (hi,), (part,) = his, slots
             digits = [ix.sym for _, _, ixs in ivars for ix in ixs if ix.dim is hi.dim]
-            return (
-                lw.param(name, "out"),
-                index.xreplace(dict.fromkeys(digits, part)),
-                None,
-            )
-        numel = sympy.Mul(*[r for _, r, ixs in ivars if hi not in ixs])
+            return lw.param(name, "out"), index.xreplace(dict.fromkeys(digits, part))
+        numel = sympy.Mul(*[r for _, r, ixs in ivars if not any(h in ixs for h in his)])
+        flat = sympy.S.Zero
+        for i, slot in enumerate(slots):
+            flat = flat + slot * sympy.Mul(*parts_each[i + 1 :])
         out = lw.renames.get(name, name)
         dtype = V.graph.get_dtype(out)
         ws_dtype = partial_dtype(dtype)
-        parts = V.graph.sizevars.simplify((hi.dim.extent + chunk - 1) // chunk)
-        ws = Param(f"{out}_partial", "workspace", ws_dtype, [parts, numel])
+        ws = Param(
+            f"{out}_partial", "workspace", ws_dtype, [sympy.Mul(*parts_each), numel]
+        )
         lw.prog.params.append(ws)
         lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
-        return ws, index + numel * part, None
+        return ws, index + numel * flat
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
         self.store(name, index, value, reduction=True)
@@ -868,7 +913,7 @@ class _Recorder(DefaultHandler):
         # (the planner's converted node), not a reduction
         if self.partitioned and not self.nested:
             return self._partitioned_reduction(dtype, src_dtype, rtype, value)
-        if self.leaf.partial_over is None:
+        if not self.leaf.partial_over:
             self.lw.prog.n_reductions += 1
         elif not isinstance(dtype, (tuple, list)):
             # a partial is stored in its workspace's dtype (the accumulator's:
@@ -909,7 +954,7 @@ class _Recorder(DefaultHandler):
             return {"index": idx, "value": val, "value_and_index": (val, idx)}[kind]
 
         if self.piece is None:
-            if self.leaf.partial_over is None:
+            if not self.leaf.partial_over:
                 self.lw.prog.n_reductions += 1
             acc_dtype = (
                 (_acc_upcast(src_dtype), self.lw.real.index_dtype) if arg else dtype
@@ -1694,7 +1739,16 @@ class Lowering:
 
     def leaf(self, m: Member) -> Leaf:
         if m.name not in self.leaves:
-            partial = m.grid_reduced[0] if m.grid_reduced else None
+            # one slot per grid-reduced level: the atoms of one chunked dim
+            # (the chunked-rows kernel's row digits) share the program's
+            # chunk slot; a plain grid dim's atom is its own slot
+            chunked = OrderedSet(g.dim for g in self.real.grid if g.chunk is not None)
+            partials: list[Index] = []
+            for a in m.grid_reduced:
+                ix = self.real.indices[a]
+                if ix.dim in chunked and any(h.dim is ix.dim for h in partials):
+                    continue
+                partials.append(ix)
             vars_ = []
             own = self.real.member_indices
             for v in m.vars:
@@ -1703,7 +1757,15 @@ class Lowering:
                     m.ranges[v],
                 )
                 vars_.append((v, m.ranges[v], ixs))
-            leaf = Leaf(m, vars_, self.real.indices[partial] if partial else None)
+            leaf = Leaf(m, vars_, partials)
+            # a lane slot's dim holding an atom the member reduces inside the
+            # program (a chunked dim's rows) stays a reduce axis
+            lanes = OrderedSet(
+                self.real.indices[a].dim for a in m.grid_reduced if a not in m.reduced
+            )
+            for a in m.reduced:
+                lanes.discard(own.get((m.name, a), self.real.indices[a]).dim)
+            leaf.lanes = lanes
             leaf.syms = [
                 sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
                 for i in range(len(m.vars))

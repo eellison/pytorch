@@ -99,6 +99,9 @@ class Plan:
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    # the members' partitions the plan was made with (structure.Partition),
+    # re-applied by the codegen and autotune re-plans
+    partition: dict[str, dict[Any, Any]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -679,7 +682,7 @@ def realize_candidate(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     split: dict[tuple[str, int], Any] | None = None,
-    grid_reduced: dict[str, sympy.Symbol] | None = None,
+    grid_reduced: dict[str, sympy.Symbol | list[sympy.Symbol]] | None = None,
     refined: OrderedSet[tuple[str, int]] | None = None,
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
     inductor_only: bool = False,
@@ -690,6 +693,7 @@ def realize_candidate(
     retile: bool = False,
     generalized: bool = False,
     candidate: bool = False,
+    baseline_programs: int | None = None,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -767,6 +771,7 @@ def realize_candidate(
         return None, _why(str(e), members, "unsupported")
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
+    real.baseline_programs = baseline_programs
     if candidate and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
         # the one collapse predicate (realization.collapsed), named before
         # the estimate prices the kernel and before the invariants restate
@@ -787,7 +792,7 @@ def plan_kernel(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
     split: dict[tuple[str, int], Any] | None = None,
-    grid_reduced: dict[str, sympy.Symbol] | None = None,
+    grid_reduced: dict[str, sympy.Symbol | list[sympy.Symbol]] | None = None,
     renames: dict[str, str] | None = None,
     codegen: bool = False,
     inductor_only: bool = False,
@@ -801,6 +806,7 @@ def plan_kernel(
     retile: bool = False,
     generalized: bool = False,
     frozen: dict[str, Any] | None = None,
+    baseline_programs: int | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -822,6 +828,7 @@ def plan_kernel(
             partition,
             retile,
             generalized,
+            baseline_programs=baseline_programs,
         )
         if realized is None:
             return None, why
@@ -876,7 +883,15 @@ def plan_kernel(
     bad = invariants.check(kernel, real, emitter.p, src, members, device)
     if bad:
         return None, Decline("invariant: " + "; ".join(bad), "invariant")
-    plan = Plan(kernel, real, renames, emitter, src, frozen=frozen)
+    plan = Plan(
+        kernel,
+        real,
+        renames,
+        emitter,
+        src,
+        frozen=frozen,
+        partition=dict(partition or {}),
+    )
     return plan, ""
 
 
@@ -973,9 +988,15 @@ class Candidate:
     rows: tuple[str, ...] = ()
     chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None
     split: dict[tuple[str, int], int] | None = None
-    grid_reduced: dict[str, sympy.Symbol] | None = None
+    # the split spelling's bare var (its outermost atom the chunk slot), or
+    # the lane spelling's list of vars every atom of which joins the grid
+    # (no chunk: one partial per lane along the rows)
+    grid_reduced: dict[str, sympy.Symbol | list[sympy.Symbol]] | None = None
     # the held move: (member, var position) -> rows kept inside the program
     held: dict[tuple[str, int], int] | None = None
+    # the members' partitions the candidate is made on (a move's cut,
+    # PARTITION_PROPOSER): None, the members whole
+    partition: dict[str, dict[Any, Partition]] | None = None
 
     @property
     def chunk(self) -> int:
@@ -989,12 +1010,16 @@ class Candidate:
         return dataclasses.replace(self, chunked=chunked, split=split)
 
     def __str__(self) -> str:
+        cut = " cut" if self.partition else ""
         if self.kind == "fuse":
-            return "fuse"
+            return "fuse" + cut
         if self.kind == "held":
-            return f"held {self.held}"
-        form = "chunked" if self.chunked is not None else "split"
-        return f"grid_reduce {list(self.group)} across {list(self.rows)} ({form} {self.chunk})"
+            return f"held {self.held}{cut}"
+        if self.chunked is None and self.split is None:
+            form = "lanes"
+        else:
+            form = f"{'chunked' if self.chunked is not None else 'split'} {self.chunk}"
+        return f"grid_reduce {list(self.group)} across {list(self.rows)} ({form}){cut}"
 
 
 def propose(members: list[Member]) -> list[Candidate]:
@@ -1048,7 +1073,52 @@ def propose(members: list[Member]) -> list[Candidate]:
                         "grid_reduce", tuple(col_vars), rows, None, split, spanning
                     )
                 out.append(cand)
+    out += _lane_candidates(members)
     out += [Candidate("held", held=h) for h in _held_candidates(members)]
+    return out
+
+
+def _lane_candidates(members: list[Member]) -> list[Candidate]:
+    """The grid-reduce move without a chunk: every reduce var of a column
+    member whose atoms another member is parallel along joins the grid, one
+    partial per lane along them, the finalize reducing the slots (a row
+    kernel's shape: the sink grad's (B, S) under a row member over (B, H,
+    S), where the chunked spelling kept B a 2-wide tile under the column
+    loop). Every reduction member reducing those atoms grid-reduces them
+    too. The partials (a slot per program) are priced by the decision: a
+    column sum's would be the matrix again, and the chunked spelling wins."""
+    out: list[Candidate] = []
+    by = {m.name: m for m in members}
+    for c in members:
+        if not c.is_reduction or not splittable(c.rtype) or c.snode is None:
+            continue
+        elsewhere = OrderedSet(a for o in members if o is not c for a in o.parallel)
+        vs = [
+            v
+            for v in c.reduce_vars
+            if v in c.var_splits and all(a in elsewhere for a in c.atoms_of(v))
+        ]
+        if not vs:
+            continue
+        atoms = OrderedSet(a for v in vs for a in c.atoms_of(v))
+        levels: dict[str, list[sympy.Symbol]] = {}
+        for o in members:
+            if not o.is_reduction:
+                continue
+            us = [
+                u
+                for u in o.reduce_vars
+                if u in o.var_splits and atoms & OrderedSet(o.atoms_of(u))
+            ]
+            if us:
+                levels[o.name] = us
+        if not all(splittable(by[n].rtype) for n in levels):
+            continue
+        cand = Candidate(
+            "grid_reduce", tuple(levels), tuple(atoms), None, None, dict(levels)
+        )
+        if cand not in out:
+            out.append(cand)
     return out
 
 
@@ -1214,6 +1284,7 @@ def realize_or_decline(
             chunked=cand.chunked,
             held=cand.held,
             candidate=True,
+            partition=cand.partition,
         )
     except Exception as e:
         names = [s.get_name() for s in snodes]
@@ -1263,7 +1334,7 @@ def select(
             continue
         kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
         options = [kc]
-        if cand.kind == "grid_reduce" and kc.rows:
+        if cand.kind == "grid_reduce" and kc.rows and cand.chunk:
             options = [kc.with_chunk(k) for k in chunks if kc.rows >= 2 * k] or [kc]
         # chunks ascending: the first whose partials the saving carries
         decisions = [(o, cost.fusion_decision(base, o, dev)) for o in options]
@@ -1377,7 +1448,13 @@ def _take_node_form(
 
     members = [Member.from_scheduler_node(s) for s in snodes]
     col_vars = {m.name: list(m.reduce_vars) for m in members if m.name in cand.group}
-    node_cand = Candidate("grid_reduce", cand.group, cand.rows, (col_vars, cand.chunk))
+    node_cand = Candidate(
+        "grid_reduce",
+        cand.group,
+        cand.rows,
+        (col_vars, cand.chunk),
+        partition=cand.partition,
+    )
     outs = OrderedSet(o.get_name() for s, _ in pairs for o in s.get_outputs())
     kept = {k: v for k, v in renames.items() if k not in outs}
     rz2, why = realize_or_decline(scheduler, snodes, node_cand)
@@ -1398,6 +1475,7 @@ def _take_node_form(
                 chunked=node_cand.chunked,
                 realized=rz2,
                 frozen=frozen,
+                partition=node_cand.partition,
             )
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
@@ -2677,6 +2755,7 @@ def fusion_alternatives(
             renames=renames,
             chunked=cand.chunked,
             realized=rz,
+            partition=cand.partition,
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
@@ -2938,15 +3017,32 @@ def fuse_candidates(
         raise AssertionError(f"{snodes[0].get_name()}: no device")
     realized: list[tuple[Candidate, Realized]] = []
     whys: list[str] = []
-    sms = DeviceProperties.create(device).multi_processor_count
-    for cand in propose(members):
-        rz, why = realize_or_decline(scheduler, snodes, cand)
-        if rz is None:
-            whys.append(f"{cand}: {why}")
-            if kind_of(why) == "internal":
-                return None, Decline("; ".join(whys), "internal")
-            continue
-        realized.append((cand, rz))
+    # a move's cut of the members first (the peel: a looped piecewise row cut
+    # so its largest piece is one tile, which then shares its domain with a
+    # pointwise member over the row), then the members whole; the decision
+    # ranks the candidates of both
+    proposals: list[tuple[dict[str, dict[Any, Partition]] | None, list[Member]]] = []
+    proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
+    if proposed:
+        cut = [
+            Member.from_scheduler_node(s, proposed.get(s.get_name())) for s in snodes
+        ]
+        bad = [f"{m.name}: {m.bad}" for m in cut if m.bad]
+        if bad:
+            whys.append(f"cut {proposed}: {'; '.join(bad)}")
+        else:
+            proposals.append((proposed, cut))
+    proposals.append((None, members))
+    for part, ms in proposals:
+        for cand in propose(ms):
+            cand = dataclasses.replace(cand, partition=part)
+            rz, why = realize_or_decline(scheduler, snodes, cand)
+            if rz is None:
+                whys.append(f"{cand}: {why}")
+                if kind_of(why) == "internal":
+                    return None, Decline("; ".join(whys), "internal")
+                continue
+            realized.append((cand, rz))
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
     arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
@@ -2996,6 +3092,7 @@ def fuse_candidates(
             renames=renames,
             chunked=cand.chunked,
             realized=rz,
+            partition=cand.partition,
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
@@ -3005,6 +3102,8 @@ def fuse_candidates(
             whys.append(f"{cand} lowered: {d.text}")
             continue
         plan.estimate = text
+        if whys:
+            log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))
         return plan, ""
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
@@ -3231,10 +3330,11 @@ def fuse_post_pass(
                     scheduler, _members(a) + _members(b), absorbed, plan
                 )
                 log.debug(
-                    "schedule_tree: fused %s + %s:\n%s",
+                    "schedule_tree: fused %s + %s:\n%s\ndecision: %s",
                     a.get_name(),
                     b.get_name(),
                     plan.kernel.show(),
+                    plan.estimate,
                 )
                 nodes = [n for n in nodes if n is not a and n is not b]
                 for f in absorbed:
@@ -3279,6 +3379,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         chunked=chunked,
         held=node.plan.kernel.held,
         frozen=node.plan.frozen,
+        partition=node.plan.partition,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
@@ -3320,6 +3421,7 @@ def _tune_chunk(
                 plan.renames,
                 refined=plan.kernel.refined,
                 chunked=(chunk_vars, candidate),
+                partition=plan.partition,
             )
         if cand is None:
             log.debug("schedule_tree: split size %d does not plan: %s", candidate, why)
@@ -3366,8 +3468,15 @@ def codegen_node_via_tree(
         # as a generalized kernel of the tree's own
         proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
         if proposed:
+            # Inductor's own launch for the node: the cut's collapse baseline
+            base, _ = plan_or_decline(scheduler, snodes, inductor_only=True)
             plan, why_part = plan_or_decline(
-                scheduler, snodes, codegen=True, inductor_only=False, partition=proposed
+                scheduler,
+                snodes,
+                codegen=True,
+                inductor_only=False,
+                partition=proposed,
+                baseline_programs=base.real.programs if base is not None else None,
             )
             if plan is None:
                 log.debug(
@@ -3517,7 +3626,11 @@ def lone_kernel_alternatives(
     ]
     proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
     if proposed:
-        kw: dict[str, Any] = {"inductor_only": False, "partition": proposed}
+        kw: dict[str, Any] = {
+            "inductor_only": False,
+            "partition": proposed,
+            "baseline_programs": base.real.programs,
+        }
         cut, why_part = plan_or_decline(scheduler, snodes, **kw)
         if cut is not None:
             alts.append(
@@ -3655,17 +3768,27 @@ def _emit(
         backend.free_buffers_in_scheduler()
 
 
-def _grid_reduced_vars(plan: Plan) -> dict[str, sympy.Symbol]:
+def _grid_reduced_vars(plan: Plan) -> dict[str, Any]:
     """The plan's grid levels as plan_kernel takes them: member -> the var
-    whose outermost atom is grid-reduced."""
-    out = {}
+    whose outermost atom is grid-reduced (the split spelling, a bare var),
+    or the vars every atom of which is (the lane spelling, a list)."""
+    out: dict[str, Any] = {}
     if plan.kernel.chunked is not None:
         return out  # the chunked-rows fact carries its own members
     for m in plan.kernel.members:
-        for atom in m.grid_reduced:
-            for v in m.reduce_vars + m.iter_vars:
-                if atom in m.atoms_of(v):
-                    out[m.name] = v
+        if not m.grid_reduced:
+            continue
+        full, outer = [], None
+        for v in m.reduce_vars + m.iter_vars:
+            atoms = m.atoms_of(v)
+            if atoms and all(a in m.grid_reduced for a in atoms):
+                full.append(v)
+            elif atoms and atoms[0] in m.grid_reduced:
+                outer = v
+        if full:
+            out[m.name] = full
+        elif outer is not None:
+            out[m.name] = outer
     return out
 
 

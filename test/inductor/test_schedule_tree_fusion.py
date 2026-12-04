@@ -2821,18 +2821,17 @@ class TestScheduleTreeFusion(TestCase):
         self._check(fn, args, 0, 3)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_sink_backward_declines_on_unaligned_lane_segments(self):
+    def test_sink_backward_unaligned_lane_segments_row_kernel(self):
         # GPT-OSS attention-sink softmax backward (the weird catalog's
-        # A_sink_softmax_fwd_bwd form): the row sum runs over S+1 columns of
-        # the saved probabilities (a 1025-element row stride, not a whole
-        # number of sectors), the sink grad is a sum over (B, S) of column
-        # S. The post-pass plans them with the S dim split onto the grid
-        # (16-row chunks, the B tile, the lane loop over the columns); the
-        # widest lane block the budget admits fetches row segments that each
-        # straddle one extra sector, and the saved reads are one column of
-        # P: the traffic term declines the plan by name (at S = 1024 bf16
-        # the fused kernel measured 87.3 us against Inductor's 85.8 for the
-        # three kernels it replaced, 272 vs 254.5 at S = 2048)
+        # A_sink_softmax_fwd_bwd form): the saved probabilities are fp32 with
+        # a 1025-element row stride. The chunked spelling of the backward
+        # measured a loss here (87.3 us against Inductor's 85.8 for the three
+        # kernels it replaced) and was declined by the traffic term; the lane
+        # spelling is the row kernel, one sink-grad partial per row: 112.6 us
+        # against 235 + 22 + 17 us (H100 PCIe). The forward pair stays
+        # Inductor's two kernels: the cat is saved for the backward, so its
+        # breakpoint is not in the reducers' bodies and the fuse without a
+        # cut is a sibling-tile kernel the issue term declines
         B, H, S = 2, 16, 1024
 
         def fn(scores, sinks, dp):
@@ -2850,30 +2849,16 @@ class TestScheduleTreeFusion(TestCase):
             _, off_codes = run_and_get_code(torch.compile(fn), *args)
         torch._dynamo.reset()
         fusion.shadow_log.clear()
-        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
-            out, codes = run_and_get_code(torch.compile(fn), *args)
-        # the planner names the plain plan's collapse (the row sums' 32768
-        # rows inside the sink grad's 16 programs: realization.collapsed)
-        # and the grid-reduce candidates decline on the shape
-        self.assertTrue(
-            any("rejected" in m and "collapsed: 16 programs" in m for m in cm.output),
-            [
-                m[:300]
-                for m in cm.output
-                if "estimate" in m
-                or "fused" in m
-                or "collapsed" in m
-                or "wave" in m
-                or "invariant" in m
-            ][:4],
-        )
-        # the split plan is the one declined; the held move may offer another
+        out, codes = run_and_get_code(torch.compile(fn), *args)
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-        self.assertFalse(
-            [r for r in fused if any(m.startswith("grid_reduce:") for m in r.moves)],
-            [(r.kernel_name, r.moves) for r in fused],
+        lanes = [
+            r for r in fused if sum(m.startswith("grid_reduce:") for m in r.moves) == 2
+        ]
+        self.assertEqual(len(lanes), 1, [(r.kernel_name, r.moves) for r in fused])
+        self.assertIn("softmax_backward", lanes[0].kernel_name)
+        self.assertEqual(
+            (len(kernel_names(off_codes)), len(kernel_names(codes))), (5, 3)
         )
-        self.assertLessEqual(len(kernel_names(codes)), len(kernel_names(off_codes)))
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     @mock.patch.dict(
@@ -2907,7 +2892,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @mock.patch.dict(
         os.environ,
-        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "grid_reduce"},
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
     )
     def test_split_move_pointwise_kernel_pins_the_chunk(self):
         # selu backward: a pointwise producer fused with the split partial of
@@ -4161,9 +4146,9 @@ class TestScheduleTreeFusion(TestCase):
     def test_split_partial_slice_over_reduced_dims(self):
         # GPT-OSS attention-sink softmax backward: the row sum runs over S+1
         # columns, the sink grad is a sum over (B, S) of column S. The post-pass
-        # fuses them with the S dim split onto the grid, so the partial's value
-        # is reduced over B (a tile dim) and defined after the column loop:
-        # its workspace slice spans H alone, not every non-chunked dim
+        # grid-reduces (B, S) without a chunk (the lane spelling): one partial
+        # per row in the workspace, addressed by the Store's own index, and
+        # the wrapper finalize sums the rows per head
         B, H, S = 2, 16, 1024
 
         def fn(scores, sinks, dy):
@@ -4186,10 +4171,13 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
             out, codes = run_and_get_code(torch.compile(fn), *args)
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-        self.assertTrue(any("grid_reduce:" in m for r in fused for m in r.moves), fused)
-        src = next(c for c in codes if "ws_ptr" in c)
-        self.assertIn("* xnumel + xindex, tmp", src)
-        self.assertNotIn("r1_numel + r1_index", src)
+        # the backward's record grid-reduces (B, S): two moves (the forward
+        # graph's loss sum is a split pair the post-pass fuses too)
+        counts = [sum(m.startswith("grid_reduce:") for m in r.moves) for r in fused]
+        self.assertIn(2, counts, [r.moves for r in fused])
+        src = next(c for c in codes if "softmax_backward" in c and "ws_ptr" in c)
+        self.assertEqual(src.count("tl.store(ws_ptr + ("), 1)
+        self.assertNotIn("tl.num_programs", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     def _peel_case(self, fn, args, n_kernels=1, peeled=True, tol=None):
@@ -4273,11 +4261,11 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out[1:], ref[1:], dict(rtol=1e-4, atol=1e-4))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_peel_not_taken(self):
-        # two 1024 halves: a side piece of extent 1024 is not a constant, no
-        # cut; 512 + 1 is persistent already (Inductor's kernel too): no cut;
-        # 4096 + 1: the looped main piece would take four steps of the
-        # generator's 1024 block against Inductor's three of 2048: no cut
+    def test_peel_side_pieces(self):
+        # every static breakpoint is cut: 512 + 1 (persistent either way),
+        # 1536 + 1 (the same lanes, no select on the sink), 4096 + 1 (a
+        # looped main piece); two 1024 halves are not yet (a side piece of
+        # extent 1024 is not a constant: the next step)
         def halves(a, b):
             return torch.softmax(torch.cat([a, b], -1), -1)
 
@@ -4288,12 +4276,93 @@ class TestScheduleTreeFusion(TestCase):
         tol = dict(rtol=1e-4, atol=1e-4)
         self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
         sink = torch.randn(1, device=GPU_TYPE)
-        self._peel_case(
-            small, (torch.randn(512, 512, device=GPU_TYPE), sink), peeled=False, tol=tol
+        for cols in (512, 1536, 4096):
+            self._peel_case(
+                small, (torch.randn(64, cols, device=GPU_TYPE), sink), tol=tol
+            )
+
+    def test_peel_sink_backward_row_kernel(self):
+        # the sink attention backward (scores from q @ k^T, p @ v): the row
+        # sum over S+1 (dP zero past S) is cut to S and shares its domain
+        # with the dS pointwise, the sink grad grid-reduces (B, S) with one
+        # partial per row (the lane spelling); Inductor's four backward
+        # kernels become one row kernel plus the wrapper finalize
+        B, H, S, D = 2, 4, 1024, 64
+
+        def fn(q, k, v, sinks):
+            s = (q @ k.transpose(-1, -2)) * D**-0.5
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            x = x - x.amax(-1, keepdim=True).detach()
+            p = torch.softmax(x, -1, dtype=x.dtype)[..., :-1]
+            return torch.autograd.grad((p @ v).float().sum(), (q, k, v, sinks))
+
+        def mk(*shape):
+            return torch.randn(
+                *shape, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
+            )
+
+        args = (mk(B, H, S, D), mk(B, H, S, D), mk(B, H, S, D), mk(H))
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        names = kernel_names(codes)
+        bwd = [n for n in names if "softmax_backward" in n]
+        self.assertEqual(len(bwd), 1, names)
+        src = next(c for c in codes if "ws_ptr" in c)
+        self.assertEqual(src.count("tl.store(ws_ptr + ("), 1)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertEqual(sum(m.startswith("grid_reduce:") for m in moves), 2, moves)
+        self.assertIn(".sum(dim=0)", src)
+        # dS is written in place over dP (as Inductor's lone dS kernel does):
+        # the row kernel's only reads of dP are the elements it overwrites;
+        # the sink grad's read of dP's pad column is dead
+        wrapper = next(c for c in codes if "softmax_backward" in c and "def call" in c)
+        self.assertEqual(wrapper.count("# reuse"), 1, wrapper)
+        self.assertIn("in_out_ptr0", src)
+        self._close(out, fn(*args), dict(rtol=2e-2, atol=2e-2))
+
+    def _padded_row_backward(self, sink_reads_live_column):
+        # the sink backward's shape without the attention: dp_pad is
+        # slice_backward's zero column past N (the sink's dp), the row sum over
+        # N+1 is cut to N and shares its domain with the ds pointwise, the
+        # sink grad grid-reduces the rows. ds overwrites dp when the sink
+        # grad's only read of dp is the pad column (a dead load of the next
+        # row's first element); the control reads dp's first column live
+        H, R, N = 4, 256, 1024
+
+        def fn(a, b, p):
+            dp = a @ b
+            dp_pad = torch.ops.aten.slice_backward(dp, [H, R, N + 1], 2, 0, N, 1)
+            delta = (p * dp_pad).sum(-1, keepdim=True)
+            ds = p[..., :N] * (dp - delta)
+            col = dp[..., 0] if sink_reads_live_column else dp_pad[..., N]
+            return ds, (p[..., N] * (col - delta[..., 0])).sum(1)
+
+        args = (
+            torch.randn(H, R, 64, device=GPU_TYPE),
+            torch.randn(64, N, device=GPU_TYPE),
+            torch.randn(H, R, N + 1, device=GPU_TYPE),
         )
-        self._peel_case(
-            small, (torch.randn(64, 4096, device=GPU_TYPE), sink), peeled=False, tol=tol
-        )
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+        wrapper = next(c for c in codes if "def call" in c)
+        # the kernel the in-place decision is made in: the cut row sum, the
+        # ds epilogue and the sink grad's lane partial (the dead read sits
+        # in the fused node, not in a kernel of its own)
+        moves = [
+            m for r in fusion.shadow_log if r.status == "tree_fused" for m in r.moves
+        ]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertTrue(any(m.startswith("grid_reduce:") for m in moves), moves)
+        return wrapper.count("# reuse")
+
+    def test_inplace_over_dead_pad_read(self):
+        fusion.shadow_log.clear()
+        self.assertEqual(self._padded_row_backward(False), 1)
+
+    def test_no_inplace_over_live_column_read(self):
+        fusion.shadow_log.clear()
+        self.assertEqual(self._padded_row_backward(True), 0)
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows x 96 columns, bf16: the post-pass's chunked kernel (512

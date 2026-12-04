@@ -155,6 +155,11 @@ class Realization:
     member_indices: dict[tuple[str, str], Index] = dataclasses.field(
         default_factory=dict
     )
+    # a lone node's re-plan (a move's cut, the retile): the launch of
+    # Inductor's own kernel for the same members; a collapse is relative to
+    # it (the row softmax's normalize runs under the rows' programs in
+    # Inductor's kernel too)
+    baseline_programs: int | None = None
 
 
 TILE_ELEMS = 2048  # Inductor's reduction configs size a tile about this large
