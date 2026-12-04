@@ -3880,6 +3880,49 @@ class TestScheduleTreeFusion(TestCase):
         for r in fused:
             self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
 
+    def test_coalescing_reads_the_slot_divisor_non_collapsing(self):
+        # the same product-and-channel-sum shape with 256 channels: the plain
+        # fusion has a program per channel (256, over the SMs), so the
+        # collapse rule does not name it first and the estimate prices its
+        # loads over x with the channel as the slowest digit (x // 1024):
+        # a lane per sector, x16, the amplification guard's decline
+        N, C, H, W = 16, 256, 97, 97
+
+        def fn(a, b):
+            crop = a[:, :, : H - 1, : W - 1] * 1.7015043497085571
+            g = 0.5 * (1 + torch.erf(b.float() * 0.7071067811865476))
+            g = (
+                g
+                + b.float()
+                * torch.exp(-0.5 * b.float() * b.float())
+                * 0.3989422804014327
+            )
+            y = (crop.float() * g).to(torch.bfloat16)
+            return y, y.sum(dim=(0, 2, 3)).float()
+
+        cl = torch.channels_last
+        a = torch.randn(N, C, H, W, device=GPU_TYPE, dtype=torch.bfloat16).to(
+            memory_format=cl
+        )
+        b = torch.randn(N, C, H - 1, W - 1, device=GPU_TYPE, dtype=torch.bfloat16).to(
+            memory_format=cl
+        )
+        out, names, fused, declined = self._decision(fn, (a, b), "additive")
+        # the channel sums add 147456 bf16 products: summation order moves
+        # them by a few units against eager (Inductor's own kernels too)
+        ref = fn(a, b)
+        self._close(out[0], ref[0], dict(rtol=5e-2, atol=5e-1))
+        self._close(out[1], ref[1], dict(rtol=5e-2, atol=8.0))
+        texts = [r.estimate for r in fused] + list(declined)
+        # priced, not named a collapse: this tip's planner lays the 256-channel
+        # fusion out with the channel contiguous (2048 programs), so the
+        # estimate sees no amplification; the slot-divisor arithmetic itself
+        # is test_step_sectors_read_the_slot_divisor's
+        self.assertFalse(any("unsplit: fuse: collapsed" in t for t in texts), texts)
+        self.assertTrue(any("vs fuse:" in t for t in texts), texts)
+        for r in fused:
+            self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
+
     def test_node_form_declines_without_chunked_grid_dim(self):
         # integration's after-sweep: eleven BB repros raised StopIteration in
         # _take_node_form, which opened with next(g for g in real.grid if

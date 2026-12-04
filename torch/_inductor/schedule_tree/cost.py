@@ -820,6 +820,39 @@ def _components(rtype: str | None) -> int:
     return 1
 
 
+def step_sectors(
+    terms: list[tuple[int, int, int | None, list[tuple[int, str, int, int]]]],
+    spans: dict[str, int],
+    const: int,
+    elem: int,
+) -> tuple[OrderedSet[int], int]:
+    """The distinct 32-byte sectors the addresses of one tile step touch and
+    the elements it covers. `terms`: (stride, lo, n, weights) per var term,
+    each var's value the sum of its atoms' slots (dim // divisor) % length at
+    their digit weights (address_terms); `spans`: the coordinates a step
+    walks per dim; `const`: the access's constant offset (A[16 i] and
+    A[16 i + 8] touch distinct sectors: Astra #3). Digit-aware: sum_30fd's
+    channel on x's slowest digit (x // 1024 at stride 1 beside x % 128 at
+    stride 589824) is a sector per lane under any XBLOCK, x16; a stride-1
+    fast digit coalesces."""
+    names = list(spans)
+    sectors: OrderedSet[int] = OrderedSet()
+    points = 0
+    for coords in itertools.product(*(range(spans[d]) for d in names)):
+        at = dict(zip(names, coords))
+        addr = const
+        for stride, lo, n, weights in terms:
+            v = sum(
+                w * ((at.get(d, 0) // divisor) % length)
+                for w, d, divisor, length in weights
+            )
+            digit = v // lo
+            addr += stride * (digit % n if n else digit)
+        sectors.add(addr * elem // SECTOR)
+        points += 1
+    return sectors, points
+
+
 def kernel_costs(
     name: str, kernel: Kernel, real: Realization, scheduler: Any
 ) -> list[KernelCost]:
@@ -1121,24 +1154,9 @@ def kernel_costs(
                 if spans[widest] <= 1:
                     break
                 spans[widest] = max(1, spans[widest] // 2)
-            names = list(spans)
-            sectors: OrderedSet[int] = OrderedSet()
-            points = 0
-            for coords in itertools.product(*(range(spans[d]) for d in names)):
-                at = dict(zip(names, coords))
-                # the constant offset stays: A[16 i] and A[16 i + 8] touch
-                # distinct sectors (Astra #3: dropped, two such loads fused
-                # looked like one stream and a 172 MB candidate priced 140)
-                addr = hint(acc.const) if acc.const is not None else 0
-                for stride, lo, n, weights in terms:
-                    v = sum(
-                        w * ((at.get(d, 0) // divisor) % length)
-                        for w, d, divisor, length in weights
-                    )
-                    digit = v // lo
-                    addr += stride * (digit % n if n else digit)
-                sectors.add(addr * elem // SECTOR)
-                points += 1
+            sectors, points = step_sectors(
+                terms, spans, hint(acc.const) if acc.const is not None else 0, elem
+            )
             needed = max(1, -(-(points * elem) // SECTOR))
             if os.environ.get("ST_COST_DEBUG") and len(sectors) > needed:
                 print(
