@@ -1432,20 +1432,22 @@ def _issue_decision(
     device: torch.device,
 ) -> Decision | None:
     """The hook's decision once more, with the issue term, for a plan that
-    recomputes a producer: the fused Program's statement-elements beyond the
-    sides' own (a recompute re-evaluates the producer's body at the
-    consumer's coordinates: torchao's mxfp4 pack ran a 67-statement body
-    twice per byte, compute-bound at 0.89x) at the issue rate, a cost the
-    bytes terms cannot see. Counted on the lowered Programs, after the
-    lowering's coordinate cache and ahead of Triton's CSE, so only once the
-    plan is lowered. A held plan's replicated members are priced as L2
-    re-reads by kernel_cost already and are not counted again. None when
+    recomputes a producer or replicates a member: the fused Program's
+    statement-elements beyond the sides' own (a recompute re-evaluates the
+    producer's body at the consumer's coordinates: torchao's mxfp4 pack ran
+    a 67-statement body twice per byte, compute-bound at 0.89x; the held
+    move runs a member without the grid's atoms whole in every program:
+    mbl_feed's CE backward replicated a 1536-lane count into 1536 programs)
+    at the issue rate, a cost the bytes terms cannot see (kernel_cost's L2
+    re-read charge covers a replicated member's reads, not its statements).
+    Counted on the lowered Programs, after the lowering's coordinate cache
+    and ahead of Triton's CSE, so only once the plan is lowered. None when
     the plan stands; the failed decision otherwise."""
+    moves = ("recompute:", "replicate:")
     if (
         side_programs is None
         or plan.emitter is None
-        or plan.kernel.held
-        or not any(m.startswith("recompute:") for m in plan.kernel.moves)
+        or not any(m.startswith(moves) for m in plan.kernel.moves)
     ):
         return None
     sides = side_programs()
