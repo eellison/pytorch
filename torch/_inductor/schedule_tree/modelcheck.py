@@ -307,7 +307,12 @@ def warp_sectors(
                 addr = address(point)
                 if not addr.is_number:
                     return None
-                sectors.add(int(addr) * itemsize // 32)
+                try:
+                    sectors.add(int(addr) * itemsize // 32)
+                except TypeError:
+                    # a number sympy cannot round (an unevaluated Add of
+                    # Inductor functions, amax_sum_bf7830302e6d): blind
+                    return None
         total_sectors += len(sectors)
         total_bytes += 32 * vec * itemsize
     return max(1.0, total_sectors * 32 / max(total_bytes, 1))
