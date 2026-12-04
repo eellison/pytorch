@@ -1592,18 +1592,28 @@ def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, st
     from ..codecache import code_hash
 
     text = "\n".join(
-        f"{l.src}|{','.join(l.args)}|{','.join(l.extra)}" for l in launches
+        f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}" for l in launches
     )
     return (str(device), code_hash(text))
 
 
-def _harness_value(name: str, sig: Any, device: torch.device) -> str:
+def _harness_value(name: Any, sig: Any, device: torch.device) -> str:
     """The expression TritonKernel's benchmark harness makes an argument
     with: a buffer or constant as random data at hint sizes, a size its
-    hint, a workspace zeroed."""
+    hint, a workspace zeroed. `name` is the call argument as
+    KernelArgs.python_argdefs lists it: a buffer's name, or for a size the
+    sympy expression itself (a symbol, or a literal such as One once a
+    size simplified to a constant: BB amax_sum_1b3d54d2fe57, var_mean_168aa7e4d819),
+    which is not a string to search."""
     from ..codegen.common import SizeArg, WorkspaceArg
 
     sv = V.graph.sizevars
+    if not isinstance(name, str):
+        if isinstance(sig, SizeArg):
+            return str(sv.optimization_hint(sig.expr))
+        raise NotImplementedError(
+            f"arbiter: no harness value for {name!r} ({type(sig).__name__})"
+        )
     buf = V.graph.try_get_buffer(name)
     if buf is not None:
         size = [sv.optimization_hint(x) for x in buf.get_size()]

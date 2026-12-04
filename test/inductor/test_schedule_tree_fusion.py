@@ -1024,6 +1024,53 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIn("arbiter (lone kernel): inductor", est)
             self.assertIn("-> retile:lane" if grouped_wins else "-> inductor", est)
 
+    def test_harness_value_takes_a_size_literal_call_arg(self):
+        # KernelArgs.python_argdefs lists a size argument's call value as
+        # the sympy expression itself, a symbol or a literal once the size
+        # simplified to a constant (BB amax_sum_1b3d54d2fe57,
+        # var_mean_168aa7e4d819 and five more rows of the fast set under the
+        # arbiter: "argument of type 'One' is not iterable" when the harness
+        # searched it for "seed_offset"); the harness value of such an
+        # argument is the size's hint
+        from torch._inductor.codegen.common import SizeArg
+
+        class _Graph(_FakeGraph):
+            constants: dict = {}
+
+            def try_get_buffer(self, name):
+                return None
+
+        device = torch.device(GPU_TYPE, 0)
+        with V.set_graph_handler(_Graph()):
+            self.assertEqual(
+                fusion._harness_value(sympy.S.One, SizeArg("ks0", sympy.S.One), device),
+                "1",
+            )
+            self.assertEqual(
+                fusion._harness_value(
+                    sympy.Integer(0), SizeArg("ks1", sympy.S.Zero), device
+                ),
+                "0",
+            )
+            self.assertEqual(
+                fusion._harness_value(
+                    sympy.Integer(7), SizeArg("ks2", sympy.Integer(7)), device
+                ),
+                "7",
+            )
+            self.assertEqual(
+                fusion._harness_value(
+                    "load_seed_offset",
+                    SizeArg("load_seed_offset", sympy.S.Zero),
+                    device,
+                ),
+                "0",
+            )
+            self.assertEqual(
+                fusion._harness_value("ks3", SizeArg("ks3", sympy.Integer(12)), device),
+                "12",
+            )
+
     def test_arbiter_timer_aborts_past_the_bound(self):
         # the real timer on a fake sequence module whose call sleeps: with a
         # bound below its rep the screen (the short form of the final
