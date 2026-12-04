@@ -53,12 +53,16 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    C1 hook in the post-pass, C2 RMS-bwd reduction hint, C3 the move at the
    fuser position, C4 delete the planner, MO2 the finalize as an ordinary
    reduction kernel.
-5. Compile time (`eellison/st-compiletime`). `fuse_post_pass` re-plans too
-   much: 145 s vs 16 s on a 90-kernel graph. Worklist re-planning, plan memo
-   by member set, cheap legality and zero-benefit checks before realization.
-   Target: <= 1.2x Inductor's compile time. Parked (2026-12-01): the
-   post-pass re-plans every window pair after each fusion with no memo; the
-   plan is in `eellison/st-compiletime`'s agent_space notes.
+5. Compile time (gate: <= 1.1x Inductor's). `eellison/st-postpass`
+   (2026-12-04): the collapse predicate runs on the structure's program
+   count before any realization, a pair with the structure of one already
+   declined reuses its decline (fusion._pair_key), and Cmp memoizes its
+   symbolic questions per graph; heavyweight_ctr_instagram full_graph_003's
+   post-pass went 232 s -> 10 s (compile 282 -> 59 s against 53 s off).
+   Still open: the post-pass re-plans every window pair after each taken
+   fusion (a worklist would re-plan only the fused node's window), and a
+   taken plan's structure is not reused across identical towers (a plan is
+   its nodes'; a structural plan template would need re-binding).
 6. Correctness fixes from the BetterBenchmark sweep (`eellison/st-bbfix`):
    split-reduction workspace store indexing, 3D pointwise grid without ZBLOCK,
    a column-sum finalize producing wrong values, an illegal memory access,

@@ -202,6 +202,18 @@ def launch_exceeds(hints: list[tuple[str, int]], pinned: dict[str, int]) -> str 
 WAVE_LANES = 128
 
 
+def structure_programs(kernel: Kernel) -> int | None:
+    """The program count a kernel's structure fixes before any realization:
+    the product of its grid atoms' extents (Realization.programs, the finest
+    blocking); None for a chunked kernel, whose chunk the realization pins
+    (its count is the realization's). The planner's collapse rule reads
+    this first, so a collapsed pair is declined before the realizer's tiling
+    and node schedules are built for every one of its candidates."""
+    if kernel.chunked is not None:
+        return None
+    return math.prod(_hint(kernel.sizes[a]) for a in kernel.grid)
+
+
 def collapsed(
     members: list[Member], sizes: dict[str, Any], programs: int, sms: int
 ) -> str | None:

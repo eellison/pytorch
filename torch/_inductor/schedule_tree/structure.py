@@ -19,8 +19,10 @@ checked on the real indices afterwards (legality.py).
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import itertools
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import sympy
@@ -34,13 +36,44 @@ from ..loop_body import LoopBody, MemoryUsageType
 from ..virtualized import V
 
 
+# the comparator's memo across the Cmp instances of one post-pass: a
+# question's answer depends on the sizevars' facts and the expressions
+# alone, the post-pass adds no fact (its questions are statically_known_*),
+# and it asks the same questions for every pair of a repeated tower (the
+# internal corpus: 37M `norm` calls in one graph's post-pass, 60% of its
+# compile time, in Kernel.__init__'s unify and legality). Outside the scope
+# nothing is memoized (a test changes a range between two questions)
+_CMP_MEMO: dict[str, dict[tuple[Any, ...], Any] | None] = {"shared": None}
+
+
+@contextlib.contextmanager
+def shared_cmp_memo() -> Iterator[None]:
+    outer = _CMP_MEMO["shared"]
+    _CMP_MEMO["shared"] = {}
+    try:
+        yield
+    finally:
+        _CMP_MEMO["shared"] = outer
+
+
 class Cmp:
     """Symbolic comparisons on extents and strides; unknown is never True."""
 
     def __init__(self) -> None:
         self.sv = V.graph.sizevars
+        self.memo = _CMP_MEMO["shared"]
+
+    def _memo(self, key: tuple[Any, ...], compute: Callable[[], Any]) -> Any:
+        if self.memo is None:
+            return compute()
+        if key not in self.memo:
+            self.memo[key] = compute()
+        return self.memo[key]
 
     def _relax(self, e: sympy.Expr, upper: bool) -> sympy.Expr | None:
+        return self._memo(("relax", e, upper), lambda: self._relax_(e, upper))
+
+    def _relax_(self, e: sympy.Expr, upper: bool) -> sympy.Expr | None:
         """An upper (lower) bound of e with its FloorDivs removed: floor(n/d)
         is at most n/d and at least (n - d + 1)/d for an integer n and d >= 1.
         Which bound a FloorDiv takes follows the sign of its occurrence (one
@@ -81,7 +114,9 @@ class Cmp:
         provably at least 1 (the clamp is then the identity), so places,
         strides and sizes spelled with and without it compare equal."""
         e = sympy.sympify(e)
+        return self._memo(("norm", e), lambda: self._norm(e))
 
+    def _norm(self, e: sympy.Expr) -> sympy.Expr:
         def is_max1(f: Any) -> bool:
             # sympy's Max and torch's own (torch.utils._sympy.functions.Max)
             return (
@@ -108,6 +143,12 @@ class Cmp:
 
     def _rel(self, a: Any, b: Any, strict: bool, normalize: bool = True) -> bool:
         a, b = sympy.sympify(a), sympy.sympify(b)
+        key = ("rel", a, b, strict, normalize)
+        return self._memo(key, lambda: self._rel_(a, b, strict, normalize))
+
+    def _rel_(
+        self, a: sympy.Expr, b: sympy.Expr, strict: bool, normalize: bool
+    ) -> bool:
         if normalize:
             a, b = self.norm(a), self.norm(b)
         if a == b:
@@ -145,11 +186,14 @@ class Cmp:
         return self._rel(a, b, True)
 
     def divides(self, p: Any, q: Any) -> bool:
-        return self.sv.statically_known_multiple_of(q, p)
+        key = ("divides", sympy.sympify(p), sympy.sympify(q))
+        return self._memo(key, lambda: self.sv.statically_known_multiple_of(q, p))
 
     def div(self, q: Any, p: Any) -> sympy.Expr:
-        q, p = self.norm(q), self.norm(p)
-        return self.sv.simplify(sympy.cancel(q / p))
+        key = ("div", sympy.sympify(q), sympy.sympify(p))
+        return self._memo(
+            key, lambda: self.sv.simplify(sympy.cancel(self.norm(q) / self.norm(p)))
+        )
 
     def order(self, items: list[Any]) -> list[Any] | None:
         """Sort expressions non-decreasingly (ties allowed: a split may have
