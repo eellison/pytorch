@@ -1126,14 +1126,6 @@ def _realize_generalized_levels(
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
-    if n_r > 2 and not any(m.is_reduction for m in members):
-        # a stopgap (TODO.md, "Stopgaps still standing"): pointwise members
-        # on three or more sibling levels, which the per-nest budgets do not
-        # price (A_rope_packed_qkv: 106 us -> 3985 us with this lifted,
-        # per-nest scoping and the per-thread budget in place). Its
-        # replacement is the arbiter (eellison/st-arbiter); no threshold
-        # stands in for it here
-        return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # a level a member iterates but does not reduce, nested inside a level
     # it reduces, must be a tile for it: its carry across the outer loop
     # has no slot for a dim the inner loop steps through in chunks (the
