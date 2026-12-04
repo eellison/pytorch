@@ -786,8 +786,9 @@ def realize_candidate(
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
     if candidate and not forced:
-        # the realization's own count (a chunked kernel's, pinned there),
-        # named before the estimate and the invariants
+        # the realization's own count, named before the estimate and the
+        # invariants (the structure's count agrees; ST_COLLAPSE_CHECK logs
+        # a disagreement)
         if os.environ.get("ST_COLLAPSE_CHECK") and programs is not None:
             if programs != real.programs:
                 log.warning(
@@ -3000,6 +3001,31 @@ def _dep_bytes(node: BaseSchedulerNode) -> tuple[dict[str, int], dict[str, int]]
     return reads, writes
 
 
+def _fold_offsets(line: str) -> str:
+    """An index expression's top-level constant term reduced modulo 128
+    elements: a tower's slice of a shared buffer differs from the next
+    tower's by its offset alone (oba_optout 003: 176 pairs of one shape,
+    keyed apart by `+ 512` against `+ 1024`), and the decision reads an
+    offset only through its alignment, which 128 elements preserve for
+    every element size up to 128 bytes. Constants under a function
+    (ModularIndexing's modulus, a FloorDiv's divisor) are sizes and stay."""
+    name, _, rhs = line.partition(" = ")
+    if not rhs:
+        return line
+    terms, depth, start = [], 0, 0
+    for i, ch in enumerate(rhs):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and rhs.startswith(" + ", i):
+            terms.append(rhs[start:i])
+            start = i + 3
+    terms.append(rhs[start:])
+    folded = [str(int(t) % 128) if t.strip().isdigit() else t for t in terms]
+    return f"{name} = {' + '.join(folded)}"
+
+
 def _pair_key(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
@@ -3033,7 +3059,11 @@ def _pair_key(
         if text_key not in cache:
             cache[text_key] = body.debug_str()
         bodies.append(cache[text_key])
-    text = "\n".join(bodies)
+    text = "\n".join(
+        _fold_offsets(line) if line.startswith("index") else line
+        for body in bodies
+        for line in body.split("\n")
+    )
     names: list[str] = []
     for s in snodes:
         for d in list(s.read_writes.reads) + list(s.read_writes.writes):
@@ -3160,9 +3190,15 @@ def try_fuse(
         )
         return None
     result = _try_fuse(scheduler, a, b, cache, finalizes, members, absorbed, pending)
-    if result is None and key is not None:
-        memo[key] = (f"{a.get_name()} + {b.get_name()}", cache.pop("last_why", ""))
+    why = cache.pop("last_why", "")
+    # a decline that reads an access's absolute offset (a read past an
+    # atom's extent, a negative offset) is the pair's own, not its shape's
+    if result is None and key is not None and not OFFSET_DECLINES.search(why):
+        memo[key] = (f"{a.get_name()} + {b.get_name()}", why)
     return result
+
+
+OFFSET_DECLINES = re.compile(r"past atom|negative offset")
 
 
 def _try_fuse(
@@ -3299,6 +3335,19 @@ def _fuse_post_pass(
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
+    # a pair declined in one scan is declined in the next while both nodes
+    # are the same objects and their members' pending finalizes the same:
+    # a taken fusion replaces its two nodes and leaves every other pair as
+    # it was (TODO.md 5: the scan restarts after each fusion; ig_stories's
+    # 9 fusions re-planned 230 pairs for 67 distinct ones)
+    tried: OrderedSet[tuple[Any, ...]] = OrderedSet()
+
+    def pair_id(a: BaseSchedulerNode, b: BaseSchedulerNode) -> tuple[Any, ...]:
+        pending = tuple(
+            f.get_name() for n in (a, b) for s in _members(n) if (f := finalizes.get(s))
+        )
+        return (id(a), id(b), pending)
+
     fused_any = False
     changed = True
     while changed:
@@ -3327,8 +3376,12 @@ def _fuse_post_pass(
                     scheduler, a, b, absorbable
                 ):
                     continue
+                key = pair_id(a, b)
+                if key in tried:
+                    continue
                 result = try_fuse(scheduler, a, b, cache, finalizes)
                 if result is None:
+                    tried.add(key)
                     continue
                 plan, absorbed = result
                 node3 = ScheduleTreeFusedNode(
