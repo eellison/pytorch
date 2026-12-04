@@ -65,8 +65,11 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    once per access shape (ig_stories 003: the post-pass's 60%). Still
    open: a taken plan's structure is not reused across identical towers
    (a plan is its nodes'; a structural plan template would need
-   re-binding), and a tree kernel's autotune list compiled at first call
-   (omni_retrieval 037: a 13-entry list on one kernel, ~2 s over off).
+   re-binding). A tree kernel's autotune list compiled at first call
+   (omni_retrieval 037: a 13-entry list on one kernel, ~2 s over off) is
+   the default-mode list policy (triton_emit.default_list: no larger than
+   Inductor's own for the hints, the analysis's primary and its neighbours
+   first), measured on the ten graphs, the fast set and the CD gap.
 
 ## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
 

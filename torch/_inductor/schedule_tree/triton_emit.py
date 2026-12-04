@@ -210,15 +210,21 @@ def kernel_meta_for_configs(
 def inductor_union_configs(
     real: Realization, device: Any, n_load: int, n_red: int
 ) -> list[dict[str, int]]:
-    """The autotune list a generalized reduction kernel is emitted with: the
-    config generator's candidates (configs.candidates) and then Inductor's
-    own configs for the kernel's hints (its reduction or persistent
-    reduction generator on `kernel_meta_for_configs`), put through the
-    plan's floors (min_blocks and the tile constants, as the runtime
-    enforces them) with the tile kwargs dropped, less duplicates; [] of
-    Inductor's when its generator does not name the kernel's trees (a z
-    grid, a third reduce tree). `device` is a DeviceProperties or a torch
-    device."""
+    return config_lists(real, device, n_load, n_red)[2]
+
+
+def config_lists(
+    real: Realization, device: Any, n_load: int, n_red: int
+) -> tuple[list[dict[str, int]], list[dict[str, int]], list[dict[str, int]]]:
+    """(the generator's candidates, Inductor's own configs for the hints,
+    the list the kernel is emitted with). Inductor's: its reduction or
+    persistent reduction generator on `kernel_meta_for_configs`, put through
+    the plan's floors (min_blocks and the tile constants, as the runtime
+    enforces them) with the tile kwargs dropped; [] when its generator does
+    not name the kernel's trees (a z grid, a third reduce tree). The emitted
+    list is the union under max_autotune and `default_list` otherwise;
+    `inductor_union_configs` returns it alone (the cost model's call).
+    `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
         _enforce_reduction_config_block_minimums,
@@ -241,7 +247,7 @@ def inductor_union_configs(
     if "z" in hints or any(
         prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
     ):
-        return own
+        return own, [], own
     meta = kernel_meta_for_configs(real, n_load, n_red)
     if meta.get("no_x_dim"):
         hints["x"] = 1
@@ -270,7 +276,64 @@ def inductor_union_configs(
         for c in enforced
     ]
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    if plan.configs is not None and not plan.configs.max_autotune:
+        return own, theirs, default_list(own, theirs)
+    return own, theirs, union
+
+
+def default_list(
+    own: list[dict[str, int]], theirs: list[dict[str, int]]
+) -> list[dict[str, int]]:
+    """The autotune list without max_autotune: no larger than Inductor's own
+    for a comparable kernel (its reduction or pointwise heuristic's list for
+    these hints: one config under a reduction hint, three otherwise), its
+    entries chosen by the analysis rather than enumerated. The primary first
+    (every nest at its widest block under the floors and the per-thread
+    budget, the grid block by bytes in flight); then the few that differ in
+    what matters: the warps axis (the largest live tile's floor and its
+    neighbours), one block shape around the predicted best (the innermost
+    block at half), then Inductor's own picks; the generator's full alternates
+    (a quarter and a sixteenth, every grid block) only under max_autotune.
+    The runtime compiles every entry at first call: on the internal corpus a
+    13-entry list on one tree kernel cost ~2 s of compile over Inductor's."""
+    if not own:
+        return list(theirs)
+    cap = max(1, len(theirs)) if theirs else 3
+    primary = own[0]
+
+    def differs_only_in(c: dict[str, int], keys: tuple[str, ...]) -> bool:
+        return (
+            c != primary
+            and all(c.get(k) == v for k, v in primary.items() if k not in keys)
+            and OrderedSet(c) == OrderedSet(primary)
+        )
+
+    def halves_a_block(c: dict[str, int]) -> bool:
+        blocks = [k for k in primary if k.endswith("BLOCK")]
+        return (
+            differs_only_in(c, tuple(blocks))
+            and sum(c[k] != primary[k] for k in blocks) == 1
+            and any(2 * c[k] == primary[k] for k in blocks)
+        )
+
+    ranked = (
+        [primary]
+        + [c for c in own[1:] if differs_only_in(c, ("num_warps",))]
+        + [c for c in own[1:] if halves_a_block(c)]
+        + list(theirs)
+        + own[1:]
+    )
+    out: list[dict[str, int]] = []
+    seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
+    for c in ranked:
+        key = tuple(sorted(c.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+        if len(out) >= cap:
+            break
+    return out
 
 
 class Adapter(TritonKernel):
@@ -455,14 +518,15 @@ class Adapter(TritonKernel):
                 size_hints, signature, triton_meta, inductor_meta
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-        own = candidates(plan.configs)
         loads = OrderedSet(
             s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )
-        configs = inductor_union_configs(
+        own, theirs, configs = config_lists(
             self.real, triton_meta["device"], len(loads), self.prog.n_reductions
         )
-        self.tree_configs, self.inductor_configs = own, configs[len(own) :]
+        # the fingerprint: the generator's list and Inductor's, whatever the
+        # emitted list keeps of each (default_list cuts at Inductor's count)
+        self.tree_configs, self.inductor_configs = own, theirs
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},

@@ -2607,9 +2607,13 @@ class TestScheduleTreeFusion(TestCase):
         os.environ,
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
     )
-    def test_configs_superset_of_inductor(self):
-        # a tree-planned kernel whose hints Inductor's generator accepts lists
-        # every config that generator produces (enforced as the old path did)
+    @parametrize("max_autotune", [False, True])
+    def test_configs_superset_of_inductor(self, max_autotune):
+        # a tree-planned kernel whose hints Inductor's generator accepts: under
+        # max_autotune it lists every config that generator produces (enforced
+        # as the old path did); without, the list is no larger than Inductor's
+        # own for the hints and leads with the analysis's primary
+        # (triton_emit.default_list)
         bf = torch.bfloat16
         args = tuple(
             torch.randn(*shape, device=GPU_TYPE, dtype=bf)
@@ -2620,7 +2624,9 @@ class TestScheduleTreeFusion(TestCase):
         # the chunked spelling first on this tree; the arbiter's question)
         seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"}
         with (
-            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            inductor_config.patch(
+                {"triton.schedule_tree_mode": "take_all", "max_autotune": max_autotune}
+            ),
             mock.patch.dict(os.environ, seam),
         ):
             cfn = torch.compile(stacked_rmsnorm_bwd, fullgraph=True)
@@ -2647,8 +2653,12 @@ class TestScheduleTreeFusion(TestCase):
             listed = ast.literal_eval(
                 src[start + len("configs=") : src.index("],", start) + 1]
             )
-            for c in fp["inductor_configs"]:
-                self.assertIn(c, listed, rec.kernel_name)
+            if max_autotune:
+                for c in fp["inductor_configs"]:
+                    self.assertIn(c, listed, rec.kernel_name)
+            else:
+                self.assertLessEqual(len(listed), max(1, len(fp["inductor_configs"])))
+                self.assertEqual(listed[0], fp["configs"][0], rec.kernel_name)
             for c in listed:
                 for k, v in fp["min_blocks"].items():
                     self.assertGreaterEqual(c.get(k, v), v, (rec.kernel_name, c))
