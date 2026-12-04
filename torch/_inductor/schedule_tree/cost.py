@@ -926,19 +926,22 @@ def kernel_costs(
 
     def domain(m: Member, acc: Any) -> int:
         """The elements an access spans: the ranges of the member vars in its
-        index (a broadcast's missing var spans none), the whole buffer for an
-        opaque or gathered index."""
+        index (a broadcast's missing var spans none); for an opaque or
+        gathered index, no more than the member's iteration space (a body
+        loads once per iteration) and the buffer."""
         numel = hint(V.graph.get_numel(acc.buf))
-        if acc.opaque and not acc.indirect:
-            return numel
         # a gather executes once per lane of its member (a cross entropy's
         # 8192 picks of a 4 GB logits buffer are 8192 elements, not 4 GB:
         # the side kernel at x132 waves priced 540 GB); the vars its
         # indirect value depends on are not in the address, so every var
-        # counts (Astra #2: A[index[i]] is not one element)
+        # counts (Astra #2: A[index[i]] is not one element). An opaque
+        # index (a view the structure cannot read) is the same bound: the
+        # gate's small side members (pointwise_3508's op4: 12288 elements)
+        # loaded 1.5 M-element producers priced whole, a saving the fusion
+        # never had
         vs = (
             list(m.vars)
-            if acc.indirect
+            if acc.indirect or acc.opaque
             else [v for v in m.vars if v in acc.index.free_symbols]
         )
         return min(numel, math.prod(hint(m.ranges[v]) for v in vs) if vs else 1)
