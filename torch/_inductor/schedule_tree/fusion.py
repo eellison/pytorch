@@ -2081,6 +2081,24 @@ def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, st
     return (str(device), code_hash(text))
 
 
+def row_key(launches: list[Launch]) -> str:
+    """The candidate dataset's row key: the sequence's kernels (their emitted
+    source, with the KERNEL_NAME placeholder) and the launch arguments by
+    POSITION, not by graph buffer name, so two compiles of one graph with
+    renumbered buffers give one key and a different block size (in the source)
+    a different one; the extras (numels) are part of it. Not the arbiter's
+    in-compile cache key (_sequence_key keeps the buffer names: it must tell
+    two sequences over different buffers apart within one compile)."""
+    from ..codecache import code_hash
+
+    names: dict[str, str] = {}
+    parts = []
+    for l in launches:
+        pos = [names.setdefault(str(a), f"a{len(names)}") for a in l.args]
+        parts.append(f"{l.src}|{','.join(pos)}|{','.join(l.extra)}")
+    return code_hash("\n".join(parts))
+
+
 def _harness_value(name: Any, sig: Any, device: torch.device) -> str:
     """The expression TritonKernel's benchmark harness makes an argument
     with: a buffer or constant as random data at hint sizes, a size its
@@ -2564,6 +2582,7 @@ def arbitrate(
     unsure: list[str] | None = None,
     family: str | None = None,
     audit: bool = False,
+    region: list[str] | None = None,
 ) -> Arbitration:
     """Pick among alternatives by measuring them, the first being the
     caller's default. Under config.triton.schedule_tree_arbiter and the
@@ -2597,6 +2616,9 @@ def arbitrate(
     device = device or scheduler.current_device or V.graph.get_current_device_or_throw()
     default = alternatives[0]
     keys = {a.name: _sequence_key(a.launches, device) for a in alternatives}
+    hashes = {
+        a.name: row_key(a.launches) for a in alternatives
+    }  # the record's row keys
     st["offered"] += len(alternatives)
 
     def declined(why: str, disposition: str) -> Arbitration:
@@ -2613,6 +2635,8 @@ def arbitrate(
             why,
             family=family,
             audit=audit,
+            keys=hashes,
+            region=region,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2679,6 +2703,8 @@ def arbitrate(
             why,
             family=family,
             audit=audit,
+            keys=hashes,
+            region=region,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2714,6 +2740,8 @@ def arbitrate(
             why,
             family=family,
             audit=audit,
+            keys=hashes,
+            region=region,
         )
         st["wall_s"] += time.time() - t_start
         times = {n: t.ms for n, t in timings.items()}
@@ -2781,6 +2809,8 @@ def arbitrate(
         why,
         family=family,
         audit=audit,
+        keys=hashes,
+        region=region,
     )
     st["wall_s"] += time.time() - t_start
     if unstable:
@@ -2804,6 +2834,8 @@ def _record_decision(
     why: str,
     family: str | None = None,
     audit: bool = False,
+    keys: dict[str, str] | None = None,
+    region: list[str] | None = None,
 ) -> None:
     """One structured record per arbitrated region, the feedback the model
     is tuned on (the arbiter is a safety net and a data source, not the
@@ -2897,6 +2929,9 @@ def _record_decision(
         "family": family,
         "audit": audit,
         "fingerprint": cost.MODEL_FINGERPRINT,
+        # the region's node names: the dataset's stable decision id (joined by
+        # name, not by position: Astra a_weekend15 (1))
+        "region": list(region) if region else None,
         "default": default.name,
         "model_choice": model.name,
         "chosen": chosen.name if chosen is not None else None,
@@ -2926,6 +2961,10 @@ def _record_decision(
                 "rewrite_inputs": timings[a.name].rewrite_inputs
                 if a.name in timings
                 else None,
+                # the candidate dataset's row key (the sequence's code hash) and
+                # the interpreter's facts of a tree alternative at the priced config
+                "key": keys.get(a.name) if keys else None,
+                "summary": a.describe.get("summary") if a.describe else None,
             }
             for a in alternatives
         ],
@@ -3186,6 +3225,7 @@ def fusion_alternatives(
     family = cost.decision_family(
         s.node.get_reduction_type() if s.is_reduction() else None for s in snodes
     )
+    record_all = _record_all()
     dev = cost.device_constants(device)
     symbolic = any(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
@@ -3200,14 +3240,16 @@ def fusion_alternatives(
         if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
             kc = kc.with_chunk(cand.chunk)
         d = cost.fusion_decision(base, kc, dev)
-        pruned = arbiter_prefilter(d)
+        # the candidate dataset (record mode, record_all): no prefilter, every
+        # candidate the legality admits is timed and recorded
+        pruned = None if record_all else arbiter_prefilter(d)
         if pruned is not None:
             _arbiter_state()["pruned"] += 1
             whys.append(f"{cand}: {pruned}")
             record_disposition("pruned", str(cand), pruned, decision=d.text)
             continue
         verdict = "take" if d.profitable else "decline"
-        if verdict == "decline" and symbolic:
+        if verdict == "decline" and symbolic and not record_all:
             # confirm-only on symbolic shapes: a hint-size measurement is
             # no proof over the guarded domain, so the arbiter may confirm
             # the model's take, never override its decline
@@ -3232,6 +3274,9 @@ def fusion_alternatives(
                         )
                         for f in finalizes
                     ]
+                    # the summary inside the attempt: the re-split partials'
+                    # sizes, which undo() restores (Astra a_dataset.txt)
+                    node_summary = _plan_summary(plan, rz, kc) if record_all else None
                 finally:
                     undo()
                 alts.append(
@@ -3246,6 +3291,7 @@ def fusion_alternatives(
                             form="node",
                             kernel=plan.kernel.show(),
                             moves=list(plan.kernel.moves),
+                            summary=node_summary,
                         ),
                     )
                 )
@@ -3286,10 +3332,47 @@ def fusion_alternatives(
                     form="wrapper",
                     kernel=plan.kernel.show(),
                     moves=list(plan.kernel.moves),
+                    summary=_plan_summary(plan, rz, kc) if record_all else None,
                 ),
             )
         )
     return alts, whys, unsure, family
+
+
+def _record_all() -> bool:
+    """The candidate dataset's collection (record mode only): every tree
+    alternative timed, the prefilter and the finalist shortlist skipped."""
+    return (
+        config.triton.schedule_tree_arbiter_mode == "record"
+        and config.triton.schedule_tree_arbiter_record_all
+    )
+
+
+def _plan_summary(plan: Plan, rz: Realized, kc: KernelCost) -> dict[str, Any] | None:
+    """The interpreter's facts of a plan's program at the model's priced
+    config (interpret.summary: bytes, unique bytes, requested sectors per
+    buffer, loops, live words, issue), for the record's alternative; None when
+    the plan has no emission or the interpreter declines it."""
+    if plan.emitter is None:
+        return None
+    try:
+        from . import interpret as _interpret
+
+        prog = plan.emitter.p
+        numels = {
+            prm.name: int(
+                V.graph.sizevars.optimization_hint(V.graph.get_numel(prm.name))
+            )
+            for prm in prog.params
+            if prm.role in ("in", "out", "inout")  # codespell:ignore inout
+        }
+        exe = _interpret.execution_of(prog, rz.real, kc.config, _emitted_stores(plan))
+        return _interpret.summary(prog, exe, numels)
+    except Exception:
+        log.debug(
+            "schedule_tree: no interpreter summary for %s", plan.kernel, exc_info=True
+        )
+        return None
 
 
 def _describe(cand: Candidate, rz: Realized) -> dict[str, Any]:
@@ -3386,6 +3469,8 @@ def _arbitrated(
         )
         k = config.triton.schedule_tree_arbiter_unsure_finalists
         keep = 1 + (k if very_unsure(unsure, alts, sides_bytes) else 1)
+        if _record_all():
+            keep = len(alts)  # the candidate dataset: no shortlist
         if len(alts) > keep:
             out = ", ".join(a.name for a in alts[keep:])
             whys.append(f"shortlisted out: {out}")
@@ -3404,7 +3489,14 @@ def _arbitrated(
             + (", audit sample" if audit else "")
         )
         arb = arbitrate(
-            scheduler, alts, reason, device, unsure, family=family, audit=audit
+            scheduler,
+            alts,
+            reason,
+            device,
+            unsure,
+            family=family,
+            audit=audit,
+            region=[s.get_name() for s in snodes],
         )
         if config.triton.schedule_tree_arbiter_mode == "record":
             # record-only: timed and logged, the decision the model's own
@@ -4422,7 +4514,7 @@ def _arbitrated_lone(
     alts, why = LONE_ALTERNATIVES(scheduler, snodes, names, device)
     if len(alts) < 2:
         return None, ""
-    arb = arbitrate(scheduler, alts, "lone kernel", device)
+    arb = arbitrate(scheduler, alts, "lone kernel", device, region=list(names))
     chosen = arb.chosen or alts[0]
     kw, moves = chosen.payload
     frozen = frozen_of(arb.timings.get(chosen.name))

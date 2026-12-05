@@ -1729,6 +1729,7 @@ class TestScheduleTreeFusion(TestCase):
             calls.append(
                 (reason, list(unsure or []), kw.get("family"), kw.get("audit"))
             )
+            self.assertEqual(kw.get("region"), [])  # the fake's snodes: none
             return fusion.Arbitration(None, {}, {}, "arbiter: ... -> inductor")
 
         device = torch.device(GPU_TYPE, 0)
@@ -1861,6 +1862,80 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((real[0].failed, real[0].instrument), ("", "graph_replay"))
         self.assertTrue(math.isfinite(real[0].ms) and real[0].ms > 0, real[0])
 
+    def test_row_key_follows_the_source_not_the_buffer_names(self):
+        # the dataset's row key (fusion.row_key): a renumbered buffer (another
+        # compile of the same graph) keeps the key; one block size changed in
+        # the source moves it (the negative control); the extras count
+        src = "def triton_(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr = 64): pass"
+        k = fusion.row_key([fusion.Launch(src, ["buf3", "buf7"], [], ["1024"])])
+        self.assertEqual(
+            k, fusion.row_key([fusion.Launch(src, ["buf12", "buf40"], [], ["1024"])])
+        )
+        self.assertNotEqual(
+            k,
+            fusion.row_key(
+                [
+                    fusion.Launch(
+                        src.replace("64", "128"), ["buf3", "buf7"], [], ["1024"]
+                    )
+                ]
+            ),
+        )
+        self.assertNotEqual(
+            k, fusion.row_key([fusion.Launch(src, ["buf3", "buf7"], [], ["2048"])])
+        )
+        # the same buffer in two arguments is one name, two distinct buffers two
+        self.assertNotEqual(
+            fusion.row_key([fusion.Launch(src, ["buf3", "buf3"], [], [])]),
+            fusion.row_key([fusion.Launch(src, ["buf3", "buf4"], [], [])]),
+        )
+
+    def test_record_all_times_every_alternative(self):
+        # the candidate dataset's collection: record mode with
+        # schedule_tree_arbiter_record_all skips the finalist shortlist (and
+        # the prefilter, in fusion_alternatives), so the arbiter sees every
+        # alternative; the flag means nothing outside record mode
+        seen = []
+
+        def fake_alternatives(*args):
+            alts = [
+                fusion.Alternative(
+                    n,
+                    [fusion.Launch(n, [], [])],
+                    i,
+                    None if i == 0 else ("wrapper", n, None, None),
+                    "" if i == 0 else "decline",
+                )
+                for i, n in enumerate(["inductor", "c1", "c2", "c3", "c4"])
+            ]
+            return alts, [], ["bytes"], "sum_one"
+
+        def fake_arbitrate(
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
+        ):
+            seen.append([a.name for a in alternatives])
+            return fusion.Arbitration(None, {}, {}, "arbiter: ... (record-only)")
+
+        device = torch.device(GPU_TYPE, 0)
+        with (
+            V.set_graph_handler(_FakeGraph()),
+            inductor_config.patch(
+                {
+                    "triton.schedule_tree_arbiter": True,
+                    "triton.schedule_tree_arbiter_record_all": True,
+                }
+            ),
+            mock.patch.object(fusion, "arbitrate", fake_arbitrate),
+            mock.patch.object(fusion, "FUSION_ALTERNATIVES", fake_alternatives),
+        ):
+            self.assertFalse(fusion._record_all())  # decide mode: the flag is inert
+            fusion._arbitrated(None, [], [], {}, None, None, [], "t", [], device)
+            with inductor_config.patch({"triton.schedule_tree_arbiter_mode": "record"}):
+                self.assertTrue(fusion._record_all())
+                fusion._arbitrated(None, [], [], {}, None, None, [], "t", [], device)
+        self.assertEqual(seen[0], ["inductor", "c1"])  # the shortlist, as always
+        self.assertEqual(seen[1], ["inductor", "c1", "c2", "c3", "c4"])
+
     def test_arbiter_records_every_decision(self):
         # the feedback record: the model's order and verdicts, the times, the
         # winner, whether the model's own choice (its first "take") won and
@@ -1927,6 +2002,14 @@ class TestScheduleTreeFusion(TestCase):
             [a["name"] for a in r["alternatives"]], ["inductor", "fuse", "fuse2"]
         )
         self.assertEqual([a["time_ms"] for a in r["alternatives"]], [1.0, 1.5, 0.6])
+        # the candidate dataset's row key: the sequence's code hash, one per
+        # distinct source; no interpreter summary on a bare alternative
+        keys = [a["key"] for a in r["alternatives"]]
+        self.assertTrue(all(isinstance(k, str) and k for k in keys), keys)
+        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(keys[0], fusion.row_key(alts[0].launches))
+        self.assertIsNone(r["region"])  # a bare arbitrate call: no region named
+        self.assertEqual([a["summary"] for a in r["alternatives"]], [None] * 3)
         self.assertEqual(
             (r["disposition"], r["missed_speedup"], r["winner_over_default"]),
             ("timed", 2.5, 0.6),

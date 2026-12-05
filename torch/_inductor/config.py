@@ -2533,6 +2533,12 @@ class triton:
     schedule_tree_arbiter_log: str = os.environ.get(
         "TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_LOG", ""
     )
+    # record mode only: every tree alternative is timed, the model's prefilter
+    # and the finalist shortlist skipped (legality untouched), so the record
+    # holds the whole candidate set per decision (the candidate dataset)
+    schedule_tree_arbiter_record_all: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ARBITER_RECORD_ALL", "0") == "1"
+    )
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}
