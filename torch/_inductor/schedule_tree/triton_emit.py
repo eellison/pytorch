@@ -48,7 +48,7 @@ from ..codegen.triton import (
 from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..dependencies import MemoryDep, ReadWrites
-from ..runtime.hints import AutotuneHint
+from ..runtime.hints import AutotuneHint, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
@@ -610,6 +610,64 @@ class Adapter(TritonKernel):
         # a combo sub-kernel's unit r tree is no program dim: masked (as
         # TritonKernel answers for it under is_combo_kernel), never asked
         return not self.real.tails.get(tree.prefix, True)
+
+    def iteration_ranges_codegen_header(self, entry: Any, code: IndentedBuffer) -> None:
+        """A grid dim whose symbolic numel has a static power-of-two factor k
+        (xnumel = 256*s) has no partial block under any XBLOCK dividing k, but
+        the block is the autotuner's and coordinate descent's to pick (up to
+        TRITON_MAX_BLOCK), so the tail mask cannot be dropped at codegen. It
+        is folded per compiled config instead: `if k % XBLOCK == 0` on the
+        constexpr block selects the all-true mask (Triton prunes the branch),
+        and any block that does not divide k keeps `xindex < xnumel`. A parity
+        kernel keeps Inductor's mask."""
+        k = self._mask_fold_factor(entry)
+        if k is None:
+            return super().iteration_ranges_codegen_header(entry, code)
+        tail = IndentedBuffer()
+        super().iteration_ranges_codegen_header(entry, tail)
+        lines = tail.getvalue().splitlines()
+        mask_line = f"{entry.mask_name()} = {entry.name} < {entry.prefix}numel"
+        if not lines or lines[-1].strip() != mask_line:
+            code.splice(tail)
+            return
+        code.writelines(lines[:-1])
+        code.writeline(f"if {k} % {entry.prefix.upper()}BLOCK == 0:")
+        with code.indent():
+            code.writeline(self.create_constant_mask(entry))
+        code.writeline("else:")
+        with code.indent():
+            code.writeline(mask_line)
+
+    def _mask_fold_factor(self, entry: Any) -> int | None:
+        """The largest power of two k <= TRITON_MAX_BLOCK the tree's comparator
+        proves divides the dim's symbolic numel, for a masked x grid dim of a
+        generalized, non-combo, non-cooperative kernel with a constexpr block
+        (the x grid launches exactly ceil(xnumel / XBLOCK) programs); else
+        None."""
+        if (
+            self.parity
+            or entry.prefix != "x"  # a y/z grid may launch past numel (YZ overflow)
+            or entry.is_reduction
+            or entry.is_loop
+            or entry.grid_dim is None
+            or entry.tensor_dim is None
+            or entry.has_custom_codegen_header()
+            or self._has_constant_mask(entry)
+            or self.mix_order_reduction
+            or self.is_combo_kernel
+            or self.cooperative_reduction
+        ):
+            return None
+        numel = sympy.sympify(entry.numel)
+        if not numel.free_symbols:
+            return None
+        cmp = Cmp()
+        k = TRITON_MAX_BLOCK[entry.prefix.upper()]
+        while k >= 16:
+            if cmp.divides(k, numel):
+                return k
+            k //= 2
+        return None
 
 
 class Emitter:

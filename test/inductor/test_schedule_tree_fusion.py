@@ -22,7 +22,7 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.source import ConstantSource
 from torch._inductor import metrics
-from torch._inductor.codecache import _load_triton_kernel_from_source
+from torch._inductor.codecache import _load_triton_kernel_from_source, PyCodeCache
 from torch._inductor.schedule_tree import (
     configs,
     cost,
@@ -636,10 +636,17 @@ class TestScheduleTreeFusion(TestCase):
                 _, codes = run_and_get_code(cfn, x)
             return cfn, codes, [r.status for r in fusion.shadow_log]
 
+        inputs = {
+            r: torch.randn(r, cols, device=GPU_TYPE, dtype=torch.bfloat16) for r in rows
+        }
         _, codes, static_status = compile_(False, True)
         n_static = len(kernel_names(codes))
         off, off_codes, _ = compile_(True, False)
         self.assertGreater(len(kernel_names(off_codes)), n_static)
+        # Inductor's outputs computed now: after the next reset a call would
+        # recompile `off` under the ambient (tree) config
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            refs = {r: off(x) for r, x in inputs.items()}
         cfn, codes, status = compile_(True, True)
         self.assertEqual(status, static_status)
         # Inductor's own grouping around the tree's kernel may differ with
@@ -648,9 +655,8 @@ class TestScheduleTreeFusion(TestCase):
         src = codes[0]
         self.assertRegex(src, r"_xnumel = .*\bs\d+")  # really dynamic
         self.assertNotRegex(src, r"% \(?ks\d|// \(?ks\d")
-        for r in rows:
-            x = torch.randn(r, cols, device=GPU_TYPE, dtype=torch.bfloat16)
-            for o, e in zip(cfn(x), off(x)):
+        for r, x in inputs.items():
+            for o, e in zip(cfn(x), refs[r]):
                 self.assertEqual(o.view(torch.uint8), e.view(torch.uint8))
         return src, off_codes[0]
 
@@ -672,6 +678,92 @@ class TestScheduleTreeFusion(TestCase):
                 if n.startswith("ks"):
                     out[n] = out.get(n, False) or i in hinted
         return out
+
+    @staticmethod
+    def _run_with_canaries(code):
+        """Run an output module's `call` with every buffer it allocates
+        followed by 1 MiB of 0x5A; the indices of buffers a kernel wrote past."""
+        mod = PyCodeCache.load(code)
+        pad, bufs, orig = 1 << 20, [], mod.empty_strided_cuda
+
+        def padded(size, stride, dtype):
+            n = orig(size, stride, dtype).untyped_storage().nbytes()
+            raw = torch.full((n + pad,), 0x5A, dtype=torch.uint8, device=GPU_TYPE)
+            bufs.append((raw, n))
+            return raw[:n].view(dtype).as_strided(size, stride)
+
+        mod.empty_strided_cuda = padded
+        # inputs are padded too (a forced fold also reads past them) and come first
+        args = [
+            padded(tuple(a.size()), tuple(a.stride()), a.dtype).copy_(a)
+            if isinstance(a, torch.Tensor)
+            else a
+            for a in mod.get_args()
+        ]
+        n_inputs = len(bufs)
+        mod.call(args)
+        torch.cuda.synchronize()
+        return [
+            i - n_inputs
+            for i, (raw, n) in enumerate(bufs)
+            if i >= n_inputs and not bool((raw[n:] == 0x5A).all())
+        ]
+
+    @inductor_config.patch(
+        {"triton.schedule_tree_mode": "take_all", "coordinate_descent_tuning": True}
+    )
+    def test_dynamic_mask_folds_per_config(self):
+        # nvfp4 block scales with M dynamic: xnumel = 256*s has no partial
+        # block for any XBLOCK dividing 256, but coordinate descent may raise
+        # XBLOCK to 4096, so the mask folds per compiled config through a
+        # constexpr branch, never at codegen
+        def fn(x):
+            M, N = x.shape
+            b = x.float().view(M, N // 16, 16)
+            s = (b.abs().amax(-1, keepdim=True) / 6.0).to(torch.float8_e4m3fn)
+            v = (b / s.float().clamp(min=1e-12)).clamp(-6, 6)
+            code = (v.abs() * 2).round().clamp(max=7).to(torch.uint8)
+            code = (code | ((v < 0).to(torch.uint8) << 3)).view(M, N // 2, 2)
+            return code[..., 0] | (code[..., 1] << 4), s.view(M, N // 16)
+
+        def make(m):
+            return torch.randn(m, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        # Inductor's own dynamic code is the reference, its outputs computed
+        # before the reset (a compiled fn recompiles under the ambient config)
+        inputs = {m: make(m) for m in (511, 512, 1001)}
+        torch._dynamo.reset()
+        x = inputs[511].clone()
+        torch._dynamo.mark_dynamic(x, 0)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            off = torch.compile(fn)
+            refs = {m: off(y) for m, y in inputs.items()}
+        torch._dynamo.reset()
+        cfn = torch.compile(fn)
+        _, codes = run_and_get_code(cfn, x)
+        src = codes[0]
+        self.assertIn("if 256 % XBLOCK == 0:", src)
+        for m, y in inputs.items():
+            for o, e in zip(cfn(y), refs[m]):
+                self.assertEqual(o.view(torch.uint8), e.view(torch.uint8))
+        # forced XBLOCK = 512 (does not divide 256*s for odd s), CD off: the
+        # branch keeps the mask and nothing is written past a buffer; the same
+        # kernel with the fold forced writes past both outputs (the canary is
+        # not vacuous)
+        x512 = re.sub(
+            r"configs=\[\{'XBLOCK': \d+.*?\}\],",
+            "configs=[{'XBLOCK': 512, 'num_warps': 8, 'num_stages': 1}],",
+            src,
+            count=1,
+            flags=re.DOTALL,
+        )
+        x512 = x512.replace(
+            "'coordinate_descent_tuning': True", "'coordinate_descent_tuning': False"
+        )
+        self.assertIn("'XBLOCK': 512", x512)
+        self.assertEqual(self._run_with_canaries(x512), [])
+        forced = x512.replace("if 256 % XBLOCK == 0:", "if True:")
+        self.assertNotEqual(self._run_with_canaries(forced), [])
 
     def test_unbacked_pair_is_recorded(self):
         # a row count without a hint (unbacked): the post-pass cannot plan
