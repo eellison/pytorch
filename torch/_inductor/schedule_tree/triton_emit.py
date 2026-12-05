@@ -2108,6 +2108,17 @@ class Emitter:
             # trees scanning the second does not want
             res = k.scan_partial(dtypes, combine, wide, masks, dim=k.axis[s.axis])
         else:
+            # TritonKernel.sort takes no axis: it sorts the first reduction
+            # axis, and triton_helpers.sort_with_index sorts the last tensor
+            # axis only; the two agree on a kernel with one reduce tree whose
+            # sorted dim is that tree. A tree kernel sorting beside a second
+            # reduce tree has no spelling: declined by name, not sorted along
+            # the wrong axis
+            last = k.triton_tensor_ndim() - 1
+            if k.num_reduction_dims != 1 or k.axis[s.axis] != last:
+                raise NotImplementedError(
+                    f"schedule_tree: sort along {s.axis.name} beside another reduce tree"
+                )
             res = k.sort(dtypes, vals, s.stable, s.descending)
         for o, r in zip(values(s.out), res):
             self.val[o] = r
