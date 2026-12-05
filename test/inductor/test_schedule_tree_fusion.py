@@ -1233,7 +1233,10 @@ class TestScheduleTreeFusion(TestCase):
         def timer(scheduler, launches, device, bound=None):
             return (0.5 if len(launches) >= len(off) else 1.0), 0, False
 
+        # the split's 16384 one-row programs are priced out by the programs'
+        # floor before any measurement; this is the arbiter's restore, so off
         with (
+            mock.patch.object(cost, "PROGRAM_FLOOR", False),
             mock.patch.object(fusion, "_time_sequence", timer),
             self._declines() as declines,
         ):
@@ -4301,8 +4304,11 @@ class TestScheduleTreeFusion(TestCase):
             live=2, realized_tile=512, realized_warps=4,
         )  # fmt: skip
         two_rows = dataclasses.replace(one_row, programs=262144, realized_tile=1024)
-        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
-        self.assertEqual(cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev))
+        with mock.patch.object(cost, "PROGRAM_FLOOR", False):
+            self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+            self.assertEqual(
+                cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev)
+            )
         with cost.shadow_programs():
             floor_us = cost.program_floor_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
             self.assertAlmostEqual(floor_us, 524288 * 80e-9 / 132 * 1e6, delta=0.5)
@@ -4332,12 +4338,17 @@ class TestScheduleTreeFusion(TestCase):
         side = dataclasses.replace(
             one_row, loads={"x": (700 * mb, 1.0)}, programs=4096, realized_tile=65536
         )
-        self.assertTrue(cost.fusion_decision([side], one_row, dev).profitable)
-        with cost.shadow_programs():
-            d = cost.fusion_decision([side], one_row, dev)
-            self.assertIn("programs' floor", d.text)
-            self.assertFalse(d.profitable, d.text)
-        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+        with mock.patch.object(cost, "PROGRAM_FLOOR", False):
+            self.assertTrue(cost.fusion_decision([side], one_row, dev).profitable)
+            with cost.shadow_programs():
+                d = cost.fusion_decision([side], one_row, dev)
+                self.assertIn("programs' floor", d.text)
+                self.assertFalse(d.profitable, d.text)
+            self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+        # live (PROGRAM_FLOOR): the same verdict without the shadow context
+        d = cost.fusion_decision([side], one_row, dev)
+        self.assertIn("programs' floor", d.text)
+        self.assertFalse(d.profitable, d.text)
 
     def test_programs_shadow_reprices_the_sides_at_their_own_config(self):
         # Astra's over-credit shape for the per-program floor (plan 3bc): many

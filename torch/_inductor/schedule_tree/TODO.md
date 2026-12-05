@@ -206,3 +206,13 @@ is to be invented in their place.
     38.6 us, not a universal result); the channels_last 9x9 mean + layer_norm
     going from three loop nests to two is a structural claim, untimed under
     the test's exact config.
+
+22. The per-program floor (plan 3as-3bi): the shadows re-price the sides under each shadow
+    context (fusion._repriced: two extra kernel_cost passes per side per select call on the
+    live path); gate them behind the shadow records or cache per shadow kind. Tests still
+    owed: a side-driven decline -> take decision and a config-ranking check through
+    time_bytes with the floor on; amax_sum_bf78's op8 + op9 pair measured in isolation at the
+    re-priced configs. Measurements to extend: t_CTA at 16 warps rests on one bench point
+    (213 ns); the mean_sum production kernel implies 111 ns against the bench body's 81 (a
+    residual the table states as a lower bound).
+
