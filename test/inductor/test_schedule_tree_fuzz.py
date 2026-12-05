@@ -30,14 +30,23 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 import traceback
 
+
+# Triton's artifacts of every compiled kernel land here: the Triton audit
+# (schedule_tree.triton_audit) reads the tree kernels' TTGIR / PTX back
+os.environ.setdefault("TRITON_CACHE_DIR", tempfile.mkdtemp(prefix="st_fuzz_triton_"))
+
 import torch
 from torch._inductor import config as inductor_config
-from torch._inductor.schedule_tree import fusion, invariants
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.schedule_tree import fusion, invariants, triton_audit
+from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.utils._ordered_set import OrderedSet
 
 
 DEV = "cuda"
@@ -252,7 +261,9 @@ class Gen:
             self.new_input()
             return
         nd = r.choice([2, 3, 3, 4])
-        a = self.new_input(self.pick_shape(nd), r.choice([torch.float32, torch.bfloat16]))
+        a = self.new_input(
+            self.pick_shape(nd), r.choice([torch.float32, torch.bfloat16])
+        )
         shape, dtype = self.shapes[a], self.dtypes[a]
 
         def drop(dims):
@@ -268,46 +279,86 @@ class Gen:
             self.emit(f"{s1}.sum() + {s2}.sum()", (), torch.float32)
         elif fam == "nested_reduce":
             d1 = r.randrange(nd)
-            s1 = self.emit(f"{a}.float().sum(dim={d1}, keepdim=True)", keep1({d1}), torch.float32)
+            s1 = self.emit(
+                f"{a}.float().sum(dim={d1}, keepdim=True)", keep1({d1}), torch.float32
+            )
             d2 = r.choice([i for i in range(nd) if i != d1])
-            s2 = self.emit(f"{s1}.amax(dim={d2}, keepdim=True)", keep1({d1, d2}), torch.float32)
+            s2 = self.emit(
+                f"{s1}.amax(dim={d2}, keepdim=True)", keep1({d1, d2}), torch.float32
+            )
             self.emit(f"({a}.float() - {s2}) * {s1}", shape, torch.float32)
         elif fam == "held":
             stat = self.emit(f"{a}.float().abs().amax()", (), torch.float32)
             self.emit(f"({a}.float() / ({stat} + 1e-6)).to({dtype})", shape, dtype)
             if r.random() < 0.5:
                 rowd = r.randrange(nd)
-                rs = self.emit(f"{a}.float().sum(dim={rowd}, keepdim=True)", keep1({rowd}), torch.float32)
+                rs = self.emit(
+                    f"{a}.float().sum(dim={rowd}, keepdim=True)",
+                    keep1({rowd}),
+                    torch.float32,
+                )
                 self.emit(f"{a}.float() - {rs}", shape, torch.float32)
         elif fam == "rowcol":
             a2 = a
             if nd > 2:
                 m = shape[0] * shape[1]
-                a2 = self.emit(f"{a}.reshape({m}, -1)", (m, torch.Size(shape[2:]).numel()), dtype)
+                a2 = self.emit(
+                    f"{a}.reshape({m}, -1)", (m, torch.Size(shape[2:]).numel()), dtype
+                )
             op = r.choice(["sum", "sum", "mean", "amax"])
-            s0 = self.emit(f"{a2}.float().{op}(dim=0)", (self.shapes[a2][1],), torch.float32)
-            s1 = self.emit(f"{a2}.float().sum(dim=1)", (self.shapes[a2][0],), torch.float32)
+            s0 = self.emit(
+                f"{a2}.float().{op}(dim=0)", (self.shapes[a2][1],), torch.float32
+            )
+            s1 = self.emit(
+                f"{a2}.float().sum(dim=1)", (self.shapes[a2][0],), torch.float32
+            )
             if r.random() < 0.5:
-                self.emit(f"{a2}.float() * {s0} + {s1}[:, None]", self.shapes[a2], torch.float32)
+                self.emit(
+                    f"{a2}.float() * {s0} + {s1}[:, None]",
+                    self.shapes[a2],
+                    torch.float32,
+                )
         elif fam == "gather_view":
             kind = r.choice(["index_select", "as_strided", "pad_slice", "flip"])
             if kind == "index_select":
                 d = r.randrange(nd)
                 n = r.choice([1, 3, 7, shape[d]])
                 idx = self.new_input((n,), torch.int64)
-                g = self.emit(f"torch.index_select({a}, {d}, {idx})", tuple(n if i == d else e for i, e in enumerate(shape)), dtype)
-                self.emit(f"{g}.float().sum(dim={d})", tuple(e for i, e in enumerate(self.shapes[g]) if i != d), torch.float32)
-            elif kind == "as_strided" and torch.Size(shape).numel() >= 2 * shape[-1] + 2:
+                g = self.emit(
+                    f"torch.index_select({a}, {d}, {idx})",
+                    tuple(n if i == d else e for i, e in enumerate(shape)),
+                    dtype,
+                )
+                self.emit(
+                    f"{g}.float().sum(dim={d})",
+                    tuple(e for i, e in enumerate(self.shapes[g]) if i != d),
+                    torch.float32,
+                )
+            elif (
+                kind == "as_strided" and torch.Size(shape).numel() >= 2 * shape[-1] + 2
+            ):
                 # a window at offset 2 of whole rows that fits the storage
                 flat = torch.Size(shape).numel()
                 rows = max(1, min(shape[0], (flat - 2) // max(1, shape[-1])))
-                g = self.emit(f"torch.as_strided({a}.contiguous(), ({rows}, {shape[-1]}), ({shape[-1]}, 1), 2)", (rows, shape[-1]), dtype)
+                g = self.emit(
+                    f"torch.as_strided({a}.contiguous(), ({rows}, {shape[-1]}), ({shape[-1]}, 1), 2)",
+                    (rows, shape[-1]),
+                    dtype,
+                )
                 self.emit(f"{g}.float() * 2", (rows, shape[-1]), torch.float32)
             elif kind == "pad_slice":
                 lo, hi = r.choice([(1, 2), (0, 3), (2, 0)])
-                p = self.emit(f"torch.nn.functional.pad({a}, ({lo}, {hi}))", shape[:-1] + (shape[-1] + lo + hi,), dtype)
+                p = self.emit(
+                    f"torch.nn.functional.pad({a}, ({lo}, {hi}))",
+                    shape[:-1] + (shape[-1] + lo + hi,),
+                    dtype,
+                )
                 cut = r.randrange(1, 3)
-                g = self.emit(f"{p}[..., {cut}:]", shape[:-1] + (shape[-1] + lo + hi - cut,), dtype)
+                g = self.emit(
+                    f"{p}[..., {cut}:]",
+                    shape[:-1] + (shape[-1] + lo + hi - cut,),
+                    dtype,
+                )
                 self.emit(f"{g}.float().sum(dim=-1)", shape[:-1], torch.float32)
             else:
                 d = r.randrange(nd)
@@ -315,18 +366,30 @@ class Gen:
                 self.emit(f"{g}.float() + {a}.float()", shape, torch.float32)
         elif fam == "cat_chunk":
             d = r.randrange(nd)
-            b = self.new_input(shape[:d] + (r.choice([1, 3, shape[d]]),) + shape[d + 1:], dtype)
-            cs = shape[:d] + (shape[d] + self.shapes[b][d],) + shape[d + 1:]
+            b = self.new_input(
+                shape[:d] + (r.choice([1, 3, shape[d]]),) + shape[d + 1 :], dtype
+            )
+            cs = shape[:d] + (shape[d] + self.shapes[b][d],) + shape[d + 1 :]
             c = self.emit(f"torch.cat([{a}, {b}], dim={d})", cs, dtype)
-            self.emit(f"{c}.float().sum(dim={d})", tuple(e for i, e in enumerate(cs) if i != d), torch.float32)
+            self.emit(
+                f"{c}.float().sum(dim={d})",
+                tuple(e for i, e in enumerate(cs) if i != d),
+                torch.float32,
+            )
             if shape[d] % 2 == 0 and shape[d] >= 2:
-                self.emit(f"{a}.chunk(2, dim={d})[1].float() * 3", shape[:d] + (shape[d] // 2,) + shape[d + 1:], torch.float32)
+                self.emit(
+                    f"{a}.chunk(2, dim={d})[1].float() * 3",
+                    shape[:d] + (shape[d] // 2,) + shape[d + 1 :],
+                    torch.float32,
+                )
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
                 self.dynamic_dims.append((a, d))
             red = r.randrange(nd)
-            s1 = self.emit(f"{a}.float().sum(dim={red}, keepdim=True)", keep1({red}), torch.float32)
+            s1 = self.emit(
+                f"{a}.float().sum(dim={red}, keepdim=True)", keep1({red}), torch.float32
+            )
             self.emit(f"{a}.float() - {s1}", shape, torch.float32)
 
     def build(self):
@@ -391,7 +454,7 @@ def compile_run(src, inputs, mode):
         patch["triton.schedule_tree_shadow_log"] = True  # the spellings taken
     with inductor_config.patch(patch):
         cfn = torch.compile(fn, fullgraph=True, dynamic=False)
-        out = cfn(*inputs)
+        out, codes = run_and_get_code(cfn, *inputs)
     torch.cuda.synchronize()
     internal = [
         r.why
@@ -407,7 +470,27 @@ def compile_run(src, inputs, mode):
         for r in fusion.shadow_log
         if r.status != "fallback"
     ]
-    return [o.detach() for o in out], internal, declines, observed, taken
+    # what Triton made of the kernels: wide layout conversions, shared memory
+    # a reduce does not explain, spills (triton_audit); every kernel of the
+    # compile, the tree's marked, so a hit kind Inductor's own spelling shows
+    # is the graph's, not the tree's (evaluate compares the two compiles)
+    tree = OrderedSet(
+        r.kernel_name
+        for r in fusion.shadow_log
+        if r.status != "fallback" and r.kernel_name and r.realizer != "inductor"
+    )
+    # the generated modules by their text (PyCodeCache.modules does not list
+    # a compile's wrapper); their autotuners picked their launchers in the call
+    mods = [PyCodeCache.load(c) for c in codes if "async_compile.triton(" in c]
+    launchers = triton_audit.launchers_of(mods)
+    audit = triton_audit.audit(
+        os.environ["TRITON_CACHE_DIR"], list(launchers), launchers
+    )
+    audit = (
+        [m for m in audit if m.kernel in tree],
+        [m for m in audit if m.kernel not in tree],
+    )
+    return [o.detach() for o in out], internal, declines, observed, taken, audit
 
 
 def close(a, b):
@@ -430,15 +513,19 @@ def evaluate(src, gen, seed):
     except Exception as e:
         return ["eager-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        ref, _, _, _, _ = compile_run(src, inputs, "off")
+        ref, _, _, _, _, (_, off_audit) = compile_run(src, inputs, "off")
     except Exception as e:
         return ["off-compile-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        out, internal, declines, observed, taken = compile_run(src, inputs, "take_all")
+        out, internal, declines, observed, taken, audit = compile_run(
+            src, inputs, "take_all"
+        )
     except Exception as e:
         text = "".join(traceback.format_exception_only(type(e), e))
         # the Triton error sits at the end of a subprocess traceback: keep both ends
-        detail["error"] = text if len(text) <= 2000 else text[:600] + " ... " + text[-1400:]
+        detail["error"] = (
+            text if len(text) <= 2000 else text[:600] + " ... " + text[-1400:]
+        )
         return [f"take_all-exception:{type(e).__name__}"], detail
     detail["taken"] = [f"{st} {rz} {mv} programs={pg}" for st, rz, mv, pg in taken][:8]
     bad_eager = [i for i, (a, b) in enumerate(zip(out, eager)) if not close(a, b)]
@@ -452,6 +539,12 @@ def evaluate(src, gen, seed):
         classes.append(f"invariant:{check}")
         detail.setdefault("declines", []).append(f"{check}: {text}"[:300])
     detail["observed"] = [f"{c}: {t}"[:200] for c, t in observed[:5]]
+    tree_audit, other_audit = audit
+    for kernel, hit in triton_audit.new_hits(tree_audit, other_audit + off_audit):
+        classes.append(
+            "triton:" + hit.split(" x")[0].split(" at ")[0].strip("0123456789 ")
+        )
+        detail.setdefault("triton", []).append(f"{kernel[:60]}: {hit}")
     bad = [i for i, (a, b) in enumerate(zip(ref, out)) if not close(a, b)]
     if bad:
         classes.append("numerics")
@@ -492,7 +585,9 @@ def main():
         "--repro", type=int, default=None, help="run one seed and print its source"
     )
     ap.add_argument("--no-minimize", action="store_true")
-    ap.add_argument("--family", default=None, help="one of FAMILIES (default: the seed picks)")
+    ap.add_argument(
+        "--family", default=None, help="one of FAMILIES (default: the seed picks)"
+    )
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     seeds = [a.repro] if a.repro is not None else range(a.seed, a.seed + a.cases)
@@ -520,7 +615,10 @@ def main():
         for c in classes or ["ok"]:
             summary.setdefault(c, []).append(seed)
         summary.setdefault("family:" + gen.family, []).append(seed)
-        print(f"seed {seed} [{gen.family}]: {classes or 'ok'} ({rec['secs']}s)", flush=True)
+        print(
+            f"seed {seed} [{gen.family}]: {classes or 'ok'} ({rec['secs']}s)",
+            flush=True,
+        )
     print(f"\n{len(list(seeds))} cases in {time.time() - t0:.0f}s")
     for c, ss in sorted(summary.items(), key=lambda kv: -len(kv[1])):
         print(f"  {c}: {len(ss)} {ss[:12]}")

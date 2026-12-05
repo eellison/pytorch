@@ -50,6 +50,7 @@ from ..codegen.triton_utils import should_unwrap_unspec_arg
 from ..dependencies import MemoryDep, ReadWrites
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
+from ..shape_propagation import get_broadcasted_shape
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
 from .configs import candidates
@@ -86,6 +87,24 @@ from .loopir import (
 )
 from .realization import tensor_axes
 from .structure import FINALIZE_OPS
+
+
+def _spans(v: Any, axis: int) -> bool:
+    """Whether a value's tile extends along a tensor axis: a 0-d value (the
+    scalar bridge) spans none."""
+    shape = getattr(v, "shape", None)
+    return bool(shape) and axis < len(shape) and str(shape[axis]) != "1"
+
+
+def _triton_has_item() -> bool:
+    """tensor.item (tt.unsplat) exists: Triton 3.8's spelling of a 0-d value
+    from a one-element tensor (tl.reshape(x, []) only works by routing to it)."""
+    try:
+        import triton.language as tl
+
+        return hasattr(tl.tensor, "item")
+    except Exception:
+        return False
 
 
 if TYPE_CHECKING:
@@ -349,6 +368,13 @@ class Adapter(TritonKernel):
         # reduction index, store placement); the generalized branch takes
         # Inductor's dims, kwargs and decorator with the tree's body rules
         self.parity = not real.inductor.generalized
+        # a dims-less Value (a whole tree's reduce, a constant, a scalar load,
+        # anything derived from them) as a 0-d Triton value in a generalized
+        # kernel: a [1, 1, 1] tensor carries the layout of the tree that made
+        # it and a sibling tree's consumer converts the broadcast operand
+        # through shared memory, 2048 wide (mbl_feed's `_8`: 159 -> 15 us).
+        # CUDA only (Inductor keeps shape=[] off ROCm), Triton with
+        # tensor.item (3.8: tl.reshape(x, []) routes to it)
         self.active: OrderedSet[str] = OrderedSet()  # prefixes live in the region
         self.tree_env: Env | None = None  # the env being emitted
         self.root: Env | None = None
@@ -988,6 +1014,33 @@ class Emitter:
 
     # ---------------------------------------------------------------- dims / masks
 
+    @property
+    def scalar_bridge(self) -> bool:
+        return not self.k.parity and torch.version.hip is None and _triton_has_item()
+
+    def _scalarize(self, code: IndentedBuffer, out: Value, v: Any) -> Any:
+        """A Value spanning no tensor axis (dims-less, or along scalar grid
+        dims only) as the 0-d value instead of its [1, ..., 1] tensor
+        (`.item()`, tt.unsplat); its mask vars and bounds kept. Accumulators
+        and in-place rebinds keep their tiles. `v` back when nothing applies."""
+        shape = getattr(v, "shape", None)
+        if (
+            not self.scalar_bridge
+            or any(self.k.axis[d] is not None for d in out.dims)
+            or not isinstance(v, CSEVariable)
+            or not shape
+            or any(str(x) != "1" for x in shape)
+            or self.acc_name.get(out) is not None
+            or out in self.inplace_yields
+        ):
+            return v
+        nv = self.k.cse.generate(code, f"{v}.item()", dtype=v.dtype, shape=())
+        nv.mask_vars = OrderedSet(getattr(v, "mask_vars", ()))
+        if getattr(v, "bounds", None) is not None:
+            nv.bounds = v.bounds
+        self.val[out] = nv
+        return nv
+
     def tile_shape(self, dims: list[Dim]) -> tuple[str, ...]:
         shape = ["1"] * self.k.triton_tensor_ndim()
         for d in dims:
@@ -1297,7 +1350,7 @@ class Emitter:
             # TritonKernel spells a conjunction of range-tree masks inline
             a, b = args
             names = OrderedSet(str(a).split(" & ")) | OrderedSet(str(b).split(" & "))
-            shape = tuple(x if str(x) != "1" else y for x, y in zip(a.shape, b.shape))
+            shape = get_broadcasted_shape(tuple(a.shape), tuple(b.shape))
             self.val[s.out] = self.k.create_cse_var(
                 " & ".join(sorted(names)), ValueRanges.unknown(), torch.bool, shape
             )
@@ -1327,6 +1380,7 @@ class Emitter:
             # it: a gathered store's or a bounds check's mask)
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
+        self._scalarize(self.k.compute, s.out, self.val[s.out])
 
     def rand_tile(self, s: Op) -> tuple[str, str, bool, sympy.Expr, list[Value]] | None:
         """A random op's tile as (rows, lane, dense, base, addends): rows and
@@ -1566,7 +1620,25 @@ class Emitter:
                 v.mask_vars.update(str(m).split(" & "))
             else:
                 v.mask_vars.add(m)
-        if scalar and not unspec:
+        if (
+            scalar
+            and not unspec
+            and self.scalar_bridge
+            and not any(k.axis[d] is not None for d in s.out.dims)
+        ):
+            # the 0-d load stays 0-d (a scalar pointer's load); a masked one
+            # keeps TritonKernel's where
+            v.shape = ()
+            if indexing.mask_vars:
+                zero = {torch.bool: "True"}.get(
+                    dtype, "0.0" if dtype.is_floating_point else "0"
+                )
+                fill = constant_repr(s.other) if s.other else zero
+                line = f"tl.where({indexing.mask_str}, {v}, {fill})"
+                shape = k._broadcast_shape_with_masks(v.shape, indexing.mask_vars)
+                v = k.cse.generate(code, line, dtype=dtype, shape=shape)
+                v = self._scalarize(code, s.out, v)
+        elif scalar and not unspec:
             line = f"tl.broadcast_to({v}, {indexing.expand_str})"
             v = k.cse.generate(code, line, dtype=dtype, shape=indexing.expand_shape)
             if indexing.mask_vars:
@@ -1684,9 +1756,7 @@ class Emitter:
         # and Triton broadcasts the value; hidden, indexing() broadcast the
         # address to the value's [1, 1] with the tile's index tensors inside)
         spans = OrderedSet(
-            d
-            for d in self.p.dims
-            if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
+            d for d in self.p.dims if k.axis[d] is not None and _spans(v, k.axis[d])
         )
         spans.update(d for d in self.p.index_dims(s.index) if k.axis[d] is not None)
         # and a dim only the mask spans (a replicated member's owner predicate
@@ -1697,7 +1767,7 @@ class Emitter:
             spans.update(
                 d
                 for d in self.p.dims
-                if k.axis[d] is not None and str(mask_v.shape[k.axis[d]]) != "1"
+                if k.axis[d] is not None and _spans(mask_v, k.axis[d])
             )
         saved = k.active
         if k.parity:
@@ -1822,9 +1892,13 @@ class Emitter:
                 # lanes `x == 0` is [1, 1, 1] while its mask spans x)
                 shape = list(v.shape)
                 mshape = getattr(mask, "shape", None) if mask is not None else None
-                if mshape is not None and len(mshape) == len(shape):
-                    shape = [m if str(x) == "1" else x for x, m in zip(shape, mshape)]
-                if not all(str(x) == "1" for x in shape):
+                if mshape is not None and mshape:
+                    shape = list(get_broadcasted_shape(tuple(shape), tuple(mshape)))
+                # a 0-d value under a tensor mask: Triton wants the pointer a
+                # tensor of the mask's shape (a scalar pointer takes no tensor mask)
+                if shape and (
+                    not all(str(x) == "1" for x in shape) or (not v.shape and mshape)
+                ):
                     index_str += f".broadcast_to({', '.join(map(str, shape))})"
             if s.mode == "atomic_add":
                 # TritonKernel.store's atomic_add: bool accumulates with OR
@@ -1909,7 +1983,12 @@ class Emitter:
             self.entered.add(res)
             return
         if whole:
-            vals = [self.entering(code, v) for v in vals]
+            vals = [
+                self.entering(code, v, self.tile_shape(list(s.axes)))
+                if getattr(v, "shape", None) == ()
+                else self.entering(code, v)
+                for v in vals
+            ]
         out_dtypes = [
             torch.float32 if o.dtype in (torch.float16, torch.bfloat16) else o.dtype
             for o in outs
@@ -1958,6 +2037,9 @@ class Emitter:
             if dt is None:
                 raise AssertionError(f"reduce result {o} has no dtype")
             self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
+            # a whole tree's reduce (every axis gone) crosses to a sibling tree
+            # as a 0-d value, reduced along its axes in their order first
+            self._scalarize(code, o, self.val[o])
             self.outside.add(self.val[o])  # TritonKernel.reduction's results (6504)
             # a reduce result is never re-broadcast (a per-step chunk enters
             # its Fold as is, TritonKernel folds the chunk unbroadcast)
@@ -2045,7 +2127,7 @@ class Emitter:
         (acc,), (v,) = accs, vals
         # a string, or the ops handler's variable (then generate returns it)
         expr: Any = ir.get_reduction_combine_fn(s.rtype, v.dtype)(acc, v)
-        shape = tuple(a if str(b) == "1" else b for a, b in zip(acc.shape, v.shape))
+        shape = get_broadcasted_shape(tuple(acc.shape), tuple(v.shape))
         if mask is not None:
             # TritonKernel's spelling: combine, then keep acc off the mask
             new = k.cse.generate(code, expr, dtype=acc.dtype, shape=shape)
