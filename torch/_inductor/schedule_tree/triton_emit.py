@@ -285,22 +285,25 @@ def config_lists(
 def default_list(
     own: list[dict[str, int]], theirs: list[dict[str, int]]
 ) -> list[dict[str, int]]:
-    """The autotune list without max_autotune: no larger than Inductor's own
-    for a comparable kernel (its reduction or pointwise heuristic's list for
-    these hints: one config under a reduction hint, three otherwise), its
-    entries chosen by the analysis rather than enumerated. The primary first
-    (every nest at its widest block under the floors and the per-thread
-    budget, the grid block by bytes in flight); then the few that differ in
-    what matters: the warps axis (the largest live tile's floor and its
-    neighbours), one block shape around the predicted best (the innermost
-    block at half), then Inductor's own picks; the generator's full alternates
-    (a quarter and a sixteenth, every grid block) only under max_autotune.
-    The runtime compiles every entry at first call: on the internal corpus a
-    13-entry list on one tree kernel cost ~2 s of compile over Inductor's."""
-    if not own:
-        return list(theirs)
-    cap = max(1, len(theirs)) if theirs else 3
-    primary = own[0]
+    """The autotune list without max_autotune, for the kernels config_lists
+    routes here: the entries the analysis names rather than the generator's
+    enumeration. The primary first (every nest at its widest block under the
+    floors and the per-thread budget, the grid block by bytes in flight);
+    then the ones in `own` that differ from it in what matters: the warps
+    axis alone, or one block at half with the warps kept; then Inductor's own
+    picks for these hints. The generator's full alternates (a quarter and a
+    sixteenth, every grid block, stages) only under max_autotune. Not capped
+    at Inductor's list length: Inductor offers one config under a reduction
+    hint, and a one-entry tree list left 19 of 109 BB rows 1.1x-1.6x behind
+    coordinate descent (agent_space/LIST_POLICY_CD.md); this list closes 15 of
+    them. The list is only as complete as `own`: configs.candidates keeps six
+    persistent / eight looped entries ahead of this selection, a generated
+    half-block variant may recompute its warps (then it is not a one-field
+    neighbour), and kernels config_lists cannot name (a z grid, an unsupported
+    reduction tree) keep the generator's list (TODO.md 5). The runtime
+    compiles every entry at first call: on the internal corpus a 13-entry
+    list on one tree kernel cost ~2 s of compile over Inductor's."""
+    primary = own[0] if own else None
 
     def differs_only_in(c: dict[str, int], keys: tuple[str, ...]) -> bool:
         return (
@@ -318,11 +321,10 @@ def default_list(
         )
 
     ranked = (
-        [primary]
+        ([primary] if primary else [])
         + [c for c in own[1:] if differs_only_in(c, ("num_warps",))]
         + [c for c in own[1:] if halves_a_block(c)]
         + list(theirs)
-        + own[1:]
     )
     out: list[dict[str, int]] = []
     seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
@@ -331,8 +333,6 @@ def default_list(
         if key not in seen:
             seen.add(key)
             out.append(c)
-        if len(out) >= cap:
-            break
     return out
 
 

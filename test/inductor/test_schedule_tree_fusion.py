@@ -2657,8 +2657,27 @@ class TestScheduleTreeFusion(TestCase):
                 for c in fp["inductor_configs"]:
                     self.assertIn(c, listed, rec.kernel_name)
             else:
-                self.assertLessEqual(len(listed), max(1, len(fp["inductor_configs"])))
-                self.assertEqual(listed[0], fp["configs"][0], rec.kernel_name)
+                # the analysis's entries only: the primary, its warps-only
+                # and single-halved-block neighbours, and Inductor's own
+                primary = fp["configs"][0]
+                self.assertEqual(listed[0], primary, rec.kernel_name)
+                blocks = [k for k in primary if k.endswith("BLOCK")]
+                for c in listed[1:]:
+                    same_keys = set(c) == set(primary)
+                    differ = [k for k in primary if c.get(k) != primary[k]]
+                    warps_only = same_keys and differ == ["num_warps"]
+                    half_block = (
+                        same_keys
+                        and len(differ) == 1
+                        and differ[0] in blocks
+                        and 2 * c[differ[0]] == primary[differ[0]]
+                    )
+                    self.assertTrue(
+                        warps_only or half_block or c in fp["inductor_configs"],
+                        (rec.kernel_name, c),
+                    )
+                for c in fp["inductor_configs"]:
+                    self.assertIn(c, listed, rec.kernel_name)
             for c in listed:
                 for k, v in fp["min_blocks"].items():
                     self.assertGreaterEqual(c.get(k, v), v, (rec.kernel_name, c))
@@ -8972,6 +8991,50 @@ program ema grid [a0[64]] dims [a0[64], a1[128], a2[256]]
         n = loopir.uses(prog.body)
         self.assertEqual((n[v[0]], n[v[1]], n[v[5]], n[v[6]]), (1, 1, 1, 1))
         self.assertEqual(n[v[7]], 1)
+
+
+class TestConfigLists(TestCase):
+    """triton_emit.default_list: the default-mode autotune list is the primary,
+    its warps-only neighbours, its single-halved-block neighbours and
+    Inductor's picks, in that order, deduplicated; nothing else."""
+
+    def _list(self, own, theirs):
+        from torch._inductor.schedule_tree.triton_emit import default_list
+
+        return default_list(own, theirs)
+
+    def test_classes_in_order(self):
+        p = {"XBLOCK": 64, "R0_BLOCK": 16, "num_warps": 16, "num_stages": 1}
+        w8 = {**p, "num_warps": 8}
+        w32 = {**p, "num_warps": 32}
+        half_r = {**p, "R0_BLOCK": 8}
+        half_x = {**p, "XBLOCK": 32}
+        own = [
+            p,
+            {**p, "R0_BLOCK": 4},
+            w8,
+            {**p, "num_stages": 2},
+            half_r,
+            w32,
+            {**p, "XBLOCK": 16},
+            half_x,
+            {**half_r, "num_warps": 8},
+        ]
+        theirs = [{"XBLOCK": 32, "R0_BLOCK": 8, "num_warps": 8, "num_stages": 1}]
+        self.assertEqual(self._list(own, theirs), [p, w8, w32, half_r, half_x, *theirs])
+
+    def test_no_invented_neighbours_and_dedup(self):
+        p = {"XBLOCK": 1, "num_warps": 8, "num_stages": 1}
+        w4 = {"num_stages": 1, "num_warps": 4, "XBLOCK": 1}  # keys reordered
+        own = [p, w4, dict(w4), {**p, "num_warps": 4, "XBLOCK": 2}]
+        theirs = [dict(p), {**p, "num_warps": 2}]
+        self.assertEqual(self._list(own, theirs), [p, w4, {**p, "num_warps": 2}])
+
+    def test_primary_alone_keeps_inductors(self):
+        p = {"XBLOCK": 64, "R0_BLOCK": 32, "num_warps": 16, "num_stages": 1}
+        theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
+        self.assertEqual(self._list([p], theirs), [p, *theirs])
+        self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
 
 
 class TestInvariants(TestCase):

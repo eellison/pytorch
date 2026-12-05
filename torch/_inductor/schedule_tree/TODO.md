@@ -67,9 +67,21 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    (a plan is its nodes'; a structural plan template would need
    re-binding). A tree kernel's autotune list compiled at first call
    (omni_retrieval 037: a 13-entry list on one kernel, ~2 s over off) is
-   the default-mode list policy (triton_emit.default_list: no larger than
-   Inductor's own for the hints, the analysis's primary and its neighbours
-   first), measured on the ten graphs, the fast set and the CD gap.
+   the default-mode list policy (triton_emit.default_list: the analysis's
+   primary, its warps-only and single-halved-block neighbours, Inductor's
+   own picks; the generator's full alternates under max_autotune only).
+   The first form capped the list at Inductor's length (one under a
+   reduction hint) and left 19 of 109 BB rows 1.1x-1.6x behind coordinate
+   descent (agent_space/LIST_POLICY_CD.md, Astra a_listA.txt); without the
+   cap 4 remain, the fast set matches the full union (0.851) and the ten
+   graphs compile at or under the full union on eight. Still open there:
+   the policy is only as complete as the generator's list (configs.candidates
+   keeps six persistent / eight looped entries ahead of the selection; a
+   half-block variant may recompute its warps and then is not a one-field
+   neighbour; a z grid or an unsupported reduction tree bypasses the
+   selection), a doubled grid block and a deeper downward warps ladder are
+   not generated (pointwise_527d, var_mean_f7f8), and a same-box compile
+   comparison of capped / revised / full union is still owed.
 
 ## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
 
