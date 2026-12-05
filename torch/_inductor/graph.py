@@ -135,6 +135,7 @@ if TYPE_CHECKING:
 
     from .codegen.wrapper import PythonWrapperCodegen
     from .dependencies import Dep
+    from .schedule_tree.fusion import FrozenConfig
     from .scheduler import BaseSchedulerNode
 
     CompiledModule = ModuleType | FileBackedGraphModule
@@ -551,8 +552,9 @@ class GraphLowering(torch.fx.Interpreter):
         # a config a compile-time measurement froze for the kernel over a
         # node set (the schedule tree's arbiter, when Inductor's own kernels
         # won the comparison): codegen_node_schedule writes it into that
-        # kernel's text (inductor_meta["frozen_config"])
-        self.frozen_node_configs: dict[frozenset[str], dict[str, Any]] = {}
+        # kernel's text (inductor_meta["frozen_config"]) when the kernel is
+        # the one measured
+        self.frozen_node_configs: dict[frozenset[str], FrozenConfig] = {}
         self.name = name  # type: ignore[assignment]
         self.cpp_wrapper = cpp_wrapper
         self.fx_wrapper = fx_wrapper

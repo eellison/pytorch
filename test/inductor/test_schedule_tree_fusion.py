@@ -1441,6 +1441,81 @@ class TestScheduleTreeFusion(TestCase):
                 with self.assertRaises(RuntimeError):
                     fusion._time_sequence(self._FakeSched(), launches, device)
 
+    def test_arbiter_screen_does_not_leave_the_primary_config_cached(self):
+        # The screen narrows each autotuner to its primary config and runs
+        # it, which caches that launcher as run()'s fast path; left cached,
+        # the autotune of the survivors never ran and the timing and the pin
+        # were the primary config's (gpt-oss sinks: 2805 us frozen against
+        # 2179 us autotuned). A real two-config autotuner whose primary is
+        # the slow config must end on the fast one: in the timing, in its
+        # launcher, and in the lookup-table pin.
+        src = textwrap.dedent(
+            """
+            import torch
+            import triton
+            import triton.language as tl
+            from torch._inductor.runtime import triton_heuristics
+            from torch._inductor.runtime.hints import DeviceProperties, HeuristicType
+            from torch._inductor.runtime.triton_compat import Config
+
+            N = 1 << 24
+
+            @triton_heuristics.cached_autotune(
+                size_hints={"x": N},
+                configs=[Config({"XBLOCK": 32}, num_warps=1, num_stages=1), Config({"XBLOCK": 1024}, num_warps=4, num_stages=1)],
+                triton_meta={"signature": {"in_ptr0": "*fp32", "out_ptr0": "*fp32", "xnumel": "i32", "XBLOCK": "constexpr"},
+                             "device": DeviceProperties.create(torch.device("GPU", torch.get_device_module("GPU").current_device())),
+                             "constants": {}, "configs": [{}]},
+                heuristic_type=HeuristicType.POINTWISE,
+                filename=__file__,
+                inductor_meta={"grid_type": "Grid1D", "kernel_name": "triton_0", "mutated_arg_names": [], "autotune_pointwise": True},
+            )
+            @triton.jit
+            def triton_0(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+                xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+                xmask = xindex < xnumel
+                tl.store(out_ptr0 + xindex, tl.load(in_ptr0 + xindex, xmask) * 2.0, xmask)
+
+            def get_args():
+                x = torch.randn(N, device="GPU")
+                return [x, torch.empty_like(x)]
+
+            def call(args):
+                triton_0.run(args[0], args[1], N, stream=torch.get_device_module("GPU").current_stream().cuda_stream)
+            """
+        ).replace("GPU", GPU_TYPE)
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime.triton_heuristics import (
+            generate_lookup_hash_from_source_code,
+        )
+
+        class _Graph(_FakeGraph):
+            def set_current_device(self, device):
+                return contextlib.nullcontext()
+
+        mod = PyCodeCache.load(src)
+        with (
+            V.set_graph_handler(_Graph()),
+            mock.patch.object(fusion, "_sequence_source", lambda l, d: src),
+            inductor_config.patch(autotune_lookup_table={}),
+        ):
+            t = fusion._time_sequence(
+                self._FakeSched(),
+                [fusion.Launch("k", [], [])],
+                torch.device(GPU_TYPE, 0),
+                bound=1000.0,
+            )
+            at = mod.triton_0
+            pin = inductor_config.autotune_lookup_table.get(
+                generate_lookup_hash_from_source_code(str(at.size_hints), at.fn.src)
+            )
+        self.assertFalse(t.aborted)
+        self.assertEqual(t.kernels[0]["config_dict"]["XBLOCK"], 1024, t.kernels)
+        self.assertEqual(len(at.launchers), 1)
+        self.assertEqual(at.launchers[0].config.kwargs["XBLOCK"], 1024)
+        self.assertIs(at._cached_launcher.config, at.launchers[0].config)
+        self.assertEqual(pin["XBLOCK"], 1024, pin)
+
     def test_arbiter_prefilter_prunes_what_the_model_prices_out(self):
         # DistilBert infer's 80x candidate (the held-out dry run): the model
         # priced it at 1.9x the sides in bytes and failed the latency guard;
@@ -2121,9 +2196,10 @@ class TestScheduleTreeFusion(TestCase):
     def test_arbiter_freezes_inductor_sides_when_they_win(self):
         # Inductor's kernels winning by measurement run the configs they
         # were measured at: frozen by node set in V.graph.frozen_node_configs
-        # (one launch per side node), which Inductor's codegen_node_schedule
-        # writes into the kernel's text as inductor_meta["frozen_config"],
-        # one config, no autotune
+        # (one launch per side node), bound to the measured kernel's text,
+        # which Inductor's codegen_node_schedule writes into the kernel's
+        # text as inductor_meta["frozen_config"] (one config, no autotune)
+        # only when its kernel is the measured one
         import types
 
         class _Graph(_FakeGraph):
@@ -2139,6 +2215,10 @@ class TestScheduleTreeFusion(TestCase):
             )
 
         sides = fusion.Sides(None, [node("op1", "op2"), node("op3")])
+        sides._launches = [
+            fusion.Launch("@triton.jit\ndef k1(): pass", [], []),
+            fusion.Launch("@triton.jit\ndef k3(): pass", [], []),
+        ]
         timing = fusion.Timing(
             1.0,
             0,
@@ -2159,46 +2239,120 @@ class TestScheduleTreeFusion(TestCase):
             fusion._freeze_sides(sides, timing)
             self.assertEqual(
                 g.frozen_node_configs[frozenset({"op1", "op2"})],
-                {"XBLOCK": 64, "num_warps": 4, "num_stages": 1},
+                fusion.FrozenConfig(
+                    {"XBLOCK": 64, "num_warps": 4, "num_stages": 1},
+                    "@triton.jit\ndef k1(): pass",
+                ),
             )
             self.assertEqual(
                 fusion.frozen_for_nodes(
                     [types.SimpleNamespace(get_name=lambda: "op3")]
-                ),
+                ).config,
                 {"XBLOCK": 1, "R0_BLOCK": 512, "num_warps": 8, "num_stages": 1},
             )
             fusion._freeze_sides(
                 sides, fusion.Timing(1.0, 0, kernels=[{}])
             )  # misaligned: nothing added
             self.assertEqual(len(g.frozen_node_configs), 2)
-        # Inductor's own codegen honors the map: a pointwise kernel over op0
-        # frozen at XBLOCK 128 carries the key and runs that one config
-        from torch._inductor.graph import GraphLowering
 
-        orig = GraphLowering.__init__
+        # Inductor's own codegen honors the map when the kernel is the
+        # measured one (a pointwise kernel over op0 frozen at XBLOCK 128
+        # carries the key and runs that one config), and ignores an entry
+        # bound to another kernel's text (a frozen YBLOCK handed to a kernel
+        # without one failed at compile)
+        def compiled(frozen):
+            from torch._inductor.graph import GraphLowering
 
-        def init(self, *a, **k):
-            orig(self, *a, **k)
-            self.frozen_node_configs[frozenset({"op0"})] = {
-                "XBLOCK": 128,
-                "num_warps": 4,
-                "num_stages": 1,
-            }
+            orig = GraphLowering.__init__
 
-        x = torch.randn(1 << 16, device=GPU_TYPE)
-        torch._dynamo.reset()
-        with (
-            inductor_config.patch({"triton.schedule_tree_fusion": False}),
-            mock.patch.object(GraphLowering, "__init__", init),
-        ):
-            out, codes = run_and_get_code(
-                torch.compile(lambda x: x * 2 + 1, fullgraph=True), x
-            )
-        self.assertEqual(out, x * 2 + 1)
+            def init(self, *a, **k):
+                orig(self, *a, **k)
+                if frozen is not None:
+                    self.frozen_node_configs[frozenset({"op0"})] = frozen
+
+            x = torch.randn(1 << 16, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({"triton.schedule_tree_fusion": False}),
+                mock.patch.object(GraphLowering, "__init__", init),
+            ):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x: x * 2 + 1, fullgraph=True), x
+                )
+            self.assertEqual(out, x * 2 + 1)
+            return codes[0]
+
+        code = compiled(None)
+        name = re.search(r"def (triton_\w+)\(", code).group(1)
+        src = re.search(r"\'\'\'(.*?)\'\'\'", code, re.DOTALL).group(1)
+        measured = fusion.kernel_text(src.replace(name, str(Placeholder.KERNEL_NAME)))
+        cfg = {"XBLOCK": 128, "num_warps": 4, "num_stages": 1}
         self.assertIn(
             "'frozen_config': {'XBLOCK': 128, 'num_warps': 4, 'num_stages': 1}",
-            codes[0],
+            compiled(fusion.FrozenConfig(cfg, measured)),
         )
+        other = {"XBLOCK": 64, "YBLOCK": 16, "num_warps": 4, "num_stages": 1}
+        self.assertNotIn(
+            "frozen_config",
+            compiled(fusion.FrozenConfig(other, measured + "\n    pass")),
+        )
+
+    def test_frozen_config_binds_to_the_measured_tree_kernel(self):
+        # the tree's emission takes a frozen config only when it is the
+        # measured kernel's text (FrozenConfig.matches); another text (a
+        # codegen in-place decision, another realization) keeps its own
+        # autotune list, the drop recorded. Each compile must emit op0
+        # through the tree (Inductor's own codegen binds the same way, so a
+        # fallback would pass the text checks unseen)
+        from torch._inductor.graph import GraphLowering
+
+        def compiled(make):
+            orig = GraphLowering.__init__
+            emitted = []
+            emit = fusion._emit
+
+            def init(self, *a, **k):
+                orig(self, *a, **k)
+                if make is not None:
+                    self.frozen_node_configs[frozenset({"op0"})] = make()
+
+            def record(snodes, plan, *a, **k):
+                emitted.append(([s.get_name() for s in snodes], plan))
+                return emit(snodes, plan, *a, **k)
+
+            x = torch.randn(512, 1024, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.schedule_tree_fusion": True,
+                        "triton.schedule_tree_mode": "replace",
+                    }
+                ),
+                mock.patch.object(GraphLowering, "__init__", init),
+                mock.patch.object(fusion, "_emit", record),
+            ):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x: x.sum(1), fullgraph=True), x
+                )
+            self.assertEqual(out, x.sum(1), atol=1e-3, rtol=1e-4)
+            plans = [p for names, p in emitted if names == ["op0"]]
+            self.assertEqual(len(plans), 1, [n for n, _ in emitted])
+            return codes[0], plans[0]
+
+        code, _ = compiled(None)
+        name = re.search(r"def (triton_\w+)\(", code).group(1)
+        src = re.search(r"\'\'\'(.*?)\'\'\'", code, re.DOTALL).group(1)
+        measured = fusion.kernel_text(src.replace(name, str(Placeholder.KERNEL_NAME)))
+        cfg = {"XBLOCK": 2, "num_warps": 2, "num_stages": 1}
+        code, plan = compiled(lambda: fusion.FrozenConfig(cfg, measured))
+        self.assertIn(f"'frozen_config': {cfg!r}", code)
+        self.assertEqual(plan.frozen, fusion.FrozenConfig(cfg, measured))
+        self.assertIn("frozen_config", plan.src)
+        code, plan = compiled(lambda: fusion.FrozenConfig(cfg, measured + "\n    pass"))
+        self.assertNotIn("frozen_config", code)
+        self.assertIsNone(plan.frozen)
+        self.assertNotIn("frozen_config", plan.src)
 
     def test_arbiter_budget_is_shared_across_decisions(self):
         # one graph, two decisions drawing on one per-graph budget (the same
