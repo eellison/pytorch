@@ -8761,6 +8761,11 @@ class TritonScheduling(SIMDScheduling):
                 # distinguish kernel related symbols.
                 kernel_name = f"{config.aot_inductor.model_name_for_generated_files}_{kernel_name}"
 
+            if os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_DATASET"):
+                from ..schedule_tree import dataset
+
+                dataset.record_ir(src_code, node_schedule, kernel_name)
+
             # use the original src_code as the key
             wrapper.src_to_kernel[src_code] = kernel_name
             subs_name = kernel_name if config.triton.unique_kernel_names else "triton_"

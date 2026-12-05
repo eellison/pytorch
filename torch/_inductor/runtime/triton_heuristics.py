@@ -167,6 +167,11 @@ autotuning_inputs_log = torch._logging.getArtifactLogger(__name__, "autotuning_i
 triton_name_sub = re.compile(r"^def [^(]+\(")
 
 
+# the passive config dataset (schedule_tree/dataset.py): a directory here makes
+# every benchmarked config write a row; unset, the autotuner is untouched
+_SCHEDULE_TREE_DATASET = os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_DATASET")
+
+
 def generate_lookup_hash_from_source_code(size_hints_str: str, source_code: str) -> str:
     # Name agnostic + strip white space
     fn_strip_name = re.sub(triton_name_sub, "(", source_code.strip(), count=1)
@@ -2514,6 +2519,11 @@ class CachingAutotuner(KernelInterface):
                 result := plugin.pre_dispatch(self, *args, stream=stream, **kwargs)
             ) is not DEFER:
                 return result
+
+        if _SCHEDULE_TREE_DATASET:
+            from ..schedule_tree import dataset
+
+            dataset.install(CachingAutotuner)
 
         if len(self.launchers) != 1:
             if len(self.launchers) == 0:
