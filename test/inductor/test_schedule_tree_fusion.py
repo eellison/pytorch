@@ -4149,11 +4149,14 @@ class TestScheduleTreeFusion(TestCase):
         # zero, so A[16 i] and A[16 i + 8] (fp32: a sector per lane each)
         # fused looked like one sector set and the pair's input priced at
         # half its sectors. Forced through the seam: the fused kernel's
-        # amplification of the input is the sides' (8), not 4
-        x = torch.randn(1 << 20, 16, device=GPU_TYPE)
+        # amplification of the input is the sides' (8), not 4. Rows of 64
+        # keep the sum unsplit (a split column sum fuses as the lane
+        # spelling on st-integ, which reads column 0 twice: 16/3 by the
+        # union rule, a second load of the same sectors being a hit)
+        x = torch.randn(1 << 14, 64, 16, device=GPU_TYPE)
 
         def fn(x):
-            return x[:, 0].sum(), x[:, 8] * 3
+            return x[:, :, 0].sum(-1), x[:, :, 8] * 3
 
         with mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}):
             _, _, fused, _ = self._decision(fn, (x,), "take_all")
