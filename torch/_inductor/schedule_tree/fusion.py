@@ -110,6 +110,7 @@ class Plan:
     # the interpreter's facts for the sides the plan replaces (plan 3w,
     # shadow): one summary per side, from each side's own Program
     interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    window: bool = False  # the members took windows of loads as reductions
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
@@ -828,6 +829,7 @@ def realize_candidate(
     retile: bool = False,
     generalized: bool = False,
     candidate: bool = False,
+    window: bool = False,
     baseline_programs: int | None = None,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
@@ -843,10 +845,12 @@ def realize_candidate(
     pay for (retile.py); `generalized` skips the Inductor-shaped attempt."""
     backend = _triton_backend(scheduler, snodes[0])
     partition = partition or {}
+    # `window`: a fusion candidate's members take a window of loads as a
+    # reduction (window.py); a node priced or emitted as Inductor runs it does not
     members = [
-        Member.from_scheduler_node(s, partition[s.get_name()])
+        Member.from_scheduler_node(s, partition[s.get_name()], window=window)
         if s.get_name() in partition
-        else Member.from_scheduler_node(s)
+        else Member.from_scheduler_node(s, window=window)
         for s in snodes
     ]
     for m in members:
@@ -958,6 +962,7 @@ def plan_kernel(
     retile: bool = False,
     generalized: bool = False,
     frozen: dict[str, Any] | None = None,
+    window: bool = False,
     baseline_programs: int | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
@@ -980,6 +985,7 @@ def plan_kernel(
             partition,
             retile,
             generalized,
+            window=window,
             baseline_programs=baseline_programs,
         )
         if realized is None:
@@ -1046,6 +1052,7 @@ def plan_kernel(
         src,
         frozen=frozen,
         partition=dict(partition or {}),
+        window=window,
     )
     return plan, ""
 
@@ -1560,6 +1567,7 @@ def realize_or_decline(
             chunked=cand.chunked,
             held=cand.held,
             candidate=True,
+            window=True,
             partition=cand.partition,
         )
     except Exception as e:
@@ -1831,7 +1839,7 @@ def _take_node_form(
         for u in undos:
             u()
 
-    members = [Member.from_scheduler_node(s) for s in snodes]
+    members = [Member.from_scheduler_node(s, window=True) for s in snodes]
     col_vars = {m.name: list(m.reduce_vars) for m in members if m.name in cand.group}
     node_cand = Candidate(
         "grid_reduce",
@@ -1861,6 +1869,7 @@ def _take_node_form(
                 realized=rz2,
                 frozen=frozen,
                 partition=node_cand.partition,
+                window=True,
             )
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
@@ -3306,6 +3315,7 @@ def fusion_alternatives(
             chunked=cand.chunked,
             realized=rz,
             partition=cand.partition,
+            window=True,
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
@@ -3551,6 +3561,7 @@ def _arbitrated(
             chunked=cand.chunked,
             realized=rz,
             frozen=frozen,
+            window=True,
         )
         if remade is not None:
             plan = remade
@@ -3628,7 +3639,7 @@ def fuse_candidates(
     node form (`_take_node_form`); the wrapper form otherwise. With `sides`
     (Inductor's kernels for the pair) under the arbiter, the measurement
     decides among every candidate that plans (`_arbitrated`)."""
-    members = [Member.from_scheduler_node(s) for s in snodes]
+    members = [Member.from_scheduler_node(s, window=True) for s in snodes]
     for m in members:
         if m.bad:
             return None, Decline(f"{m.name}: {m.bad}")
@@ -3645,7 +3656,8 @@ def fuse_candidates(
     proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
     if proposed:
         cut = [
-            Member.from_scheduler_node(s, proposed.get(s.get_name())) for s in snodes
+            Member.from_scheduler_node(s, proposed.get(s.get_name()), window=True)
+            for s in snodes
         ]
         bad = [f"{m.name}: {m.bad}" for m in cut if m.bad]
         if bad:
@@ -3720,6 +3732,7 @@ def fuse_candidates(
             chunked=cand.chunked,
             realized=rz,
             partition=cand.partition,
+            window=True,
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
@@ -4235,6 +4248,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         node.plan.renames,
         codegen=True,
         refined=node.plan.kernel.refined,
+        window=node.plan.window,
         chunked=chunked,
         held=node.plan.kernel.held,
         frozen=node.plan.frozen,

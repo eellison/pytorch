@@ -83,6 +83,23 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    not generated (pointwise_527d, var_mean_f7f8), and a same-box compile
    comparison of capped / revised / full union is still owed.
 
+6. Windows as reductions (`eellison/st-trees`, 2026-12-05; window.py,
+   agent_space/DESIGN_84dec.md, Astra a_window.txt). A fusion candidate's
+   member whose body is n loads of one buffer at a lattice of constant
+   offsets combined by add / maximum / minimum (Inductor's pool lowerings
+   unrolled) is a reduction over the window; var_mean_84dec went from 1.25x
+   to 0.65x of Inductor. Still open: a plain-form fallback when the window
+   form declines where the plain form fused (an overlapping window, stride 1
+   over a width-16 row: the window's equal-stride terms make the access
+   opaque, the plain taps are a recompute; a retry must rebuild the plain
+   members and proposals, not re-run realize_candidate, and `Realized` must
+   carry the form into `Plan`); `mul -> prod` (the tree spells prod; the
+   product test is the negative until then); the peel proposals take their
+   vars from `joined_body(s._body)` while a window member's are new (align
+   before a peel and a window combine); the tests should trace the pool's
+   store to its reduce and assert the reduced extent (16, 2x2, 9), the exact
+   input set and a bf16 / channels-last plane.
+
 ## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
 
 Named declines the per-nest budgets do not replace; each goes when the
