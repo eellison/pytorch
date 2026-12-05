@@ -318,6 +318,12 @@ def _mla_args(rot, dtype=torch.float32):
     )
 
 
+# the sink backward's row kernel (the lane spelling of grid-reduce with the
+# cut) forced through the decision seam: its codegen tests assert structure;
+# the model's own verdict on it is a close call (plan 3ar)
+SINK_ROW_SEAM = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "lanes"}
+
+
 @instantiate_parametrized_tests
 class TestScheduleTreeFusion(TestCase):
     def setUp(self):
@@ -2877,16 +2883,25 @@ class TestScheduleTreeFusion(TestCase):
             _, off_codes = run_and_get_code(torch.compile(fn), *args)
         torch._dynamo.reset()
         fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), *args)
+        # the lane spelling's codegen is the test, forced through the seam:
+        # the model's default verdict on the first step (row sum + sink
+        # partial) is a close call under the margin, not a take
+        # (test_sink_row_kernel_default_verdict_is_a_close_call)
+        with mock.patch.dict(os.environ, SINK_ROW_SEAM):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
         lanes = [
             r for r in fused if sum(m.startswith("grid_reduce:") for m in r.moves) == 2
         ]
         self.assertEqual(len(lanes), 1, [(r.kernel_name, r.moves) for r in fused])
         self.assertIn("softmax_backward", lanes[0].kernel_name)
-        self.assertEqual(
-            (len(kernel_names(off_codes)), len(kernel_names(codes))), (5, 3)
-        )
+        # Inductor's three backward kernels become the one row kernel; the
+        # forward pair's own verdict (two kernels in default mode: the fuse
+        # without a cut is a sibling-tile kernel the issue term declines) is
+        # not asserted under the seam, which bypasses that term
+        self.assertEqual(len(kernel_names(off_codes)), 5)
+        bwd = [n for n in kernel_names(codes) if "softmax_backward" in n]
+        self.assertEqual(len(bwd), 1, kernel_names(codes))
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
     @mock.patch.dict(
@@ -4720,7 +4735,11 @@ class TestScheduleTreeFusion(TestCase):
 
         args = (mk(B, H, S, D), mk(B, H, S, D), mk(B, H, S, D), mk(H))
         fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), *args)
+        # the row kernel's codegen (the cut, two lane reductions, one
+        # workspace store, dS in place) forced through the seam; the model's
+        # default verdict is a close call under the margin
+        with mock.patch.dict(os.environ, SINK_ROW_SEAM):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
         names = kernel_names(codes)
         bwd = [n for n in names if "softmax_backward" in n]
         self.assertEqual(len(bwd), 1, names)
@@ -4760,7 +4779,8 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(64, N, device=GPU_TYPE),
             torch.randn(H, R, N + 1, device=GPU_TYPE),
         )
-        out, codes = run_and_get_code(torch.compile(fn), *args)
+        with mock.patch.dict(os.environ, SINK_ROW_SEAM):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
         self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
         wrapper = next(c for c in codes if "def call" in c)
         # the kernel the in-place decision is made in: the cut row sum, the
@@ -4772,6 +4792,48 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
         self.assertTrue(any(m.startswith("grid_reduce:") for m in moves), moves)
         return wrapper.count("# reuse")
+
+    def test_sink_row_kernel_default_verdict_is_a_close_call(self):
+        # the model's own verdict on the sink row kernel (plan 3ar, 3at): on
+        # the padded-row backward the first step (row sum + sink partial as
+        # the lane spelling with the cut) is declined by the margin alone --
+        # no guard fails -- and the decision is flagged unsure (its ratio is
+        # inside the band), the arbiter's row, not a take or a sure decline.
+        # Measured: the row kernel form 117.5 us against the three-kernel form
+        # 119.2 (fwd + bwd, graph replay); FINALIZE_SECONDS alone (6 us against
+        # 2.79 measured for this partial) errs by more than that gap
+        H, R, N = 4, 256, 1024
+
+        def fn(a, b, p):
+            dp = a @ b
+            dp_pad = torch.ops.aten.slice_backward(dp, [H, R, N + 1], 2, 0, N, 1)
+            delta = (p * dp_pad).sum(-1, keepdim=True)
+            ds = p[..., :N] * (dp - delta)
+            return ds, (p[..., N] * (dp_pad[..., N] - delta[..., 0])).sum(1)
+
+        args = (
+            torch.randn(H, R, 64, device=GPU_TYPE),
+            torch.randn(64, N, device=GPU_TYPE),
+            torch.randn(H, R, N + 1, device=GPU_TYPE),
+        )
+        seen = []
+        real = cost.fusion_decision
+
+        def record(base, cand, dev):
+            d = real(base, cand, dev)
+            seen.append((base, cand, dev, d))
+            return d
+
+        with unittest.mock.patch.object(cost, "fusion_decision", record):
+            torch.compile(fn)(*args)
+        lanes = [x for x in seen if "(lanes) cut" in x[1].name]
+        self.assertTrue(lanes, [x[1].name for x in seen])
+        base, cand, dev, d = lanes[0]
+        self.assertFalse(d.profitable, d.text)
+        self.assertEqual(d.failed, [], d.text)
+        self.assertIn("under the margin", d.text)
+        terms = cost.unsure(base, cand, dev)
+        self.assertTrue(any(t.startswith("ratio") for t in terms), (terms, d.text))
 
     def test_inplace_over_dead_pad_read(self):
         fusion.shadow_log.clear()
