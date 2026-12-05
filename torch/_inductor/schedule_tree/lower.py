@@ -659,13 +659,29 @@ class _Recorder(DefaultHandler):
         index = self.canon(index)
         name = self.leaf.member.renamed_reads.get(name, name)
         lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
-        defined = lw.defs.get(name)
+        chain = self.region.chain()
+        stores = lw.defs.get(name, [])
+        defined_here = [d for d in stores if d[2] in chain]
+        sv = V.graph.sizevars
+        # the store at this address: its value is the read (a piece's store
+        # for a read of that piece)
+        for value, store_index, _ in reversed(defined_here):
+            if sv.statically_known_equals(store_index, index):
+                return self.forwarded(name, value)
+        defined = None
         reload = False
-        if defined is not None and defined[2] not in self.region.chain():
+        if stores and not defined_here:
             # defined in a sibling region (an earlier loop): the buffer is
             # complete by now, so keep it and read it back, a barrier ahead
             # of every read (TritonKernel's invalidated_stores)
-            defined, reload = None, True
+            reload = True
+        elif len(defined_here) == 1:
+            defined = defined_here[0]
+        elif defined_here:
+            # several stores (a partitioned member's pieces) and none at this
+            # address: the value is recomputed at the read's coordinates, not
+            # forwarded from any one store
+            defined = (None, None, defined_here[-1][2])
         if defined is None:
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
@@ -735,14 +751,13 @@ class _Recorder(DefaultHandler):
                 # is TritonKernel's (the tl.load text its CSE then drops)
                 self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
             return out
-        value, store_index, _ = defined
-        if V.graph.sizevars.statically_known_equals(store_index, index):
-            return self.forwarded(name, value)
+        value, _, _ = defined
         key = (name, index)
         if key in lw.recomputed:
             return self.forwarded(name, lw.recomputed[key])
         producer, exprs, identity, coords = lw.recompute_exprs(self.leaf, name, index)
-        if identity:  # same coordinates on every write atom: the stored value itself
+        if identity and value is not None:
+            # same coordinates on every write atom: the one store's value itself
             lw.recomputed[key] = value
             return self.forwarded(name, value)
         if producer.member.is_reduction:
@@ -802,7 +817,7 @@ class _Recorder(DefaultHandler):
         if mode != "atomic_add":
             # CSEProxy.store: an atomic add never seeds the store cache (the
             # memory holds the sum, not the value); a later load is a Load
-            lw.defs[name] = (value, index, self.region)
+            lw.defs.setdefault(name, []).append((value, index, self.region))
         his = self.leaf.partial_over
         if his:
             buf, index = self.partial_target(name, index, value, his)
@@ -1546,8 +1561,12 @@ class Lowering:
         self.kernel = kernel
         self.real = real
         self.renames = dict(renames or {})
-        # buffer -> (value, store index, region it was stored in)
-        self.defs: dict[str, tuple[Any, sympy.Expr, Region]] = {}
+        # buffer -> its stores, (value, store index, region stored in), in
+        # order: a partitioned member stores one piece per replay, and a
+        # read of the buffer resolves to the store at its own index, never
+        # to the last store (the sink backward's masked fill read the sink
+        # column's value for the whole row)
+        self.defs: dict[str, list[tuple[Any, sympy.Expr, Region]]] = {}
         self.region_of: dict[Any, Region] = {}  # Value -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype

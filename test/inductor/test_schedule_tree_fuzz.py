@@ -63,6 +63,7 @@ FAMILIES = [
     "rowcol",  # row and column sums of one tensor (grid-reduce / split, workspace stores)
     "gather_view",  # gathers and opaque views: index_select, as_strided, pad + slice, flip
     "cat_chunk",  # cat and chunk offsets read by reductions and pointwise
+    "piece_readback",  # a partitioned (cat + sink) pointwise store read by a slice in the same kernel
     "dynamic",  # a dim marked dynamic on the input
 ]
 
@@ -321,6 +322,28 @@ class Gen:
             self.emit(f"{c}.float().sum(dim={d})", tuple(e for i, e in enumerate(cs) if i != d), torch.float32)
             if shape[d] % 2 == 0 and shape[d] >= 2:
                 self.emit(f"{a}.chunk(2, dim={d})[1].float() * 3", shape[:d] + (shape[d] // 2,) + shape[d + 1:], torch.float32)
+        elif fam == "piece_readback":
+            # a sink row (the GPT-OSS attention shape): cat([scores, sink])
+            # with the sink a per-head scalar expanded along the row, the
+            # row's reduction, a pointwise over the cat (stored in pieces:
+            # the row and the sink column) and a reader of the row piece
+            # beside it in one kernel, which the lowering resolved to the
+            # last piece's store. Rows of 256 / 512 / 1024 peel at the cat
+            # boundary (1536 recomputes instead); exp(c - sum) overflows
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            B, H, S = r.choice([1, 2]), r.choice([2, 4]), r.choice([256, 512, 1024])
+            dtype = r.choice([torch.float32, torch.bfloat16])
+            a = self.new_input((B, H, S, S), dtype)
+            sink = self.new_input((H,), dtype)
+            cs = (B, H, S, S + 1)
+            c = self.emit(f"torch.cat([{a}, {sink}.reshape(1, -1, 1, 1).expand({B}, -1, {S}, 1)], dim=-1)", cs, dtype)
+            form = r.choice(["exp", "mul"])
+            op = "amax" if form == "exp" else r.choice(["amax", "sum"])
+            m = self.emit(f"{c}.float().{op}(dim=-1, keepdim=True)", (B, H, S, 1), torch.float32)
+            y = self.emit(f"({c}.float() - {m}).exp()" if form == "exp" else f"{c}.float() * {m}", cs, torch.float32)
+            self.emit(f"{y}[..., :-1] * {a}.float()", (B, H, S, S), torch.float32)
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
@@ -541,17 +564,19 @@ class TestScheduleTreeFuzz(TestCase):
         budget = float(os.environ.get("SCHEDULE_TREE_FUZZ_SECONDS", "180"))
         t0 = time.time()
         failures, ran = {}, 0
-        for k in range(per_family):
-            for fam in FAMILIES:
-                if time.time() - t0 > budget:
-                    break
-                seed = seed0 + k
-                gen = Gen(seed, family=fam)
-                src = gen.build()
-                classes, detail = evaluate(src, gen, seed)
-                ran += 1
-                if classes:
-                    failures[(fam, seed)] = (classes, detail, src)
+        # (family, seed): one seed per family, and the piece read-back family
+        # at three (a wrong-answer class the suite missed once, a_piecefix.txt)
+        cases = [(fam, seed0 + k) for k in range(per_family) for fam in FAMILIES]
+        cases += [("piece_readback", seed0 + k) for k in range(per_family, 3)]
+        for fam, seed in cases:
+            if time.time() - t0 > budget:
+                break
+            gen = Gen(seed, family=fam)
+            src = gen.build()
+            classes, detail = evaluate(src, gen, seed)
+            ran += 1
+            if classes:
+                failures[(fam, seed)] = (classes, detail, src)
         self.assertTrue(ran >= len(FAMILIES) // 2, f"only {ran} seeds ran in {budget}s")
         self.assertFalse(
             failures,
