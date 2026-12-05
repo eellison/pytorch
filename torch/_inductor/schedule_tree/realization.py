@@ -957,6 +957,42 @@ def _realize_generalized(
     return _realize_generalized_levels(kernel, snodes, lane_inputs)
 
 
+def _level_roles(
+    levels: list[str],
+    nests: list[tuple[list[str], int, int]],
+    lane_atom: str | None,
+    grid_floor: int,
+    sizes: dict[str, sympy.Expr],
+) -> dict[str, str]:
+    """Tile or seq per reduce level, decided in `levels` order (the lane
+    first, then outer to inner) from the final roles of the levels outside
+    it: a level is a tile iff, in every nest (path, nest live, chunk) holding
+    it, the program's state (the chunk, the tiles outside it, its own
+    extent, times the nest's live values) fits the register budget. The
+    order the nests are visited in does not enter."""
+    roles: dict[str, str] = {}
+    for a in levels:
+        extent = sizes[a]
+        tile = config.triton.persistent_reductions and extent.is_Integer
+        for path, nest_live, chunk in nests:
+            if not tile or a not in path:
+                continue
+            inner = [b for b in path if b in levels and b != lane_atom]
+            outside = ([lane_atom] if lane_atom in path and a != lane_atom else []) + (
+                inner[: inner.index(a)] if a in inner else []
+            )
+            tiles = chunk * math.prod(
+                next_power_of_2(int(sizes[b]))
+                for b in outside
+                if roles.get(b) == "tile"
+            )
+            tile = persistent_fits(
+                grid_floor * tiles * next_power_of_2(int(extent)), nest_live
+            )
+        roles[a] = "tile" if tile else "seq"
+    return roles
+
+
 def _realize_generalized_levels(
     kernel: Kernel, snodes: list[Any], lane_inputs: bool = False
 ) -> tuple[Realization | Split | None, str]:
@@ -1051,44 +1087,35 @@ def _realize_generalized_levels(
     grid_floor = 1
     if lane_atom is not None and lane_atom in grid and lane_atom not in chunked:
         grid_floor = lane_floor(_hint(kernel.sizes[lane_atom]), lane_elem)
-    levels: list[str] = []  # the reduce level atoms, in path order
-    roles_atom: dict[str, str] = {}
+    # one reduce tree per level: the tree's loops are the structure (a member
+    # may reduce one level and be parallel along another, which a merged
+    # tree could not express); a level shared by two nests is one tree; a
+    # level is a tile while, in every nest holding it, the program's state
+    # (the chunk, the lane tile, the tiles of the levels outside it, times
+    # the nest's live values per element) fits the register budget, else it
+    # loops (a seq level is always valid; a tile's block is its extent). The
+    # roles are decided per level, the lane first (the contiguous dim gets
+    # the budget, the others what is left) then outer to inner, each from
+    # the final roles of the levels outside it, so a shared level's role
+    # does not depend on which nest the walk visits first
+    levels: list[str] = []  # the reduce level atoms, outer to inner
+    for path in paths:
+        levels += [a for a in path if a not in lo_atoms and a not in levels]
+    if lane_atom in levels:
+        levels.remove(lane_atom)
+        levels.insert(0, lane_atom)
+    nests: list[tuple[list[str], int, int]] = []  # (path, nest live, chunk)
+    for path in paths:
+        under = [m for m, p in placed if p == path[: len(p)]]
+        nest_live = live_estimate(carried_rtypes(under), loaded_tiles(under))
+        # the chunk is the program's tile before any level is decided
+        chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
+        nests.append((path, nest_live, chunk))
+
+    roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
-    for path in paths:
-        # one reduce tree per level: the tree's loops are the structure (a
-        # member may reduce one level and be parallel along another, which a
-        # merged tree could not express); a level shared by two nests is one
-        # tree; a level is a tile while the nest's per-program state (its
-        # tiles times the live values per element) fits the register budget,
-        # the lane level first (the contiguous dim gets the budget, the
-        # others what is left), then outer to inner
-        under = [m for m, p in placed if p == path[: len(p)]]
-        rtypes = carried_rtypes(under)
-        nest_live = live_estimate(rtypes, loaded_tiles(under))
-        # the chunk is the program's tile before any level is decided
-        tiles = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
-        rest = [a for a in path if a not in lo_atoms]
-        for a in [a for a in rest if a == lane_atom] + [
-            a for a in rest if a != lane_atom
-        ]:
-            extent = kernel.sizes[a]
-            if a not in levels:
-                levels.append(a)
-            tile = (
-                config.triton.persistent_reductions
-                and extent.is_Integer
-                and persistent_fits(
-                    grid_floor * tiles * next_power_of_2(int(extent)), nest_live
-                )
-            )
-            role = "tile" if tile else "seq"
-            # a level two nests decide differently loops (a seq level is
-            # always valid; a tile's block is its extent)
-            roles_atom[a] = role if roles_atom.get(a, role) == role else "seq"
-            if roles_atom[a] == "tile":
-                tiles *= next_power_of_2(int(extent))
     # the nests' specs from the final roles: a later path can turn a shared
     # level from tile to seq (a seq level is always valid), and a spec built
     # before that would keep the old tile product and miss the new loop
