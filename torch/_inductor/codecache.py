@@ -5643,6 +5643,7 @@ class LambdaFuture(CodeCacheFuture):
     ) -> None:
         self.result_fn = result_fn
         self.future = future
+        self._result: Callable[..., Any] | None = None
 
     def result(self, timeout: float | None = None) -> Callable[..., Any]:
         if timeout is not None and self.future is not None:
@@ -5651,7 +5652,13 @@ class LambdaFuture(CodeCacheFuture):
             # resolve in time. result_fn will then consume the completed
             # future without blocking further.
             self.future.result(timeout=timeout)
-        return self.result_fn()
+        # result_fn runs once: a MultiKernelCall holds its sub-kernels'
+        # futures and asks again at its first run, after async_compile.wait
+        # resolved them (a second Triton precompile, whose cubin a fresh
+        # cache dir no longer has)
+        if self._result is None:
+            self._result = self.result_fn()
+        return self._result
 
 
 class StaticAutotunerFuture(CodeCacheFuture):
