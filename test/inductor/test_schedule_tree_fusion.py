@@ -4890,6 +4890,42 @@ class TestScheduleTreeFusion(TestCase):
         head = text.split("(lanes)")[0]  # the split-16 clause and its notes
         self.assertIn("[programs shadow: decline", head, head[-600:])
 
+    def test_cost_fill_steps_logs_the_loop_tail(self):
+        # sum_281f's pair (a pointwise producer under a column sum over 1152
+        # rows, st-integ/agent_space/sumfam/EVIDENCE.md): the fused kernel
+        # loops its rows in steps of R0_BLOCK and the last step is a tail,
+        # but fill reads the first step (1.0 for 1152 rows over 3 x 512).
+        # fill_steps, logged for the dataset and not priced, is the mean
+        # over the dim's steps; 1100 rows leave a tail under every
+        # power-of-two block from 8 up
+        rows = 1100
+        x = torch.randn(16, rows, 1024, device=GPU_TYPE)
+
+        def fn(x):
+            return (x * 2.0 + 1.0).sum(1)
+
+        self._decision(fn, (x,), "take_all")
+        # Inductor fuses the producer into the reduction itself; the tree's
+        # codegen record of that kernel carries the model entries
+        recs = [r for r in fusion.shadow_log if r.status == "tree" and r.model]
+        self.assertEqual(len(recs), 1, [(r.status, r.nodes) for r in fusion.shadow_log])
+        entries = [e for e in recs[0].model if "R0_BLOCK" in e["config"]]
+        self.assertTrue(entries, [e["config"] for e in recs[0].model])
+        expected = {}
+        for e in entries:
+            r0 = int(e["config"]["R0_BLOCK"])
+            expected[r0] = rows / (math.ceil(rows / r0) * r0)
+            self.assertAlmostEqual(
+                e["fill_steps"], expected[r0], places=6, msg=e["config"]
+            )
+            # fill, as priced, reads the first step: full under a block shorter
+            # than the rows; the one step of a longer block is rows / block
+            first = 1.0 if r0 < rows else rows / min(r0, 2048)
+            self.assertAlmostEqual(e["fill"], first, places=6, msg=e["config"])
+        # a tail somewhere in the list (R0_BLOCK 4 divides 1100: that entry
+        # is rightly 1.0; from 8 up the last step is short)
+        self.assertTrue(any(f < 0.995 for f in expected.values()), expected)
+
     def test_program_tile_is_the_product_of_the_trees_after_floors(self):
         # plan 3aa (a): the emitter allocates a program's tile as the product
         # of its range trees (RBLOCK = R0_BLOCK * R1_BLOCK * ...), so one

@@ -323,14 +323,17 @@ def _shadow_tree_record(
         log.debug("schedule_tree: no access domains for %s", kernel_name, exc_info=True)
     if scheduler is not None:
         try:
+            dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
             model = [
                 {
                     "config": dict(k.config),
                     "programs": k.programs,
                     "realized_tile": k.realized_tile,
                     "realized_warps": k.realized_warps,
+                    "resident_per_sm": cost.resident_per_sm(k, dev),
                     "step_bytes": k.step_bytes,
                     "fill": k.fill,
+                    "fill_steps": k.fill_steps,
                     "state_bytes": k.state_bytes,
                     "trips": k.trips,
                     "amps": {
