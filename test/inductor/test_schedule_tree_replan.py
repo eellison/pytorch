@@ -9,7 +9,8 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
-from torch._inductor import virtualized
+from torch._inductor import metrics, virtualized
+from torch._inductor.schedule_tree import replan
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -214,6 +215,40 @@ class TestLoneReplan(TestCase):
         self.assertEqual(counters["inductor"]["schedule_tree_lone_recompute"], 0)
         self.assertIn("debug_barrier", code)
         self.assertIn("in-place reuse of", logs)
+
+    @inductor_config.patch(
+        {"triton.cooperative_reductions": False, "split_reductions": True}
+    )
+    def test_op_folded_by_mix_order_reduction_is_not_planned(self):
+        # the mix-order reduction codegen folds the second stage of a split
+        # reduction into its own kernel and removes the buffer between the
+        # stages; the folded op still reaches the hook, with nothing to plan
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0)
+
+        folded = []
+        replan_lone = replan.replan_lone
+
+        def hook(scheduler, node, backend):
+            folded.extend(
+                s.get_name()
+                for s in node.get_nodes()
+                if s.get_name() in scheduler.removed_ops
+            )
+            return replan_lone(scheduler, node, backend)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        metrics.reset()
+        with (
+            inductor_config.patch(ADDITIVE),
+            inductor_config.patch({"triton.schedule_tree_lone_replan": True}),
+            patch.object(replan, "replan_lone", hook),
+            self.assertNoLogs("torch._inductor.schedule_tree", "WARNING"),
+        ):
+            out = torch.compile(f)(x)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertGreaterEqual(len(folded), 1)
+        self.assertEqual(out, f(x), atol=1e-3, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -74,9 +74,12 @@ def program_bytes(plan: Plan, scheduler: Scheduler, names: OrderedSet[str]) -> i
 def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> bool:
     """Emit `node` through the tree when a re-plan pays; False leaves it to
     the caller (Inductor's codegen, or the mode's own tree path)."""
-    snodes = _members(node)
     if _ineligible(scheduler, node) is not None:
         return False
+    # the mix-order reduction codegen folds an op into an earlier kernel and
+    # removes the buffer it read
+    removed = scheduler.removed_ops
+    snodes = [s for s in _members(node) if s.get_name() not in removed]
     if not any(s.is_reduction() for s in snodes):
         return False
     base, _ = plan_or_decline(scheduler, snodes, inductor_only=True)
