@@ -211,15 +211,21 @@ def kernel_meta_for_configs(
 def inductor_union_configs(
     real: Realization, device: Any, n_load: int, n_red: int
 ) -> list[dict[str, int]]:
-    """The autotune list a generalized reduction kernel is emitted with: the
-    config generator's candidates (configs.candidates) and then Inductor's
-    own configs for the kernel's hints (its reduction or persistent
-    reduction generator on `kernel_meta_for_configs`), put through the
-    plan's floors (min_blocks and the tile constants, as the runtime
-    enforces them) with the tile kwargs dropped, less duplicates; [] of
-    Inductor's when its generator does not name the kernel's trees (a z
-    grid, a third reduce tree). `device` is a DeviceProperties or a torch
-    device."""
+    return config_lists(real, device, n_load, n_red)[2]
+
+
+def config_lists(
+    real: Realization, device: Any, n_load: int, n_red: int
+) -> tuple[list[dict[str, int]], list[dict[str, int]], list[dict[str, int]]]:
+    """(the generator's candidates, Inductor's own configs for the hints,
+    the list the kernel is emitted with). Inductor's: its reduction or
+    persistent reduction generator on `kernel_meta_for_configs`, put through
+    the plan's floors (min_blocks and the tile constants, as the runtime
+    enforces them) with the tile kwargs dropped; [] when its generator does
+    not name the kernel's trees (a z grid, a third reduce tree). The emitted
+    list is the union under max_autotune and `default_list` otherwise;
+    `inductor_union_configs` returns it alone (the cost model's call).
+    `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
         _enforce_reduction_config_block_minimums,
@@ -242,7 +248,7 @@ def inductor_union_configs(
     if "z" in hints or any(
         prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
     ):
-        return own
+        return own, [], own
     meta = kernel_meta_for_configs(real, n_load, n_red)
     if meta.get("no_x_dim"):
         hints["x"] = 1
@@ -271,7 +277,64 @@ def inductor_union_configs(
         for c in enforced
     ]
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
-    return own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    if plan.configs is not None and not plan.configs.max_autotune:
+        return own, theirs, default_list(own, theirs)
+    return own, theirs, union
+
+
+def default_list(
+    own: list[dict[str, int]], theirs: list[dict[str, int]]
+) -> list[dict[str, int]]:
+    """The autotune list without max_autotune, for the kernels config_lists
+    routes here: the entries the analysis names rather than the generator's
+    enumeration. The primary first (every nest at its widest block under the
+    floors and the per-thread budget, the grid block by bytes in flight);
+    then the ones in `own` that differ from it in what matters: the warps
+    axis alone, or one block at half with the warps kept; then Inductor's own
+    picks for these hints. The generator's full alternates (a quarter and a
+    sixteenth, every grid block, stages) only under max_autotune. Not capped
+    at Inductor's list length: Inductor offers one config under a reduction
+    hint, and a one-entry tree list left 19 of 109 BB rows 1.1x-1.6x behind
+    coordinate descent (agent_space/LIST_POLICY_CD.md); this list closes 15 of
+    them. The list is only as complete as `own`: configs.candidates keeps six
+    persistent / eight looped entries ahead of this selection, a generated
+    half-block variant may recompute its warps (then it is not a one-field
+    neighbour), and kernels config_lists cannot name (a z grid, an unsupported
+    reduction tree) keep the generator's list (TODO.md 5). The runtime
+    compiles every entry at first call: on the internal corpus a 13-entry
+    list on one tree kernel cost ~2 s of compile over Inductor's."""
+    primary = own[0] if own else None
+
+    def differs_only_in(c: dict[str, int], keys: tuple[str, ...]) -> bool:
+        return (
+            c != primary
+            and all(c.get(k) == v for k, v in primary.items() if k not in keys)
+            and OrderedSet(c) == OrderedSet(primary)
+        )
+
+    def halves_a_block(c: dict[str, int]) -> bool:
+        blocks = [k for k in primary if k.endswith("BLOCK")]
+        return (
+            differs_only_in(c, tuple(blocks))
+            and sum(c[k] != primary[k] for k in blocks) == 1
+            and any(2 * c[k] == primary[k] for k in blocks)
+        )
+
+    ranked = (
+        ([primary] if primary else [])
+        + [c for c in own[1:] if differs_only_in(c, ("num_warps",))]
+        + [c for c in own[1:] if halves_a_block(c)]
+        + list(theirs)
+    )
+    out: list[dict[str, int]] = []
+    seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
+    for c in ranked:
+        key = tuple(sorted(c.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
 
 
 class Adapter(TritonKernel):
@@ -456,14 +519,15 @@ class Adapter(TritonKernel):
                 size_hints, signature, triton_meta, inductor_meta
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-        own = candidates(plan.configs)
         loads = OrderedSet(
             s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )
-        configs = inductor_union_configs(
+        own, theirs, configs = config_lists(
             self.real, triton_meta["device"], len(loads), self.prog.n_reductions
         )
-        self.tree_configs, self.inductor_configs = own, configs[len(own) :]
+        # the fingerprint: the generator's list and Inductor's, whatever the
+        # emitted list keeps of each (default_list cuts at Inductor's count)
+        self.tree_configs, self.inductor_configs = own, theirs
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},
