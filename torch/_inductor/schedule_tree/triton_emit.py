@@ -61,6 +61,7 @@ from .loopir import (
     Dim,
     Fold,
     gathered,
+    GridDim,
     Index,
     IR_KWARGS,
     LastLane,
@@ -253,19 +254,57 @@ def floored_candidates(plan: Any) -> list[dict[str, int]]:
     return out
 
 
+def block_pins(grid: list[GridDim], looped: OrderedSet[Dim]) -> dict[str, int]:
+    """Prefix -> the one block the kernel is correct at. A chunked grid dim
+    held as the program's tile reduces its chunk inside the tile and stores
+    the partial at slot `program id` of `ceil(extent / chunk)` slots: a wider
+    block leaves slots unwritten, a narrower one writes past them. A Loop over
+    the dim (Inductor's mix-order kernel) walks its RSPLIT_SIZE rows at any
+    block."""
+    return {
+        g.dim.name: int(g.chunk)
+        for g in grid
+        if g.chunk is not None and g.dim not in looped
+    }
+
+
+def check_block_pins(
+    pins: dict[str, int],
+    size_hints: dict[str, int],
+    inductor_meta: dict[str, Any],
+    configs: list[dict[str, int]] | None,
+) -> None:
+    """Raise unless every config the runtime can run keeps the pinned blocks:
+    the size hint caps the runtime's generators and coordinate descent, the
+    min_blocks floor holds them from below, and an explicit list (floored by
+    the runtime, never capped) or a frozen config (run as written) names the
+    pin in every entry."""
+    floors = inductor_meta.get("min_blocks") or {}
+    frozen = inductor_meta.get("frozen_config")
+    ran = (configs or []) + ([frozen] if frozen else [])
+    for prefix, pin in pins.items():
+        block = f"{prefix.upper()}BLOCK"
+        hint, floor = size_hints.get(prefix), floors.get(block)
+        off = [c for c in ran if c.get(block) != pin]
+        if hint != pin or floor != pin or off or configs == []:
+            raise AssertionError(
+                f"schedule_tree: {block} is pinned to its chunk {pin} (one partial "
+                f"slot per program): size hint {hint}, floor {floor}, configs {off}"
+            )
+
+
 def ladder_list(
-    plan: Any,
+    plan: Any, own: list[dict[str, int]]
 ) -> tuple[list[dict[str, int]], list[str], list[str]] | None:
     """The plan's default autotune list as configs.ladder builds it from the
-    floored primary, with each entry's rung and the rungs it dropped; None
-    when the ladder does not apply (the flag is off, max_autotune, no config
-    inputs)."""
+    primary of `own` (the floored candidates that keep the block pins), with
+    each entry's rung and the rungs it dropped; None when the ladder does not
+    apply (the flag is off, max_autotune, no config inputs). No rung moves a
+    pinned grid block (configs.ladder), and check_block_pins reads the list
+    at emit time."""
     inp = plan.configs
     name = config.triton.schedule_tree_config_ladder
-    if not name or inp is None or inp.max_autotune:
-        return None
-    own = floored_candidates(plan)
-    if not own:
+    if not name or inp is None or inp.max_autotune or not own:
         return None
     tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
     return ladder(inp, own[0], {**plan.min_blocks, **tiles}, name)
@@ -300,12 +339,21 @@ def config_lists(
     plan = real.inductor
     tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
     floors = {**plan.min_blocks, **tiles}
-    own = floored_candidates(plan)
-    rungs = ladder_list(plan)
+    pins = block_pins(real.grid, real.looped)
+    pin_blocks = {f"{p.upper()}BLOCK": b for p, b in pins.items()}
+
+    def pinned(cfgs: list[dict[str, int]]) -> list[dict[str, int]]:
+        return [c for c in cfgs if all(c.get(k) == b for k, b in pin_blocks.items())]
+
+    own = pinned(floored_candidates(plan))
+    rungs = ladder_list(plan, own)
     sv = V.graph.sizevars
     hints = {
         d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
     }
+    # Inductor's generator on the tile the kernel is emitted with (the
+    # Adapter's size hint), not the dim's extent: its x blocks stop at the hint
+    hints.update(pins)
     if plan.persistent_hint is not None:
         for p in [p for p in hints if prefix_is_reduction(p)]:
             hints.pop(p)
@@ -341,6 +389,7 @@ def config_lists(
         }
         for c in enforced
     ]
+    theirs = pinned(theirs)
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
     if rungs is not None:
@@ -622,7 +671,9 @@ class Adapter(TritonKernel):
                 )
             ]
         plan = self.real.inductor
+        pins = block_pins(self.prog.grid, self.prog.loop_dims())
         if plan.configs is None or not self.inside_reduction or self.fixed_config:
+            check_block_pins(pins, size_hints, inductor_meta, None)
             return super().heuristics_decorator(
                 size_hints, signature, triton_meta, inductor_meta
             )
@@ -637,9 +688,10 @@ class Adapter(TritonKernel):
         # emitted list keeps of each (default_list cuts at Inductor's count)
         self.tree_configs, self.inductor_configs = own, theirs
         self.emitted_configs = configs
-        rungs = ladder_list(plan)
+        rungs = ladder_list(plan, own)
         if rungs is not None:
             _, self.ladder_rungs, self.ladder_dropped = rungs
+        check_block_pins(pins, size_hints, inductor_meta, configs)
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},
