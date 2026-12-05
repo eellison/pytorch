@@ -25,6 +25,7 @@ from typing import Any, TYPE_CHECKING
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from .loopir import Load, Loop, Mask, Masked, Op, Program, Store, Value
 
@@ -199,11 +200,68 @@ def run(
                 if isinstance(st, Store) and st.buf.name in exe.removed:
                     continue
                 # the lanes are the moved tensor's elements: a store's value,
-                # a load's out (the address may span more through a
-                # program-uniform slot)
+                # a load's out; a store also writes every tensor axis its
+                # address walks (the emitter keeps those trees active),
+                # except a chunked dim the address reads only through its
+                # slot (i // chunk: one row per program). The address is
+                # read as the emitter reads it, simplified with the indices'
+                # ranges, where a graph is live
                 moved = [
                     d.name for d in (st.value if isinstance(st, Store) else st.out).dims
                 ]
+                if isinstance(st, Store):
+                    # the address as the emitter reads it: range-simplified
+                    # where a graph is live, a gathered index contributing
+                    # its value's dims; a constant address takes the mask's
+                    try:
+                        spanned = [d.name for d in prog.index_dims(st.index)]
+                    except Exception:
+                        spanned = [
+                            ix.dim.name
+                            for ix in prog.indices
+                            if ix.sym in st.index.free_symbols
+                        ] + [
+                            d.name
+                            for sym, val in prog.indirect.items()
+                            if sym in st.index.free_symbols
+                            for d in val.dims
+                        ]
+                    if not spanned and st.mask is not None:
+                        spanned = [d.name for d in st.mask.dims]
+                    own: dict[str, list[Any]] = {}
+                    for ix in prog.indices:
+                        own.setdefault(ix.dim.name, []).append(ix.sym)
+                    for d in spanned:
+                        if d in moved or d not in exe.axes:
+                            continue
+                        chunk = exe.chunks.get(d)
+                        syms = own.get(d, [])
+                        slots = [
+                            FloorDiv(sym, chunk)
+                            for sym in syms
+                            if chunk and st.index.has(FloorDiv(sym, chunk))
+                        ]
+                        if slots and getattr(st.buf, "role", None) in (
+                            "workspace",
+                            "out",
+                        ):
+                            # the partial's row: one slot per program, when no
+                            # index of the dim (every digit) and no gathered
+                            # value spanning it remains beside the slot
+                            rest = st.index
+                            for slot in slots:
+                                rest = rest.subs(slot, sympy.Dummy("slot"))
+                            through_gather = any(
+                                d in (dd.name for dd in prog.indirect[s2].dims)
+                                for s2 in rest.free_symbols
+                                if s2 in prog.indirect
+                            )
+                            if (
+                                not any(sym in rest.free_symbols for sym in syms)
+                                and not through_gather
+                            ):
+                                continue
+                        moved.append(d)
                 key = (
                     st.buf.name,
                     "store" if isinstance(st, Store) else "load",

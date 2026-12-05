@@ -146,3 +146,30 @@ is to be invented in their place.
     bits where the graph's mask is not), allocation / alignment, and what the
     graph's other kernels absorb. The instrument is settled (CUDA-graph
     replay); the inputs and placement are the next step.
+
+17. The store-span readers (interpret, interpret_check, invariants.tile_within_budget)
+    follow the emitter's generalized store branch (plan 3au-3av): a store's lanes
+    are its value's dims plus every tensor axis its address walks, less a
+    partial's chunk slot. Not modeled yet: a parity-mode store inside a
+    reduction, which the emitter broadcasts over every active tree
+    (triton_emit's parity branch), and a load whose mask spans a dim its
+    address does not (the mask-only axis). Both need a naturally lowered
+    fixture before a rule.
+
+18. The issue term's sides are the Inductor-shaped lowering's statement count,
+    which can exceed the tree's for the same work (mbl_feed: 110.9M against
+    59.0M, plan 3am): a pricing asymmetry to revisit by counting both sides
+    from one spelling.
+
+19. The launch credit (2.1 us floor + 0.45 us) declines pointwise_bd36's
+    1 us win on a launch-bound 8-10 us graph (saved 5.1 MB against the margin
+    of its 31 MB; plan 3au): calibration's / the arbiter's row, with the
+    size-dependent finalize (finalize_bench: 32 KB 2.8 us ... 6 MB 8-17) and
+    step_bytes' missing sector amplification as the measured-input fixes
+    behind it.
+
+20. The generator's primary warps for a persistent kernel follow the largest
+    nest's own tile (3aw); the config agent's items: the primary from the
+    live tile rather than the step, and the member order deciding which
+    split gets which range tree (T7b), to be canonicalized.
+

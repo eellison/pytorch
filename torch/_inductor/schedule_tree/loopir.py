@@ -948,10 +948,17 @@ def live_statements(
 
     register(prog.body, None)
     live: OrderedSet[int] = OrderedSet()
+    # a workspace store (a grid-reduce partial) is emitted whatever the
+    # kernel's argument list says: the finalize reads it after the kernel
     work: list[Any] = [
         st
         for st in order
-        if isinstance(st, Store) and (emitted is None or st.buf.name in emitted)
+        if isinstance(st, Store)
+        and (
+            emitted is None
+            or st.buf.name in emitted
+            or getattr(st.buf, "role", None) == "workspace"
+        )
     ]
     while work:
         st = work.pop()

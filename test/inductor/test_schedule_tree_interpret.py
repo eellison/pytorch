@@ -14,6 +14,7 @@ from torch._inductor.schedule_tree.loopir import (
     Index,
     Load,
     Loop,
+    Mask,
     Masked,
     Op,
     Param,
@@ -275,6 +276,28 @@ class TestScheduleTreeInterpret(TestCase):
         self.assertEqual(facts.issue, 3 * 256)
         self.assertEqual([f.buf for f in facts.accesses], ["A", "B", "A"])
 
+    def test_workspace_store_roots_the_live_chain(self):
+        # a grid-reduce partial is stored to the workspace, not to a kernel
+        # output: the chain feeding it is live (the finalize reads it after
+        # the kernel) even when the emitted outputs are given
+        from torch._inductor.schedule_tree.loopir import live_statements
+        from torch.utils._ordered_set import OrderedSet
+
+        x = Dim("x", 1024)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [1024])
+        ws = Param("P_partial", "workspace", torch.float32, [1024])
+        v, w = _value(prog, torch.float32, [x]), _value(prog, torch.float32, [x])
+        prog.body = [
+            Load(a, ix.sym, None, 0.0, v),
+            Op("exp", (v,), {}, w),
+            Store(ws, ix.sym, w, None),
+        ]
+        self.assertEqual(len(live_statements(prog, OrderedSet())), 3)
+        self.assertEqual(len(live_statements(prog, OrderedSet(["other"]))), 3)
+
 
 if __name__ == "__main__":
     run_tests()
@@ -329,7 +352,9 @@ class TestScheduleTreeInterpretCheck(TestCase):
             # the interpreter's figure is a full warp instruction's; a tail
             # instruction (lanes past the extent) requests fewer sectors
             tail = any(n % exe.blocks.get(d, n) for d, n in exe.extents.items())
-            (self.assertGreaterEqual if tail or predicated else self.assertEqual)(
+            gathered = I._gathered(prog, acc.index)  # a sector a lane: a bound
+            bound = tail or predicated or gathered
+            (self.assertGreaterEqual if bound else self.assertEqual)(
                 per, t.sectors(), (acc.buf, "sectors per instruction")
             )
             self.assertEqual(
@@ -498,6 +523,233 @@ class TestScheduleTreeInterpretCheck(TestCase):
             (w_facts.executions, w_facts.unique, w_facts.provenance),
             (8192, 64, "exact"),
         )
+
+    def test_broadcast_store_writes_every_lane_of_the_tile(self):
+        # a per-program value stored across a tile axis (storebcast: the
+        # emitter keeps every tree the address spans active, Triton
+        # broadcasts the value): B[x] = c over x blocks of 128 is written by
+        # every lane, 8 programs x 128 = 1024 executions of 1024 addresses,
+        # and the checker agrees; the value's dims alone would say 8
+        x = Dim("x", 1024)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [1024])
+        b = Param("B", "out", torch.float32, [1024])
+        v, m = _value(prog, torch.float32, [x]), _value(prog, torch.float32, [])
+        prog.body = [
+            Load(a, ix.sym, None, 0.0, v),
+            Reduce("max", v, [x], m),
+            Store(b, ix.sym, m, None),
+        ]
+        exe = I.Execution(
+            blocks={"x": 128}, axes=["x"], extents={"x": 1024}, programs=8
+        )
+        facts, touched = self._agree(prog, exe, {"A": 1024, "B": 1024})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual((store.executions, store.unique), (1024, 1024))
+        part = facts.accesses[1]
+        self.assertEqual(
+            (part.executions, part.unique, part.lanes, part.provenance),
+            (1024, 1024, 128, "exact"),
+        )
+
+    def test_workspace_scalar_store_spans_its_address(self):
+        # the exemption Astra's round 2 caught: a workspace partial whose
+        # value is a per-program scalar stored at P[r + 256 (x // 16)] is
+        # emitted r-wide (the address walks r; the slot x // 16 is uniform):
+        # 4 programs x 4 trips x 64 = 1024 executions, not 16
+        from torch.utils._sympy.functions import FloorDiv
+
+        x, r = Dim("x", 64), Dim("r", 256)
+        prog = Program("k", [x, r], grid=[GridDim(x, 16)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [64, 256])
+        p = Param("P", "workspace", torch.float32, [4, 256])
+        v, m = _value(prog, torch.float32, [x, r]), _value(prog, torch.float32, [])
+        body = [
+            Load(a, 256 * ix.sym + ir.sym, None, 0.0, v),
+            Reduce("max", v, [x, r], m),
+            Store(p, ir.sym + 256 * FloorDiv(ix.sym, 16), m, None),
+        ]
+        prog.body = [Loop(r, [], [], body, [], [])]
+        exe = I.Execution(
+            blocks={"x": 16, "r": 64},
+            axes=["x", "r"],
+            extents={"x": 64, "r": 256},
+            programs=4,
+            chunks={"x": 16},
+        )
+        facts, touched = self._agree(prog, exe, {"A": 64 * 256, "P": 1024})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual((store.executions, store.unique), (1024, 1024))
+        part = facts.accesses[1]
+        self.assertEqual((part.executions, part.lanes), (1024, 64))
+
+    def test_uniform_slot_is_not_a_zero_substitution(self):
+        from torch.utils._sympy.functions import FloorDiv
+
+        x = Dim("x", 64)
+        prog = Program("k", [x], grid=[GridDim(x, 16)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        exe = I.Execution(
+            blocks={"x": 16},
+            axes=["x"],
+            extents={"x": 64},
+            programs=4,
+            chunks={"x": 16},
+        )
+        self.assertTrue(I._uniform_slot(prog, 256 * FloorDiv(ix.sym, 16), "x", exe))
+        self.assertFalse(I._uniform_slot(prog, ix.sym * FloorDiv(ix.sym, 16), "x", exe))
+        self.assertFalse(I._uniform_slot(prog, ix.sym + FloorDiv(ix.sym, 16), "x", exe))
+
+    def test_gathered_store_writes_the_gathers_lanes(self):
+        # B[g[x, r]] = v[x]: the address holds no index symbol of r, only
+        # the gathered value over (x, r); the emitter keeps every tree the
+        # address spans active, so the store writes x * r lanes a program:
+        # 8 programs x 512 = 4096 executions (the value's dims said 32)
+        x, r = Dim("x", 256), Dim("r", 16)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        idx = _value(prog, torch.int64, [x, r])
+        ind = sympy.Symbol("indirect0", integer=True)
+        prog.indirect = {ind: idx}
+        a = Param("A", "in", torch.float32, [256])
+        b = Param("B", "out", torch.float32, [4096])
+        v = _value(prog, torch.float32, [x])
+        prog.body = [Load(a, ix.sym, None, 0.0, v), Store(b, ind, v, None)]
+        exe = I.Execution(
+            blocks={"x": 32, "r": 16},
+            axes=["x", "r"],
+            extents={"x": 256, "r": 16},
+            programs=8,
+        )
+        facts, touched = self._agree(
+            prog,
+            exe,
+            {"A": 256, "B": 4096},
+            indirect={ind: lambda at: 16 * at["x"] + at["r"]},
+        )
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual(store.executions, 4096)
+        st = facts.accesses[1]
+        self.assertEqual((st.executions, st.lanes), (4096, 512))
+
+    def test_inout_slot_store_keeps_its_lanes(self):
+        # B[x // 16] += c on an in-out buffer: the emitter rewrites a chunk
+        # slot to the program id only for a partial (workspace / out); an
+        # in-out store keeps the slot's pointer across the tile, 64 lanes a
+        # program, 4 programs x 64 = 256 executions of 4 addresses
+        from torch.utils._sympy.functions import FloorDiv
+
+        x = Dim("x", 256)
+        prog = Program("k", [x], grid=[GridDim(x, 64)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        b = Param("B", "inout", torch.float32, [4])
+        c = _value(prog, torch.float32, [])
+        prog.body = [Store(b, FloorDiv(ix.sym, 64), c, None, mode="atomic_add")]
+        exe = I.Execution(
+            blocks={"x": 64},
+            axes=["x"],
+            extents={"x": 256},
+            programs=4,
+            chunks={"x": 64},
+        )
+        facts, touched = self._agree(prog, exe, {"B": 4})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual((store.executions, store.unique), (256, 4))
+        self.assertEqual(
+            (facts.accesses[0].executions, facts.accesses[0].lanes), (256, 64)
+        )
+
+    def test_constant_address_store_takes_the_masks_lanes(self):
+        # B[0] = c under the lanes' mask over x: the emitter broadcasts the
+        # value to the mask's shape (a constant pointer takes the value's
+        # shape joined with the mask's): 64 lanes, one address
+        x = Dim("x", 64)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x)
+        prog.indices = [ix]
+        b = Param("B", "out", torch.float32, [1])
+        c, m = _value(prog, torch.float32, []), _value(prog, torch.bool, [x])
+        prog.body = [Mask(x, m), Store(b, sympy.Integer(0), c, m)]
+        exe = I.Execution(blocks={"x": 64}, axes=["x"], extents={"x": 64}, programs=1)
+        facts, touched = self._agree(prog, exe, {"B": 1})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual((store.executions, store.unique), (64, 1))
+        self.assertEqual(facts.accesses[0].lanes, 64)
+
+    def test_slot_with_a_gather_is_no_uniform_slot(self):
+        # B[1024 (x // 32) + g[x, r]] = c on an out buffer: the chunk slot is
+        # present, but the gathered value spans x, so the store is not the
+        # partial's one row per program; it writes x * r lanes a program:
+        # 2 programs x 1024 = 2048 executions of 2048 addresses
+        from torch.utils._sympy.functions import FloorDiv
+
+        x, r = Dim("x", 64), Dim("r", 32)
+        prog = Program("k", [x, r], grid=[GridDim(x, 32)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        idx = _value(prog, torch.int64, [x, r])
+        ind = sympy.Symbol("indirect0", integer=True)
+        prog.indirect = {ind: idx}
+        b = Param("B", "out", torch.float32, [2, 1024])
+        c = _value(prog, torch.float32, [])
+        prog.body = [Store(b, 1024 * FloorDiv(ix.sym, 32) + ind, c, None)]
+        exe = I.Execution(
+            blocks={"x": 32, "r": 32},
+            axes=["x", "r"],
+            extents={"x": 64, "r": 32},
+            programs=2,
+            chunks={"x": 32},
+        )
+        facts, touched = self._agree(
+            prog,
+            exe,
+            {"B": 2048},
+            indirect={ind: lambda at: 32 * (at["x"] % 32) + at["r"]},
+        )
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual(store.executions, 2048)
+        self.assertEqual(
+            (facts.accesses[0].executions, facts.accesses[0].lanes), (2048, 1024)
+        )
+        self.assertFalse(I._uniform_slot(prog, prog.body[0].index, "x", exe))
+
+    def test_slot_beside_a_second_digit_of_the_dim_is_no_uniform_slot(self):
+        # two indices on x (lo = x % 32, whole = x): B[1024 (whole // 32) +
+        # 32 lo + r] = c on an out buffer carries the slot, but the other
+        # digit of x still walks the tile, so the store is x * r lanes a
+        # program: 2 programs x 1024 = 2048 executions of 2048 addresses
+        from torch.utils._sympy.functions import FloorDiv
+
+        x, r = Dim("x", 64), Dim("r", 32)
+        prog = Program("k", [x, r], grid=[GridDim(x, 32)])
+        lo, whole, ir = Index("lo", x, 1, 32), Index("whole", x), Index("r0", r)
+        prog.indices = [lo, whole, ir]
+        b = Param("B", "out", torch.float32, [2, 1024])
+        c = _value(prog, torch.float32, [])
+        prog.body = [
+            Store(b, 1024 * FloorDiv(whole.sym, 32) + 32 * lo.sym + ir.sym, c, None)
+        ]
+        exe = I.Execution(
+            blocks={"x": 32, "r": 32},
+            axes=["x", "r"],
+            extents={"x": 64, "r": 32},
+            programs=2,
+            chunks={"x": 32},
+        )
+        facts, touched = self._agree(prog, exe, {"B": 2048})
+        store = next(t for t in touched.values() if t.kind == "store")
+        self.assertEqual((store.executions, store.unique), (2048, 2048))
+        self.assertEqual(
+            (facts.accesses[0].executions, facts.accesses[0].lanes), (2048, 1024)
+        )
+        self.assertFalse(I._uniform_slot(prog, prog.body[0].index, "x", exe))
 
     def test_partial_store_of_a_chunked_grid_agrees(self):
         # Q_ln_fp8's column partial: the program's 16-row chunk is the tile's

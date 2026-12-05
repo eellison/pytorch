@@ -28,6 +28,7 @@ from typing import Any
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from .loopir import (
     live_statements,
@@ -154,6 +155,71 @@ def _moved_dims(s: Any) -> list[str]:
     return [d.name for d in v.dims]
 
 
+def _uniform_slot(prog: Program, expr: sympy.Expr, dim: str, exe: Execution) -> bool:
+    """The address reads `dim` only through its chunk slot, FloorDiv(i, chunk):
+    one value per program (the partial store's row of a chunked grid), not a
+    lane. The slot must be present; it is replaced by a fresh symbol, and the
+    residual must name the dim neither by its index (a term multiplying the
+    index by its own slot) nor through a gathered value spanning it."""
+    chunk = exe.chunks.get(dim)
+    if chunk is None:
+        return False
+    syms = [ix.sym for ix in prog.indices if ix.dim.name == dim]
+    slots = [FloorDiv(sym, chunk) for sym in syms if expr.has(FloorDiv(sym, chunk))]
+    if not slots:
+        return False
+    rest = expr
+    for slot in slots:
+        rest = rest.subs(slot, sympy.Dummy("slot"))
+    return not any(sym in rest.free_symbols for sym in syms) and not any(
+        dim in (d.name for d in prog.indirect[sym].dims)
+        for sym in rest.free_symbols
+        if sym in prog.indirect
+    )
+
+
+def _address_axes(prog: Program, expr: sympy.Expr) -> list[str]:
+    """The dims an address spans as the emitter reads it: after simplification
+    with the indices' ranges (a digit such as i // 16 with i < 16 names a dim
+    the address does not span), a gathered index contributing the dims of
+    the value it is bound to; the raw symbols where no graph is live (the
+    hand-built tests)."""
+    try:
+        return [d.name for d in prog.index_dims(expr)]
+    except Exception:
+        return _dims_of(prog, expr)
+
+
+# the stores whose chunk slot the emitter rewrites to the program id (a
+# partial's row); an in-out buffer keeps the slot's pointer across the tile
+SLOT_ROLES = ("workspace", "out")
+
+
+def _store_lane_dims(
+    prog: Program, s: Any, exe: Execution, dims: list[str]
+) -> list[str]:
+    """The lanes a memory op moves. A load's: its out's dims among the dims
+    its address spans. A store's: its value's dims, and the tensor axes its
+    address walks -- the emitter keeps every tree a store's address spans
+    active, so a value stored across a tile is written by every lane of it
+    -- a constant address taking its mask's dims instead (the emitter
+    broadcasts the value to the mask), less a chunked dim a partial's address
+    reads only through its program-uniform slot (SLOT_ROLES: the emitter maps
+    it to the program id). Not modeled: a parity-mode store inside a
+    reduction, which the emitter broadcasts over every active tree."""
+    moved = OrderedSet(_moved_dims(s))
+    if not isinstance(s, Store):
+        return [d for d in dims if d in moved]
+    addressed = _address_axes(prog, s.index)
+    if not addressed and s.mask is not None:
+        addressed = [d.name for d in s.mask.dims]
+    slot_roles = getattr(s.buf, "role", None) in SLOT_ROLES
+    for d in addressed:
+        if d in exe.axes and not (slot_roles and _uniform_slot(prog, s.index, d, exe)):
+            moved.add(d)
+    return [d.name for d in prog.dims if d.name in moved]
+
+
 def _dims_of(prog: Program, expr: sympy.Expr) -> list[str]:
     """The dims an address spans: the dims of its index symbols and, for an
     indirect symbol, the dims of the value it is bound to (a gather runs
@@ -236,8 +302,7 @@ def interpret(
                     unknowns.append(f"store {s.buf.name} not emitted")
                     continue
                 dims = _dims_of(prog, s.index)
-                moved = _moved_dims(s)
-                lane_dims = [d for d in dims if d in moved]
+                lane_dims = _store_lane_dims(prog, s, exe, dims)
                 lanes = exe.lanes(lane_dims)
                 trips = math.prod(trips_of(d) for d in enclosing + implicit)
                 # every program issues it, every trip of its loops: the
@@ -495,6 +560,11 @@ def requested_sectors(
             by_axis.setdefault(exe.axes.index(ix.dim.name), []).append(ix)
         else:
             uniform[ix.sym] = 0
+    # a gathered address is the data's: its lanes are counted at one sector
+    # each (the bound a gather can reach), the index itself read as 0
+    gathered = _gathered(prog, access.index)
+    for sym in prog.indirect:
+        uniform[sym] = 0
     expr = _plain(access.index).subs(uniform)
     syms = [ix for axis in by_axis.values() for ix in axis]
     fn = sympy.lambdify([ix.sym for ix in syms], expr, modules=_INDEX_FUNCTIONS)
@@ -531,6 +601,8 @@ def requested_sectors(
         sectors_total += len(sectors)
         instructions += 1
     per_instruction = sectors_total / max(1, instructions)
+    if gathered:
+        per_instruction = float(min(32 * vec, access.lanes))
     # the instructions a program issues: its lanes over a warp's elements
     # per instruction, over the trips
     per_warp = 32 * vec

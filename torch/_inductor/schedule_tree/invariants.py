@@ -22,6 +22,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from .. import config
 from ..runtime.hints import DeviceProperties
@@ -488,13 +489,52 @@ def tile_within_budget(
         live = configs.step_live(rtypes)
     spans: list[list[str]] = []
     if prog is not None:
-        by_sym = {ix.sym: ix.dim.name for ix in prog.indices}
+        chunked = next((g for g in real.grid if g.chunk is not None), None)
         for st in _statements(prog.body):
             if isinstance(st, (Load, Store)):
                 moved = st.value if isinstance(st, Store) else st.out
-                dims = OrderedSet([d.name for d in moved.dims]) & OrderedSet(
-                    [by_sym[s] for s in st.index.free_symbols if s in by_sym]
-                )
+                # the address's dims as the emitter reads them: simplified
+                # with the indices' ranges (i // 16 with i < 16 spans nothing)
+                addressed = OrderedSet([d.name for d in prog.index_dims(st.index)])
+                dims = OrderedSet([d.name for d in moved.dims]) & addressed
+                if isinstance(st, Store):
+                    # a store's tensor is its value's dims and every tree its
+                    # address spans (the emitter keeps those active: a value
+                    # stored across a tile is written by every lane; a
+                    # constant address takes the mask's), except a chunked
+                    # dim a partial's address reads only through its slot
+                    if not addressed and st.mask is not None:
+                        addressed = OrderedSet([d.name for d in st.mask.dims])
+                    dims = OrderedSet([d.name for d in moved.dims])
+                    own: dict[str, list[Any]] = {}
+                    for ix in prog.indices:
+                        own.setdefault(ix.dim.name, []).append(ix.sym)
+                    for d in addressed:
+                        if chunked is not None and d == chunked.dim.name:
+                            syms = own.get(d, [])
+                            slots = [
+                                FloorDiv(sym, chunked.chunk)
+                                for sym in syms
+                                if st.index.has(FloorDiv(sym, chunked.chunk))
+                            ]
+                            if slots and st.buf.role in ("workspace", "out"):
+                                # the partial's row, when no index of the dim
+                                # (every digit) and no gathered value spanning
+                                # it remains beside the slot
+                                rest = st.index
+                                for slot in slots:
+                                    rest = rest.subs(slot, sympy.Dummy("slot"))
+                                through_gather = any(
+                                    d in (dd.name for dd in prog.indirect[s2].dims)
+                                    for s2 in rest.free_symbols
+                                    if s2 in prog.indirect
+                                )
+                                if (
+                                    not any(sym in rest.free_symbols for sym in syms)
+                                    and not through_gather
+                                ):
+                                    continue
+                        dims.add(d)
                 spans.append([d.lower() + "block" for d in dims])
     out = []
     for c in cfgs:
