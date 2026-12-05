@@ -206,3 +206,16 @@ is to be invented in their place.
     38.6 us, not a universal result); the channels_last 9x9 mean + layer_norm
     going from three loop nests to two is a structural claim, untimed under
     the test's exact config.
+
+23. (22 is the per-CTA floor's list on `eellison/st-percta-on`.) The arbiter's
+    sequence spells the wrapper's finalize of a plan's partials (plan 3bk:
+    `_finalize_statements` mirrors `finalize_partials`), so a grid_reduce in
+    wrapper form is timed instead of excluded. Still excluded: a partial whose
+    output is a NonOwningLayout view (the wrapper reduces into a temporary and
+    `copy_`s through the view: two statements the sequence does not spell yet),
+    a workspace that is no argument of the kernel, a reduction without a
+    finalize op, and an absorbed finalize (`node.absorbed`). The one real
+    capture in test_arbiter_measures_the_wrapper_finalize is a run, not a
+    comparison against the wrapper's own time of the same finalize. The
+    spellability pre-pass sees removed partials too (the wrapper skips them),
+    so a removed partial with no finalize op excludes a plan it need not.
