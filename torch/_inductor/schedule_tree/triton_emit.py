@@ -876,6 +876,12 @@ class Emitter:
             k.active = OrderedSet(d.name for d in p.dims if not p.is_loop(d))
             k.num_reduction = p.n_reductions
             k.must_keep_buffers |= materialized(p)
+            # a partial is its member's store (CSEProxy.store_reduction names
+            # the buffer in Inductor's mix-order kernel): the member is one of
+            # the kernel's ops, so a buffer only it reads is kernel-local; the
+            # partial's own buffer is the wrapper finalize's to write
+            k.store_buffer_names.update(p.partials)
+            k.must_keep_buffers.update(p.partials)
             # inputs first: a read of a storage the kernel also overwrites
             # (mutation) must get its own in_ptr, as it does in Inductor where
             # the reader node is codegen'd before the writer; KernelArgs.input
