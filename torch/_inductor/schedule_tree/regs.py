@@ -351,6 +351,18 @@ def versions() -> dict[str, Any]:
         out["triton"] = triton.__version__
     except Exception:
         pass
+    try:
+        import subprocess
+
+        from triton import knobs
+
+        path = knobs.nvidia.ptxas.path
+        text = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=20
+        ).stdout
+        out["ptxas"] = text.strip().splitlines()[-1] if text.strip() else path
+    except Exception:
+        pass
     if torch.cuda.is_available():
         p = torch.cuda.get_device_properties(torch.cuda.current_device())
         out["device"] = p.name

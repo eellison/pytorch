@@ -347,9 +347,17 @@ def _live_words(prog: Program, exe: Execution, hoisted: bool = False) -> int:
             for v in s.results:
                 if isinstance(v, Value):
                     defined_at.setdefault(v, end)
-        for v in (
+        used = (
             reads(s) + tuple(getattr(s, "yields", [])) + tuple(getattr(s, "inits", []))
-        ):
+        )
+        if isinstance(s, (Load, Store)):
+            # a gathered address reads the index value it is bound to
+            used += tuple(
+                prog.indirect[sym]
+                for sym in s.index.free_symbols
+                if sym in prog.indirect
+            )
+        for v in used:
             if isinstance(v, Value):
                 last_use[v] = i
     # a loop's carries are alive across its whole body
