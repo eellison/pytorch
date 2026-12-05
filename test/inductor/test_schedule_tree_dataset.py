@@ -338,6 +338,12 @@ class TestScheduleTreeDataset(TestCase):
                             ),
                             a["name"],
                         )
+                        # a timed config keeps the benchmarker's per-iteration
+                        # timings; its time is their minimum
+                        for r in benches:
+                            if r["outcome"] == "timed":
+                                raw = r["est_ms"] + r["samples_ms"]
+                                self.assertEqual(r["time_ms"], min(raw), a["name"])
                     if a is alts[0]:
                         continue
                     timed_candidates += 1

@@ -9,7 +9,8 @@ row to a per-process file there:
                        of the sources as imported (written at the first row)
   kernels.<tag>.jsonl  one row per autotuner: kernel key, size hints, meta
   configs.<tag>.jsonl  one "bench" row per benchmarked config, failures
-                       included, in search order; one "selected" row per
+                       included, in search order, with the benchmarker's
+                       per-iteration timings; one "selected" row per
                        search (its candidates, its winner); one "tuned" row
                        per kernel a measurement is attributed to
   ir.<tag>.jsonl       one row per defined kernel: the scheduler nodes' IR
@@ -30,6 +31,7 @@ loads it from its slow path.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import hashlib
 import json
@@ -41,7 +43,11 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 SCHEMA = 1
@@ -467,8 +473,42 @@ def _tuner(at: Any) -> dict[str, Any]:
     return ts
 
 
+@contextlib.contextmanager
+def _raw_samples() -> Iterator[list[list[float]]]:
+    """The per-iteration timings of one bench(). Inductor's benchmarker times
+    every iteration with its own event pair (the estimation iterations, then
+    the benchmark iterations) and returns only the minimum; while this is
+    active the vectors are kept too. The value the autotuner gets is still the
+    benchmarker's own."""
+    got: list[list[float]] = []
+    mod = sys.modules.get("torch._inductor.runtime.benchmarking")
+    b = getattr(mod, "benchmarker", None)
+    orig = getattr(b, "get_event_pairs_min_timing", None)
+    if orig is None or "get_event_pairs_min_timing" in vars(b):
+        yield got
+        return
+
+    def keep(event_pairs: Any) -> float:
+        try:
+            got.append([s.elapsed_time(e) for s, e in event_pairs])
+        except Exception as e:
+            _fail("samples", e)
+        return orig(event_pairs)
+
+    b.get_event_pairs_min_timing = keep
+    try:
+        yield got
+    finally:
+        vars(b).pop("get_event_pairs_min_timing", None)
+
+
 def _bench_row(
-    at: Any, launcher: Any, ms: float | None, error: str | None, t0: float
+    at: Any,
+    launcher: Any,
+    ms: float | None,
+    error: str | None,
+    t0: float,
+    samples: list[list[float]] | None = None,
 ) -> None:
     ts = _tuner(at)
     ts["order"] += 1
@@ -497,6 +537,9 @@ def _bench_row(
             "shared": getattr(launcher, "shared", None),
             "cache_hash": getattr(launcher, "cache_hash", None),
             "bench_s": round(time.time() - t0, 4),
+            # time_ms is the minimum over both vectors
+            "est_ms": samples[0] if samples and len(samples) == 2 else None,
+            "samples_ms": samples[1] if samples and len(samples) == 2 else None,
         },
     )
 
@@ -646,16 +689,18 @@ def install(cls: Any) -> None:
         if sink() is None:
             return bench(self, launcher, *args, **kwargs)
         t0 = time.time()
-        try:
-            ms = bench(self, launcher, *args, **kwargs)
-        except Exception as e:
+        with _raw_samples() as samples:
             try:
-                _bench_row(self, launcher, None, f"{type(e).__name__}: {e}"[:300], t0)
-            except Exception as e2:
-                _fail("configs", e2)
-            raise
+                ms = bench(self, launcher, *args, **kwargs)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"[:300]
+                try:
+                    _bench_row(self, launcher, None, error, t0, samples)
+                except Exception as e2:
+                    _fail("configs", e2)
+                raise
         try:
-            _bench_row(self, launcher, ms, None, t0)
+            _bench_row(self, launcher, ms, None, t0, samples)
         except Exception as e:
             _fail("configs", e)
         return ms
