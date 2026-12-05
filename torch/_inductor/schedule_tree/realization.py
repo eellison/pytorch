@@ -1155,22 +1155,28 @@ def _realize_generalized_levels(
     heavy = _dominant_strides(members, lane_inputs)
     # the minimal-rank flatten: a run of levels every member treats alike is
     # one tree, named by its innermost digit; the digits in the storage order
-    # of the heaviest accesses (a flat block walks memory), the lane's last.
-    # From here a level is a tree: `levels`, the nests and the roles are over
-    # the trees, with `sizes` the tree extents
+    # of the heaviest accesses (a flat block walks memory). The lane is never
+    # a digit (index % extent is not an affine run of addresses, and Triton
+    # vectorizes a load along the lane only). The atom that continues the
+    # lane's run is a digit only as the innermost one: the tree then carries
+    # its name, so it is still r0_ and still takes the line floor. The digits
+    # inside the outermost are static (a constant div and mod). From here a
+    # level is a tree: `levels`, the nests and the roles are over the trees,
+    # with `sizes` the tree extents
     digits: dict[str, list[str]] = {}  # tree -> its atoms, outer to inner digit
     tree_of: dict[str, str] = {}
     if config.triton.schedule_tree_flatten_levels:
         skip = OrderedSet(
             [*lo_atoms, *kernel.finalize, *kernel.pieces, *kernel.held_atoms]
         )
+        if lane_atom is not None:
+            skip.add(lane_atom)
         for run in _flat_runs(kernel, placed, paths, skip):
             ds = sorted(run, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
-            if lane_atom in ds:
-                ds.remove(lane_atom)
-                ds.append(lane_atom)
-            digits[ds[-1]] = ds
-            tree_of.update(dict.fromkeys(ds, ds[-1]))
+            static = all(kernel.sizes[a].is_Integer for a in ds[1:])
+            if static and not any(a in group for a in ds[:-1]):
+                digits[ds[-1]] = ds
+                tree_of.update(dict.fromkeys(ds, ds[-1]))
     sizes = dict(kernel.sizes)
     for tree, ds in digits.items():
         sizes[tree] = sympy_product(kernel.sizes[a] for a in ds)
@@ -1245,8 +1251,7 @@ def _realize_generalized_levels(
     # the lane's group leads the levels, innermost first: a reduce atom that
     # continues a grid lane's run is the r0_ tree (its block fills the line
     # the lane's extent could not)
-    lead = OrderedSet(tree_of.get(a, a) for a in group)
-    for a in reversed([a for a in lead if a in levels]):
+    for a in reversed([a for a in group if a in levels]):
         levels.remove(a)
         levels.insert(0, a)
     r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
@@ -1445,9 +1450,7 @@ def _realize_generalized_levels(
         nxt_prefix = r_prefix.get(nxt) or (slots[nxt][0] if nxt in slots else None)
         # not on the scalar grid (no_x_dim: XBLOCK is 1 by construction and
         # check_config refuses a floor above it; the fuzzer's seeds 57, 235)
-        # nor on a digit of the lane's own flat tree (its floor is a line)
         floored = nxt_prefix is not None and nxt_prefix not in pinned
-        floored = floored and tree_of.get(nxt, nxt) != tree_of.get(lane_atom)
         if floored and not (scalar and nxt_prefix == "x") and run < SECTOR_LINE:
             nb = f"{nxt_prefix.upper()}BLOCK"
             # a Triton block is a power of two (a 14-byte run asks for 10 rows

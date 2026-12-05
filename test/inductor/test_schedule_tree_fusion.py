@@ -4953,6 +4953,120 @@ class TestScheduleTreeFusion(TestCase):
         for r in fused:
             self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
 
+    def _flatten_off_and_on(self, fn, args, dynamic=None):
+        """The plain fusion of fn's two members forced with the minimal-rank
+        flatten off, then on; numerics against eager for both. Returns the
+        two compiles' tree kernel sources and the PTX of every config the
+        flattened one compiled, the primary first."""
+        from torch._inductor.runtime import triton_heuristics
+
+        ref = fn(*args)
+        orig = fusion.propose
+        only = lambda members: [c for c in orig(members) if c.kind == "fuse"]  # noqa: E731
+        srcs, ptx = [], []
+        real = triton_heuristics.triton.compile
+
+        def compile_hook(*cargs, **ckwargs):
+            binary = real(*cargs, **ckwargs)
+            ptx.append(binary.asm["ptx"])
+            return binary
+
+        for flat in (False, True):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            if dynamic is not None:
+                for t in args:
+                    torch._dynamo.mark_dynamic(t, dynamic)
+            ptx.clear()
+            patch = {
+                "triton.schedule_tree_flatten_levels": flat,
+                "triton.schedule_tree_mode": "additive",
+                "compile_threads": 1,
+            }
+            with (
+                mock.patch.object(fusion, "propose", only),
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                mock.patch.object(triton_heuristics.triton, "compile", compile_hook),
+                inductor_config.patch(patch),
+            ):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, *args)
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertEqual(len(fused), 1, [r.nodes for r in fusion.shadow_log])
+            self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
+            srcs.append(next(c for c in codes if fused[0].kernel_name in c))
+        return srcs[0], srcs[1], ptx
+
+    @staticmethod
+    def _cropped_normalize(a):
+        # channels-last (N, H, W, C) cropped in h and w: the crop keeps h
+        # and w apart as atoms; the mean reduces both and the store iterates
+        # both, in two sibling nests under the (N, C) grid
+        y = a[:, : a.shape[1] - 1, : a.shape[2] - 1]
+        return y - y.mean(dim=(1, 2), keepdim=True)
+
+    @inductor_config.patch(split_reductions=False)
+    def test_alike_levels_flatten_into_one_tree(self):
+        # h (23) and w (17) are one reduce tree of 391 per nest, the digits a
+        # constant div and mod, where each level had its own tree and the
+        # kernel's tensors were rank 5. The lane (C, in the grid) is not a
+        # digit; w, which continues its run, is the innermost one
+        a = torch.randn(64, 24, 18, 64, device=GPU_TYPE)
+        off, on, ptx = self._flatten_off_and_on(self._cropped_normalize, (a,))
+        self.assertIn("r3_numel", off)
+        self.assertIn("r0_numel = 391", on)
+        self.assertIn("r1_numel = 391", on)
+        self.assertNotIn("r2_numel", on)
+        for tree in ("r0", "r1"):
+            self.assertRegex(on, rf"{tree}_index // 17\b")
+            self.assertRegex(on, rf"{tree}_index % 17\b")
+
+    def test_flat_tree_beside_a_stored_product(self):
+        # BB sum_30fd's shape: a cropped product stored beside its
+        # per-channel sum (the lowering's split partial over h x w): one
+        # tree of 288 = 6 x 48 where the kernel had a w loop and an h tile
+        a = torch.randn(128, 64, 49, 49, device=GPU_TYPE)
+        a = a.to(memory_format=torch.channels_last)
+        b = torch.randn(128, 64, 48, 48, device=GPU_TYPE)
+        b = b.to(memory_format=torch.channels_last)
+
+        def fn(a, b):
+            y = a[:, :, : a.shape[2] - 1, : a.shape[3] - 1] * b
+            return y, y.sum(dim=(0, 2, 3))
+
+        off, on, ptx = self._flatten_off_and_on(fn, (a, b))
+        self.assertIn("r1_numel", off)
+        self.assertIn("r0_numel = 288", on)
+        self.assertNotIn("r1_numel", on)
+        self.assertRegex(on, r"r0_index // 48\b")
+        self.assertRegex(on, r"r0_index % 48\b")
+
+    @inductor_config.patch(split_reductions=False)
+    def test_flat_tree_outer_digit_symbolic(self):
+        # dynamic h: the flat extent is symbolic and the inner digit (w, 17)
+        # static, so the digits stay a constant div and mod
+        a = torch.randn(64, 24, 18, 64, device=GPU_TYPE)
+        off, on, ptx = self._flatten_off_and_on(self._cropped_normalize, (a,), 1)
+        self.assertIn("r3_numel", off)
+        self.assertNotIn("r2_numel", on)
+        self.assertRegex(on, r"r0_index // 17\b")
+        self.assertRegex(on, r"r0_index % 17\b")
+        self.assertNotRegex(on, r"r\d_index (//|%) (?!17\b)")
+        # the digits do not cost the lane's vector loads: every global load
+        # and store of the primary config is 128 bits wide
+        accesses = re.findall(r"\b(?:ld|st)\.global[\w.:]*", ptx[0])
+        self.assertGreater(len(accesses), 0)
+        self.assertEqual([m for m in accesses if ".v4." not in m], [])
+
+    @inductor_config.patch(split_reductions=False)
+    def test_flat_tree_declines_a_symbolic_inner_digit(self):
+        # dynamic w: the inner digit's extent is symbolic, a flat tree would
+        # divide by a runtime value per element; the levels keep their trees
+        a = torch.randn(64, 24, 18, 64, device=GPU_TYPE)
+        off, on, ptx = self._flatten_off_and_on(self._cropped_normalize, (a,), 2)
+        self.assertIn("r3_numel", on)
+        self.assertNotRegex(on, r"r\d_index (//|%)")
+
     def test_node_form_declines_without_chunked_grid_dim(self):
         # integration's after-sweep: eleven BB repros raised StopIteration in
         # _take_node_form, which opened with next(g for g in real.grid if
@@ -10532,6 +10646,55 @@ class TestLevelRoles(TestCase):
             nests2 = [(["l1", "l0"], 2, 1)]
             roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
             self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
+
+
+class TestFlatRuns(TestCase):
+    """realization._flat_runs: consecutive loop levels are one reduce tree
+    only when every member treats both alike and they are adjacent in every
+    loop path holding either."""
+
+    def _runs(self, members, skip=()):
+        ms = [
+            types.SimpleNamespace(name=f"m{i}", parallel=par, reduced=red)
+            for i, (par, red, _) in enumerate(members)
+        ]
+        placed = [(m, path) for m, (_, _, path) in zip(ms, members)]
+        nests = OrderedSet(tuple(p) for _, p in placed)
+        paths = [
+            list(p)
+            for p in nests
+            if not any(len(q) > len(p) and q[: len(p)] == p for q in nests)
+        ]
+        kernel = types.SimpleNamespace(members=ms)
+        return realization._flat_runs(kernel, placed, paths, OrderedSet(skip))
+
+    def test_alike_pair_and_triple(self):
+        store, total = (["a", "b"], [], ["a", "b"]), ([], ["a", "b"], ["a", "b"])
+        self.assertEqual(self._runs([store, total]), [["a", "b"]])
+        three = ["a", "b", "c"]
+        self.assertEqual(self._runs([(three, [], three), ([], three, three)]), [three])
+
+    def test_partial_reduction_keeps_the_levels(self):
+        # the second member reduces b and is parallel along a: its carry
+        # spans a alone
+        members = [(["a", "b"], [], ["a", "b"]), (["a"], ["b"], ["a", "b"])]
+        self.assertEqual(self._runs(members), [])
+
+    def test_partial_coverage_keeps_the_levels(self):
+        # a member under both loops iterating a alone, and a member placed
+        # between the loops
+        both = (["a", "b"], [], ["a", "b"])
+        self.assertEqual(self._runs([both, (["a"], [], ["a", "b"])]), [])
+        self.assertEqual(self._runs([both, (["a"], [], ["a"])]), [])
+
+    def test_sibling_nests_and_skipped_atoms(self):
+        # a is shared by two nests: b and c are siblings, not consecutive
+        members = [(["a", "b"], [], ["a", "b"]), (["a", "c"], [], ["a", "c"])]
+        self.assertEqual(self._runs(members), [])
+        three = ["a", "b", "c"]
+        members = [(three, [], three), ([], three, three)]
+        self.assertEqual(self._runs(members, skip=["a"]), [["b", "c"]])
+        self.assertEqual(self._runs(members, skip=["b"]), [])
 
 
 class TestInvariants(TestCase):
