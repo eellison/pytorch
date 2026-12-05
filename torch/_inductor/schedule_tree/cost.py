@@ -146,6 +146,17 @@ TRIP_FIXED_SECONDS = 0.2e-6
 CTA_BANDWIDTH_1WARP = 4.0e9  # bytes per second one CTA of one warp streams
 SM_SHARE_BANDWIDTH = 15.5e9  # one SM's share of the measured 2.05 TB/s
 CRITICAL_PATH = False
+# the per-program floor (plan 3as, DESIGN_per_cta.md): an SM retires CTAs at a
+# rate independent of their bytes once the bytes per program are small --
+# cta_bench: 1 KB and 256 B rows at fixed total bytes, 80 ns per CTA per SM at
+# 1-4 warps, 105 at 8, 213 at 16 (the mean_sum body itself 81-83; the
+# production kernel implies 111: the table is a lower bound). A kernel takes
+# at least programs x t_CTA / SMs; mean_sum_60b7's lane spelling (1,152,000
+# programs of 1 KB) is 707 us by it against 538 of bytes, and the split
+# spelling's 72,000 programs are not bound. Off (shadowed) until read against
+# the census; `shadow_programs` prices with it on
+T_CTA_SECONDS = {4: 80e-9, 8: 105e-9, 16: 213e-9}
+PROGRAM_FLOOR = False
 # today's eager per-output finalize (the wrapper's view().sum(dim=0), aten's
 # reduce_kernel): a fixed cost whatever the partials' size, 6.1 us at 196 KB
 # and 7.5 us at 6 MB on an H100 (probe2, kineto); MO2 makes it a kernel of
@@ -451,6 +462,47 @@ def critical_path_bytes(k: KernelCost, dev: Device) -> float:
 
 
 _shadow_chain = False
+_shadow_programs = False
+
+
+def t_cta(warps: int) -> float:
+    """Seconds an SM spends retiring one CTA of `warps` warps (T_CTA_SECONDS:
+    the measured points, the next measured warp count above)."""
+    for w in sorted(T_CTA_SECONDS):
+        if warps <= w:
+            return T_CTA_SECONDS[w]
+    return T_CTA_SECONDS[max(T_CTA_SECONDS)]
+
+
+def program_floor_bytes(k: KernelCost, dev: Device) -> float:
+    """The per-program floor in bytes at the bandwidth: the kernel's programs
+    over the SMs, each t_CTA at its warps. 0 while PROGRAM_FLOOR is off and
+    no shadow asks for it."""
+    if not (PROGRAM_FLOOR or _shadow_programs) or k.programs <= 0:
+        return 0.0
+    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
+    return k.programs * t_cta(warps) / dev.sms * BANDWIDTH
+
+
+def floors_bytes(k: KernelCost, dev: Device) -> float:
+    """What a kernel takes at least whatever its bytes: its programs' critical
+    path, the kernel floor, the per-program floor; the one maximum every
+    pricing of a kernel's time reads (time_bytes, the sides in base_bytes,
+    the candidate in fusion_decision)."""
+    return max(critical_path_bytes(k, dev), floor_bytes(), program_floor_bytes(k, dev))
+
+
+@contextlib.contextmanager
+def shadow_programs() -> Iterator[None]:
+    """Price with the per-program floor on, for the shadow verdict the
+    decision records beside its own."""
+    global _shadow_programs
+    prev = _shadow_programs
+    _shadow_programs = True
+    try:
+        yield
+    finally:
+        _shadow_programs = prev
 
 
 @contextlib.contextmanager
@@ -474,10 +526,7 @@ def time_bytes(k: KernelCost, dev: Device) -> float:
     autotuner runs the fastest candidate, so a kernel's cost is its fastest
     candidate's (`kernel_cost`)."""
     return max(
-        total_bytes(k, dev) * wave(k, dev),
-        latency_bytes(k, dev),
-        critical_path_bytes(k, dev),
-        floor_bytes(),
+        total_bytes(k, dev) * wave(k, dev), latency_bytes(k, dev), floors_bytes(k, dev)
     )
 
 
@@ -509,7 +558,7 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
         w = wave(k, dev)
         # a side's time as the candidate's is priced: its bytes at its wave
         # factor, its programs' critical path or the floor (symmetric)
-        total += max(nbytes * w, critical_path_bytes(k, dev), floor_bytes())
+        total += max(nbytes * w, floors_bytes(k, dev))
         amped = k.amplified
         lines.append(
             f"{k.name}: {nbytes * w / 2**20:.1f} MB ({len(k.loads)} loads, {len(k.stores)} stores"
@@ -615,9 +664,8 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     # adds are costs, once
     launches = len(base) - 1 - sum(k.epilogue for k in base)
     w = wave(cand, dev)
-    nbytes = max(
-        total_bytes(cand, dev) * w, critical_path_bytes(cand, dev), floor_bytes()
-    )
+    nbytes = max(total_bytes(cand, dev) * w, floors_bytes(cand, dev))
+    programs_floor = program_floor_bytes(cand, dev)
     reread, dram_phases = reread_cost(cand, dev)
     where = "on chip" if dram_phases == 1 else "from DRAM"
     saved = bytes_base - nbytes + launches * launch_bytes()
@@ -641,6 +689,11 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
         + (f", fill {cand.fill:.2f}" if cand.fill < 0.995 else "")
         + (f", {cand.finalizes} finalizes" if cand.finalizes else "")
         + (f", issue {cand.issue * 1e6:.0f} us beyond the sides" if cand.issue else "")
+        + (
+            f", programs' floor {programs_floor / 2**20:.1f} MB"
+            if programs_floor > total_bytes(cand, dev) * w
+            else ""
+        )
         + (
             f", {cand.finalize_launches} finalize kernels"
             if cand.finalize_launches
