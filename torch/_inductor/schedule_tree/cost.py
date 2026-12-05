@@ -30,6 +30,7 @@ shapes.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -53,6 +54,10 @@ from .structure import contiguous_atom, Leaf
 
 
 log = logging.getLogger(__name__)
+
+# why -> the kernels priced without the config list they would be emitted
+# with (`KernelCost.unlisted`); the decision's inputs for them are a guess
+unlisted_kernels: collections.Counter[str] = collections.Counter()
 
 
 if TYPE_CHECKING:
@@ -210,6 +215,9 @@ class KernelCost:
     # buf -> sectors per sector's worth before the completed-store discount
     # (the check reads these against the compiled layout)
     raw_amps: dict[str, float] = dataclasses.field(default_factory=dict)
+    # why the kernel is priced without the config list it would be emitted
+    # with ("" when the list is the emitter's)
+    unlisted: str = ""
 
     @property
     def bytes(self) -> float:
@@ -504,6 +512,7 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
             + (f", amp {' '.join(amped)}" if amped else "")
             + f"), {k.programs} programs"
             + (f" (x{w:.2f} waves)" if w > 1.005 else "")
+            + (f", no config list ({k.unlisted})" if k.unlisted else "")
         )
     return total, lines
 
@@ -643,6 +652,7 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
             if cand.finalize_launches
             else ""
         )
+        + (f", no config list ({cand.unlisted})" if cand.unlisted else "")
     ]
     decision = Decision(saved, added, guards(cand, dev), lines, nbytes)
     # the occupancy guard, relative: a candidate paying more wave
@@ -1110,13 +1120,20 @@ def kernel_costs(
         return min(numel, math.prod(hint(m.ranges[v]) for v in vs) if vs else 1)
 
     dev = device_constants(_device_of(kernel))
-    configs = _emitted_configs(real, plan, extents, kernel)
     # the buffers the lowering keeps because a sibling nest reads them back
     materialized: dict[str, bool] = {}
     for m in members:
         for acc in m.accesses:
             if not acc.is_write and acc.buf in written and read_back(m, acc.buf):
                 materialized[acc.buf] = True
+    kept = [b for b in written if not dead(b) or materialized.get(b)]
+    pointers = len(_load_buffers(kernel)) + len(kept)
+    configs, unlisted = _emitted_configs(real, plan, extents, kernel, pointers)
+    if unlisted:
+        unlisted_kernels[unlisted] += 1
+        log.warning(
+            "schedule_tree: %s is priced without its config list: %s", name, unlisted
+        )
 
     # the blocked rows: the chunked dim's extent, or the lane spelling's
     # grid-reduced lanes (one partial slot per program along them)
@@ -1572,6 +1589,7 @@ def kernel_costs(
             finalize_launches=len(partial_bufs) if node else 0,
             reread_bytes=reread,
             partial_elems=partial_elems,
+            unlisted=unlisted,
         )
         if os.environ.get("ST_COST_DEBUG"):
             print(
@@ -1656,16 +1674,18 @@ def _device_of(kernel: Kernel) -> torch.device:
 
 
 def _emitted_configs(
-    real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel
-) -> list[dict[str, int]]:
+    real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel, pointers: int
+) -> tuple[list[dict[str, int]], str]:
     """The autotune list the kernel is emitted with (block kwargs with
     num_warps), as the emitter builds it (triton_emit.heuristics_decorator):
     the config generator's candidates when the realization built config
     inputs, plus Inductor's own configs for the kernel's hints put through
     the plan's floors (the normalized union the runtime autotunes); an
     Inductor-shaped kernel's is Inductor's own list (its reduction,
-    persistent reduction or pointwise heuristic); the empty config when no
-    list applies (the realization's blocks and the table estimate stand)."""
+    persistent reduction or pointwise heuristic, `pointers` buffers in its
+    signature). With why the list is not the emitter's ("" when it is): the
+    generator's candidates when the union fails, the empty config when no
+    list is known (the realization's blocks and the table estimate stand)."""
     n_red = _reduction_count(kernel)
     loads = _load_buffers(kernel)
     # the emitter's predicate (heuristics_decorator): a kernel with reduce
@@ -1679,16 +1699,18 @@ def _emitted_configs(
         # model's candidates are the emitted ones by construction
         from .triton_emit import inductor_union_configs
 
+        why = ""
         try:
             out = inductor_union_configs(real, _device_of(kernel), len(loads), n_red)
-        except Exception:  # the generator's candidates stand
-            if os.environ.get("ST_COST_DEBUG"):
-                import traceback
-
-                traceback.print_exc()
+        except Exception as e:
+            log.debug("schedule_tree: the emitter's union raised", exc_info=True)
             out = candidates(plan.configs)
-        return out or [{}]
-    return _inductor_list(real, plan, extents, kernel) or [{}]
+            why = f"the emitter's union raised {type(e).__name__}: {e}"[:160]
+    else:
+        out, why = _inductor_list(real, plan, extents, kernel, reduce_trees, pointers)
+    if not out:
+        return [{}], why or "an empty list"
+    return out, why
 
 
 def _reduction_count(kernel: Kernel) -> int:
@@ -1730,28 +1752,41 @@ def _load_buffers(kernel: Kernel) -> OrderedSet[str]:
 
 
 def _inductor_list(
-    real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel
-) -> list[dict[str, int]]:
+    real: Realization,
+    plan: Any,
+    extents: dict[str, int],
+    kernel: Kernel,
+    reduce_trees: bool,
+    pointers: int,
+) -> tuple[list[dict[str, int]], str]:
     """An Inductor-shaped kernel's autotune list: Inductor's own
     (`reduction`, `persistent_reduction`, `pointwise` with return_configs)
     on the meta the emitted kernel carries as far as the realization knows
-    it (triton_emit.kernel_meta_for_configs); [] when Inductor's generator
-    does not name the kernel's trees or fails (the realization's blocks and
-    the table estimate stand)."""
+    it (triton_emit.kernel_meta_for_configs), picked as the emitter picks it
+    (TritonKernel._get_heuristic): reduce trees take the reduction lists
+    whatever the members' kinds (a finalize's partials, a recompute), and a
+    kernel with none is a pointwise kernel to the runtime even when a member
+    reduces (grid_reduce's lanes); the list is raised to the plan's block
+    floors as the runtime raises it. ([], why) when Inductor's generator
+    does not name the kernel's trees or fails."""
+    from ..codegen.triton_utils import select_tile_hint
     from ..runtime import triton_heuristics as th
     from ..runtime.hints import DeviceProperties
-    from .triton_emit import kernel_meta_for_configs
+    from .triton_emit import block_pins, kernel_meta_for_configs
 
+    # TritonKernel's size_hints: the reduce trees only inside a reduction,
+    # a pinned grid dim's its chunk (Emitter.size_hints)
+    dims = [d.name for d in real.dims if reduce_trees or not d.name.startswith("r")]
+    hints = {p: next_power_of_2(extents[p]) for p in dims}
+    pins = block_pins(real.grid, real.looped)
+    hints.update({p: next_power_of_2(b) for p, b in pins.items() if p in hints})
+    if plan.persistent_hint is not None:
+        hints = {p: n for p, n in hints.items() if not p.startswith("r")}
+        hints["r0_"] = plan.persistent_hint
+    rtrees = [p for p in hints if p.startswith("r")]
+    if (rtrees and "z" in hints) or any(p not in ("r0_", "r1_") for p in rtrees):
+        return [], f"Inductor's generators do not name the trees {sorted(hints)}"
     try:
-        hints = {d.name: next_power_of_2(extents[d.name]) for d in real.dims}
-        if plan.persistent_hint is not None:
-            for p in [p for p in hints if p.startswith("r")]:
-                hints.pop(p)
-            hints["r0_"] = plan.persistent_hint
-        if "z" in hints or any(
-            p.startswith("r") and p not in ("r0_", "r1_") for p in hints
-        ):
-            return []
         n_red = _reduction_count(kernel)
         loads = _load_buffers(kernel)
         meta = kernel_meta_for_configs(real, len(loads), n_red)
@@ -1760,28 +1795,28 @@ def _inductor_list(
             hints["x"] = 1
         device = DeviceProperties.create(_device_of(kernel))
         triton_meta = {"device": device, "signature": {}}
-        # a kernel with reduce trees is a reduction kernel to the runtime
-        # whatever its members' kinds (a finalize's partials, a recompute)
-        n_red = n_red or sum(1 for p in hints if p.startswith("r"))
-        if n_red and plan.persistent:
+        if rtrees and plan.persistent:
             cfgs = th.persistent_reduction(
                 hints, hint, triton_meta, None, meta, return_configs=True
             )
-        elif n_red:
+        elif rtrees:
             cfgs = th.reduction(
                 hints, hint, triton_meta, None, meta, return_configs=True
             )
         else:
+            # the signature's non-constexpr args: the buffers and the numels
+            tile = select_tile_hint(hints, [None] * (pointers + len(hints)))
             cfgs = th.pointwise(
-                hints, triton_meta, None, None, 0, meta, return_configs=True
+                hints, triton_meta, tile, None, 0, meta, return_configs=True
             )
-        return [{**dict(c.kwargs), "num_warps": c.num_warps} for c in cfgs]
-    except Exception:  # the realization's blocks and the table estimate stand
-        if os.environ.get("ST_COST_DEBUG"):
-            import traceback
-
-            traceback.print_exc()
-        return []
+        # the generators return before cached_autotune, which raises the list
+        # to the meta's floors and folds its duplicates before it times it
+        floors = th._enforce_reduction_config_block_minimums
+        timed = th.unique_configs(floors(cfgs, hints, meta))
+        return [{**dict(c.kwargs), "num_warps": c.num_warps} for c in timed], ""
+    except Exception as e:
+        log.debug("schedule_tree: Inductor's generator raised", exc_info=True)
+        return [], f"Inductor's generator raised {type(e).__name__}: {e}"[:160]
 
 
 __all__ = [

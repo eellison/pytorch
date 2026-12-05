@@ -4501,10 +4501,9 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, q2b_colgroups128(x), dict(rtol=0.5, atol=0.0))
         real_emitted = cost._emitted_configs
 
-        def one_lane(real, plan, extents, kernel):
-            return [
-                {**c, "XBLOCK": 1} for c in real_emitted(real, plan, extents, kernel)
-            ]
+        def one_lane(*args):
+            cfgs, why = real_emitted(*args)
+            return [{**c, "XBLOCK": 1} for c in cfgs], why
 
         with unittest.mock.patch.object(cost, "_emitted_configs", one_lane):
             out, names, fused, declined = self._decision(q2b_colgroups128, (x,))
@@ -4888,6 +4887,173 @@ class TestScheduleTreeFusion(TestCase):
         text = splits[0]
         head = text.split("(lanes)")[0]  # the split-16 clause and its notes
         self.assertIn("[programs shadow: decline", head, head[-600:])
+
+    def test_grid_reduce_lanes_are_priced_with_the_pointwise_list(self):
+        # BB sum_4a4493837e6e's shape: a pointwise product stored and summed
+        # per channel. The grid_reduce "lanes" candidate has trees x, y and
+        # no reduce tree: the emitter makes it a pointwise kernel with
+        # Inductor's pointwise list though a member reduces. The model picked
+        # the list by the members' kinds, the reduction heuristic threw, and
+        # the kernel was priced with the empty config (every block 1: 25.7M
+        # programs). Control: a kernel whose list is not known is counted and
+        # named in the decision
+        a = torch.randn(128, 16, 112, 112, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(128, 16, 112, 112, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(a, b):
+            y = (a.float() * b.float().sigmoid()).to(torch.bfloat16)
+            return y, y.sum((0, 2, 3)).float()
+
+        seen = []
+        real_costs = cost.kernel_costs
+
+        def record(*args, **kwargs):
+            out = real_costs(*args, **kwargs)
+            seen.extend(out)
+            return out
+
+        cost.unlisted_kernels.clear()
+        with unittest.mock.patch.object(cost, "kernel_costs", record):
+            _, _, fused, declined = self._decision(fn, (a, b), "additive")
+        lanes = [k for k in seen if "(lanes)" in k.name]
+        self.assertTrue(lanes, [k.name for k in seen])
+        self.assertEqual([k.name for k in seen if not k.config or k.unlisted], [])
+        self.assertEqual(dict(cost.unlisted_kernels), {})
+        self.assertLess(max(k.programs for k in lanes), 128 * 16 * 112 * 112)
+        self.assertTrue(all("YBLOCK" in k.config for k in lanes), lanes[0].config)
+
+        with unittest.mock.patch.object(
+            cost, "_inductor_list", lambda *a: ([], "unknown")
+        ):
+            _, _, fused, declined = self._decision(fn, (a, b), "additive")
+        self.assertGreater(cost.unlisted_kernels["unknown"], 0)
+        texts = [r.estimate for r in fused] + list(declined)
+        self.assertTrue(any("no config list (unknown)" in t for t in texts), texts)
+        cost.unlisted_kernels.clear()
+
+    def test_priced_config_list_is_the_timed_list(self):
+        # the list the model prices a tree kernel on against the list the
+        # runtime times (CachingAutotuner's configs: the generator's, raised
+        # to the meta's min_blocks, duplicates folded), for BB sum_84a4 and
+        # sum_4a44 forced into their lanes form (Inductor's pointwise list on
+        # a kernel with a reducing member) and as planned, T6's chunked node
+        # form, T1's looped kernel and the tiny-member pair. Control: the
+        # model's list without the floors step is not sum_84a4's timed list
+        from torch._inductor.runtime import triton_heuristics as th
+
+        def sum_84a4(x, m):
+            y = (x.view(8192, 768) * m).to(torch.bfloat16)
+            return y, y.sum(0, dtype=torch.float32)
+
+        def sum_4a44(a, b):
+            y = (a.float() * b.float().sigmoid()).to(torch.bfloat16)
+            return y, y.sum((0, 2, 3)).float()
+
+        def t1(x, w, G=32):
+            var = x.pow(2).mean(-1, keepdim=True)
+            y = x * (var + 1e-6).rsqrt() * w
+            B, D = x.shape
+            return y.view(B, D // G, G).abs().amax(-1)
+
+        def tiny_member(x, s, m):
+            s2 = s * 0.9 + m * 0.1
+            return s2, x * s2.view(-1, 1, 1) + 1.0
+
+        def key(config):
+            # the decorator drops an XBLOCK the kernel does not take
+            drop = {"num_stages": config.get("num_stages"), "XBLOCK": 1}
+            return tuple(sorted((k, v) for k, v in config.items() if drop.get(k) != v))
+
+        def differing(fn, args, env, costs=cost.kernel_costs):
+            timed = {}
+            init = th.CachingAutotuner.__init__
+
+            def record(self, fn, *a, configs, **kw):
+                timed[fn.__name__] = {
+                    key({**c.kwargs, "num_warps": c.num_warps}) for c in configs
+                }
+                init(self, fn, *a, configs=configs, **kw)
+
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            # one compile thread: the parent builds the autotuner
+            patch = {
+                "triton.schedule_tree_mode": "additive",
+                "triton.nested_reduction": False,
+            }
+            with (
+                inductor_config.patch(
+                    {**patch, "force_disable_caches": True, "compile_threads": 1}
+                ),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(th.CachingAutotuner, "__init__", record),
+                mock.patch.object(cost, "kernel_costs", costs),
+            ):
+                run_and_get_code(torch.compile(fn), *args)
+            priced = {
+                r.kernel_name: {key(m["config"]) for m in r.model}
+                for r in fusion.shadow_log
+                if r.status in ("tree", "tree_fused") and r.model
+            }
+            self.assertTrue(priced, [r.why for r in fusion.shadow_log])
+            return {
+                n: (sorted(p), sorted(timed[n]))
+                for n, p in priced.items()
+                if p != timed[n]
+            }
+
+        forced = {"ST_FUSION_DECISION_BYPASS": "1"}
+        bf16 = dict(device=GPU_TYPE, dtype=torch.bfloat16)
+        cases = [
+            (
+                sum_84a4,
+                (
+                    torch.randn(4, 2048, 768, device=GPU_TYPE),
+                    torch.rand(8192, 768, device=GPU_TYPE) > 0.5,
+                ),
+                forced,
+            ),
+            (
+                sum_4a44,
+                (
+                    torch.randn(128, 16, 112, 112, **bf16),
+                    torch.randn(128, 16, 112, 112, **bf16),
+                ),
+                forced,
+            ),
+            (
+                t6_rms_col,
+                (
+                    torch.randn(32768, 768, device=GPU_TYPE),
+                    torch.randn(768, device=GPU_TYPE),
+                ),
+                {},
+            ),
+            (t1, (torch.randn(4096, 4096, **bf16), torch.randn(4096, **bf16)), {}),
+            (
+                tiny_member,
+                (
+                    torch.randn(958, 64, 640, device=GPU_TYPE),
+                    torch.randn(958, device=GPU_TYPE),
+                    torch.randn(958, device=GPU_TYPE),
+                ),
+                forced,
+            ),
+        ]
+        for fn, args, env in cases:
+            self.assertEqual(differing(fn, args, env), {}, fn.__name__)
+        # the planner's own pick for the two BB rows (the split 16 form)
+        for fn, args, _ in cases[:2]:
+            self.assertEqual(differing(fn, args, {}), {}, fn.__name__)
+        real_costs = cost.kernel_costs
+
+        def unfloored(*args, **kwargs):
+            with mock.patch.object(
+                th, "_enforce_reduction_config_block_minimums", lambda cfgs, *_: cfgs
+            ):
+                return real_costs(*args, **kwargs)
+
+        self.assertNotEqual(differing(*cases[0], unfloored), {})
 
     def test_program_tile_is_the_product_of_the_trees_after_floors(self):
         # plan 3aa (a): the emitter allocates a program's tile as the product
