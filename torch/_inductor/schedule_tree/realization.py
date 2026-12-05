@@ -343,18 +343,22 @@ def _slots(
     the split seed {(member, var): place} that refines it instead; (None,
     None) when the atoms do not fill the trees."""
     sv = V.graph.sizevars
+    # the structure pass's comparator: a view's exact divisions (s//32 rows
+    # of 32 under the view's guard) divide the flat numel 4096*s
+    cmp = Cmp()
     out: Slots = {}
     i = len(atoms) - 1
     for prefix, numel in reversed(trees):
         need, divisor = sv.simplify(numel), sympy.S.One
-        while not sv.statically_known_equals(need, 1):
+        while not cmp.eq(need, 1):
             if i < 0:
                 return None, None
             a, size = atoms[i], kernel.sizes[atoms[i]]
-            if sv.statically_known_multiple_of(need, size):
+            rest = cmp.exact_div(need, size)
+            if rest is not None:
                 out[a] = (prefix, divisor, size)
-                divisor, need, i = divisor * size, sv.simplify(need / size), i - 1
-            elif sv.statically_known_multiple_of(size, need):
+                divisor, need, i = divisor * size, rest, i - 1
+            elif cmp.divides(need, size):
                 for m in kernel.members:
                     for v, ds in m.var_splits.items():
                         for p, _ in ds:

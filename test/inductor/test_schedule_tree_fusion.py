@@ -20,6 +20,7 @@ import sympy
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+from torch._dynamo.source import ConstantSource
 from torch._inductor import metrics
 from torch._inductor.codecache import _load_triton_kernel_from_source
 from torch._inductor.schedule_tree import (
@@ -40,6 +41,7 @@ from torch._inductor.schedule_tree.structure import (
     Cmp,
     Kernel,
     Member,
+    normalize_index,
     Partition,
     terms,
     WHOLE,
@@ -615,6 +617,79 @@ class TestScheduleTreeFusion(TestCase):
                 out = torch.compile(fn)(x)
             self.assertEqual(out, fn(x), rtol=1e-3, atol=1e-2)
             self.assertEqual(metrics.codegen_nested_reduction, 1)
+
+    def _dynamic_rows(self, fn, rows, cols):
+        """fn over a (rows, cols) bf16 input with dim 0 dynamic: the tree
+        takes its static plan (same statuses, no more kernels), Inductor alone
+        emits more kernels (the fusion is what the test sees), no symbolic
+        mod or division is left in the kernel, and at every row count the
+        dynamic kernel matches Inductor's own dynamic code bit for bit."""
+
+        def compile_(dynamic, tree):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            x = torch.randn(rows[0], cols, device=GPU_TYPE, dtype=torch.bfloat16)
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+            with inductor_config.patch({"triton.schedule_tree_fusion": tree}):
+                cfn = torch.compile(fn)
+                _, codes = run_and_get_code(cfn, x)
+            return cfn, codes, [r.status for r in fusion.shadow_log]
+
+        _, codes, static_status = compile_(False, True)
+        n_static = len(kernel_names(codes))
+        off, codes, _ = compile_(True, False)
+        self.assertGreater(len(kernel_names(codes)), n_static)
+        cfn, codes, status = compile_(True, True)
+        self.assertEqual(status, static_status)
+        # Inductor's own grouping around the tree's kernel may differ with
+        # the sizes; the tree's plan does not
+        self.assertLessEqual(len(kernel_names(codes)), n_static)
+        src = codes[0]
+        self.assertRegex(src, r"_xnumel = .*\bs\d+")  # really dynamic
+        self.assertNotRegex(src, r"% \(?ks\d|// \(?ks\d")
+        for r in rows:
+            x = torch.randn(r, cols, device=GPU_TYPE, dtype=torch.bfloat16)
+            for o, e in zip(cfn(x), off(x)):
+                self.assertEqual(o.view(torch.uint8), e.view(torch.uint8))
+
+    def test_dynamic_nvfp4_block_fuses(self):
+        # the packed-pair read of the scale is 4096*ModularIndexing(4096*p0 +
+        # 2*p1 + 1, 4096, s): the divisor-d mod rule makes it 4096*p0, the
+        # read separates and the fusion is the static plan; the emitter prints
+        # the normalized address (no `% ks0`)
+        def fn(x):
+            M, N = x.shape
+            b = x.float().view(M, N // 16, 16)
+            s = (b.abs().amax(-1, keepdim=True) / 6.0).to(torch.float8_e4m3fn)
+            v = (b / s.float().clamp(min=1e-12)).clamp(-6, 6)
+            code = (v.abs() * 2).round().clamp(max=7).to(torch.uint8)
+            code = code | ((v < 0).to(torch.uint8) << 3)
+            code = code.view(M, N // 2, 2)
+            return code[..., 0] | (code[..., 1] << 4), s.view(M, N // 16)
+
+        self._dynamic_rows(fn, [512, 384, 520], 1024)
+
+    def test_dynamic_mx_dual_cast_fuses(self):
+        # x.view(M // 32, 32, N) spells sizes as s//32, (s + 31)//32 and
+        # 32*(s//32) across the members; the view's guard makes those exact
+        # and the comparator equal, so the atoms agree and the dual cast is
+        # one kernel as in the static plan
+        def fn(x):
+            M, N = x.shape
+            xr = x.view(M, N // 32, 32)
+            ra = xr.abs().amax(-1, keepdim=True).float()
+            x_row = (
+                (xr / (ra / 448.0).clamp(min=1e-12)).to(torch.float8_e4m3fn).view(M, N)
+            )
+            xc = x.view(M // 32, 32, N)
+            ca = xc.abs().amax(1, keepdim=True).float()
+            x_col = (
+                (xc / (ca / 448.0).clamp(min=1e-12)).to(torch.float8_e4m3fn).view(M, N)
+            )
+            return x_row, x_col.t().contiguous(), ra, ca
+
+        self._dynamic_rows(fn, [2048, 352, 1024], 1024)
 
     @parametrize("dynamic", ["rows", "rows_and_cols"])
     @inductor_config.patch(
@@ -6936,8 +7011,22 @@ split node var op1.d1 -> (l1[469], l0[64])
         # partial is priced on this candidate's levels only (BB sum_sum_sum
         # dynamic: five candidates left a 15-atom partial, 1e17 MB added)
         members = [
-            _node("op0", [(d0, 4096)], [(d1, 768)], [("x", 768 * d0 + d1)], [("buf0", d0)], "sum"),
-            _node("op1", [(d0, 768)], [(d1, 4096)], [("x", d0 + 768 * d1), ("buf0", d1)], [("buf1", d0)], "sum"),
+            _node(
+                "op0",
+                [(d0, 4096)],
+                [(d1, 768)],
+                [("x", 768 * d0 + d1)],
+                [("buf0", d0)],
+                "sum",
+            ),
+            _node(
+                "op1",
+                [(d0, 768)],
+                [(d1, 4096)],
+                [("x", d0 + 768 * d1), ("buf0", d1)],
+                [("buf1", d0)],
+                "sum",
+            ),
         ]
         for _ in range(3):
             k = Kernel(members, split={("op1", 1): 64}, grid_reduced={"op1": d1})
@@ -7011,6 +7100,98 @@ split node var op1.d1 -> (l1[469], l0[64])
             with self.assertRaisesRegex(NotImplementedError, "non-separable"):
                 terms(wrapped, [d0, d2], {d0: 10, d2: chunk}, cmp)
         self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_symbolic_mod_with_divisor_terms(self):
+        # nvfp4's packed read: with p1 < 2048 the low terms 2*p1 + 1 never
+        # carry into 4096, so ModularIndexing(4096*p0 + 2*p1 + 1, 4096, s) is
+        # ModularIndexing(p0, 1, s), and p0 < s drops the mod (the tree used to
+        # leave the read opaque and decline the fusion)
+        g, s = self._symbolic_graph()
+        packed = ModularIndexing(4096 * d0 + 2 * d1 + 1, 4096, s)
+        with V.set_graph_handler(g):
+            cmp = Cmp()
+            ts, const = terms(
+                2 * d1 + 4096 * packed + 1, [d0, d1], {d0: s, d1: 2048}, cmp
+            )
+            self.assertEqual(const, 1)
+            self.assertEqual(
+                {t.var: (t.lo, t.hi, t.stride) for t in ts},
+                {d0: (1, None, 4096), d1: (1, None, 2)},
+            )
+            ts, _ = terms(
+                FloorDiv(2 * d1 + 1, 16) + 256 * packed,
+                [d0, d1],
+                {d0: s, d1: 2048},
+                cmp,
+            )
+            self.assertEqual(
+                {t.var: (t.lo, t.stride) for t in ts}, {d0: (1, 256), d1: (8, 1)}
+            )
+            # a wrapping high part stays a bounded split of p0
+            ts, _ = terms(packed, [d0, d1], {d0: 2 * s, d1: 2048}, cmp)
+            self.assertEqual([(t.var, t.hi) for t in ts], [(d0, s)])
+            # negative controls: a carry (p1 < 2049), a negative low term (the
+            # truncating division differs from the floor) and a constant of d
+            for index, rng in [
+                (packed, {d0: s, d1: 2049}),
+                (
+                    ModularIndexing(4096 * d0 - 2 * d1 + 4095, 4096, s),
+                    {d0: s, d1: 2048},
+                ),
+                (
+                    ModularIndexing(4096 * d0 + 2 * d1 + 4096, 4096, s),
+                    {d0: s, d1: 2048},
+                ),
+            ]:
+                with self.assertRaisesRegex(NotImplementedError, "non-separable"):
+                    terms(index, [d0, d1], rng, cmp)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_exact_division_under_view_guard(self):
+        # x.view(M // 32, 32, N) leaves Eq(4096*s, 131072*(s//32)) in the shape
+        # env, which does not record Mod(s, 32) == 0; the comparator proves the
+        # divisions exact from it and keeps integer spellings
+        g = _FakeGraph()
+        env = g.sizevars.shape_env
+        s = env.create_symbol(4096, ConstantSource("s77"))
+        si = env.create_symintnode(s, hint=4096)
+        self.assertTrue(bool(4096 * si == 131072 * (si // 32)))
+        n_guards = len(env.guards)
+        with V.set_graph_handler(g):
+            cmp = Cmp()
+            for a, b in [
+                (FloorDiv(s + 31, 32), FloorDiv(s, 32)),
+                (32 * FloorDiv(s, 32), s),
+                (FloorDiv(128 * s + 4095, 4096), FloorDiv(s, 32)),
+                (4096 * FloorDiv(128 * s + 4095, 4096), 128 * s),
+            ]:
+                self.assertTrue(cmp.eq(a, b), (a, b))
+            self.assertEqual(cmp.canon_size(FloorDiv(s + 31, 32)), FloorDiv(s, 32))
+            self.assertEqual(
+                cmp.canon_size(4096 * FloorDiv(128 * s + 4095, 4096)), 128 * s
+            )
+            self.assertEqual(cmp.div(s, 32), FloorDiv(s, 32))
+            self.assertTrue(cmp.divides(32, s))
+            # a proof-only rational never reaches an index or a size: under a
+            # function the exact quotient keeps its FloorDiv spelling
+            for e in [
+                32 * d0 * FloorDiv(FloorDiv(s, 32) + 1, 2),
+                cmp.div(sympy.Min(64, FloorDiv(s, 32)), 1),
+            ]:
+                out = normalize_index(e, {d0: 8}, OrderedSet([d0]), cmp)
+                self.assertTrue(
+                    all(r.is_Integer for r in out.atoms(sympy.Rational)), out
+                )
+        self.assertEqual(len(env.guards), n_guards)
+        # negative control: the same questions without the view's guard
+        g2 = _FakeGraph()
+        t = g2.sizevars.shape_env.create_symbol(4096, ConstantSource("t"))
+        with V.set_graph_handler(g2):
+            cmp = Cmp()
+            self.assertFalse(cmp.eq(FloorDiv(t + 31, 32), FloorDiv(t, 32)))
+            self.assertFalse(cmp.eq(32 * FloorDiv(t, 32), t))
+            self.assertFalse(cmp.divides(32, t))
+            self.assertEqual(cmp.canon_size(32 * FloorDiv(t, 32)), 32 * FloorDiv(t, 32))
 
     def test_symbolic_place_split(self):
         # a transpose through a symbolic radix: op1 splits d0 at place s and
