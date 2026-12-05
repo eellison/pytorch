@@ -20,7 +20,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from . import fusion
-from .structure import Partition
+from .structure import joined_body, Partition
 
 
 if TYPE_CHECKING:
@@ -251,6 +251,7 @@ def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
         body = getattr(s, "_body", None)
         if body is None:
             continue
+        body = joined_body(body)  # the body the Member is built from
         n_iter = len(body.iter_vars)
         for i, (v, rng) in enumerate(body.var_ranges.items()):
             if not isinstance(rng, (int, sympy.Integer)) or int(rng) < 2:

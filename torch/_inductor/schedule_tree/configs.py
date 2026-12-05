@@ -414,11 +414,12 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     primary_blocks = blocks_for(primary_g)
     out.append(config(primary_g, primary_blocks))
     out.append(config(primary_g, primary_blocks, stages=2))
-    # per-nest alternates: the innermost block of one nest at a quarter and a
-    # sixteenth of its widest (the others at the primary)
+    # per-nest alternates: the innermost block of one nest at half, a quarter
+    # and a sixteenth of its widest (the others at the primary); the default
+    # list keeps the half (triton_emit.default_list), max_autotune all
     for n in looped:
         inner = n.loops[-1]
-        for div in (4, 16):
+        for div in (2, 4, 16):
             narrower = max(n.floor, primary_blocks[inner] // div)
             if narrower < primary_blocks[inner]:
                 out.append(config(primary_g, {**primary_blocks, inner: narrower}))

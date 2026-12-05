@@ -1157,7 +1157,10 @@ class TestScheduleTreeParity(TestCase):
         super().setUp()
         TritonScheduling.define_kernel = _define_kernel
         self.addCleanup(setattr, TritonScheduling, "define_kernel", _orig_define_kernel)
-        ctx = inductor_config.patch({"triton.schedule_tree_shadow_log": True})
+        # caches off: the parity of emitted code needs every compile to emit
+        ctx = inductor_config.patch(
+            {"triton.schedule_tree_shadow_log": True, "force_disable_caches": True}
+        )
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
 

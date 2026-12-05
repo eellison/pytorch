@@ -950,7 +950,11 @@ def _realize_generalized(
     if kernel.chunked is not None:
         shape = _chunked_shape(kernel)
         if shape is None:
-            return None, "chunked rows: not the mix-order shape"
+            atoms = {a: str(s) for a, s in kernel.sizes.items()}
+            return (
+                None,
+                f"chunked rows: not the mix-order shape (atoms {atoms}, grid {kernel.grid}, rows {list(kernel.chunked[0])})",
+            )
         return _realize_chunked(kernel, snodes, *shape)
     if chunked_only:
         return None, "chunked grid: not a chunked kernel"

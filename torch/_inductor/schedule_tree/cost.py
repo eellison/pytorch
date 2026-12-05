@@ -33,7 +33,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import itertools
 import math
 import os
 from typing import Any, TYPE_CHECKING
@@ -1178,9 +1177,13 @@ def kernel_costs(
                 if spans[widest] <= 1:
                     break
                 spans[widest] = max(1, spans[widest] // 2)
-            sectors, points = step_sectors(
-                terms, spans, hint(acc.const) if acc.const is not None else 0, elem
+            key = (
+                tuple((st, lo, n, tuple(ws)) for st, lo, n, ws in terms),
+                tuple(sorted(spans.items())),
+                hint(acc.const) if acc.const is not None else 0,
+                elem,
             )
+            sectors, points = _sectors(key)
             needed = max(1, -(-(points * elem) // SECTOR))
             if os.environ.get("ST_COST_DEBUG") and len(sectors) > needed:
                 print(
@@ -1486,6 +1489,43 @@ def kernel_costs(
             f"{[(round(time_bytes(k, dev) / 2**20, 1), k.programs, k.config) for k in ranked]}"
         )
     return costs
+
+
+# (address terms, spans, element size) -> (sectors touched, points): the
+# step's addresses enumerated once per distinct access shape; a kernel's
+# configs and a repeated tower's pairs ask for the same ones (ig_stories's
+# post-pass spent 60% of its time here, 98M Python coordinate evaluations)
+_SECTOR_MEMO: dict[tuple[Any, ...], tuple[OrderedSet[int], int]] = {}
+
+
+def _sectors(key: tuple[Any, ...]) -> tuple[OrderedSet[int], int]:
+    hit = _SECTOR_MEMO.get(key)
+    if hit is not None:
+        return hit
+    import numpy as np
+
+    terms, spans, const, elem = key
+    names = [d for d, _ in spans]
+    shape = [n for _, n in spans]
+    grid = np.indices(shape, dtype=np.int64).reshape(len(shape), -1) if shape else None
+    points = int(math.prod(shape)) if shape else 1
+    # the access's constant offset: A[16 i] and A[16 i + 8] touch distinct
+    # sectors (step_sectors, the reference loop, takes it the same way)
+    addr = np.full(points, int(const), dtype=np.int64)
+    for stride, lo, n, weights in terms:
+        v = np.zeros(points, dtype=np.int64)
+        for w, d, divisor, length in weights:
+            coord = grid[names.index(d)] if grid is not None and d in names else 0
+            v += int(w) * ((coord // int(divisor)) % int(length))
+        digit = v // int(lo)
+        addr += int(stride) * (digit % int(n) if n else digit)
+    sectors: OrderedSet[int] = OrderedSet(
+        int(x) for x in np.unique(addr * int(elem) // SECTOR)
+    )
+    if len(_SECTOR_MEMO) > 1 << 16:
+        _SECTOR_MEMO.clear()
+    _SECTOR_MEMO[key] = (sectors, points)
+    return sectors, points
 
 
 def kernel_cost(

@@ -59,14 +59,29 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    declined reuses its decline (fusion._pair_key), and Cmp memoizes its
    symbolic questions per graph; heavyweight_ctr_instagram full_graph_003's
    post-pass went 232 s -> 10 s (compile 282 -> 59 s against 53 s off).
-   Still open: the post-pass re-plans every window pair after each taken
-   fusion (a worklist would re-plan only the fused node's window), and a
-   taken plan's structure is not reused across identical towers (a plan is
-   its nodes'; a structural plan template would need re-binding).
-6. Correctness fixes from the BetterBenchmark sweep (`eellison/st-bbfix`):
-   split-reduction workspace store indexing, 3D pointwise grid without ZBLOCK,
-   a column-sum finalize producing wrong values, an illegal memory access,
-   load-mask mismatches.
+   Then: a pair of unchanged nodes is not re-planned after a taken fusion
+   (the identity set in fuse_post_pass), a tower's slice offset is folded
+   out of the pair key, and the cost model enumerates a step's sectors
+   once per access shape (ig_stories 003: the post-pass's 60%). Still
+   open: a taken plan's structure is not reused across identical towers
+   (a plan is its nodes'; a structural plan template would need
+   re-binding). A tree kernel's autotune list compiled at first call
+   (omni_retrieval 037: a 13-entry list on one kernel, ~2 s over off) is
+   the default-mode list policy (triton_emit.default_list: the analysis's
+   primary, its warps-only and single-halved-block neighbours, Inductor's
+   own picks; the generator's full alternates under max_autotune only).
+   The first form capped the list at Inductor's length (one under a
+   reduction hint) and left 19 of 109 BB rows 1.1x-1.6x behind coordinate
+   descent (agent_space/LIST_POLICY_CD.md, Astra a_listA.txt); without the
+   cap 4 remain, the fast set matches the full union (0.851) and the ten
+   graphs compile at or under the full union on eight. Still open there:
+   the policy is only as complete as the generator's list (configs.candidates
+   keeps six persistent / eight looped entries ahead of the selection; a
+   half-block variant may recompute its warps and then is not a one-field
+   neighbour; a z grid or an unsupported reduction tree bypasses the
+   selection), a doubled grid block and a deeper downward warps ladder are
+   not generated (pointwise_527d, var_mean_f7f8), and a same-box compile
+   comparison of capped / revised / full union is still owed.
 
 ## Stopgaps still standing (eellison/st-cfg2, 2026-12-02)
 
@@ -173,3 +188,17 @@ is to be invented in their place.
     live tile rather than the step, and the member order deciding which
     split gets which range tree (T7b), to be canonicalized.
 
+21. After the member join (`eellison/st-axisjoin`; agent_space/AXIS_JOIN.md,
+    Astra a_axisjoin.txt / a_axisjoin2.txt, Fable f_axisjoin.txt). A member
+    is built from `LoopBody.merge_loops()` of its node's body, so joined
+    vars carry their structure in unify's chain, not in their shape. Open:
+    a partition (peel) carried across the node form's re-split names the
+    old body's var (`_take_node_form` keeps `cand.partition` while
+    `resplit_lowering_pair` replaces the body; Astra's pin: row and column
+    reductions over [8192, 513], the column member's partition on p0=513,
+    re-split to 32 parts -> [p0=32, p1=513, p2=256]); a rectangular 2-D hold
+    on a joined pointwise var is spelled as a 1-D run (`_tiled_hold` skips
+    rank one; the Float8 tensorwise case measured better that way, 37.3 vs
+    38.6 us, not a universal result); the channels_last 9x9 mean + layer_norm
+    going from three loop nests to two is a structural claim, untimed under
+    the test's exact config.

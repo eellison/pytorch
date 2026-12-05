@@ -22,6 +22,7 @@ import collections
 import contextlib
 import dataclasses
 import itertools
+import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -528,6 +529,29 @@ def storage_of(name: str, scheduler: Any) -> str:
     return real.get(base, base)
 
 
+_JOINED: weakref.WeakKeyDictionary[LoopBody, Any] = weakref.WeakKeyDictionary()
+_UNJOINED = (
+    object()
+)  # the memo's "nothing merged" (a value that is the key would pin it)
+
+
+def joined_body(body: LoopBody) -> LoopBody:
+    """The body with its adjacent contiguous loops merged (Inductor's
+    `LoopBody.merge_loops`: every indexing expression sees the pair as one
+    run). Under loop_ordering_after_fusion Inductor merges after fusion and
+    skips tree nodes, so the tree would otherwise realize each var of the
+    pair as its own tile dim. The node's own body is left as it is."""
+    joined = _JOINED.get(body)
+    if joined is None:
+        joined = body.merge_loops()
+        # merge_loops compares tuple sizes against list sizes, so it never
+        # takes its own no-op return: keep the node's body when nothing merged
+        if [list(s) for s in joined.sizes] == [list(s) for s in body.sizes]:
+            joined = _UNJOINED
+        _JOINED[body] = joined
+    return body if joined is _UNJOINED else joined
+
+
 class Member:
     """One scheduler node as the structure layer sees it."""
 
@@ -691,7 +715,7 @@ class Member:
         Partition; the member's accesses are the main piece's (the var offset
         by the piece start) plus each side piece's live accesses at its
         constant."""
-        body: LoopBody = snode._body
+        body = joined_body(snode._body)
         # the body loads a mutated storage under the name it had when the
         # IR was built; the scheduler renames the dep to the mutating buffer
         # the node comes after (SchedulerNode.mutation_renames), i.e. the
@@ -1430,13 +1454,13 @@ class Kernel:
                     self.pieces[m.atoms_of(v)[-1]] = spec
         for n, i in self.split:
             m, v = named[n], named[n].vars[i]
-            if (n, i) in self.refined:
+            if (n, i) in self.held:
+                self.moves.append(f"held:{n}.{v} x {self.held[(n, i)]}")
+            elif (n, i) in self.refined:
                 pieces = "x".join(
                     str(q / p) for p, q in reversed(m.var_splits.get(v, []))
                 )
                 self.moves.append(f"size_default:{n} (split {m.ranges[v]}={pieces})")
-            elif (n, i) in self.held:
-                self.moves.append(f"held:{n}.{v} x {self.held[(n, i)]}")
             else:
                 self.moves.append(f"split:{n}.{v}")
         aligned, self.wanted_split = default_align(members, self.sizes, self.cmp)
@@ -1459,7 +1483,20 @@ class Kernel:
         for name_, v in (grid_reduced or {}).items():
             m = next(x for x in members if x.name == name_)
             if isinstance(v, (list, tuple)):
-                atoms = [a for u in v if u in m.var_splits for a in m.atoms_of(u)]
+                # whole vars, or (var, place): the var's atoms at places >= place,
+                # an outer run of a joined var, resolved after unify so a split
+                # seed refining the var cannot rename the selection
+                atoms = []
+                for u in v:
+                    if isinstance(u, tuple):
+                        u, place = u
+                        atoms += [
+                            m.split_atom[(u, p)]
+                            for p, _ in reversed(m.var_splits.get(u, []))
+                            if self.cmp.sv.statically_known_geq(p, place)
+                        ]
+                    elif u in m.var_splits:
+                        atoms += m.atoms_of(u)
                 self.lane_reduced += [a for a in atoms if a not in self.lane_reduced]
             else:
                 atoms = [m.atoms_of(v)[0]] if v in m.var_splits else []

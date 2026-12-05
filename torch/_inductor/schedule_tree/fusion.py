@@ -34,6 +34,7 @@ from ..runtime.hints import DeviceProperties
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
+    init_group_node,
     MixOrderReduction,
     NodeUser,
     Scheduler,
@@ -596,6 +597,23 @@ def split_reduction_in_scheduler(
     return pnode
 
 
+def _refresh_container(snode: SchedulerNode) -> None:
+    """A node whose body the tree rewrote in place (the node form's re-split
+    of a lowering-split pair) may sit in one of Inductor's own fused nodes
+    with an epilogue; that container keeps the group, dependencies and
+    coalescing analysis it was built with. Inductor's codegen of the
+    container then splits its members' ranges against a stale group
+    (ig_stories_tray 003: the finalize re-split to 1024 parts inside a
+    container grouped at 128: "expected dynamic shapes when split fails").
+    Rebuild the container from its members, as its constructor does."""
+    container = snode.scheduler.name_to_fused_node.get(snode.get_name())
+    if not isinstance(container, FusedSchedulerNode) or container is snode:
+        return
+    init_group_node(container, container.scheduler, container.snodes)
+    container.group = max(container.snodes, key=lambda x: int(x.is_reduction())).group
+    type(container).get_coalesce_analysis.clear_cache(container)  # type: ignore[attr-defined]
+
+
 def resplit_lowering_pair(
     partial: SchedulerNode, finalize: SchedulerNode, parts: int
 ) -> Callable[[], None]:
@@ -622,6 +640,8 @@ def resplit_lowering_pair(
     fbuf.data = second(pbuf)
     _recompute(partial)
     _recompute(finalize)
+    _refresh_container(partial)
+    _refresh_container(finalize)
 
     pb: ir.ComputedBuffer = pbuf
     fb: ir.ComputedBuffer = fbuf
@@ -630,6 +650,8 @@ def resplit_lowering_pair(
         pb.data, pb.layout, pb._split_size, fb.data = saved
         for snode, state in zip((partial, finalize), states):
             _restore_node_state(snode, state)
+        _refresh_container(partial)
+        _refresh_container(finalize)
 
     return undo
 
@@ -858,8 +880,9 @@ def realize_candidate(
         return None, _why(f"inductor realization: {why}", members, "unsupported")
     real.baseline_programs = baseline_programs
     if candidate and not forced:
-        # the realization's own count (a chunked kernel's, pinned there),
-        # named before the estimate and the invariants
+        # the realization's own count, named before the estimate and the
+        # invariants (the structure's count agrees; ST_COLLAPSE_CHECK logs
+        # a disagreement)
         if os.environ.get("ST_COLLAPSE_CHECK") and programs is not None:
             if programs != real.programs:
                 log.warning(
@@ -956,6 +979,9 @@ def plan_kernel(
                     if not isinstance(s, SchedulerNode):
                         raise AssertionError(f"{s.get_name()}: not a SchedulerNode")
                     backend._prepare_loop_body(s._body)
+                for m in members:
+                    if m.body is not None and m.body is not m.snode._body:
+                        backend._prepare_loop_body(m.body)  # the joined body
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
             emitter = Emitter(prog, snodes, real, inplace=codegen, frozen=frozen)
             if combo is None:
@@ -1256,30 +1282,49 @@ def _lane_candidates(members: list[Member]) -> list[Candidate]:
         if not c.is_reduction or not splittable(c.rtype) or c.snode is None:
             continue
         elsewhere = OrderedSet(a for o in members if o is not c for a in o.parallel)
-        vs = [
-            v
-            for v in c.reduce_vars
-            if v in c.var_splits and all(a in elsewhere for a in c.atoms_of(v))
-        ]
-        if not vs:
+        # per reduce var, the outer run of its atoms parallel elsewhere: the
+        # whole var, or a joined var's atoms at places >= a place (resolved by
+        # Kernel after unify, so a split seed refining the var keeps them)
+        atoms: OrderedSet[str] = OrderedSet()
+        for v in c.reduce_vars:
+            if v not in c.var_splits:
+                continue
+            for p, _ in reversed(c.var_splits[v]):  # outer to inner
+                if c.split_atom[(v, p)] not in elsewhere:
+                    break
+                atoms.add(c.split_atom[(v, p)])
+        if not atoms:
             continue
-        atoms = OrderedSet(a for v in vs for a in c.atoms_of(v))
-        levels: dict[str, list[sympy.Symbol]] = {}
+
+        def selection(o: Member) -> list[Any] | None:
+            """o's reduce vars holding the atoms, as whole vars and outer runs
+            (var, place); None when the atoms sit inside a var's chain."""
+            sel: list[Any] = []
+            for u in o.reduce_vars:
+                if u not in o.var_splits:
+                    continue
+                places = [p for p, _ in reversed(o.var_splits[u])]
+                held = [p for p in places if o.split_atom[(u, p)] in atoms]
+                if not held:
+                    continue
+                if held != places[: len(held)]:
+                    return None
+                sel.append(u if len(held) == len(places) else (u, held[-1]))
+            return sel
+
+        levels: dict[str, Any] = {}
         for o in members:
             if not o.is_reduction:
                 continue
-            us = [
-                u
-                for u in o.reduce_vars
-                if u in o.var_splits and atoms & OrderedSet(o.atoms_of(u))
-            ]
-            if us:
-                levels[o.name] = us
-        if not all(splittable(by[n].rtype) for n in levels):
+            sel = selection(o)
+            if sel is None:
+                levels = {}
+                break
+            if sel:
+                levels[o.name] = sel
+        if not levels or not all(splittable(by[n].rtype) for n in levels):
             continue
-        cand = Candidate(
-            "grid_reduce", tuple(levels), tuple(atoms), None, None, dict(levels)
-        )
+        cand = Candidate("grid_reduce", tuple(levels), tuple(atoms), None, None, levels)
         if cand not in out:
             out.append(cand)
     return out
@@ -1358,19 +1403,46 @@ def _held_candidates(
         # heads x D, or a program per token and head holding D)
         sms = DeviceProperties.create(m.snode.get_device()).multi_processor_count
         target = max(min_programs, 4 * sms)
-        programs = 1
-        for j, r in enumerate(ranges):
-            programs *= r
-            if programs < target:
-                continue
-            held = {(m.name, i): ranges[i] for i in range(j + 1, len(ranges))}
-            if not held:
-                chunk = held_chunk(r, m.snode.get_device(), min_programs)
-                if chunk is None:
+        # the cuts, outermost first: a var's places (where another member's
+        # access split it in unify: a joined var keeps its boundaries there,
+        # not in its shape) ahead of the var's end
+        numel = math.prod(ranges)
+        for j, (v, r) in enumerate(zip(m.iter_vars, ranges)):
+            behind = {(m.name, i): ranges[i] for i in range(j + 1, len(ranges))}
+            places = OrderedSet(
+                sv.optimization_hint(p) for p, _ in m.var_splits.get(v, [])
+            )
+            cuts = [
+                {(m.name, j): p, **behind}
+                for p in sorted(places, reverse=True)
+                if 1 < p < r and r % p == 0
+            ]
+            cuts.append(behind)
+            for held in cuts:
+                rows = math.prod(held.values()) if held else 1
+                if numel // rows < target:
+                    continue
+                if not held:
+                    # the last var cut into (programs, rows), bracketing each
+                    # program target the holds aim at (the chunk's sixteen per
+                    # SM, the suffix hold's four, the tile hold's two waves):
+                    # a joined var has no var boundary for a tile to stop at
+                    device = m.snode.get_device()
+                    wants = (None, target, 2 * persistent_programs(device))
+                    for want in wants:
+                        chunk = held_chunk(r, device, min_programs, want)
+                        if chunk is None:
+                            continue
+                        for c in (chunk, 2 * chunk):
+                            if (
+                                r % c == 0
+                                and r // c >= min_programs
+                                and {(m.name, j): c} not in out
+                            ):
+                                out.append({(m.name, j): c})
                     break
-                held = {(m.name, j): chunk}
-            if held not in out:
-                out.append(held)
+                if held not in out:
+                    out.append(held)
         log.debug("held: %s ranges %s -> %s", m.name, ranges, out[-2:])
     return out
 
@@ -1417,13 +1489,15 @@ def _tiled_hold(
 PARTITION_PROPOSER: Callable[[list[Any]], dict[str, dict[Any, Partition]]] | None = None
 
 
-def held_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int | None:
+def held_chunk(
+    rows: int, device: torch.device, min_programs: int = 1, want: int | None = None
+) -> int | None:
     """Rows per program for the held move: a power of two dividing `rows`
-    that leaves about sixteen programs per SM (a streaming pointwise lane
-    wants a few waves of programs, a replicated member wants few programs),
-    at least 256 and at least `min_programs` programs."""
+    that leaves about `want` programs, sixteen per SM by default (a streaming
+    pointwise lane wants a few waves of programs, a replicated member wants
+    few programs), at least 256 and at least `min_programs` programs."""
     sms = DeviceProperties.create(device).multi_processor_count
-    chunk = 1 << max(0, (rows // max(16 * sms, min_programs)).bit_length() - 1)
+    chunk = 1 << max(0, (rows // max(want or 16 * sms, min_programs)).bit_length() - 1)
     while chunk >= 256 and rows % chunk:
         chunk //= 2
     if chunk < 256 or rows // chunk < min_programs:
@@ -3300,6 +3374,31 @@ def _dep_bytes(node: BaseSchedulerNode) -> tuple[dict[str, int], dict[str, int]]
     return reads, writes
 
 
+def _fold_offsets(line: str) -> str:
+    """An index expression's top-level constant term reduced modulo 128
+    elements: a tower's slice of a shared buffer differs from the next
+    tower's by its offset alone (oba_optout 003: 176 pairs of one shape,
+    keyed apart by `+ 512` against `+ 1024`), and the decision reads an
+    offset only through its alignment, which 128 elements preserve for
+    every element size up to 128 bytes. Constants under a function
+    (ModularIndexing's modulus, a FloorDiv's divisor) are sizes and stay."""
+    name, _, rhs = line.partition(" = ")
+    if not rhs:
+        return line
+    terms, depth, start = [], 0, 0
+    for i, ch in enumerate(rhs):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and rhs.startswith(" + ", i):
+            terms.append(rhs[start:i])
+            start = i + 3
+    terms.append(rhs[start:])
+    folded = [str(int(t) % 128) if t.strip().isdigit() else t for t in terms]
+    return f"{name} = {' + '.join(folded)}"
+
+
 def _pair_key(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
@@ -3333,7 +3432,11 @@ def _pair_key(
         if text_key not in cache:
             cache[text_key] = body.debug_str()
         bodies.append(cache[text_key])
-    text = "\n".join(bodies)
+    text = "\n".join(
+        _fold_offsets(line) if line.startswith("index") else line
+        for body in bodies
+        for line in body.split("\n")
+    )
     names: list[str] = []
     for s in snodes:
         for d in list(s.read_writes.reads) + list(s.read_writes.writes):
@@ -3460,9 +3563,15 @@ def try_fuse(
         )
         return None
     result = _try_fuse(scheduler, a, b, cache, finalizes, members, absorbed, pending)
-    if result is None and key is not None:
-        memo[key] = (f"{a.get_name()} + {b.get_name()}", cache.pop("last_why", ""))
+    why = cache.pop("last_why", "")
+    # a decline that reads an access's absolute offset (a read past an
+    # atom's extent, a negative offset) is the pair's own, not its shape's
+    if result is None and key is not None and not OFFSET_DECLINES.search(why):
+        memo[key] = (f"{a.get_name()} + {b.get_name()}", why)
     return result
+
+
+OFFSET_DECLINES = re.compile(r"past atom|negative offset")
 
 
 def _try_fuse(
@@ -3603,6 +3712,19 @@ def _fuse_post_pass(
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
+    # a pair declined in one scan is declined in the next while both nodes
+    # are the same objects and their members' pending finalizes the same:
+    # a taken fusion replaces its two nodes and leaves every other pair as
+    # it was (TODO.md 5: the scan restarts after each fusion; ig_stories's
+    # 9 fusions re-planned 230 pairs for 67 distinct ones)
+    tried: OrderedSet[tuple[Any, ...]] = OrderedSet()
+
+    def pair_id(a: BaseSchedulerNode, b: BaseSchedulerNode) -> tuple[Any, ...]:
+        pending = tuple(
+            f.get_name() for n in (a, b) for s in _members(n) if (f := finalizes.get(s))
+        )
+        return (id(a), id(b), pending)
+
     fused_any = False
     changed = True
     while changed:
@@ -3631,8 +3753,12 @@ def _fuse_post_pass(
                     scheduler, a, b, absorbable
                 ):
                     continue
+                key = pair_id(a, b)
+                if key in tried:
+                    continue
                 result = try_fuse(scheduler, a, b, cache, finalizes)
                 if result is None:
+                    tried.add(key)
                     continue
                 plan, absorbed = result
                 # the sides' facts from their own Programs, for the record
@@ -4102,10 +4228,24 @@ def _grid_reduced_vars(plan: Plan) -> dict[str, Any]:
                 full.append(v)
             elif atoms and atoms[0] in m.grid_reduced:
                 outer = v
-        if full:
-            out[m.name] = full
+        lanes = plan.kernel.lane_reduced
+        runs: list[Any] = []  # (var, place): the var's atoms at places >= place
+        for v in m.reduce_vars + m.iter_vars:
+            if v in full or v not in m.var_splits:
+                continue
+            splits = list(reversed(m.var_splits[v]))  # outer to inner
+            run = [p for p, _ in splits if m.split_atom[(v, p)] in m.grid_reduced]
+            if (
+                run
+                and run == [p for p, _ in splits[: len(run)]]
+                and all(m.split_atom[(v, p)] in lanes for p in run)
+            ):
+                runs.append((v, run[-1]))
+        if full or runs:
+            # the lane spelling: whole vars and outer runs of joined vars
+            out[m.name] = [*full, *runs]
         elif outer is not None:
-            out[m.name] = outer
+            out[m.name] = outer  # the split spelling (a bare var)
     return out
 
 
