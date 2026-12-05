@@ -960,9 +960,9 @@ def plan_kernel(
     held: dict[tuple[str, int], int] | None = None,
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
     retile: bool = False,
+    window: bool = False,
     generalized: bool = False,
     frozen: dict[str, Any] | None = None,
-    window: bool = False,
     baseline_programs: int | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
