@@ -1005,6 +1005,52 @@ def _flat_runs(
     return [r for r in runs if len(r) > 1]
 
 
+def _joined_trees(
+    kernel: Kernel,
+    tpaths: list[list[str]],
+    levels: list[str],
+    digits: dict[str, list[str]],
+    sizes: dict[str, sympy.Expr],
+    group: list[str],
+    roles: dict[str, str],
+) -> list[tuple[str, list[str]]]:
+    """The reduce trees that share one tree (the minimal-rank join), as
+    (kept tree, the trees joined into it): of one static extent and one
+    role, under the same enclosing levels, and apart from every tree already
+    in the join (no member iterates atoms of both and no path holds both, so
+    no value of the kernel spans the two). A tree of the lane's group is the
+    kept one (`levels` has the lane first); grid-reduced and partitioned
+    atoms keep their own tree."""
+    keep = OrderedSet([*kernel.finalize, *kernel.pieces])
+    atoms = {t: OrderedSet(digits.get(t, [t])) for t in levels}
+    outer = {
+        t: OrderedSet(b for p in tpaths if t in p for b in p[: p.index(t)])
+        for t in levels
+    }
+
+    def apart(s: str, t: str) -> bool:
+        for m in kernel.members:
+            used = OrderedSet([*m.parallel, *m.reduced])
+            if used & atoms[s] and used & atoms[t]:
+                return False
+        return not any(s in p and t in p for p in tpaths)
+
+    def alike(s: str, t: str) -> bool:
+        return sizes[s] == sizes[t] and roles[s] == roles[t] and outer[s] == outer[t]
+
+    axes: list[list[str]] = []
+    for t in sorted(levels, key=lambda t: t not in group):
+        if not sizes[t].is_Integer or atoms[t] & keep:
+            continue
+        for axis in axes:
+            if alike(axis[0], t) and all(apart(s, t) for s in axis):
+                axis.append(t)
+                break
+        else:
+            axes.append([t])
+    return [(axis[0], axis[1:]) for axis in axes if len(axis) > 1]
+
+
 def _level_roles(
     levels: list[str],
     nests: list[tuple[list[str], int, int]],
@@ -1202,6 +1248,25 @@ def _realize_generalized_levels(
         nests.append((tpath, nest_live, chunk))
 
     roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, sizes)
+    # the minimal-rank join: sibling trees of one static extent that no member
+    # iterates together share a tree (no value spans two of them, so each
+    # one's loop or tile is its own statement over the same dim). The lane's
+    # tree and its group's keep their names, and every tree keeps its role:
+    # a join the roles do not survive is not made
+    joined: dict[str, list[str]] = {}  # tree -> the trees that share it
+    if config.triton.schedule_tree_join_levels:
+        args = (kernel, tpaths, levels, digits, sizes, group, roles_atom)
+        joins = dict(_joined_trees(*args))
+        onto = {t: tree for tree, others in joins.items() for t in others}
+        jpaths = [list(OrderedSet(onto.get(t, t) for t in p)) for p in tpaths]
+        jnests = [(p, live, chunk) for p, (_, live, chunk) in zip(jpaths, nests)]
+        jlevels = [t for t in levels if t not in onto]
+        jroles = _level_roles(jlevels, jnests, lane_atom, grid_floor, sizes)
+        if all(jroles[onto.get(t, t)] == r for t, r in roles_atom.items()):
+            joined, levels, roles_atom = joins, jlevels, jroles
+            tpaths, nests = jpaths, jnests
+            for t, tree in onto.items():
+                tree_of.update(dict.fromkeys(digits.get(t, [t]), tree))
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
@@ -1260,11 +1325,12 @@ def _realize_generalized_levels(
     # of the digits inside it
     slots: Slots = {}
     for tree, p in list(r_prefix.items()):
-        divisor = sympy.S.One
-        for a in reversed(digits.get(tree, [tree])):
-            r_prefix[a] = p
-            slots[a] = (p, divisor, kernel.sizes[a])
-            divisor = divisor * kernel.sizes[a]
+        for part in [tree, *joined.get(tree, [])]:
+            divisor = sympy.S.One
+            for a in reversed(digits.get(part, [part])):
+                r_prefix[a] = p
+                slots[a] = (p, divisor, kernel.sizes[a])
+                divisor = divisor * kernel.sizes[a]
     roles = {r_prefix[a]: r for a, r in roles_atom.items()}
     persistent = n_r > 0 and all(r == "tile" for r in roles.values())
     any_tile = any(r == "tile" for r in roles.values())

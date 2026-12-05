@@ -5067,6 +5067,73 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("r3_numel", on)
         self.assertNotRegex(on, r"r\d_index (//|%)")
 
+    def _join_off_and_on(self, persistent):
+        """A cross entropy's backward by hand: the valid count, the one-hot
+        gradient's row sum and the log_softmax each reduce 1536 under a loop
+        level of their own, and none iterates two of them. Forced with the
+        minimal-rank join off, then on; numerics against eager for both.
+        Returns each compile's (reduce trees, kernel source)."""
+
+        def fn(x, a, b):
+            n, c = x.shape
+            labels = torch.arange(n, device=x.device)
+            valid = labels != -100
+            count = valid.sum()
+            g = torch.where(valid, (a + b) * 0.1 / count.to(torch.float32), 0.0)
+            lab = torch.where(valid, labels, 0)
+            classes = torch.arange(c, device=x.device)
+            go = torch.where(lab[:, None] == classes[None, :], -1.0, 0.0) * g[:, None]
+            lsm = torch.log_softmax(x, -1)
+            return go - lsm.exp() * go.sum(-1, keepdim=True), count
+
+        args = (
+            torch.randn(1536, 1536, device=GPU_TYPE),
+            torch.randn((), device=GPU_TYPE),
+            torch.randn((), device=GPU_TYPE),
+        )
+        ref = fn(*args)
+        res = []
+        for join in (False, True):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            patch = {
+                "triton.schedule_tree_join_levels": join,
+                "triton.schedule_tree_mode": "additive",
+                "triton.persistent_reductions": persistent,
+                "compile_threads": 1,
+            }
+            with (
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                inductor_config.patch(patch),
+            ):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, *args)
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertEqual(len(fused), 1, [r.nodes for r in fusion.shadow_log])
+            self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
+            trees = [d["name"] for d in fused[0].dims if d["kind"] != "grid"]
+            res.append((trees, next(c for c in codes if fused[0].kernel_name in c)))
+        return res
+
+    def test_sibling_tiles_join_one_tree(self):
+        # three tiles of 1536 that are never live together: one tree, so the
+        # kernel's tensors are rank 2 where they were rank 4
+        (trees, _), (jtrees, on) = self._join_off_and_on(True)
+        self.assertEqual(trees, ["r1_", "r2_", "r0_"])
+        self.assertEqual(jtrees, ["r0_"])
+        self.assertIn("persistent_reduction", on)
+        self.assertNotIn("r1_numel", on)
+
+    def test_sibling_loops_join_one_tree(self):
+        # the same levels as loops: each keeps its own loop statement (the
+        # log_softmax has two), all over the one tree
+        (trees, off), (jtrees, on) = self._join_off_and_on(False)
+        self.assertEqual(trees, ["r1_", "r2_", "r0_"])
+        self.assertEqual(jtrees, ["r0_"])
+        loops = "for r0_offset in tl.range(0, r0_numel, R0_BLOCK)"
+        self.assertEqual((off.count(loops), on.count(loops)), (2, 4))
+        self.assertNotIn("r1_offset", on)
+
     def test_node_form_declines_without_chunked_grid_dim(self):
         # integration's after-sweep: eleven BB repros raised StopIteration in
         # _take_node_form, which opened with next(g for g in real.grid if
@@ -10695,6 +10762,75 @@ class TestFlatRuns(TestCase):
         members = [(three, [], three), ([], three, three)]
         self.assertEqual(self._runs(members, skip=["a"]), [["b", "c"]])
         self.assertEqual(self._runs(members, skip=["b"]), [])
+
+
+class TestJoinedTrees(TestCase):
+    """realization._joined_trees: sibling reduce trees share one tree when
+    they have one static extent and no member iterates two of them."""
+
+    def _joined(self, members, sizes, digits=None, group=(), kept=(), loops=()):
+        ms = [
+            types.SimpleNamespace(name=f"m{i}", parallel=par, reduced=red)
+            for i, (par, red, _) in enumerate(members)
+        ]
+        kernel = types.SimpleNamespace(members=ms, finalize=list(kept), pieces={})
+        sizes = {a: sympy.sympify(n) for a, n in sizes.items()}
+        digits = digits or {}
+        tree_of = {a: tree for tree, ds in digits.items() for a in ds}
+        tpaths = [
+            list(OrderedSet(tree_of.get(a, a) for a in path)) for _, _, path in members
+        ]
+        levels = list(OrderedSet(t for p in tpaths for t in p))
+        roles = {t: "seq" if t in loops else "tile" for t in levels}
+        args = (kernel, tpaths, levels, digits, sizes, list(group), roles)
+        return realization._joined_trees(*args)
+
+    def test_equal_siblings_share_a_tree(self):
+        # three reductions of three inputs under one grid atom
+        members = [(["g"], [a], [a]) for a in "abc"]
+        sizes = {"a": 64, "b": 64, "c": 64}
+        self.assertEqual(self._joined(members, sizes), [("a", ["b", "c"])])
+        # the lane's group names the shared tree
+        self.assertEqual(self._joined(members, sizes, group=["c"]), [("c", ["a", "b"])])
+
+    def test_unequal_or_symbolic_extents_keep_their_trees(self):
+        members = [(["g"], [a], [a]) for a in "abc"]
+        self.assertEqual(
+            self._joined(members, {"a": 64, "b": 32, "c": 64}), [("a", ["c"])]
+        )
+        s = sympy.Symbol("s0", integer=True, positive=True)
+        self.assertEqual(self._joined(members, {"a": s, "b": s, "c": 64}), [])
+
+    def test_a_tile_and_a_loop_keep_their_trees(self):
+        members = [(["g"], [a], [a]) for a in "abc"]
+        sizes = {"a": 64, "b": 64, "c": 64}
+        self.assertEqual(self._joined(members, sizes, loops="b"), [("a", ["c"])])
+        self.assertEqual(self._joined(members, sizes, loops="abc"), [("a", ["b", "c"])])
+
+    def test_levels_a_member_iterates_together_keep_their_trees(self):
+        # the second member reduces b under a's loop: a value spans both.
+        # The sibling c is apart from either and joins the one at its depth;
+        # d, under c's loop, is a sibling of b only under another loop
+        members = [
+            (["g", "a"], [], ["a"]),
+            (["g", "a"], ["b"], ["a", "b"]),
+            (["g"], ["c"], ["c"]),
+            (["g"], ["c", "d"], ["c", "d"]),
+        ]
+        sizes = {"a": 64, "b": 64, "c": 64, "d": 64}
+        self.assertEqual(self._joined(members, sizes), [("a", ["c"])])
+
+    def test_flat_trees_and_grid_reduced_atoms(self):
+        # a flat tree (digits a, b; sizes holds the tree's extent) joins a
+        # sibling of the product, not of its inner digit; a grid-reduced atom
+        # keeps its own tree
+        members = [(["g"], ["a", "b"], ["a", "b"]), (["g"], ["c"], ["c"])]
+        digits = {"b": ["a", "b"]}
+        sizes = {"a": 8, "b": 512, "c": 64}
+        self.assertEqual(self._joined(members, sizes, digits), [])
+        sizes = {"a": 8, "b": 512, "c": 512}
+        self.assertEqual(self._joined(members, sizes, digits), [("b", ["c"])])
+        self.assertEqual(self._joined(members, sizes, digits, kept=["c"]), [])
 
 
 class TestInvariants(TestCase):

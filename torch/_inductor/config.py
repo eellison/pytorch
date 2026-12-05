@@ -2485,6 +2485,12 @@ class triton:
     schedule_tree_flatten_levels: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_FLATTEN_LEVELS", "0") == "1"
     )
+    # The minimal-rank join: sibling loop levels of one static extent that no
+    # member iterates together share one reduce tree (their loops or tiles
+    # are separate statements over the same dim) instead of a tree each.
+    schedule_tree_join_levels: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_JOIN_LEVELS", "0") == "1"
+    )
     # Keep a ShadowRecord (with its lowered Program) per tree decision in
     # schedule_tree.fusion.shadow_log, for the census, the catalog and the
     # tests. Off, a compile retains no IR.
