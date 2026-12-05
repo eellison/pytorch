@@ -42,7 +42,7 @@ from ..scheduler import (
 )
 from ..utils import Placeholder, sympy_product
 from ..virtualized import V
-from . import cost, invariants
+from . import cost, dataset, invariants
 from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
@@ -1969,6 +1969,9 @@ class Timing:
     # the input slots re-written before each replay (0: no rewrite, the
     # signatures did not parse or the sequence reads nothing)
     rewrite_inputs: int = 0
+    # the replay's raw samples (ms, in order) behind `ms`, their median; []
+    # when the time is do_bench's or a mocked timer's
+    samples: list[float] = dataclasses.field(default_factory=list)
 
 
 def _as_timing(res: Any) -> Timing:
@@ -2245,6 +2248,11 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     # signature): the state a producer in the graph writes just before the
     # region runs, re-written before every timed replay
     inputs: list[int] = []
+    # the slots a kernel writes, and the inputs no earlier kernel of the
+    # sequence wrote (the region's own): what a numerics comparison of two
+    # sequences shares by buffer name and compares
+    outputs: list[int] = []
+    external: list[int] = []
     for l in launches:
         m = re.search(r"def [\w.]+\((.*?)\):", l.src, re.DOTALL)
         if m is None:
@@ -2263,14 +2271,24 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
             else []
         )
         for sig, name in zip(names, l.args):
-            if sig.startswith(("in_ptr", "in_out_ptr")) and slots[name] not in inputs:
-                inputs.append(slots[name])
+            slot = slots[name]
+            if sig.startswith(("in_ptr", "in_out_ptr")):
+                if slot not in inputs:
+                    inputs.append(slot)
+                if slot not in outputs and slot not in external:
+                    external.append(slot)
+            if sig.startswith(("out_ptr", "in_out_ptr")) and slot not in outputs:
+                outputs.append(slot)
+    names_of = {str(n): i for n, i in slots.items()}
     body = [
         "",
         "",
         "SNAP = {}",
         f"RESET = {bool(restored or zeroed)}",
         f"INPUTS = {inputs}",
+        f"OUTPUTS = {outputs}",
+        f"EXTERNAL = {external}",
+        f"NAMES = {names_of!r}",
         "",
         "",
         "def get_args():",
@@ -2358,9 +2376,28 @@ def _kernel_stats(autotuners: list[Any]) -> list[dict[str, Any]]:
                 "n_regs": getattr(l, "n_regs", None),
                 "n_spills": getattr(l, "n_spills", None),
                 "size_hints": getattr(at, "size_hints", None),
+                # the dataset's joins: the kernel's config rows (kernel_key)
+                # and the compiled binary (Triton's cache key)
+                "kernel_key": dataset.kernel_key(
+                    getattr(getattr(at, "fn", None), "src", "") or ""
+                ),
+                "cache_hash": getattr(l, "cache_hash", None),
+                "shared": getattr(l, "shared", None),
+                # 1 once the kernel is tuned: the config above is the one run
+                "n_launchers": len(launchers),
             }
         )
     return out
+
+
+def _timed_kernels(autotuners: list[Any]) -> list[dict[str, Any]]:
+    """_kernel_stats for a Timing; with the dataset sink, each kernel also
+    writes its "tuned" row and carries its autotuner's id there."""
+    kernels = _kernel_stats(autotuners)
+    if dataset.sink():
+        for k, at in zip(kernels, autotuners):
+            k["tuner"] = dataset.record_tuned(at)
+    return kernels
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2416,9 +2453,10 @@ def _replay_ms(
     reset: Callable[..., Any] | None,
     device: torch.device,
     reps: int,
-) -> float:
+) -> list[float]:
     """The sequence's GPU time: `call` captured once in a CUDA graph after a
-    warmup and replayed under events, the median of `reps`. Before every
+    warmup and replayed under events, `reps` samples in order (the caller
+    takes the median; the record keeps them all). Before every
     replay, outside the events, the mutated state is put back (`reset`) and
     the region's inputs are re-written from a snapshot (`rewrite`: the
     producer's write the graph runs behind). Events around the Python
@@ -2428,8 +2466,6 @@ def _replay_ms(
     0.93-1.00x by replay, the graph unchanged); the replay has no host
     enqueue in the sample. Raises when the sequence does not capture: the
     caller falls back to do_bench."""
-    import statistics
-
     srcs = mod.snapshot(args) if hasattr(mod, "snapshot") else []
 
     def pre() -> None:
@@ -2460,7 +2496,7 @@ def _replay_ms(
         end.record()
         torch.cuda.synchronize(device)
         samples.append(start.elapsed_time(end))
-    return statistics.median(samples)
+    return samples
 
 
 def _time_sequence(
@@ -2483,14 +2519,22 @@ def _time_sequence(
     hints + function text), so the final codegen of the same kernel, in
     this process or its compile workers, runs the config that was measured
     instead of autotuning again."""
+    import statistics
+
     from torch._dynamo.device_interface import get_interface_for_device
 
     from ..codecache import PyCodeCache
     from ..runtime.benchmarking import benchmarker
-    from ..runtime.triton_heuristics import generate_lookup_hash_from_source_code
+    from ..runtime.triton_heuristics import (
+        CachingAutotuner,
+        generate_lookup_hash_from_source_code,
+    )
 
+    if dataset.sink():
+        dataset.install(CachingAutotuner)
     iface = get_interface_for_device(device.type)
     index = device.index if device.index is not None else iface.current_device()
+    samples: list[float] = []
     try:
         with iface.device(index), V.graph.set_current_device(device):
             mod = PyCodeCache.load(_sequence_source(launches, device))
@@ -2521,7 +2565,8 @@ def _time_sequence(
                 """GPU time of the sequence: the replay, else do_bench (a
                 sequence that does not capture: a device without graphs, an
                 unsupported op), the restore's own cost taken out there."""
-                nonlocal instrument, fallback_reason
+                nonlocal instrument, fallback_reason, samples
+                samples = []
                 # the replay is for the sequence modules this file generates
                 # (they carry INPUTS / snapshot / rewrite); any other callable
                 # (a test's host-side fake) is timed as before
@@ -2531,9 +2576,9 @@ def _time_sequence(
                     fallback_reason = "not a generated sequence module"
                 else:
                     try:
-                        ms = _replay_ms(mod, args, reset, device, reps)
+                        samples = _replay_ms(mod, args, reset, device, reps)
                         instrument = "graph_replay"
-                        return ms
+                        return statistics.median(samples)
                     except Exception as e:
                         if _poisons_context(e):
                             raise
@@ -2580,10 +2625,11 @@ def _time_sequence(
                         screen,
                         _max_spills(autotuners),
                         aborted=True,
-                        kernels=_kernel_stats(autotuners),
+                        kernels=_timed_kernels(autotuners),
                         instrument=instrument,
                         fallback_reason=fallback_reason,
                         rewrite_inputs=n_inputs,
+                        samples=samples,
                     )
             run()  # compiles and autotunes the survivors
             iface.synchronize(index)
@@ -2612,11 +2658,107 @@ def _time_sequence(
     return Timing(
         ms,
         _max_spills(autotuners),
-        kernels=_kernel_stats(autotuners),
+        kernels=_timed_kernels(autotuners),
         instrument=instrument,
         fallback_reason=fallback_reason,
         rewrite_inputs=n_inputs,
+        samples=samples,
     )
+
+
+NUMERICS_RTOL = NUMERICS_ATOL = 1e-2
+
+
+def _sequence_numerics(
+    base: list[Launch], other: list[Launch], device: torch.device, timed: Timing
+) -> dict[str, Any]:
+    """`other`'s outputs against `base`'s on the same inputs, run on the very
+    modules the two were timed in (PyCodeCache serves the timed module: each
+    kernel at its autotuned config, the compiled binary the time is of; the
+    record says whether the configs and binaries still equal `timed`'s).
+    `other`'s buffers take `base`'s values by buffer name before either
+    runs; the buffers both sequences write are compared by name: allclose at
+    NUMERICS_RTOL / NUMERICS_ATOL, and the worst absolute and relative
+    (over the reference's largest magnitude) errors for a reader with its
+    own threshold. `unmatched_inputs` names inputs of `other` that `base`
+    does not have (their data differs: a mismatch then proves nothing)."""
+    from torch._dynamo.device_interface import get_interface_for_device
+
+    from ..codecache import PyCodeCache
+
+    iface = get_interface_for_device(device.type)
+    index = device.index if device.index is not None else iface.current_device()
+    out: dict[str, Any] = {"rtol": NUMERICS_RTOL, "atol": NUMERICS_ATOL}
+    try:
+        with iface.device(index), V.graph.set_current_device(device):
+            mb = PyCodeCache.load(_sequence_source(base, device))
+            mo = PyCodeCache.load(_sequence_source(other, device))
+            ab, ao = mb.get_args(), mo.get_args()
+            nb, no = mb.NAMES, mo.NAMES
+            same = [
+                n
+                for n in no
+                if n in nb
+                and ab[nb[n]].shape == ao[no[n]].shape
+                and ab[nb[n]].dtype == ao[no[n]].dtype
+            ]
+            for n in same:
+                ao[no[n]].copy_(ab[nb[n]])
+            mb.call(ab)
+            mo.call(ao)
+            iface.synchronize(index)
+            rows = []
+            for n in same:
+                if nb[n] not in mb.OUTPUTS or no[n] not in mo.OUTPUTS:
+                    continue
+                x, y = ao[no[n]], ab[nb[n]]
+                if x.is_complex():
+                    x, y = torch.view_as_real(x), torch.view_as_real(y)
+                x, y = x.double(), y.double()
+                diff = float((x - y).abs().nan_to_num(0).max()) if x.numel() else 0.0
+                ref = float(y.abs().nan_to_num(0).max()) if y.numel() else 0.0
+                rows.append(
+                    {
+                        "name": n,
+                        "numel": x.numel(),
+                        "ok": bool(
+                            torch.allclose(
+                                x,
+                                y,
+                                rtol=NUMERICS_RTOL,
+                                atol=NUMERICS_ATOL,
+                                equal_nan=True,
+                            )
+                        ),
+                        "max_abs": diff,
+                        "max_rel": diff / max(ref, 1e-30),
+                    }
+                )
+            kernels = _kernel_stats(
+                [getattr(mo, f"triton_{i}") for i in range(len(other))]
+            )
+    except Exception as e:
+        if _poisons_context(e):
+            raise
+        return {**out, "status": "error", "error": _internal_text(e)[:300]}
+    facts = lambda ks: [(k.get("config_dict"), k.get("cache_hash")) for k in ks]  # noqa: E731
+    out.update(
+        status="no common outputs"
+        if not rows
+        else ("ok" if all(r["ok"] for r in rows) else "mismatch"),
+        outputs=rows,
+        max_abs=max((r["max_abs"] for r in rows), default=None),
+        max_rel=max((r["max_rel"] for r in rows), default=None),
+        unmatched_inputs=[n for n in no if no[n] in mo.EXTERNAL and n not in same],
+        only_other=[
+            n
+            for n in no
+            if no[n] in mo.OUTPUTS and (n not in same or nb[n] not in mb.OUTPUTS)
+        ],
+        kernels=kernels,
+        same_binary=facts(kernels) == facts(timed.kernels),
+    )
+    return out
 
 
 def _max_spills(autotuners: list[Any]) -> int:
@@ -2674,6 +2816,18 @@ def arbitrate(
         a.name: row_key(a.launches) for a in alternatives
     }  # the record's row keys
     st["offered"] += len(alternatives)
+    extra: dict[str, Any] = {}
+    if dataset.sink():
+        nodes = getattr(scheduler, "name_to_fused_node", {})
+        extra = {
+            "sources": {
+                a.name: dataset.put_source(_sequence_source(a.launches, device))
+                for a in alternatives
+            },
+            "ir": [nodes[n].debug_str() for n in region or [] if n in nodes],
+            "device_index": device.index,
+            "device_before": dataset.device_state(device.index),
+        }
 
     def declined(why: str, disposition: str) -> Arbitration:
         log.debug("schedule_tree: %s", why)
@@ -2691,6 +2845,7 @@ def arbitrate(
             audit=audit,
             keys=hashes,
             region=region,
+            extra=extra,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2759,6 +2914,7 @@ def arbitrate(
             audit=audit,
             keys=hashes,
             region=region,
+            extra=extra,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2796,6 +2952,7 @@ def arbitrate(
             audit=audit,
             keys=hashes,
             region=region,
+            extra=extra,
         )
         st["wall_s"] += time.time() - t_start
         times = {n: t.ms for n, t in timings.items()}
@@ -2811,12 +2968,23 @@ def arbitrate(
         a for a in eligible if timings[a.name].ms <= best * (1 + ARBITER_NOISE)
     )
     unstable = ""
-    if chosen is not default:
+    # the candidate dataset brackets every decision the replay timed (the
+    # record keeps both of the default's sample sets), whoever won
+    record_all = _record_all() and bool(timings[default.name].samples)
+    if chosen is not default or record_all:
         # bracket: the default once more after the candidates; a baseline
         # that moved beyond the noise names interference, and stands
         again_t = _as_timing(_time_sequence(scheduler, default.launches, device, None))
         again = again_t.ms
-        if again_t.instrument != "graph_replay" and again != float("inf"):
+        extra["bracket"] = {
+            "time_ms": again,
+            "samples": again_t.samples,
+            "instrument": again_t.instrument,
+            "failed": again_t.failed,
+        }
+        if chosen is default:
+            pass
+        elif again_t.instrument != "graph_replay" and again != float("inf"):
             unstable = f"{default.name} re-timed without the replay ({again_t.fallback_reason or 'do_bench'}): unmeasurable, it stands"
             chosen = default
         elif again == float("inf") or abs(again - t_default) > ARBITER_NOISE * min(
@@ -2824,6 +2992,16 @@ def arbitrate(
         ):
             unstable = f"{default.name} re-timed {again * 1e3:.1f} us against {t_default * 1e3:.1f}: unstable, it stands"
             chosen = default
+    if record_all:
+        # after every timing: each timed candidate's outputs against the
+        # default's, on the modules that were timed
+        extra["numerics"] = {
+            a.name: _sequence_numerics(
+                default.launches, a.launches, device, timings[a.name]
+            )
+            for a in eligible
+            if a is not default and timings[a.name].samples
+        }
     log.debug(
         "schedule_tree: arbiter: %d sequences timed of %d alternatives offered this graph, %d candidates pruned by the model",
         st["timed"],
@@ -2865,6 +3043,7 @@ def arbitrate(
         audit=audit,
         keys=hashes,
         region=region,
+        extra=extra,
     )
     st["wall_s"] += time.time() - t_start
     if unstable:
@@ -2890,6 +3069,7 @@ def _record_decision(
     audit: bool = False,
     keys: dict[str, str] | None = None,
     region: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """One structured record per arbitrated region, the feedback the model
     is tuned on (the arbiter is a safety net and a data source, not the
@@ -2908,7 +3088,41 @@ def _record_decision(
     spills: a ready root-cause list per sweep), the unsure terms and the
     compile's running totals. Written to trace_structured (artifact
     "schedule_tree_arbiter", one JSON line each) and, under
-    config.triton.schedule_tree_arbiter_log, appended to that file."""
+    config.triton.schedule_tree_arbiter_log, appended to that file; under
+    the dataset's sink also a row of its "decisions" (dataset.py), with
+    `extra`'s fields: each alternative's stored sequence module, the
+    region's IR, the device's state before and after. `decision_id` names
+    the decision across runs of one graph (compile id, graph, region node
+    names); an alternative is `decision_id:key`. Each alternative has one
+    `outcome`: timed, censored (the screen cut it), failed, unmeasurable
+    (no replay), not timed (budget); its raw samples; and, in the candidate
+    dataset, its numerics against the default (_sequence_numerics)."""
+    import json
+
+    from torch._guards import CompileContext
+
+    from ..codecache import code_hash
+
+    extra = dict(extra or {})
+    numerics = extra.pop("numerics", {})
+    sources = extra.pop("sources", {})
+    device_index = extra.pop("device_index", None)
+    graph_id = [
+        str(CompileContext.current_compile_id()),
+        str(getattr(V.graph, "name", "")),
+    ]
+    decision_id = code_hash(json.dumps([graph_id, list(region or [])]))
+
+    def outcome(a: Alternative) -> str:
+        t = timings.get(a.name)
+        if a not in admitted or t is None:
+            return "not timed"
+        if t.failed or t.ms == float("inf"):
+            return "failed"
+        if t.aborted:
+            return "censored"
+        return "timed" if t.instrument == "graph_replay" else "unmeasurable"
+
     default = alternatives[0]
     model = next((a for a in alternatives[1:] if a.verdict == "take"), default)
     times = {n: t.ms for n, t in timings.items()}
@@ -2986,6 +3200,8 @@ def _record_decision(
         # the region's node names: the dataset's stable decision id (joined by
         # name, not by position: Astra a_weekend15 (1))
         "region": list(region) if region else None,
+        "decision_id": decision_id,
+        "graph": graph_id,
         "default": default.name,
         "model_choice": model.name,
         "chosen": chosen.name if chosen is not None else None,
@@ -3019,14 +3235,24 @@ def _record_decision(
                 # the interpreter's facts of a tree alternative at the priced config
                 "key": keys.get(a.name) if keys else None,
                 "summary": a.describe.get("summary") if a.describe else None,
+                "alt_id": f"{decision_id}:{keys.get(a.name) if keys else None}",
+                "outcome": outcome(a),
+                "samples": timings[a.name].samples if a.name in timings else [],
+                "numerics": numerics.get(a.name),
+                "src": sources.get(a.name),
+                "describe": a.describe if sources else None,
             }
             for a in alternatives
         ],
+        **extra,
         "budget": {k: st[k] for k in ("spent", "timed", "offered", "pruned")},
         "wall_s": round(st["wall_s"], 2),
         "compile_totals": dict(tot),
     }
     _write_record(rec)
+    if dataset.sink():
+        after = dataset.device_state(device_index)
+        dataset.append("decisions", {**rec, "kind": "decisions", "device_after": after})
     for a in alternatives:
         if a.name in catastrophic:
             dump = {
@@ -3331,6 +3557,8 @@ def fusion_alternatives(
                     # the summary inside the attempt: the re-split partials'
                     # sizes, which undo() restores (Astra a_dataset.txt)
                     node_summary = _plan_summary(plan, rz, kc) if record_all else None
+                    emitted = record_all and plan.emitter is not None
+                    node_loopir = plan.emitter.p.text() if emitted else None
                 finally:
                     undo()
                 alts.append(
@@ -3346,6 +3574,7 @@ def fusion_alternatives(
                             kernel=plan.kernel.show(),
                             moves=list(plan.kernel.moves),
                             summary=node_summary,
+                            loopir=node_loopir,
                         ),
                     )
                 )
@@ -3387,6 +3616,9 @@ def fusion_alternatives(
                     kernel=plan.kernel.show(),
                     moves=list(plan.kernel.moves),
                     summary=_plan_summary(plan, rz, kc) if record_all else None,
+                    loopir=plan.emitter.p.text()
+                    if record_all and plan.emitter is not None
+                    else None,
                 ),
             )
         )
