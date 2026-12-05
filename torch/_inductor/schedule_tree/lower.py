@@ -65,10 +65,12 @@ from .loopir import (
 )
 from .realization import tensor_axes
 from .structure import (
+    Cmp,
     Kernel,
     Leaf as TreeLeaf,
     Loop as TreeLoop,
     Member,
+    normalize_index,
     splittable,
     storage_of,
 )
@@ -1893,6 +1895,20 @@ class Lowering:
         ranges = {ix.sym: ix.length for ix in self.prog.indices}
         if expr.free_symbols & OrderedSet(ranges):
             expr = V.graph.sizevars.simplify_with_ranges(expr, ranges)
+        # simplify_with_ranges proves a mod or division away only on numeric
+        # bounds; with a symbolic size the structure pass's normalizer does
+        # (the address legality proved, so the emitter prints that one). A
+        # parity kernel (Inductor's own grouping) keeps Inductor's spelling
+        syms = OrderedSet(ranges)
+        if self.real.inductor.generalized and any(
+            any(a.free_symbols - syms for a in f.args)
+            for f in expr.atoms(FloorDiv, ModularIndexing)
+        ):
+            full = {
+                ix.sym: ix.length if ix.length is not None else ix.dim.extent
+                for ix in self.prog.indices
+            }
+            expr = normalize_index(expr, full, syms, Cmp())
         return expr
 
     def run(self) -> Program:
@@ -1954,9 +1970,10 @@ class Lowering:
         """A var whose slots overrun its range would need a bound in a dim's
         mask; none arises (the split move's ragged chunk is the dim's own
         tail since Dim 6, measured over the census), so one declines."""
+        cmp = Cmp()
         for var, rng, ixs in leaf.vars:
             stride = sympy.Mul(*[ix.length for ix in ixs])
-            if not V.graph.sizevars.statically_known_equals(stride, rng):
+            if not cmp.eq(stride, rng):
                 slots = [f"{ix.name}[{ix.length}]" for ix in ixs]
                 raise NotImplementedError(
                     f"{leaf.name}: {var}[{rng}] overruns its slots {slots}"

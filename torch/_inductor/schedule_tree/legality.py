@@ -32,9 +32,9 @@ from __future__ import annotations
 import sympy
 
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
-from .structure import _norm_div, _size_expr, Cmp, Member
+from .structure import _size_expr, Cmp, Member, normalize_index
 
 
 def _split_sym(tag: str, v: sympy.Symbol, p: sympy.Expr) -> sympy.Symbol:
@@ -67,13 +67,8 @@ def in_splits(index: sympy.Expr, m: Member, tag: str, cmp: Cmp) -> sympy.Expr | 
                 out += _split_sym(tag, v, p) * cmp.div(p, lo)
         return out
 
-    index = sympy.sympify(index)
-    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
     vars_ = OrderedSet(m.vars)
-    index = index.replace(
-        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
-        lambda e: _norm_div(e, vars_, cmp),
-    )
+    index = normalize_index(index, m.ranges, vars_, cmp)
     rep = {}
     for f in index.atoms(sympy.Function):
         if not f.free_symbols & vars_:

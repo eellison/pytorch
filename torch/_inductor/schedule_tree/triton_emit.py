@@ -33,7 +33,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
 from .. import config, ir
-from ..codegen.common import ArgName, ConstexprArg, CSEVariable, DeferredLine
+from ..codegen.common import ArgName, ConstexprArg, CSEVariable, DeferredLine, SizeArg
 from ..codegen.simd import CantSplit, constant_repr, IterationRangesRoot
 from ..codegen.triton import (
     _ARG_ROOT_OPS,
@@ -46,7 +46,7 @@ from ..codegen.triton import (
     update_constant_dtype,
 )
 from ..codegen.triton_combo_kernel import ComboKernel
-from ..codegen.triton_utils import should_unwrap_unspec_arg
+from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
 from ..dependencies import MemoryDep, ReadWrites
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
@@ -86,7 +86,7 @@ from .loopir import (
     walk,
 )
 from .realization import tensor_axes
-from .structure import FINALIZE_OPS
+from .structure import Cmp, FINALIZE_OPS
 
 
 def _spans(v: Any, axis: int) -> bool:
@@ -546,6 +546,25 @@ class Adapter(TritonKernel):
             ]
         return argdefs, signature, mutated
 
+    def _implied_divisible(self, signature: list[Any]) -> tuple[int, ...]:
+        """Size args the shape env's guards already make multiples of 16 but
+        the sizevars cannot see: a view's x.view(s // 32, 32, ...) guards
+        s == 32*(s//32), never Mod(s, 32) == 0, so config_of leaves a
+        transposed store's stride ks0 unhinted. The tree's comparator proves
+        it; no guard is added. A parity kernel keeps Inductor's metadata."""
+        if self.parity:
+            return ()
+        sv, cmp = V.graph.sizevars, Cmp()
+        return tuple(
+            i
+            for i, arg in enumerate(signature)
+            if isinstance(arg, SizeArg)
+            and isinstance(arg.expr, sympy.Expr)
+            and arg.expr.free_symbols
+            and not sv.statically_known_multiple_of(arg.expr, 16)
+            and cmp.divides(16, arg.expr)
+        )
+
     def codegen_static_numels(self, code: IndentedBuffer) -> None:
         super().codegen_static_numels(code)
         for name, block in self._tile_constants().items():
@@ -565,6 +584,16 @@ class Adapter(TritonKernel):
         the runtime keeps its filters, floors, cache and rblock scaling. The
         list is `inductor_union_configs`, the one the cost model prices, so
         the model's candidates are the emitted ones by construction."""
+        extra = self._implied_divisible(signature)
+        if extra:
+            triton_meta["configs"] = [
+                config_of(
+                    signature,
+                    skip_cpp_wrapper_input_tensor_alignment=True,
+                    pointer_range_override=self.pointer_range_override(),
+                    divisible_by_16_extra=extra,
+                )
+            ]
         plan = self.real.inductor
         if plan.configs is None or not self.inside_reduction or self.fixed_config:
             return super().heuristics_decorator(

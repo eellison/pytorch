@@ -111,13 +111,14 @@ class Cmp:
         return None
 
     def norm(self, e: Any) -> sympy.Expr:
-        """Drop the `Max(1, x)` clamp Inductor puts on dynamic sizes when x is
-        provably at least 1 (the clamp is then the identity), so places,
+        """Exact size divisions in their integer spelling (canon_size), and
+        the `Max(1, x)` clamp Inductor puts on dynamic sizes dropped when x
+        is provably at least 1 (the clamp is then the identity), so places,
         strides and sizes spelled with and without it compare equal."""
         e = sympy.sympify(e)
-        return self._memo(("norm", e), lambda: self._norm(e))
+        return self._memo(("norm", e), lambda: self._drop_clamps(self.canon_size(e)))
 
-    def _norm(self, e: sympy.Expr) -> sympy.Expr:
+    def _drop_clamps(self, e: sympy.Expr) -> sympy.Expr:
         def is_max1(f: Any) -> bool:
             # sympy's Max and torch's own (torch.utils._sympy.functions.Max)
             return (
@@ -140,7 +141,10 @@ class Cmp:
         if a == b or self.sv.statically_known_equals(a, b):
             return True
         a, b = self.norm(a), self.norm(b)
-        return a == b or self.sv.statically_known_equals(a, b)
+        if a == b or self.sv.statically_known_equals(a, b):
+            return True
+        # 32*(s//32) and s, (s + 31)//32 and s//32, under the view's guard
+        return sympy.expand(self.rational(a) - self.rational(b)) == 0
 
     def _rel(self, a: Any, b: Any, strict: bool, normalize: bool = True) -> bool:
         a, b = sympy.sympify(a), sympy.sympify(b)
@@ -188,13 +192,118 @@ class Cmp:
 
     def divides(self, p: Any, q: Any) -> bool:
         key = ("divides", sympy.sympify(p), sympy.sympify(q))
-        return self._memo(key, lambda: self.sv.statically_known_multiple_of(q, p))
+        return self._memo(
+            key,
+            lambda: self.sv.statically_known_multiple_of(q, p)
+            or self.exact_div(q, p) is not None,
+        )
+
+    def exact_div(self, n: Any, d: Any) -> sympy.Expr | None:
+        """n / d in integer form (a polynomial, or FloorDiv(num, den) of the
+        reduced fraction) when d > 0 divides n, else None. Divisibility is
+        the shape env's: a multiple_of fact, or the equality num ==
+        den*(num//den) a view's guard states (Eq(4096*s, 131072*(s//32)) is
+        not turned into Mod(s, 32) == 0 by the shape env). Exact FloorDivs
+        inside n and d are rationals while proving, never in the result."""
+        n, d = sympy.sympify(n), sympy.sympify(d)
+        key = ("exact_div", n, d)
+        return self._memo(key, lambda: self._exact_div(n, d))
+
+    def _exact_div(self, n: sympy.Expr, d: sympy.Expr) -> sympy.Expr | None:
+        n, d = self._drop_clamps(n), self._drop_clamps(d)
+        if d == 0 or not self.sv.statically_known_gt(d, 0):
+            return None
+        num, den = _fraction(self.rational(n) / self.rational(d))
+        if not (_integral(num) and _integral(den)):
+            return (
+                None  # a proof-only rational under a function (FloorDiv(s/32 + 1, 2))
+            )
+        if den == 1:
+            return sympy.expand(num)
+        if not self.sv.statically_known_gt(den, 0):
+            return None
+        # a view's guard states num == m*(num//m) for its own m (32 for
+        # x.view(s // 32, 32, ...)); a multiple m of den proves den | num too
+        mults = [den * 2**j for j in range(7)] if den.is_Integer else [den]
+        if self.sv.statically_known_multiple_of(num, den) or any(
+            self.sv.statically_known_equals(num, m * FloorDiv(num, m)) for m in mults
+        ):
+            return FloorDiv(num, den)
+        return None
+
+    def rational(self, e: Any) -> sympy.Expr:
+        """e with every exact size FloorDiv a rational: for proofs only (the
+        printer has no spelling for s/32)."""
+        e = sympy.sympify(e)
+        if not e.has(FloorDiv):
+            return e
+        key = ("rational", e)
+        return self._memo(key, lambda: self._rational(e))
+
+    def _rational(self, e: sympy.Expr) -> sympy.Expr:
+        def sub(f: FloorDiv) -> sympy.Expr:
+            if self.exact_div(*f.args) is None:
+                return f
+            n, d = (self.rational(a) for a in f.args)
+            return n / d
+
+        return e.replace(lambda f: isinstance(f, FloorDiv), sub)
+
+    def canon_size(self, e: Any) -> sympy.Expr:
+        """One integer spelling of size expressions with exact divisions:
+        (n + c)//d is n//d when d | n and 0 <= c < d, the reduced fraction's
+        FloorDiv(num, den) or polynomial when d | n, and a term k*(n//d) of a
+        sum is (k/d)*n when that is a polynomial. Every rewrite is an
+        identity for integers, so node vars may appear (FloorDiv(2*v, 2) is
+        v); no range of theirs is used."""
+        e = sympy.sympify(e)
+        if not e.has(FloorDiv):
+            return e
+        key = ("canon_size", e)
+        return self._memo(key, lambda: self._canon_size(e))
+
+    def _canon_size(self, e: sympy.Expr) -> sympy.Expr:
+        def floor(f: FloorDiv) -> sympy.Expr:
+            n, d = f.args
+            q = self.exact_div(n, d)
+            if q is not None:
+                return q
+            c = sum((t for t in sympy.Add.make_args(n) if t.is_number), sympy.S.Zero)
+            if (
+                c != 0
+                and self._rel(0, c, False, False)
+                and self._rel(c, d, True, False)
+            ):
+                q = self.exact_div(n - c, d)
+                if q is not None:
+                    return q
+            return f
+
+        e = e.replace(lambda f: isinstance(f, FloorDiv), floor)
+        if not e.has(FloorDiv) or not isinstance(e, (sympy.Add, sympy.Mul)):
+            return e
+        out = []
+        for t in sympy.Add.make_args(sympy.expand(e)):
+            if t.has(FloorDiv):
+                num, den = _fraction(self.rational(t))
+                if den == 1 and _integral(num):
+                    t = sympy.expand(num)
+            out.append(t)
+        return sympy.Add(*out)
 
     def div(self, q: Any, p: Any) -> sympy.Expr:
+        """q / p for a p known to divide q; the integer spelling when the
+        division is proved exact (an atom of s//32 rows, not s/32: sizes
+        reach the lowering and the printer)."""
         key = ("div", sympy.sympify(q), sympy.sympify(p))
-        return self._memo(
-            key, lambda: self.sv.simplify(sympy.cancel(self.norm(q) / self.norm(p)))
-        )
+
+        def compute() -> sympy.Expr:
+            exact = self.exact_div(q, p)
+            if exact is not None:
+                return exact
+            return self.sv.simplify(sympy.cancel(self.norm(q) / self.norm(p)))
+
+        return self._memo(key, compute)
 
     def order(self, items: list[Any]) -> list[Any] | None:
         """Sort expressions non-decreasingly (ties allowed: a split may have
@@ -210,6 +319,21 @@ class Cmp:
             else:
                 out.append(x)
         return out
+
+
+def _fraction(e: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
+    """(num, den) of e over one denominator (cancel alone leaves s/32 + 31/32,
+    whose fraction() is the sum over 1)."""
+    return sympy.fraction(sympy.together(sympy.cancel(e)))
+
+
+def _integral(e: sympy.Expr) -> bool:
+    """No non-integer rational and no negative power anywhere in e: the
+    spelling an index or a size may take (a rational inside a FloorDiv or a
+    Min would print as float arithmetic)."""
+    return all(r.is_Integer for r in e.atoms(sympy.Rational)) and not any(
+        p.exp.is_negative for p in e.atoms(sympy.Pow)
+    )
 
 
 def _size_expr(e: sympy.Expr, vars_: OrderedSet[sympy.Symbol]) -> bool:
@@ -259,9 +383,20 @@ def _distribute_mod(
     """ModularIndexing(sum of var terms, 1, m) -> per-term form when the terms
     form a mixed radix that never carries, e.g. with d1 < 128:
     ModularIndexing(128*d0 + d1, 1, 4096) == 128*ModularIndexing(d0, 1, 32) + d1.
-    "No carry" is the sum of the spans below m, linear in the size symbols."""
-    if not isinstance(e, ModularIndexing) or e.args[1] != 1:
+    "No carry" is the sum of the spans below m, linear in the size symbols.
+    A divisor d first drops the terms below it: ModularIndexing(d*H + L, d, m)
+    is ModularIndexing(H, 1, m) when L's terms have positive coefficients d
+    does not divide, its constant is in [0, d) and its span stays below d
+    (with p1 < 2048, ModularIndexing(4096*p0 + 2*p1 + 1, 4096, s) is
+    ModularIndexing(p0, 1, s)); negative terms would make the truncating
+    division differ from the floor, so they decline."""
+    if not isinstance(e, ModularIndexing):
         return e
+    if e.args[1] != 1:
+        high = _drop_low_terms(e.args[0], e.args[1], ranges, vars_, cmp)
+        if high is None:
+            return e
+        return _distribute_mod(ModularIndexing(high, 1, e.args[2]), ranges, vars_, cmp)
     m = e.args[2]
     if not _size_expr(m, vars_):
         return e
@@ -294,6 +429,60 @@ def _distribute_mod(
     return out
 
 
+def _drop_low_terms(
+    base: sympy.Expr,
+    d: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> sympy.Expr | None:
+    """H with base == d*H + L and 0 <= L < d over the ranges, else None."""
+    if not _size_expr(d, vars_):
+        return None
+    high, low = sympy.S.Zero, sympy.S.Zero  # low: L's maximum
+    for t in sympy.Add.make_args(sympy.expand(base)):
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        if rest == 1:
+            if not cmp.leq(0, coef):
+                return None
+            low += coef
+            continue
+        if not (isinstance(rest, sympy.Symbol) and rest in ranges and cmp.lt(0, coef)):
+            return None
+        q = cmp.exact_div(coef, d)
+        if q is not None:
+            high += q * rest
+        else:
+            low += coef * (ranges[rest] - 1)
+    if high == 0 or not cmp.lt(low, d):
+        return None
+    return high
+
+
+def normalize_index(
+    index: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> sympy.Expr:
+    """The one spelling the structure pass, legality and the lowering reason
+    on: Identity dropped, exact size divisions in integer form, mods that
+    never wrap distributed over their terms, FloorDivs of one scaled var
+    reduced. Each step is an identity over the ranges, proved through cmp."""
+    index = sympy.sympify(index)
+    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
+    if index.has(FloorDiv):
+        index = cmp.canon_size(index)
+    index = index.replace(
+        lambda e: isinstance(e, ModularIndexing),
+        lambda e: _distribute_mod(e, ranges, vars_, cmp),
+    )
+    return index.replace(
+        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
+        lambda e: _norm_div(e, vars_, cmp),
+    )
+
+
 def terms(
     index: sympy.Expr,
     vars_: list[sympy.Symbol],
@@ -304,16 +493,7 @@ def terms(
     Divisors and moduli may be size expressions; a FloorDiv or ModularIndexing
     of anything but a single node var is non-separable."""
     vs = OrderedSet(vars_)
-    index = sympy.sympify(index)
-    index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
-    index = index.replace(
-        lambda e: isinstance(e, ModularIndexing),
-        lambda e: _distribute_mod(e, ranges, vs, cmp),
-    )
-    index = index.replace(
-        lambda e: isinstance(e, (FloorDiv, ModularIndexing)),
-        lambda e: _norm_div(e, vs, cmp),
-    )
+    index = normalize_index(index, ranges, vs, cmp)
     # one stride per var part: expand() spreads a symbolic stride such as
     # (A + 1)*(B + 1) over several monomials of the same var
     strides: dict[sympy.Expr, sympy.Expr] = {}
@@ -1284,6 +1464,11 @@ def unify(
     for m in members:
         m.var_splits, m.split_atom, m.bounded = {}, {}, OrderedSet()
         m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
+        # a member is unified again for every candidate kernel (sides, fuse,
+        # each grid_reduce spelling): the levels a previous candidate placed
+        # across programs are not this one's (left over, 5 candidates gave
+        # BB sum_sum_sum's lanes a 15-atom partial priced at 1e17 MB)
+        m.grid_reduced, m.replicated = [], []
         seen: OrderedSet[str] = OrderedSet()
         for i, v in enumerate(m.vars):
             ch = chains[(m.name, v)]
