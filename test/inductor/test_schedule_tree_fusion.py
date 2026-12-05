@@ -673,6 +673,25 @@ class TestScheduleTreeFusion(TestCase):
                     out[n] = out.get(n, False) or i in hinted
         return out
 
+    def test_unbacked_pair_is_recorded(self):
+        # a row count without a hint (unbacked): the post-pass cannot plan
+        # the reduction and its epilogue, and says so in the shadow log
+        # instead of leaving the pair untried and unrecorded
+        def fn(x, w):
+            return x.sum(1, keepdim=True) * w + x
+
+        x = torch.randn(256, 32, device=GPU_TYPE)
+        w = torch.randn(256, 1, device=GPU_TYPE)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        torch._dynamo.decorators.mark_unbacked(w, 0)
+        fusion.shadow_log.clear()
+        out = torch.compile(fn)(x, w)
+        self.assertEqual(out, fn(x, w))
+        whys = [str(r.why) for r in fusion.shadow_log if r.status == "fallback"]
+        self.assertTrue(
+            any("post-pass" in w and "unbacked symbols" in w for w in whys), whys
+        )
+
     def test_dynamic_nvfp4_block_fuses(self):
         # the packed-pair read of the scale is 4096*ModularIndexing(4096*p0 +
         # 2*p1 + 1, 4096, s): the divisor-d mod rule makes it 4096*p0, the

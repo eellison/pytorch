@@ -3572,20 +3572,44 @@ def _fuse_post_pass(
         )
         return (id(a), id(b), pending)
 
+    # a node the post-pass cannot plan (_ineligible) next to one it shares
+    # data with is a pair never tried: said once per node, in the log and the
+    # shadow log, never silent (B200 sum_36d65d977cea under dynamic shapes:
+    # an unbacked row count left the static plan's fusion unplanned and
+    # nothing recorded why)
+    noted: OrderedSet[int] = OrderedSet()
+
+    def note_ineligible(n: BaseSchedulerNode, why: str) -> None:
+        # an extern kernel, template, nop or non-Triton node is not the
+        # post-pass's to plan: only a Triton node it has no spelling for is
+        if (
+            id(n) in noted
+            or why.startswith(("node type", "not a triton"))
+            or why.endswith("not a ComputedBuffer")
+        ):
+            return
+        noted.add(id(n))
+        names = [s.get_name() for s in n.get_nodes()]
+        log.debug("schedule_tree: %s is not planned by the post-pass: %s", names, why)
+        record_shadow(
+            lambda: ShadowRecord(names, "fallback", Decline(f"post-pass: {why}"))
+        )
+
     fused_any = False
     changed = True
     while changed:
         changed = False
         for i, a in enumerate(nodes):
-            if not _eligible(scheduler, a):
-                continue
+            why_a = _ineligible(scheduler, a)
             for j in range(i + 1, min(len(nodes), i + 1 + WINDOW)):
                 b = nodes[j]
-                if (
-                    not _eligible(scheduler, b)
-                    or (a.group == b.group and not take_all)
-                    or not _shares_data(a, b)
-                ):
+                if not _shares_data(a, b):
+                    continue
+                why_b = None if why_a else _ineligible(scheduler, b)
+                if why_a or why_b:
+                    note_ineligible(a if why_a else b, why_a or why_b)
+                    continue
+                if a.group == b.group and not take_all:
                     continue
                 if a.get_device() != b.get_device():
                     continue
