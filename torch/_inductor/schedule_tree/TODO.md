@@ -216,3 +216,16 @@ is to be invented in their place.
     (213 ns); the mean_sum production kernel implies 111 ns against the bench body's 81 (a
     residual the table states as a lower bound).
 
+22. The band's follow-ups (Astra a_band.txt, non-blocking): the q60 and
+    n >= 20 choices were made on the same 91 rows the leave-one-out
+    summarizes; freeze them and evaluate on a held-out set (the internal
+    sample's next shards) with the compile cost and the residual losses
+    beside; the audit key is the default sequence's raw source hash (a
+    canonical identity would de-correlate repeats; a live-gated fit would
+    need the 100% in-band vs 5% out-of-band inclusion corrected: record
+    mode and the gate "always" avoid it); integration tests run with the
+    audit off: a mode x gate x audit routing test, a failed-replay test
+    and a family / logged-ratio round trip are owed. The fallback on an inconclusive
+    arbitration (Inductor stands) is to be revisited once the calibration and
+    the candidate dataset exist; the batch report counts the routed decisions
+    that end inconclusive and why.

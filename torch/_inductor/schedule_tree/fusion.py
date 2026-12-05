@@ -116,6 +116,9 @@ class Plan:
     # the members' partitions the plan was made with (structure.Partition),
     # re-applied by the codegen and autotune re-plans
     partition: dict[str, dict[Any, Any]] = dataclasses.field(default_factory=dict)
+    # the register prior's verdict-sensitivity record (regs.census) of the
+    # taken candidate, collection mode (ST_REGISTER_CENSUS); shadow only
+    register: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass
@@ -171,6 +174,10 @@ class ShadowRecord:
     # sectors, loops, live words, issue; shadow, no decision reads it
     interp: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # the register prior per autotune candidate, in `model`'s order (regs.prior);
+    # collection mode joins it with the compiled n_regs
+    priors: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    register: dict[str, Any] | None = None  # Plan.register, the census record
     # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
     # maps the compiled kernel's loads and stores back to the buffers
     args: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -204,6 +211,22 @@ def kind_of(why: Any) -> str:
 
 
 shadow_log: list[ShadowRecord] = []
+
+
+def _register_key(snodes: list[BaseSchedulerNode], src: str) -> tuple[Any, ...]:
+    """A taken plan's identity for the register census: its node set and the
+    hash of its kernel text (the candidate and config are in the record)."""
+    import hashlib
+
+    names = tuple(sorted(sn.get_name() for sn in snodes))
+    return (names, hashlib.sha256(src.encode()).hexdigest()[:16])
+
+
+def _register_census_table() -> dict[tuple[Any, ...], dict[str, Any]]:
+    """The register census records of this graph's compile (regs.census,
+    collection mode), per graph on the arbiter's state: the codegen re-plan
+    rebuilds the Plan, the shadow record reads the census from here."""
+    return _arbiter_state().setdefault("register", {})
 
 
 def record_shadow(make: Callable[[], ShadowRecord]) -> ShadowRecord | None:
@@ -324,6 +347,7 @@ def _shadow_tree_record(
                 "schedule_tree: no model facts for %s", kernel_name, exc_info=True
             )
     interp: list[dict[str, Any]] = []
+    priors: list[dict[str, Any]] = []
     if model and plan.emitter is not None:
         try:
             from . import interpret as _interpret
@@ -341,9 +365,20 @@ def _shadow_tree_record(
                 for arg, buf in args.items()
                 if arg.startswith(("out_ptr", "in_out_ptr"))
             )
+            from . import regs as _regs
+
             for entry in model:
                 exe = _interpret.execution_of(prog, real, entry["config"], emitted)
                 interp.append(_interpret.summary(prog, exe, numels))
+                try:
+                    priors.append(_regs.prior(prog, exe, entry["config"]).as_dict())
+                except Exception:
+                    log.debug(
+                        "schedule_tree: no register prior for %s",
+                        kernel_name,
+                        exc_info=True,
+                    )
+                    priors.append({})
         except Exception:
             log.debug(
                 "schedule_tree: no interpreter facts for %s", kernel_name, exc_info=True
@@ -359,6 +394,9 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         model=model,
         interp=interp,
+        priors=priors,
+        register=plan.register
+        or _register_census_table().get(_register_key(snodes, plan.src)),
         interp_sides=list(plan.interp_sides),
         args=args,
         tree=plan.kernel.show(),
@@ -1677,6 +1715,74 @@ def _issue_decision(
     return d
 
 
+def _register_census(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    base: list[KernelCost],
+    cand: Candidate,
+    rz: Realized,
+    plan: Plan,
+    device: torch.device,
+) -> None:
+    """Collection mode (ST_REGISTER_CENSUS=1): the register prior of the
+    taken plan at its priced config and the verdict's sensitivity to the
+    residency the prior implies (regs.census), kept on the plan for the
+    shadow record and the dataset; a shadow, the decision does not read it."""
+    if os.environ.get("ST_REGISTER_CENSUS") != "1" or plan.emitter is None:
+        return
+    try:
+        from . import interpret as _interpret, regs as _regs
+
+        dev = cost.device_constants(device)
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
+            kc = kc.with_chunk(cand.chunk)
+        exe = _interpret.execution_of(
+            plan.emitter.p, rz.real, kc.config, _emitted_stores(plan)
+        )
+        p = _regs.prior(plan.emitter.p, exe, kc.config)
+        rec = _regs.census(base, kc, p, dev, _regs.DeviceLimits.of(device))
+        rec["candidate"] = str(cand)
+        rec["config"] = dict(kc.config)
+        rec["prior"] = p.as_dict()
+        # the costs the census priced (the offline recompute at the autotune
+        # winner's config replaces the config-derived fields from the model entries)
+        rec["kc"] = dataclasses.asdict(kc)
+        rec["base"] = [dataclasses.asdict(b) for b in base]
+        if rec["probe"] and os.environ.get("ST_REGISTER_PROBE") == "1" and plan.src:
+            # the compile probe: ptxas's registers for the priced config, its
+            # wall charged to the arbiter's budget
+            st = _arbiter_state()
+            t0 = time.time()
+            rec["compiled"] = _regs.probe(plan.src, kc.config, device)
+            st["wall_s"] += time.time() - t0
+            comp = rec["compiled"]
+            if comp.get("n_regs") is not None:
+                limits = _regs.DeviceLimits.of(device)
+                r, limit = _regs.residency(
+                    comp["n_regs"], p.warps, comp.get("shared") or 0, limits
+                )
+                rec["residency_compiled"] = [r, limit]
+                at = rec["by_residency"].get(str(min(r, rec["slots"])))
+                rec["verdict_compiled"] = at[0] if at else None
+                rec["ratio_compiled"] = at[1] if at else None
+        plan.register = rec
+        _register_census_table()[_register_key(snodes, plan.src)] = rec
+        log.debug(
+            "schedule_tree: register census %s: prior %.0f regs at %d warps -> residency %s (band %s), assumed %d, verdict %s, probe %s",
+            cand,
+            p.regs,
+            p.warps,
+            rec["prior_residency"],
+            rec["band_residency"],
+            rec["assumed_residency"],
+            rec["verdict"],
+            rec["probe"] or "no",
+        )
+    except Exception:
+        log.debug("schedule_tree: register census failed for %s", cand, exc_info=True)
+
+
 def _take_node_form(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -2435,6 +2541,8 @@ def arbitrate(
     reason: str = "",
     device: torch.device | None = None,
     unsure: list[str] | None = None,
+    family: str | None = None,
+    audit: bool = False,
 ) -> Arbitration:
     """Pick among alternatives by measuring them, the first being the
     caller's default. Under config.triton.schedule_tree_arbiter and the
@@ -2473,7 +2581,17 @@ def arbitrate(
     def declined(why: str, disposition: str) -> Arbitration:
         log.debug("schedule_tree: %s", why)
         _record_decision(
-            st, reason, unsure, alternatives, [], {}, None, disposition, why
+            st,
+            reason,
+            unsure,
+            alternatives,
+            [],
+            {},
+            None,
+            disposition,
+            why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2538,6 +2656,8 @@ def arbitrate(
             None,
             "default failed",
             why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2571,6 +2691,8 @@ def arbitrate(
             None,
             "unmeasurable",
             why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         times = {n: t.ms for n, t in timings.items()}
@@ -2621,11 +2743,23 @@ def arbitrate(
         text += f"; {unstable}"
     why = f"arbiter{(' (' + reason + ')') if reason else ''}: {text} -> {chosen.name}"
     log.debug("schedule_tree: %s", why)
+    # an unstable baseline stays "unstable" in record mode too: the ledger must
+    # not read it as a valid comparison (Astra a_band2.txt)
     disposition = "unstable" if unstable else "timed"
-    if config.triton.schedule_tree_arbiter_mode == "record":
+    if config.triton.schedule_tree_arbiter_mode == "record" and not unstable:
         disposition = "record-only"
     _record_decision(
-        st, reason, unsure, alternatives, admitted, timings, chosen, disposition, why
+        st,
+        reason,
+        unsure,
+        alternatives,
+        admitted,
+        timings,
+        chosen,
+        disposition,
+        why,
+        family=family,
+        audit=audit,
     )
     st["wall_s"] += time.time() - t_start
     if unstable:
@@ -2647,6 +2781,8 @@ def _record_decision(
     chosen: Alternative | None,
     disposition: str,
     why: str,
+    family: str | None = None,
+    audit: bool = False,
 ) -> None:
     """One structured record per arbitrated region, the feedback the model
     is tuned on (the arbiter is a safety net and a data source, not the
@@ -2735,6 +2871,11 @@ def _record_decision(
         "reason": reason,
         "why": why[:600],
         "unsure": list(unsure),
+        # the calibration's keys: the decision's family, whether the audit
+        # sample routed it, and the model the record was made under
+        "family": family,
+        "audit": audit,
+        "fingerprint": cost.MODEL_FINGERPRINT,
         "default": default.name,
         "model_choice": model.name,
         "chosen": chosen.name if chosen is not None else None,
@@ -2962,6 +3103,10 @@ def fusion_alternatives(
     unsure_fn = getattr(cost, "unsure", None)
     wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
     by = {s.get_name(): s for s in snodes}
+    # the calibration family of this decision (the band is per family)
+    family = cost.decision_family(
+        s.node.get_reduction_type() if s.is_reduction() else None for s in snodes
+    )
     dev = cost.device_constants(device)
     symbolic = any(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
@@ -2992,7 +3137,8 @@ def fusion_alternatives(
             record_disposition("confirm-only", str(cand), why, decision=d.text)
             continue
         if unsure_fn is not None:
-            unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
+            terms = unsure_fn(base, kc, dev, family=family)
+            unsure += [t for t in terms if t not in unsure]
         describe = _describe(cand, rz)
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(
@@ -3063,7 +3209,7 @@ def fusion_alternatives(
                 ),
             )
         )
-    return alts, whys, unsure
+    return alts, whys, unsure, family
 
 
 def _describe(cand: Candidate, rz: Realized) -> dict[str, Any]:
@@ -3108,9 +3254,11 @@ def _arbitrated(
     Inductor's kernels stand when the budget is spent, the decline naming
     it, and when a side is no Triton kernel the arbiter can run."""
     try:
-        alts, more, unsure = FUSION_ALTERNATIVES(
+        res = FUSION_ALTERNATIVES(
             scheduler, snodes, base, renames, pending, sides, scored, device
         )
+        alts, more, unsure = res[0], res[1], res[2]
+        family = res[3] if len(res) > 3 else None  # the tests' fakes return three
     except NotImplementedError as e:
         return None, Decline(f"{e}; estimate: {text}; {'; '.join(whys)}", "policy")
     whys = whys + more
@@ -3120,9 +3268,19 @@ def _arbitrated(
         )
     model = next((a for a in alts[1:] if a.verdict == "take"), None)
     gate = config.triton.schedule_tree_arbiter_gate
+    # the audit sample: a sure decision measured anyway (cost.audit_sample), the
+    # ledger's labels where the model is confident; metadata beside the unsure
+    # terms (record mode and the gate "always" measure everything regardless)
+    audit = (
+        gate == "unsure"
+        and not unsure
+        and config.triton.schedule_tree_arbiter_mode != "record"
+        and cost.audit_sample(_sequence_key(alts[0].launches, device))
+    )
     if (
         gate == "unsure"
         and not unsure
+        and not audit
         and config.triton.schedule_tree_arbiter_mode != "record"
     ):
         # the gate: a decision the model is sure of is the model's; the
@@ -3160,10 +3318,14 @@ def _arbitrated(
                     predicted=a.predicted,
                 )
             alts = alts[:keep]
-        reason = "fusion decision" + (
-            f", unsure of {', '.join(unsure)}" if unsure else ""
+        reason = (
+            "fusion decision"
+            + (f", unsure of {', '.join(unsure)}" if unsure else "")
+            + (", audit sample" if audit else "")
         )
-        arb = arbitrate(scheduler, alts, reason, device, unsure)
+        arb = arbitrate(
+            scheduler, alts, reason, device, unsure, family=family, audit=audit
+        )
         if config.triton.schedule_tree_arbiter_mode == "record":
             # record-only: timed and logged, the decision the model's own
             if model is None:
@@ -3178,6 +3340,12 @@ def _arbitrated(
                 # they were measured at, frozen by node set for their codegen
                 _freeze_sides(sides, arb.timings.get(arb.chosen.name))
             if arb.chosen is None or arb.chosen.payload is None:
+                # an inconclusive arbitration (the budget spent, an unstable
+                # baseline, a replay the harness could not capture, the default
+                # failed) keeps Inductor's kernels, the disposition logged: a
+                # routed decision is one the model's error does not support, so
+                # it is not taken unmeasured (the coordinator, Dec 5; to revisit
+                # once the calibration and the candidate dataset exist)
                 return None, Decline(
                     f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
                 )
@@ -3388,6 +3556,7 @@ def fuse_candidates(
         if d is not None:
             whys.append(f"{cand} lowered: {d.text}")
             continue
+        _register_census(scheduler, snodes, base, cand, rz, plan, device)
         plan.estimate = text
         if whys:
             log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))

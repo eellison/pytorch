@@ -9,9 +9,11 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -68,6 +70,10 @@ def kernel_names(codes):
 
 
 # ---------------------------------------------------------------- the patterns
+
+
+def rms_sum(x, w):
+    return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w).sum()
 
 
 def t2_chunk(x, residual, weight):
@@ -345,6 +351,11 @@ class TestScheduleTreeFusion(TestCase):
         )
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
+        # the audit sample off: a test pins what the gate decides; the sample
+        # has its own test
+        audit = mock.patch.object(cost, "AUDIT_FRACTION", 0.0)
+        audit.__enter__()
+        self.addCleanup(audit.__exit__, None, None, None)
         self._shadow_start = len(fusion.shadow_log)
 
     def tearDown(self):
@@ -550,6 +561,27 @@ class TestScheduleTreeFusion(TestCase):
         for _ in range(3):
             self.assertIs(structure.joined_body(body), body)
         self.assertEqual(len(calls), 1)
+
+    def test_sort_along_a_second_reduce_tree_declines(self):
+        # TritonKernel.sort sorts along the kernel's first reduction axis;
+        # a tree kernel whose sorted dim is its second reduce tree (the row
+        # sum's lane is r0_, the sort runs over the other dim) has no axis
+        # argument to give it: the emitter declines by name instead of
+        # sorting the wrong axis
+        x = torch.randn(1024, 32, 128, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(-1), torch.sort(x, 1).values
+
+        ref = f(x)
+        with (
+            self._declines() as declines,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            out = torch.compile(f, fullgraph=True)(x)
+        self._close(out[0], ref[0], dict(rtol=1e-4, atol=1e-4))  # the sum's order
+        self.assertEqual(out[1], ref[1])  # the sorted values, exactly
+        self.assertTrue(any("sort along" in d for d in declines), declines[:3])
 
     def test_no_join_when_an_access_reads_one_var_of_the_pair(self):
         # a per-column bias is read at the inner var alone: the pair is not
@@ -1480,7 +1512,7 @@ class TestScheduleTreeFusion(TestCase):
             return supplier
 
         def fake_arbitrate(
-            scheduler, alternatives, reason="", device=None, unsure=None
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
         ):
             seen.append(([a.name for a in alternatives], reason, list(unsure or [])))
             return fusion.Arbitration(
@@ -1595,7 +1627,7 @@ class TestScheduleTreeFusion(TestCase):
             return supplier
 
         def fake_arbitrate(
-            scheduler, alternatives, reason="", device=None, unsure=None
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
         ):
             calls.append(reason)
             return fusion.Arbitration(
@@ -1640,15 +1672,19 @@ class TestScheduleTreeFusion(TestCase):
                             None, [], [], {}, None, None, [], "t", [], device
                         )
                 self.assertEqual(calls, [])
-                # unsure: measured
+                # unsure: measured; the fake arbiter is inconclusive (chosen
+                # None), so Inductor's kernels stand (a routed take is not
+                # taken unmeasured), the reason the arbiter's
                 with mock.patch.object(
                     fusion,
                     "FUSION_ALTERNATIVES",
                     fake_alternatives(["bytes"], [("c1", "take")]),
                 ):
-                    fusion._arbitrated(
+                    plan, why = fusion._arbitrated(
                         None, [], [], {}, None, None, [], "t", [], device
                     )
+                self.assertIsNone(plan)
+                self.assertIn("arbiter: ...", why)
                 self.assertEqual(calls, ["fusion decision, unsure of bytes"])
                 # record-only: measured, the model's verdict applied
                 with (
@@ -1671,6 +1707,76 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(
             kinds[:2], [("disposition", "model"), ("disposition", "model")]
         )
+
+    def test_audit_sample_routes_a_sure_decision(self):
+        # the audit sample (BAND_PROPOSAL.md): with the gate "unsure" a decision
+        # the model is sure of is still measured for AUDIT_FRACTION of the
+        # default sequence's keys, as metadata beside the unsure terms (the
+        # reason says "audit sample", the arbiter gets audit=True, unsure stays
+        # empty); record mode and the gate "always" measure everything anyway
+        # and take no audit mark
+        calls = []
+
+        def fake_alternatives(*args):
+            alts = [fusion.Alternative("inductor", [fusion.Launch("i", [], [])], 0.0)]
+            alts.append(
+                fusion.Alternative(
+                    "c1",
+                    [fusion.Launch("c1", [], [])],
+                    -1.0,
+                    ("wrapper", "c1", None, "c1"),
+                    "decline",
+                )
+            )
+            return alts, [], [], "sum_one"
+
+        def fake_arbitrate(
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
+        ):
+            calls.append(
+                (reason, list(unsure or []), kw.get("family"), kw.get("audit"))
+            )
+            return fusion.Arbitration(None, {}, {}, "arbiter: ... -> inductor")
+
+        device = torch.device(GPU_TYPE, 0)
+        cfg = {"triton.schedule_tree_arbiter": True}
+        with (
+            V.set_graph_handler(_FakeGraph()),
+            inductor_config.patch(cfg),
+            mock.patch.object(fusion, "arbitrate", fake_arbitrate),
+            mock.patch.object(fusion, "FUSION_ALTERNATIVES", fake_alternatives),
+        ):
+            with mock.patch.object(cost, "AUDIT_FRACTION", 1.0):
+                plan, why = fusion._arbitrated(
+                    None, [], [], {}, None, None, [], "t", [], device
+                )
+                self.assertEqual(
+                    calls, [("fusion decision, audit sample", [], "sum_one", True)]
+                )
+                self.assertIsNone(plan)
+                self.assertIn(
+                    "arbiter: ...", why
+                )  # measured (the fake): Inductor stands
+                with inductor_config.patch(
+                    {"triton.schedule_tree_arbiter_mode": "record"}
+                ):
+                    fusion._arbitrated(
+                        None, [], [], {}, None, None, [], "t", [], device
+                    )
+                self.assertEqual(calls[-1], ("fusion decision", [], "sum_one", False))
+                with inductor_config.patch(
+                    {"triton.schedule_tree_arbiter_gate": "always"}
+                ):
+                    fusion._arbitrated(
+                        None, [], [], {}, None, None, [], "t", [], device
+                    )
+                self.assertEqual(calls[-1], ("fusion decision", [], "sum_one", False))
+            # the sample off (the suite's default): the sure decision is the model's
+            plan, why = fusion._arbitrated(
+                None, [], [], {}, None, None, [], "t", [], device
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertIn("model (sure): declined", why)
 
     def test_arbiter_records_every_decision(self):
         # the feedback record: the model's order and verdicts, the times, the
@@ -2631,6 +2737,94 @@ class TestScheduleTreeFusion(TestCase):
             any("'chunk': 'node'" in (r.tree or "") for r in fused),
             [r.tree for r in fused],
         )
+
+    def _split_pinned(self, fn, args, configs=None, patch=None):
+        """`fn` with only the split grid_reduce proposed and taken, every buffer
+        the wrapper allocates NaN-filled (a partial slot no program writes shows
+        in the result); `configs` replaces the kernel's emitted list. Returns the
+        output and the list of the kernel that stores a partial per program
+        (None: the plan was declined)."""
+        from torch._inductor.schedule_tree import triton_emit
+
+        guards = torch._C._dynamo.guards
+        alloc = getattr(guards, f"_empty_strided_{GPU_TYPE}")
+        lists, propose = triton_emit.config_lists, fusion.propose
+
+        def poisoned(*a):
+            t = alloc(*a)
+            return t.fill_(math.nan) if t.is_floating_point() else t
+
+        def split(members):
+            cands = propose(members)
+            return [c for c in cands if c.kind == "grid_reduce" and c.split is not None]
+
+        def listed(real, *a):
+            own, theirs, emitted = lists(real, *a)
+            pinned = triton_emit.block_pins(real.grid, real.looped)
+            return own, theirs, configs if configs and pinned else emitted
+
+        mode = {"triton.schedule_tree_mode": "take_all", **(patch or {})}
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(mode),
+            mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+            mock.patch.object(fusion, "propose", split),
+            mock.patch.object(triton_emit, "config_lists", listed),
+            mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        if "ws_ptr + (tl.program_id(0)" not in codes[0]:
+            return out, None
+        (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", codes[0], re.MULTILINE)
+        return out, ast.literal_eval(emitted)
+
+    @parametrize("fixture", ["column_sum", "rms_sum"])
+    def test_split_block_pin_every_config(self, fixture):
+        # the split's kernel stores one partial per program and the wrapper
+        # sums ceil(rows / chunk) slots: right at XBLOCK == chunk only. Every
+        # config of the emitted list is run alone (the autotuner's pick hides
+        # the others), then coordinate descent from the list
+        from torch._inductor.schedule_tree import triton_emit
+
+        if fixture == "column_sum":
+            fn = lambda x: (x.sum(dim=1), x.sum(dim=0))  # noqa: E731
+            args = (torch.randn(30001, 64, device=GPU_TYPE),)
+            patch = {"triton.mix_order_reduction": False, "split_reductions": False}
+        else:
+            # core row mean_sum_60b7c9e320b2: Inductor's generator on the rows'
+            # extent listed XBLOCK 64 over a chunk of 16
+            fn = rms_sum
+            args = (
+                torch.rand(30000, 512, device=GPU_TYPE) + 0.5,
+                torch.rand(512, device=GPU_TYPE),
+            )
+            patch = {}
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-3)
+        out, emitted = self._split_pinned(fn, args, patch=patch)
+        self.assertTrue(emitted)
+        self._close(out, ref, tol)
+        for c in emitted:
+            out, only = self._split_pinned(fn, args, [c], patch)
+            self.assertEqual(only, [c])
+            self._close(out, ref, tol)
+        cd = {**patch, "coordinate_descent_tuning": True}
+        out, tuned = self._split_pinned(fn, args, patch=cd)
+        self.assertEqual(tuned, emitted)
+        self._close(out, ref, tol)
+        # a block of two chunks: the emit-time check turns the plan into an
+        # internal decline (Inductor's kernels run) ...
+        wide = {**emitted[0], "XBLOCK": 2 * emitted[0]["XBLOCK"]}
+        with self._declines() as whys:
+            out, declined = self._split_pinned(fn, args, [wide], patch)
+        self.assertIsNone(declined)
+        self.assertTrue(any("pinned to its chunk" in w for w in whys), whys)
+        self._close(out, ref, tol)
+        # ... and the control: without the check every other slot is unwritten
+        with mock.patch.object(triton_emit, "check_block_pins", lambda *a: None):
+            out, ran = self._split_pinned(fn, args, [wide], patch)
+        self.assertEqual(ran, [wide])
+        outs = out if isinstance(out, tuple) else (out,)
+        self.assertTrue(any(o.isnan().any() for o in outs))
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
@@ -4533,6 +4727,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("[chain shadow: decline", rejected[0])
 
     def test_cost_unsure_band(self):
+        # the MARGIN rule (no calibration): the ledger's band is the next test's
+        ctx = mock.patch.object(cost, "_calibration", return_value=None)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
         # the arbiter's band (plan 4b', Elias): one quantity, the predicted
         # time ratio of the candidate to the sides, unsure inside the
         # model's error band either way; a clear win is sure, a close
@@ -4609,6 +4807,109 @@ class TestScheduleTreeFusion(TestCase):
             step_bytes=16384,
         )
         self.assertEqual(cost.unsure(base, amplified, dev), [])
+
+    def test_calibrated_band_gates_on_the_model_fingerprint(self):
+        # the ledger's band (BAND_PROPOSAL.md): cost.unsure routes a decision
+        # whose predicted ratio is inside the calibrated band, the family's
+        # own band when the ledger had min_family_n rows of it, else the
+        # global one; a calibration fitted under another model's constants
+        # (the fingerprint) is stale and the MARGIN rule stands
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb)
+
+        def kernel(programs, loads, stores, **kw):
+            fields = dict(
+                numel=16 * mb,
+                live=2,
+                realized_tile=4096,
+                realized_warps=16,
+                step_bytes=16384,
+            )
+            fields.update(kw)
+            return cost.KernelCost(
+                "k",
+                {b: (n * mb, 1.0) for b, n in loads.items()},
+                {b: (n * mb, 1.0) for b, n in stores.items()},
+                programs,
+                **fields,
+            )
+
+        base = [kernel(1056, {"x": 32}, {"y": 32}), kernel(1056, {"y": 32}, {"z": 32})]
+        clear = kernel(1056, {"x": 32}, {"z": 32})
+        ratio = cost.predicted_ratio(base, clear, dev)
+        self.assertLess(ratio, 1 / cost.MARGIN)  # sure under the MARGIN rule
+        # the ratio is logged in the decision's text (the ledger fits on it)
+        d = cost.fusion_decision(base, clear, dev)
+        self.assertEqual(d.ratio, ratio)
+        self.assertIn(f"ratio {ratio:.3f}", d.text)
+        wide = abs(math.log(ratio)) + 0.1
+        table = {
+            "fingerprint": cost.MODEL_FINGERPRINT,
+            "min_family_n": 20,
+            "global": wide,
+            "families": {
+                "sum_chain": {"band": 0.01, "n": 35},
+                "amax": {"band": 9.0, "n": 3},
+            },
+        }
+        with mock.patch.object(cost, "_calibration", return_value=table):
+            self.assertEqual(cost.calibrated_band("pointwise"), wide)  # global
+            self.assertEqual(cost.calibrated_band("sum_chain"), 0.01)  # its own
+            self.assertEqual(cost.calibrated_band("amax"), wide)  # too few rows
+            self.assertEqual(cost.calibrated_band(None), wide)
+            routed = cost.unsure(base, clear, dev, family="pointwise")
+            self.assertEqual(len(routed), 1, routed)
+            self.assertIn(f"ratio {ratio:.2f} (band x{math.exp(wide):.2f})", routed)
+            self.assertEqual(cost.unsure(base, clear, dev, family="sum_chain"), [])
+        stale = dict(table, fingerprint="000000000000")
+        cost._calibration.cache_clear()
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch._inductor.schedule_tree.calibration": types.SimpleNamespace(
+                    CALIBRATION=stale
+                )
+            },
+        ):
+            self.assertIsNone(cost.calibrated_band("pointwise"))
+            self.assertEqual(cost.unsure(base, clear, dev, family="pointwise"), [])
+        cost._calibration.cache_clear()
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch._inductor.schedule_tree.calibration": types.SimpleNamespace(
+                    CALIBRATION=table
+                )
+            },
+        ):
+            self.assertEqual(cost.calibrated_band("pointwise"), wide)
+        cost._calibration.cache_clear()
+        # the fingerprint follows the priced constants
+        with mock.patch.object(cost, "MARGIN", 1.5):
+            self.assertNotEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
+        self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
+
+    def test_audit_sample_is_deterministic_and_sparse(self):
+        # a sure decision is still measured for AUDIT_FRACTION of the sequence
+        # keys, the same keys every time (the ledger's labels where the model
+        # is confident)
+        keys = [("cuda:0", f"{i:08x}") for i in range(20000)]
+        self.assertFalse(any(cost.audit_sample(k) for k in keys[:500]))  # off in setUp
+        with mock.patch.object(cost, "AUDIT_FRACTION", 0.05):
+            hits = [cost.audit_sample(k) for k in keys]
+            self.assertEqual(hits, [cost.audit_sample(k) for k in keys])
+            share = sum(hits) / len(keys)
+            self.assertTrue(abs(share - 0.05) < 0.01, share)
+
+    def test_decision_family_names_the_ledgers_families(self):
+        # the band is per family: the ledger's families from the members'
+        # reduction types (pointwise, sum_one, sum_chain, var_mean, amax)
+        self.assertEqual(cost.decision_family([None, None]), "pointwise")
+        self.assertEqual(cost.decision_family(["sum"]), "sum_one")
+        self.assertEqual(cost.decision_family(["sum", None, "sum"]), "sum_chain")
+        self.assertEqual(cost.decision_family(["welford_reduce", "sum"]), "var_mean")
+        self.assertEqual(cost.decision_family(["sum", "amax"]), "amax")
+        self.assertEqual(cost.decision_family(["prod", "xor_sum"]), "prod_xor_sum")
 
     def test_cost_reread_footprint_not_volume(self):
         # Astra #8: three passes over a 32 MiB buffer are 64 MiB of re-read
@@ -10146,6 +10447,60 @@ class TestConfigLists(TestCase):
         theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
         self.assertEqual(self._list([p], theirs), [p, *theirs])
         self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
+
+    def test_block_pins_checked(self):
+        from torch._inductor.schedule_tree.triton_emit import check_block_pins
+
+        pins, hints = {"x": 16}, {"x": 16, "r0_": 512}
+        meta = {"min_blocks": {"XBLOCK": 16, "R0_BLOCK": 64}}
+        c = {"XBLOCK": 16, "R0_BLOCK": 64, "num_warps": 8, "num_stages": 1}
+        check_block_pins(pins, hints, meta, [c, {**c, "R0_BLOCK": 512}])
+        check_block_pins(pins, hints, meta, None)
+        check_block_pins(pins, hints, {**meta, "frozen_config": c}, [c])
+        check_block_pins({}, {"x": 4096, "r0_": 512}, {}, [{**c, "XBLOCK": 64}])
+        for bad in (
+            (pins, hints, meta, [c, {**c, "XBLOCK": 64}]),
+            (pins, hints, meta, [{"num_warps": 8, "num_stages": 1}]),
+            (pins, {**hints, "x": 32768}, meta, [c]),
+            (pins, hints, {"min_blocks": {"R0_BLOCK": 64}}, [c]),
+            (pins, hints, {}, None),
+            (pins, hints, meta, []),
+            (pins, hints, {**meta, "frozen_config": {**c, "XBLOCK": 64}}, [c]),
+        ):
+            with self.assertRaisesRegex(AssertionError, "pinned to its chunk 16"):
+                check_block_pins(*bad)
+
+
+class TestLevelRoles(TestCase):
+    """realization._level_roles: a reduce level's tile / seq role is decided
+    from the final roles of the levels outside it, in every nest holding it,
+    so it does not depend on the order the nests are visited in."""
+
+    def test_shared_level_roles_do_not_follow_nest_order(self):
+        # two nests sharing their outer level A (256): [A, B] with 2 live
+        # values per element, [A, C] with 64. A loops (64 live values of a
+        # 256 tile do not fit); B's own test then sees no tile outside it
+        # and B is a tile; C (extent 1) is a tile. The running-product walk
+        # this replaced gave B = seq when [A, B] was visited first (A still
+        # counted as a tile at that moment) and B = tile the other way round
+        sizes = {
+            "l0": sympy.Integer(256),
+            "l1": sympy.Integer(256),
+            "l2": sympy.Integer(1),
+        }
+        nests = [(["l0", "l1"], 2, 1), (["l0", "l2"], 64, 1)]
+        want = {"l0": "seq", "l1": "tile", "l2": "tile"}
+        with inductor_config.patch({"triton.persistent_reductions": True}):
+            for order in (nests, nests[::-1]):
+                roles = realization._level_roles(
+                    ["l0", "l1", "l2"], order, None, 1, sizes
+                )
+                self.assertEqual(roles, want, order)
+            # the lane first: a lane level holding 2 values of 256 is a tile
+            # and B, outside it in no nest, is tested against it
+            nests2 = [(["l1", "l0"], 2, 1)]
+            roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
+            self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
 
 
 class TestInvariants(TestCase):
