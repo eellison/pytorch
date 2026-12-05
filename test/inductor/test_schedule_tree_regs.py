@@ -41,6 +41,11 @@ class TestScheduleTreeRegs(TestCase):
         self.assertEqual(regs.residency(300, 4, 0, dev), (2, "regs"))
         # shared memory: 100 KB a CTA fits twice in 228 KB
         self.assertEqual(regs.residency(32, 4, 100 * 1024, dev), (2, "smem"))
+        # a 1-warp CTA at 59 regs (64 x 32 = 2048 per CTA): the block cap, as
+        # cuOccupancyMaxActiveBlocksPerMultiprocessor reports on H100
+        self.assertEqual(regs.residency(59, 1, 512, dev)[0], 32)
+        # 2 warps at 32 regs: 2048 per CTA, the block cap again
+        self.assertEqual(regs.residency(32, 2, 512, dev)[0], 32)
 
     def _pack(self):
         # Q1's pack: two loads at 2i and 2i + 1 (bf16, stride 2: no vector)

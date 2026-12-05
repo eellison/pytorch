@@ -210,10 +210,22 @@ def kind_of(why: Any) -> str:
 
 
 shadow_log: list[ShadowRecord] = []
-# the register census of each taken plan by its node set (regs.census,
-# collection mode): the codegen re-plan rebuilds the Plan, the shadow
-# record reads the census from here
-REGISTER_CENSUS: dict[tuple[str, ...], dict[str, Any]] = {}
+
+
+def _register_key(snodes: list[BaseSchedulerNode], src: str) -> tuple[Any, ...]:
+    """A taken plan's identity for the register census: its node set and the
+    hash of its kernel text (the candidate and config are in the record)."""
+    import hashlib
+
+    names = tuple(sorted(sn.get_name() for sn in snodes))
+    return (names, hashlib.sha256(src.encode()).hexdigest()[:16])
+
+
+def _register_census_table() -> dict[tuple[Any, ...], dict[str, Any]]:
+    """The register census records of this graph's compile (regs.census,
+    collection mode), per graph on the arbiter's state: the codegen re-plan
+    rebuilds the Plan, the shadow record reads the census from here."""
+    return _arbiter_state().setdefault("register", {})
 
 
 def record_shadow(make: Callable[[], ShadowRecord]) -> ShadowRecord | None:
@@ -383,7 +395,7 @@ def _shadow_tree_record(
         interp=interp,
         priors=priors,
         register=plan.register
-        or REGISTER_CENSUS.get(tuple(sorted(sn.get_name() for sn in snodes))),
+        or _register_census_table().get(_register_key(snodes, plan.src)),
         interp_sides=list(plan.interp_sides),
         args=args,
         tree=plan.kernel.show(),
@@ -1628,6 +1640,10 @@ def _register_census(
         rec["candidate"] = str(cand)
         rec["config"] = dict(kc.config)
         rec["prior"] = p.as_dict()
+        # the costs the census priced (the offline recompute at the autotune
+        # winner's config replaces the config-derived fields from the model entries)
+        rec["kc"] = dataclasses.asdict(kc)
+        rec["base"] = [dataclasses.asdict(b) for b in base]
         if rec["probe"] and os.environ.get("ST_REGISTER_PROBE") == "1" and plan.src:
             # the compile probe: ptxas's registers for the priced config, its
             # wall charged to the arbiter's budget
@@ -1646,7 +1662,7 @@ def _register_census(
                 rec["verdict_compiled"] = at[0] if at else None
                 rec["ratio_compiled"] = at[1] if at else None
         plan.register = rec
-        REGISTER_CENSUS[tuple(sorted(sn.get_name() for sn in snodes))] = rec
+        _register_census_table()[_register_key(snodes, plan.src)] = rec
         log.debug(
             "schedule_tree: register census %s: prior %.0f regs at %d warps -> residency %s (band %s), assumed %d, verdict %s, probe %s",
             cand,
@@ -1660,23 +1676,6 @@ def _register_census(
         )
     except Exception:
         log.debug("schedule_tree: register census failed for %s", cand, exc_info=True)
-
-
-def _register_spill_decline(snodes: list[BaseSchedulerNode], kc: KernelCost) -> str:
-    """The decline a candidate earns when its priced config, compiled by the
-    register probe (REGISTER_CENSUS by node set), spills past Triton's
-    threshold: Inductor's own autotuner drops such a config. "" without a
-    probe or under the threshold. (A residency-drop unsure term was
-    prototyped here and taken out: on the flip cases the compiled residency
-    did not separate right takes from wrong ones.)"""
-    rec = REGISTER_CENSUS.get(tuple(sorted(sn.get_name() for sn in snodes)))
-    comp = (rec or {}).get("compiled") or {}
-    if comp.get("n_regs") is None:
-        return ""
-    threshold = 32 if torch.version.hip else 16
-    if (comp.get("n_spills") or 0) > threshold:
-        return f"priced config spills: {comp['n_spills']} spills at {comp['n_regs']} regs ({kc.config})"
-    return ""
 
 
 def _take_node_form(
@@ -2995,12 +2994,6 @@ def fusion_alternatives(
             continue
         if unsure_fn is not None:
             unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
-        if config.triton.schedule_tree_register_spill_decline:
-            spills = _register_spill_decline(snodes, kc)
-            if spills:
-                whys.append(f"{cand}: {spills}")
-                record_disposition("spills", str(cand), spills, decision=d.text)
-                continue
         describe = _describe(cand, rz)
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(

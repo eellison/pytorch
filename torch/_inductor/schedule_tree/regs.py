@@ -43,9 +43,13 @@ from .interpret import (
 from .loopir import Load, Loop, Program, Store
 
 
-SCHEMA = 1
+SCHEMA = 2
+BAND = 1.4  # the prior's band for the verdict-sensitivity test (f_regs_prior)
 REG_ALLOC_UNIT = 256  # registers, per warp
-WARP_ALLOC_GRANULARITY = 4  # warps of a CTA round up to this for allocation
+# a CTA's warps are not rounded for register allocation on sm_90
+# (cuOccupancyMaxActiveBlocksPerMultiprocessor: a 1-warp CTA at 59 regs gets
+# 32 CTAs/SM, the block cap, not the 8 a 4-warp rounding would give)
+WARP_ALLOC_GRANULARITY = 1
 REG_CEILING = 255
 
 
@@ -76,7 +80,8 @@ class Prior:
 
     @property
     def band(self) -> tuple[float, float]:
-        return (self.live_plain, 1.5 * self.regs)
+        """The register band the census tests the verdict over (BAND either way)."""
+        return (self.regs / BAND, self.regs * BAND)
 
     def as_dict(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -255,8 +260,9 @@ def residency(
 ) -> tuple[int, str]:
     """The resource-limited maximum CTAs per SM at `regs` per thread (the
     occupancy calculator's rules: per-thread allocation in units of 8, a
-    warp's registers in units of 256, a CTA's warps in units of 4), with the
-    warp and block slots and the shared memory; (ctas, the limiting resource)."""
+    warp's registers in units of 256), with the warp and block slots and the
+    shared memory; (ctas, the limiting resource). Checked against
+    cuOccupancyMaxActiveBlocksPerMultiprocessor on H100 at 1 / 2 / 4 warps."""
     dev = dev or DeviceLimits()
     r = min(REG_CEILING, max(1, int(math.ceil(regs / 8.0)) * 8))
     per_warp = -(-(r * 32) // REG_ALLOC_UNIT) * REG_ALLOC_UNIT
@@ -272,9 +278,6 @@ def residency(
     return by[limit], limit
 
 
-BAND = 1.4  # the prior's band for the verdict-sensitivity test (f_regs_prior)
-
-
 def census(
     base: list[Any], kc: Any, p: Prior, dev: Any, limits: DeviceLimits | None = None
 ) -> dict[str, Any]:
@@ -288,16 +291,24 @@ def census(
 
     from . import cost
 
+    t0 = time.time()
     limits = limits or DeviceLimits()
     warps = p.warps
+    launches = len(base) - 1 - sum(k.epilogue for k in base)
+    sides = sum(cost.time_bytes(k, dev) for k in base) + launches * cost.launch_bytes()
+
+    def verdict(k: Any) -> tuple[bool, float]:
+        # one fusion_decision per residency: predicted_ratio's reading of it
+        d = cost.fusion_decision(base, k, dev)
+        mine = max(d.bytes, cost.latency_bytes(k, dev)) + d.added
+        return d.profitable, round(mine / max(sides, 1.0), 3)
+
     d0 = cost.fusion_decision(base, kc, dev)
     assumed = cost.resident_per_sm(kc, dev)
     by: dict[int, tuple[bool, float]] = {}
     slots = min(limits.blocks_per_sm, max(1, limits.warps_per_sm // max(1, warps)))
     for r in range(1, slots + 1):
-        pinned = dc.replace(kc, residency_pin=r)
-        d = cost.fusion_decision(base, pinned, dev)
-        by[r] = (d.profitable, round(cost.predicted_ratio(base, pinned, dev), 3))
+        by[r] = verdict(dc.replace(kc, residency_pin=r))
     r_lo = residency(p.regs * BAND, warps, 0, limits)[0]  # the band's pessimistic end
     r_hi = residency(p.regs / BAND, warps, 0, limits)[0]
     r_pt = residency(p.regs, warps, 0, limits)[0]
@@ -314,7 +325,8 @@ def census(
         reasons.append("prior-point-declines")
     return {
         "verdict": d0.profitable,
-        "ratio": round(cost.predicted_ratio(base, kc, dev), 3),
+        "ratio": verdict(kc)[1],
+        "census_s": round(time.time() - t0, 4),
         "assumed_residency": assumed,
         "prior_regs": p.regs,
         "prior_residency": r_pt,
@@ -326,17 +338,18 @@ def census(
     }
 
 
-def dataset_dir() -> str:
-    return os.environ.get(
-        "ST_REGISTER_DATASET_DIR",
-        "/data/users/eellison/st-modelcheck-notes/register_dataset",
-    )
+def dataset_dir() -> str | None:
+    """The register dataset's directory (ST_REGISTER_DATASET_DIR); None, no
+    dataset, unless the environment names one."""
+    return os.environ.get("ST_REGISTER_DATASET_DIR") or None
 
 
 def append_row(row: dict[str, Any]) -> str | None:
     """One row per (kernel, config) to a per-process shard of the register
     dataset; the path, None when the directory is not writable."""
     d = dataset_dir()
+    if d is None:
+        return None
     try:
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"rows_{socket.gethostname()}_{os.getpid()}.jsonl")
@@ -476,7 +489,7 @@ def _resource_usage(kernel: Any) -> dict[str, Any]:
     reg, shared, local = (int(x) for x in m.groups())
     return {
         "n_regs": reg,
-        "shared": shared,
+        "static_shared": shared,
         "n_spills": local // 4,
         "local_bytes": local,
         "source": "cuobjdump",
@@ -498,6 +511,10 @@ def pin_config(src: str, config: dict[str, Any]) -> str:
     marker = "inductor_meta={"
     if marker not in src:
         raise ValueError("no inductor_meta in the kernel text")
+    import re
+
+    # an earlier frozen choice (the arbiter's) gives way to this one
+    src = re.sub(r"'frozen_config': \{[^{}]*\}, ?", "", src, count=1)
     return src.replace(marker, f"inductor_meta={{'frozen_config': {frozen!r}, ", 1)
 
 
@@ -538,25 +555,39 @@ def probe(
         want = {
             k: int(v)
             for k, v in config.items()
-            if k.endswith("BLOCK") or k in ("num_warps", "num_stages")
+            if isinstance(v, int) and not isinstance(v, bool)
         }
+        want.setdefault("num_warps", 4)
+        want.setdefault("num_stages", 1)
         mismatch = {k: (want[k], got.get(k)) for k in want if got.get(k) != want[k]}
         if mismatch:
             raise RuntimeError(
                 f"compiled config differs from the pinned one: {mismatch}"
             )
         k = res.kernel
+        meta = getattr(k, "metadata", None)
         rec.update(
             n_regs=getattr(k, "n_regs", None),
             n_spills=getattr(k, "n_spills", None),
-            shared=getattr(k, "shared", None),
+            # the launch's shared allocation (Triton's metadata; dynamic
+            # shared included), what the residency rule reads
+            shared=getattr(k, "shared", None)
+            if getattr(k, "shared", None) is not None
+            else getattr(meta, "shared", None),
             kernel_hash=getattr(k, "hash", None),
             compiled_config=got,
         )
         if rec["n_regs"] is None:
             # a plain CompiledKernel reads its counts at launch (a CUDA
-            # context); cuobjdump reads the same numbers off the cubin
-            rec.update(_resource_usage(k))
+            # context); cuobjdump reads registers and spills off the cubin,
+            # and the cubin's static shared memory, kept apart from the launch's
+            usage = _resource_usage(k)
+            rec["n_regs"] = usage.get("n_regs")
+            rec["n_spills"] = usage.get("n_spills")
+            rec["static_shared"] = usage.get("static_shared")
+            rec["local_bytes"] = usage.get("local_bytes")
+            if rec["shared"] is None:
+                rec["shared"] = usage.get("static_shared")
         if rec["n_regs"] is None:
             raise RuntimeError("the compile result carries no register count")
     except Exception as e:
