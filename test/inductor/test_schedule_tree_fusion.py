@@ -545,6 +545,27 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIs(structure.joined_body(body), body)
         self.assertEqual(len(calls), 1)
 
+    def test_sort_along_a_second_reduce_tree_declines(self):
+        # TritonKernel.sort sorts along the kernel's first reduction axis;
+        # a tree kernel whose sorted dim is its second reduce tree (the row
+        # sum's lane is r0_, the sort runs over the other dim) has no axis
+        # argument to give it: the emitter declines by name instead of
+        # sorting the wrong axis
+        x = torch.randn(1024, 32, 128, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(-1), torch.sort(x, 1).values
+
+        ref = f(x)
+        with (
+            self._declines() as declines,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            out = torch.compile(f, fullgraph=True)(x)
+        self._close(out[0], ref[0], dict(rtol=1e-4, atol=1e-4))  # the sum's order
+        self.assertEqual(out[1], ref[1])  # the sorted values, exactly
+        self.assertTrue(any("sort along" in d for d in declines), declines[:3])
+
     def test_no_join_when_an_access_reads_one_var_of_the_pair(self):
         # a per-column bias is read at the inner var alone: the pair is not
         # one run for every access of the member, so it stays two vars
@@ -9602,6 +9623,38 @@ class TestConfigLists(TestCase):
         theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
         self.assertEqual(self._list([p], theirs), [p, *theirs])
         self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
+
+
+class TestLevelRoles(TestCase):
+    """realization._level_roles: a reduce level's tile / seq role is decided
+    from the final roles of the levels outside it, in every nest holding it,
+    so it does not depend on the order the nests are visited in."""
+
+    def test_shared_level_roles_do_not_follow_nest_order(self):
+        # two nests sharing their outer level A (256): [A, B] with 2 live
+        # values per element, [A, C] with 64. A loops (64 live values of a
+        # 256 tile do not fit); B's own test then sees no tile outside it
+        # and B is a tile; C (extent 1) is a tile. The running-product walk
+        # this replaced gave B = seq when [A, B] was visited first (A still
+        # counted as a tile at that moment) and B = tile the other way round
+        sizes = {
+            "l0": sympy.Integer(256),
+            "l1": sympy.Integer(256),
+            "l2": sympy.Integer(1),
+        }
+        nests = [(["l0", "l1"], 2, 1), (["l0", "l2"], 64, 1)]
+        want = {"l0": "seq", "l1": "tile", "l2": "tile"}
+        with inductor_config.patch({"triton.persistent_reductions": True}):
+            for order in (nests, nests[::-1]):
+                roles = realization._level_roles(
+                    ["l0", "l1", "l2"], order, None, 1, sizes
+                )
+                self.assertEqual(roles, want, order)
+            # the lane first: a lane level holding 2 values of 256 is a tile
+            # and B, outside it in no nest, is tested against it
+            nests2 = [(["l1", "l0"], 2, 1)]
+            roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
+            self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
 
 
 class TestInvariants(TestCase):
