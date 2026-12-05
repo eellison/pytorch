@@ -33,8 +33,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import hashlib
+import logging
 import math
 import os
+import re
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -48,6 +51,9 @@ from .realization import tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
 
 
+log = logging.getLogger(__name__)
+
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
@@ -56,6 +62,10 @@ if TYPE_CHECKING:
 
 SECTOR = 32  # bytes per memory sector
 MARGIN = 1.2  # the saving must exceed the cost by this factor (model error)
+# the share of the decisions the model is sure of that the arbiter still
+# measures (a deterministic sample on the sequence key): the ledger's labels
+# where the model is confident, without which the band could only grow
+AUDIT_FRACTION = 0.05
 # an L2-resident re-read costs bytes / L2_REREAD; a footprint is resident up to
 # L2_FRACTION of the device's L2 (the window of traffic since the touch for the
 # sides' credit, the capacity for an in-kernel re-read). Measured by
@@ -624,6 +634,10 @@ class Decision:
     failed: list[str]  # guards failed
     lines: list[str]
     bytes: float = 0.0  # the candidate's own bytes
+    # the predicted time ratio of the candidate to the sides (predicted_ratio),
+    # logged in the text: the one quantity the ledger fits the band on and
+    # cost.unsure gates on
+    ratio: float | None = None
 
     @property
     def profitable(self) -> bool:
@@ -644,6 +658,7 @@ class Decision:
     def text(self) -> str:
         return (
             f"saved {self.saved / 2**20:.1f} MB, added {self.added / 2**20:.1f} MB"
+            + (f", ratio {self.ratio:.3f}" if self.ratio is not None else "")
             + (f", fails {', '.join(self.failed)}" if self.failed else "")
             + (
                 f", under the margin of its {self.bytes / 2**20:.0f} MB"
@@ -714,6 +729,13 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
             f"occupancy ({cand.programs} programs: x{w:.2f} waves of {dev.sms} SMs,"
             f" the sides' worst x{worst:.2f})",
         )
+    # the predicted time ratio (predicted_ratio's definition): each side at its
+    # bytes or its round trips plus the launches the candidate saves; the
+    # candidate at its bytes or round trips plus what it adds
+    launches = len(base) - 1 - sum(k.epilogue for k in base)
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
+    mine = max(decision.bytes, latency_bytes(cand, dev)) + decision.added
+    decision.ratio = mine / max(sides, 1.0)
     return decision
 
 
@@ -733,11 +755,10 @@ def predicted_ratio(base: list[KernelCost], cand: KernelCost, dev: Device) -> fl
     what it adds (partials, finalizes, issue beyond the sides, its own
     extra launches), as fusion_decision prices them. Below 1 the candidate
     is predicted faster."""
-    d = fusion_decision(base, cand, dev)
-    launches = len(base) - 1 - sum(k.epilogue for k in base)
-    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
-    mine = max(d.bytes, latency_bytes(cand, dev)) + d.added
-    return mine / max(sides, 1.0)
+    ratio = fusion_decision(base, cand, dev).ratio
+    if ratio is None:
+        raise AssertionError("fusion_decision left the ratio unset")
+    return ratio
 
 
 def unsure(
@@ -748,11 +769,12 @@ def unsure(
     plan_change: bool = False,
     symbolic: bool = False,
     novel: bool = False,
+    family: str | None = None,
 ) -> list[str]:
     """The arbiter's band (plan 4b', Elias): one quantity, the predicted
     time ratio of the candidate to the sides, unsure inside the model's
-    error band either way (1 / MARGIN to MARGIN; MARGIN now, the band
-    calibrated from the arbiter's feedback later), and the effects the
+    error band either way (the ledger's calibrated band for `family`,
+    BAND_PROPOSAL.md, else 1 / MARGIN to MARGIN), and the effects the
     model does not represent, named by the caller: a storage or in-place
     plan change, symbolic shapes, a candidate kind with no history. [] when
     the ratio is outside the band and nothing else is flagged, or when a
@@ -764,7 +786,13 @@ def unsure(
         return []
     out = []
     ratio = predicted_ratio(base, cand, dev)
-    if 1 / MARGIN <= ratio <= MARGIN:
+    band = calibrated_band(family)
+    if band is not None:
+        # the ledger's band (calibration.py): the model's own error quantile
+        # over measured decisions, per family where the ledger has enough
+        if abs(math.log(max(ratio, 1e-9))) < band:
+            out.append(f"ratio {ratio:.2f} (band x{math.exp(band):.2f})")
+    elif 1 / MARGIN <= ratio <= MARGIN:
         out.append(f"ratio {ratio:.2f}")
     # the absolute band: a gain or loss within a kernel's floor is inside
     # the measurement's own noise on a launch-bound pair (Fable, Dec 3)
@@ -842,6 +870,94 @@ class _patched:
 
     def __exit__(self, *exc: Any) -> None:
         globals().update(self.saved)
+
+
+def decision_family(rtypes: Any) -> str:
+    """The family a decision is calibrated under, from its members' reduction
+    types (the ledger's families, ledger_table.family: pointwise, var_mean,
+    amax, sum_one, sum_chain)."""
+    ops = [r for r in rtypes if r]
+    if not ops:
+        return "pointwise"
+    if any(r.startswith("welford") or r == "var_mean" for r in ops):
+        return "var_mean"
+    if any(r in ("amax", "argmax", "max", "any", "min", "argmin") for r in ops):
+        return "amax"
+    if all(r in ("sum", "mean") for r in ops):
+        return "sum_one" if len(ops) == 1 else "sum_chain"
+    return "_".join(sorted(OrderedSet(ops)))
+
+
+# the modules whose code prices a decision: a change to any of them, constants
+# or code, is a model change the calibration must be re-fitted for
+FINGERPRINT_SOURCES = ("cost.py", "configs.py", "realization.py", "structure.py")
+
+
+def model_fingerprint() -> str:
+    """A hash of the priced constants and the guard set (the upper-case module
+    constants, as patched) and of the pricing modules' source
+    (FINGERPRINT_SOURCES): a calibration is valid for the model it was fitted
+    under, and a code change without a constant change still moves it."""
+    g = globals()
+    items = sorted(
+        (k, repr(g[k]))
+        for k in g
+        if re.fullmatch(r"[A-Z][A-Z0-9_]+", k)
+        and k not in ("MODEL_FINGERPRINT", "AUDIT_FRACTION")  # not priced
+        and isinstance(g[k], (int, float, bool, str, tuple))
+    )
+    h = hashlib.sha1("\n".join(f"{k}={v}" for k, v in items).encode())
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in FINGERPRINT_SOURCES:
+        try:
+            with open(os.path.join(here, name), "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(name.encode())
+    return h.hexdigest()[:12]
+
+
+@functools.lru_cache(None)
+def _calibration() -> dict[str, Any] | None:
+    """calibration.py's table when it was fitted under this model's
+    fingerprint; None (the MARGIN rule stands) when absent or stale, said once."""
+    try:
+        from .calibration import CALIBRATION
+    except ImportError:
+        return None
+    if CALIBRATION.get("fingerprint") != MODEL_FINGERPRINT:
+        log.warning(
+            "schedule_tree: calibration.py was fitted under model %s, this is %s:"
+            " the MARGIN band stands until the ledger is re-fitted",
+            CALIBRATION.get("fingerprint"),
+            MODEL_FINGERPRINT,
+        )
+        return None
+    return CALIBRATION
+
+
+def calibrated_band(family: str | None) -> float | None:
+    """The unsure band for `family`: the quantile of |log(pred / truth)| over
+    the ledger's measured decisions, the family's own when it had
+    `min_family_n` rows, else the global one; None without a valid calibration."""
+    cal = _calibration()
+    if cal is None:
+        return None
+    fam = cal.get("families", {}).get(family or "")
+    if fam and fam.get("n", 0) >= cal.get("min_family_n", 20):
+        return float(fam["band"])
+    return float(cal["global"])
+
+
+def audit_sample(key: Any) -> bool:
+    """Whether a decision the model is sure of is still measured: a
+    deterministic AUDIT_FRACTION of the sequence keys (the same key gives the
+    same answer in every compile), so the ledger holds labels where the model
+    is confident and the band can shrink on evidence."""
+    if AUDIT_FRACTION <= 0:
+        return False
+    h = int(hashlib.sha1(str(key).encode()).hexdigest()[:8], 16)
+    return h % 10000 < int(AUDIT_FRACTION * 10000)
 
 
 def _nests(kernel: Kernel, keep: Callable[[Any], bool] | None = None) -> dict[str, Any]:
@@ -1752,4 +1868,12 @@ __all__ = [
     "total_bytes",
     "unsure",
     "wave",
+    "audit_sample",
+    "calibrated_band",
+    "decision_family",
+    "model_fingerprint",
+    "MODEL_FINGERPRINT",
 ]
+
+# after every constant: the fingerprint a calibration must match
+MODEL_FINGERPRINT = model_fingerprint()

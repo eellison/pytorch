@@ -2541,6 +2541,8 @@ def arbitrate(
     reason: str = "",
     device: torch.device | None = None,
     unsure: list[str] | None = None,
+    family: str | None = None,
+    audit: bool = False,
 ) -> Arbitration:
     """Pick among alternatives by measuring them, the first being the
     caller's default. Under config.triton.schedule_tree_arbiter and the
@@ -2579,7 +2581,17 @@ def arbitrate(
     def declined(why: str, disposition: str) -> Arbitration:
         log.debug("schedule_tree: %s", why)
         _record_decision(
-            st, reason, unsure, alternatives, [], {}, None, disposition, why
+            st,
+            reason,
+            unsure,
+            alternatives,
+            [],
+            {},
+            None,
+            disposition,
+            why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2644,6 +2656,8 @@ def arbitrate(
             None,
             "default failed",
             why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
@@ -2677,6 +2691,8 @@ def arbitrate(
             None,
             "unmeasurable",
             why,
+            family=family,
+            audit=audit,
         )
         st["wall_s"] += time.time() - t_start
         times = {n: t.ms for n, t in timings.items()}
@@ -2727,11 +2743,23 @@ def arbitrate(
         text += f"; {unstable}"
     why = f"arbiter{(' (' + reason + ')') if reason else ''}: {text} -> {chosen.name}"
     log.debug("schedule_tree: %s", why)
+    # an unstable baseline stays "unstable" in record mode too: the ledger must
+    # not read it as a valid comparison (Astra a_band2.txt)
     disposition = "unstable" if unstable else "timed"
-    if config.triton.schedule_tree_arbiter_mode == "record":
+    if config.triton.schedule_tree_arbiter_mode == "record" and not unstable:
         disposition = "record-only"
     _record_decision(
-        st, reason, unsure, alternatives, admitted, timings, chosen, disposition, why
+        st,
+        reason,
+        unsure,
+        alternatives,
+        admitted,
+        timings,
+        chosen,
+        disposition,
+        why,
+        family=family,
+        audit=audit,
     )
     st["wall_s"] += time.time() - t_start
     if unstable:
@@ -2753,6 +2781,8 @@ def _record_decision(
     chosen: Alternative | None,
     disposition: str,
     why: str,
+    family: str | None = None,
+    audit: bool = False,
 ) -> None:
     """One structured record per arbitrated region, the feedback the model
     is tuned on (the arbiter is a safety net and a data source, not the
@@ -2841,6 +2871,11 @@ def _record_decision(
         "reason": reason,
         "why": why[:600],
         "unsure": list(unsure),
+        # the calibration's keys: the decision's family, whether the audit
+        # sample routed it, and the model the record was made under
+        "family": family,
+        "audit": audit,
+        "fingerprint": cost.MODEL_FINGERPRINT,
         "default": default.name,
         "model_choice": model.name,
         "chosen": chosen.name if chosen is not None else None,
@@ -3068,6 +3103,10 @@ def fusion_alternatives(
     unsure_fn = getattr(cost, "unsure", None)
     wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
     by = {s.get_name(): s for s in snodes}
+    # the calibration family of this decision (the band is per family)
+    family = cost.decision_family(
+        s.node.get_reduction_type() if s.is_reduction() else None for s in snodes
+    )
     dev = cost.device_constants(device)
     symbolic = any(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
@@ -3098,7 +3137,8 @@ def fusion_alternatives(
             record_disposition("confirm-only", str(cand), why, decision=d.text)
             continue
         if unsure_fn is not None:
-            unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
+            terms = unsure_fn(base, kc, dev, family=family)
+            unsure += [t for t in terms if t not in unsure]
         describe = _describe(cand, rz)
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(
@@ -3169,7 +3209,7 @@ def fusion_alternatives(
                 ),
             )
         )
-    return alts, whys, unsure
+    return alts, whys, unsure, family
 
 
 def _describe(cand: Candidate, rz: Realized) -> dict[str, Any]:
@@ -3214,9 +3254,11 @@ def _arbitrated(
     Inductor's kernels stand when the budget is spent, the decline naming
     it, and when a side is no Triton kernel the arbiter can run."""
     try:
-        alts, more, unsure = FUSION_ALTERNATIVES(
+        res = FUSION_ALTERNATIVES(
             scheduler, snodes, base, renames, pending, sides, scored, device
         )
+        alts, more, unsure = res[0], res[1], res[2]
+        family = res[3] if len(res) > 3 else None  # the tests' fakes return three
     except NotImplementedError as e:
         return None, Decline(f"{e}; estimate: {text}; {'; '.join(whys)}", "policy")
     whys = whys + more
@@ -3226,9 +3268,19 @@ def _arbitrated(
         )
     model = next((a for a in alts[1:] if a.verdict == "take"), None)
     gate = config.triton.schedule_tree_arbiter_gate
+    # the audit sample: a sure decision measured anyway (cost.audit_sample), the
+    # ledger's labels where the model is confident; metadata beside the unsure
+    # terms (record mode and the gate "always" measure everything regardless)
+    audit = (
+        gate == "unsure"
+        and not unsure
+        and config.triton.schedule_tree_arbiter_mode != "record"
+        and cost.audit_sample(_sequence_key(alts[0].launches, device))
+    )
     if (
         gate == "unsure"
         and not unsure
+        and not audit
         and config.triton.schedule_tree_arbiter_mode != "record"
     ):
         # the gate: a decision the model is sure of is the model's; the
@@ -3266,10 +3318,14 @@ def _arbitrated(
                     predicted=a.predicted,
                 )
             alts = alts[:keep]
-        reason = "fusion decision" + (
-            f", unsure of {', '.join(unsure)}" if unsure else ""
+        reason = (
+            "fusion decision"
+            + (f", unsure of {', '.join(unsure)}" if unsure else "")
+            + (", audit sample" if audit else "")
         )
-        arb = arbitrate(scheduler, alts, reason, device, unsure)
+        arb = arbitrate(
+            scheduler, alts, reason, device, unsure, family=family, audit=audit
+        )
         if config.triton.schedule_tree_arbiter_mode == "record":
             # record-only: timed and logged, the decision the model's own
             if model is None:
@@ -3284,6 +3340,12 @@ def _arbitrated(
                 # they were measured at, frozen by node set for their codegen
                 _freeze_sides(sides, arb.timings.get(arb.chosen.name))
             if arb.chosen is None or arb.chosen.payload is None:
+                # an inconclusive arbitration (the budget spent, an unstable
+                # baseline, a replay the harness could not capture, the default
+                # failed) keeps Inductor's kernels, the disposition logged: a
+                # routed decision is one the model's error does not support, so
+                # it is not taken unmeasured (the coordinator, Dec 5; to revisit
+                # once the calibration and the candidate dataset exist)
                 return None, Decline(
                     f"{arb.why}; estimate: {text}; {'; '.join(whys)}", "policy"
                 )
