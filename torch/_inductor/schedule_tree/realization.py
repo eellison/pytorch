@@ -961,6 +961,50 @@ def _realize_generalized(
     return _realize_generalized_levels(kernel, snodes, lane_inputs)
 
 
+def _flat_runs(
+    kernel: Kernel,
+    placed: list[tuple[Member, list[str]]],
+    paths: list[list[str]],
+    skip: OrderedSet[str],
+) -> list[list[str]]:
+    """The runs of loop levels that are one reduce tree (the minimal-rank
+    flatten), in path order: every member is parallel along both atoms of a
+    consecutive pair or reduces both, and the two are adjacent in every path
+    that holds either, so no value of the kernel spans one without the other
+    and no member sits between their loops. `skip` are the atoms that keep
+    their own tree (chunk slots, grid-reduced, partitioned and held atoms)."""
+
+    def alike(a: str, b: str) -> bool:
+        for m in kernel.members:
+            if (a in m.parallel) != (b in m.parallel):
+                return False
+            if (a in m.reduced) != (b in m.reduced):
+                return False
+        for _, p in placed:
+            if (a in p) != (b in p):
+                return False
+            if a in p and abs(p.index(a) - p.index(b)) != 1:
+                return False
+        return True
+
+    runs: list[list[str]] = []
+    seen: OrderedSet[str] = OrderedSet()
+    for path in paths:
+        run: list[str] = []
+        for a in path:
+            if a in seen:
+                run = []
+                continue
+            seen.add(a)
+            if run and a not in skip and alike(run[-1], a):
+                run.append(a)
+                continue
+            run = [] if a in skip else [a]
+            if run:
+                runs.append(run)
+    return [r for r in runs if len(r) > 1]
+
+
 def _level_roles(
     levels: list[str],
     nests: list[tuple[list[str], int, int]],
@@ -1108,28 +1152,57 @@ def _realize_generalized_levels(
     # the budget, the others what is left) then outer to inner, each from
     # the final roles of the levels outside it, so a shared level's role
     # does not depend on which nest the walk visits first
-    levels: list[str] = []  # the reduce level atoms, outer to inner
+    heavy = _dominant_strides(members, lane_inputs)
+    # the minimal-rank flatten: a run of levels every member treats alike is
+    # one tree, named by its innermost digit; the digits in the storage order
+    # of the heaviest accesses (a flat block walks memory), the lane's last.
+    # From here a level is a tree: `levels`, the nests and the roles are over
+    # the trees, with `sizes` the tree extents
+    digits: dict[str, list[str]] = {}  # tree -> its atoms, outer to inner digit
+    tree_of: dict[str, str] = {}
+    if config.triton.schedule_tree_flatten_levels:
+        skip = OrderedSet(
+            [*lo_atoms, *kernel.finalize, *kernel.pieces, *kernel.held_atoms]
+        )
+        for run in _flat_runs(kernel, placed, paths, skip):
+            ds = sorted(run, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
+            if lane_atom in ds:
+                ds.remove(lane_atom)
+                ds.append(lane_atom)
+            digits[ds[-1]] = ds
+            tree_of.update(dict.fromkeys(ds, ds[-1]))
+    sizes = dict(kernel.sizes)
+    for tree, ds in digits.items():
+        sizes[tree] = sympy_product(kernel.sizes[a] for a in ds)
+    tpaths: list[list[str]] = []
     for path in paths:
+        tpath: list[str] = []
+        for a in path:
+            if not tpath or tpath[-1] != tree_of.get(a, a):
+                tpath.append(tree_of.get(a, a))
+        tpaths.append(tpath)
+    levels: list[str] = []  # the reduce level trees, outer to inner
+    for path in tpaths:
         levels += [a for a in path if a not in lo_atoms and a not in levels]
     if lane_atom in levels:
         levels.remove(lane_atom)
         levels.insert(0, lane_atom)
     nests: list[tuple[list[str], int, int]] = []  # (path, nest live, chunk)
-    for path in paths:
+    for path, tpath in zip(paths, tpaths):
         under = [m for m, p in placed if p == path[: len(p)]]
         nest_live = live_estimate(carried_rtypes(under), loaded_tiles(under))
         # the chunk is the program's tile before any level is decided
         chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
-        nests.append((path, nest_live, chunk))
+        nests.append((tpath, nest_live, chunk))
 
-    roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
+    roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, sizes)
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
     # the nests' specs from the final roles: a later path can turn a shared
     # level from tile to seq (a seq level is always valid), and a spec built
     # before that would keep the old tile product and miss the new loop
-    for path in paths:
+    for path, tpath in zip(paths, tpaths):
         under = [m for m, p in placed if p == path[: len(p)]]
         rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
@@ -1139,15 +1212,16 @@ def _realize_generalized_levels(
         # block 1 (BB_SLOW_ROWS.md: 784 dependent steps of a 2 KB slab per
         # CTA, 100-330 GB/s)
         tiles = 1
-        rest = [a for a in path if a not in lo_atoms]
+        rest = [a for a in tpath if a not in lo_atoms]
         for a in rest:
             if roles_atom[a] == "tile":
-                tiles *= next_power_of_2(int(kernel.sizes[a]))
+                tiles *= next_power_of_2(int(sizes[a]))
         seq = [a for a in rest if roles_atom[a] == "seq"]
         nest_specs.append((seq, tiles, step_live(rtypes), nest_live))
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
+    roles_atom.update({a: roles_atom[tree] for a, tree in tree_of.items()})
     # a level a member iterates but does not reduce, nested inside a level
     # it reduces, must be a tile for it: its carry across the outer loop
     # has no slot for a dim the inner loop steps through in chunks (the
@@ -1171,12 +1245,21 @@ def _realize_generalized_levels(
     # the lane's group leads the levels, innermost first: a reduce atom that
     # continues a grid lane's run is the r0_ tree (its block fills the line
     # the lane's extent could not)
-    for a in reversed([a for a in group if a in levels]):
+    lead = OrderedSet(tree_of.get(a, a) for a in group)
+    for a in reversed([a for a in lead if a in levels]):
         levels.remove(a)
         levels.insert(0, a)
     r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
-    slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
-    numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}
+    numels: dict[str, sympy.Expr] = {p: sizes[a] for a, p in r_prefix.items()}
+    # a flat tree's atoms are its digits: the divisor of each is the extent
+    # of the digits inside it
+    slots: Slots = {}
+    for tree, p in list(r_prefix.items()):
+        divisor = sympy.S.One
+        for a in reversed(digits.get(tree, [tree])):
+            r_prefix[a] = p
+            slots[a] = (p, divisor, kernel.sizes[a])
+            divisor = divisor * kernel.sizes[a]
     roles = {r_prefix[a]: r for a, r in roles_atom.items()}
     persistent = n_r > 0 and all(r == "tile" for r in roles.values())
     any_tile = any(r == "tile" for r in roles.values())
@@ -1215,7 +1298,6 @@ def _realize_generalized_levels(
     # kernel read a sector per element (BB_SLOW_ROWS.md 3, sum_sum_0bad56ceb78f:
     # 1766 us for 95 + 5 of Inductor's); min strides over the linked accesses
     # alone put T5's permuted operand's head digit in the middle
-    heavy = _dominant_strides(members, lane_inputs)
     outer_first = sorted(grid, key=lambda a: _hint(heavy.get(a, big)), reverse=True)
     log.debug(
         "schedule_tree grid order %s from heavy %s (grid %s)", outer_first, heavy, grid
@@ -1363,7 +1445,9 @@ def _realize_generalized_levels(
         nxt_prefix = r_prefix.get(nxt) or (slots[nxt][0] if nxt in slots else None)
         # not on the scalar grid (no_x_dim: XBLOCK is 1 by construction and
         # check_config refuses a floor above it; the fuzzer's seeds 57, 235)
+        # nor on a digit of the lane's own flat tree (its floor is a line)
         floored = nxt_prefix is not None and nxt_prefix not in pinned
+        floored = floored and tree_of.get(nxt, nxt) != tree_of.get(lane_atom)
         if floored and not (scalar and nxt_prefix == "x") and run < SECTOR_LINE:
             nb = f"{nxt_prefix.upper()}BLOCK"
             # a Triton block is a power of two (a 14-byte run asks for 10 rows
@@ -1387,8 +1471,7 @@ def _realize_generalized_levels(
     persistent_hint = None
     if persistent:
         persistent_hint = max(
-            math.prod(next_power_of_2(int(kernel.sizes[a])) for a in path)
-            for path in paths
+            math.prod(next_power_of_2(int(sizes[a])) for a in path) for path in tpaths
         )
     programs = math.prod(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)

@@ -2479,6 +2479,12 @@ class triton:
     schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
         "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
     )
+    # Minimal-rank reduce trees: consecutive loop levels every member of a
+    # tree kernel treats alike (parallel along all or reducing all, adjacent
+    # in every loop path) are one flat reduce tree instead of one per level.
+    schedule_tree_flatten_levels: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_FLATTEN_LEVELS", "0") == "1"
+    )
     # Keep a ShadowRecord (with its lowered Program) per tree decision in
     # schedule_tree.fusion.shadow_log, for the census, the catalog and the
     # tests. Off, a compile retains no IR.
