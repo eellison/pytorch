@@ -1728,7 +1728,10 @@ class Kernel:
             for atom in atoms:
                 for m in self.members:
                     if atom not in m.parallel and atom not in m.grid_reduced:
+                        epi = "" if atom in m.reduced else self._epilogue_of(m, levels)
                         self.error = f"{atom} is grid-reduced by {name_} but not split by {m.name}"
+                        if epi:
+                            self.error = f"{epi}: {name_} grid-reduces {atom}"
                         return
         rows: list[str] = []
         if chunked is not None:
@@ -1770,9 +1773,9 @@ class Kernel:
                     m.grid_reduced = rows_held
                     continue
                 if any(a not in m.parallel for a in rows):
-                    self.error = (
-                        f"{m.name} is not parallel along the chunked rows {rows}"
-                    )
+                    epi = "" if rows_held else self._epilogue_of(m, col_vars)
+                    who = f"{epi}: it" if epi else m.name
+                    self.error = f"{who} is not parallel along the chunked rows {rows}"
                     return
                 if rows_held != [a for a in rows if a in rows_held]:
                     self.error = (
@@ -1926,6 +1929,17 @@ class Kernel:
             for b in m.write_bufs
             if b in c.read_bufs
         }
+
+    def _epilogue_of(self, m: Member, reducers: dict[str, Any]) -> str:
+        """Decline text for a member that blocks a grid reduction only by reading
+        its result. Pure: it reads nothing else made in the kernel, so it could
+        run after the finalize."""
+        prods = self.producers(m)
+        fed = [n for n in reducers if n in prods]
+        if not fed:
+            return ""
+        kind = "a pure" if m.rtype is None and len(fed) == len(prods) else "an"
+        return f"{m.name} is {kind} epilogue of {fed[0]} (reads {prods[fed[0]]})"
 
     def _insert(self, c: Member) -> str | None:
         prods = OrderedSet(self.producers(c))
