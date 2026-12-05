@@ -146,3 +146,18 @@ is to be invented in their place.
     bits where the graph's mask is not), allocation / alignment, and what the
     graph's other kernels absorb. The instrument is settled (CUDA-graph
     replay); the inputs and placement are the next step.
+
+17. After the member join (`eellison/st-axisjoin`; agent_space/AXIS_JOIN.md,
+    Astra a_axisjoin.txt / a_axisjoin2.txt, Fable f_axisjoin.txt). A member
+    is built from `LoopBody.merge_loops()` of its node's body, so joined
+    vars carry their structure in unify's chain, not in their shape. Open:
+    a partition (peel) carried across the node form's re-split names the
+    old body's var (`_take_node_form` keeps `cand.partition` while
+    `resplit_lowering_pair` replaces the body; Astra's pin: row and column
+    reductions over [8192, 513], the column member's partition on p0=513,
+    re-split to 32 parts -> [p0=32, p1=513, p2=256]); a rectangular 2-D hold
+    on a joined pointwise var is spelled as a 1-D run (`_tiled_hold` skips
+    rank one; the Float8 tensorwise case measured better that way, 37.3 vs
+    38.6 us, not a universal result); the channels_last 9x9 mean + layer_norm
+    going from three loop nests to two is a structural claim, untimed under
+    the test's exact config.

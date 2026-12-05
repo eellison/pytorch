@@ -1823,10 +1823,17 @@ class Lowering:
             length = sv.simplify(sympy.Mul(*[g.length for g in group]))
             d = ix.dim
             # the var spans the dim (a ragged chunk count is a ceil, so the
-            # slot lengths may exceed the extent): the dim's own entry
-            if sv.statically_known_equals(divisor, 1) and sv.statically_known_equals(
+            # slot lengths may exceed the extent): the dim's own entry; a
+            # joined var spans it beside other slots when the group's length
+            # is the dim's padded extent
+            chunk = self.prog.chunk_of(d)
+            padded = (
+                FloorDiv(d.extent + chunk - 1, chunk) * chunk if chunk else d.extent
+            )
+            spans = sv.statically_known_equals(
                 rng, d.extent
-            ):
+            ) or sv.statically_known_equals(length, padded)
+            if sv.statically_known_equals(divisor, 1) and spans:
                 out.append(self.real.indices[d.name])
             else:
                 key = (d.name, divisor, length)
@@ -1931,7 +1938,10 @@ class Lowering:
         for var, rng, ixs in leaf.vars:
             stride = sympy.Mul(*[ix.length for ix in ixs])
             if not V.graph.sizevars.statically_known_equals(stride, rng):
-                raise NotImplementedError(f"{leaf.name}: {var} overruns its slots")
+                slots = [f"{ix.name}[{ix.length}]" for ix in ixs]
+                raise NotImplementedError(
+                    f"{leaf.name}: {var}[{rng}] overruns its slots {slots}"
+                )
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
         n, body = leaf.member.n_iter, leaf.member.body
