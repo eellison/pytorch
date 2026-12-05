@@ -560,6 +560,69 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIs(structure.joined_body(body), body)
         self.assertEqual(len(calls), 1)
 
+    @parametrize("width, pieces", [(256, (96, 160)), (6144, (2048, 4096))])
+    def test_reduce_trees_do_not_follow_member_order(self, width, pieces):
+        # a layer-normed row split into two pieces, each reduced again: the
+        # kernel's two split trees came out as r1_ / r2_ in the order the
+        # scheduler handed the piece members over, and the tile order, the
+        # blocks and the autotune list followed. The trees are named by what
+        # they are: both member orders give the same named dims, the same
+        # fingerprint, the same emitted config list and the same bits (the
+        # wide pieces loop, so the generator's per-nest enumeration is
+        # exercised too)
+        rows = {256: 4096, 6144: 512}.get(width, 128)
+        x = torch.randn(rows, width, device=GPU_TYPE)
+        w, b = torch.randn(width, device=GPU_TYPE), torch.randn(width, device=GPU_TYPE)
+        cos, sin = (torch.randn(rows, 1, pieces[0], device=GPU_TYPE) for _ in range(2))
+
+        def normed(x):
+            mean = x.mean(-1, keepdim=True)
+            var = ((x - mean) ** 2).mean(-1, keepdim=True)
+            return ((x - mean) / torch.sqrt(var + 1e-5) * w + b).unsqueeze(1)
+
+        def outputs(x):
+            rot, *keep = torch.split(normed(x), list(pieces), dim=-1)
+            return [rot * cos + rot * sin] + [k * (i + 2) for i, k in enumerate(keep)]
+
+        def f1(x):
+            return tuple(outputs(x))
+
+        def f2(x):  # the piece members in the other order
+            return tuple(reversed(outputs(x)))
+
+        seen = []
+        patch = {"triton.schedule_tree_mode": "take_all"}
+        if len(pieces) > 2:  # the wide row's stats as one reduction, not a split
+            patch["split_reductions"] = False
+        for f in (f1, f2):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with inductor_config.patch(patch):
+                out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
+            recs = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertEqual(
+                len(recs), 1, [(r.status, r.why) for r in fusion.shadow_log]
+            )
+            rec = recs[0]
+            src = codes[0][codes[0].index(f"def {rec.kernel_name}") - 4000 :]
+            start = src.index("configs=[")
+            listed = src[start : src.index("],", start) + 1]
+            dims = [(d["name"], int(d["extent"]), d["kind"]) for d in rec.dims]
+            fp = {k: v for k, v in rec.fingerprint.items() if k != "kwargs"}
+            seen.append((dims, fp, listed, out))
+        (dims1, fp1, listed1, out1), (dims2, fp2, listed2, out2) = seen
+        self.assertEqual(dims1, dims2)
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(listed1, listed2)
+        self.assertIn(
+            pieces[0], [e for _, e, _ in dims1], dims1
+        )  # the rotary piece's tree
+        for a, b in zip(out1, reversed(out2)):
+            self.assertTrue(
+                torch.equal(a.view(torch.int32), b.view(torch.int32)),
+                (a - b).abs().max(),
+            )
+
     def test_sort_along_a_second_reduce_tree_declines(self):
         # TritonKernel.sort sorts along the kernel's first reduction axis;
         # a tree kernel whose sorted dim is its second reduce tree (the row
@@ -10994,6 +11057,33 @@ class TestLevelRoles(TestCase):
             nests2 = [(["l1", "l0"], 2, 1)]
             roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
             self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
+
+    def test_levels_order_under_different_ancestors(self):
+        # B sits under A in one nest and under C in another ([A, B], [C, B]):
+        # the canonical order places A and C before B whichever nest comes
+        # first, and B's role is decided after both (first appearance put B
+        # before C when [A, B] was walked first)
+        sizes = {a: sympy.Integer(n) for a, n in (("l0", 1), ("l1", 256), ("l2", 128))}
+        paths = [["l0", "l1"], ["l2", "l1"]]
+        members: list = []
+        with unittest.mock.patch.object(
+            realization, "_level_key", lambda a, m, e: (str(e),)
+        ):
+            for order in (paths, paths[::-1]):
+                levels = realization._canonical_levels(
+                    ["l0", "l1", "l2"], order, OrderedSet(), [], members, sizes
+                )
+                self.assertEqual(levels.index("l1"), 2, (order, levels))
+            # cyclic precedence ([A, B] and [B, A]): the key (here the extent)
+            # decides, whichever nest and level come first
+            cyc = [["l1", "l2"], ["l2", "l1"]]
+            one = realization._canonical_levels(
+                ["l1", "l2"], cyc, OrderedSet(), [], members, sizes
+            )
+            two = realization._canonical_levels(
+                ["l2", "l1"], cyc[::-1], OrderedSet(), [], members, sizes
+            )
+            self.assertEqual(one, two)
 
 
 class TestInvariants(TestCase):
