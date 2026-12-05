@@ -570,7 +570,10 @@ class TestScheduleTreeFusion(TestCase):
         # they are: both member orders give the same named dims, the same
         # fingerprint, the same emitted config list and the same bits (the
         # wide pieces loop, so the generator's per-nest enumeration is
-        # exercised too)
+        # exercised too). The names are this test's, not the decision: the
+        # take is forced. The bits are compared at one config: two compiles
+        # may autotune to different list entries, and another num_warps sums
+        # in another order. The members' statements keep the scheduler's order
         rows = {256: 4096, 6144: 512}.get(width, 128)
         x = torch.randn(rows, width, device=GPU_TYPE)
         w, b = torch.randn(width, device=GPU_TYPE), torch.randn(width, device=GPU_TYPE)
@@ -591,6 +594,11 @@ class TestScheduleTreeFusion(TestCase):
         def f2(x):  # the piece members in the other order
             return tuple(reversed(outputs(x)))
 
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        def first_listed(self, launcher, *args, **kwargs):
+            return 1.0 + self.launchers.index(launcher)
+
         seen = []
         patch = {"triton.schedule_tree_mode": "take_all"}
         if len(pieces) > 2:  # the wide row's stats as one reduction, not a split
@@ -598,7 +606,11 @@ class TestScheduleTreeFusion(TestCase):
         for f in (f1, f2):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
-            with inductor_config.patch(patch):
+            with (
+                inductor_config.patch(patch),
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                mock.patch.object(CachingAutotuner, "bench", first_listed),
+            ):
                 out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
             recs = [r for r in fusion.shadow_log if r.status == "tree_fused"]
             self.assertEqual(
