@@ -1771,6 +1771,96 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(len(calls), 3)
             self.assertIn("model (sure): declined", why)
 
+    def test_sequence_renders_a_launchs_after_statements(self):
+        # a Launch's after-statements (the wrapper's finalize of a split
+        # reduction's partials) run in the sequence after its kernel, each
+        # `{buffer}` the argument's slot; a buffer the sequence does not
+        # name is an error at render time, not a NameError at replay
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        graph = _FakeGraph()
+        graph.device_ops = get_device_op_overrides("cuda")
+        with V.set_graph_handler(graph):
+            launch = fusion.Launch(
+                "def KERNEL_NAME(a, ws): pass",
+                ["buf0", "ws0"],
+                ["torch.empty(8)", "torch.empty(8)"],
+                after=["_fin0 = {ws0}.view(2, 4).sum(dim=0)"],
+            )
+            src = fusion._sequence_source([launch], torch.device("cuda", 0))
+            run, fin = (
+                next(l for l in src.splitlines() if l.strip().startswith(key))
+                for key in ("triton_0.run(", "_fin0 = ")
+            )
+            self.assertEqual(fin.strip(), "_fin0 = args[1].view(2, 4).sum(dim=0)")
+            self.assertLess(src.index(run), src.index(fin))
+            bad = dataclasses.replace(launch, after=["_ = {buf9}.sum()"])
+            with self.assertRaisesRegex(AssertionError, "buf9"):
+                fusion._sequence_source([bad], torch.device("cuda", 0))
+
+    def test_arbiter_measures_the_wrapper_finalize(self):
+        # the wrapper form's partials are reduced after the kernel by the
+        # wrapper (`.sum(dim=0)`); the arbiter's sequence carries that reduce
+        # as the plan's after-statements, so the candidate is timed against
+        # the sides (which carry Inductor's finalize kernels) instead of
+        # being excluded as "not comparable". LN bwd 8192x768 fp32 under
+        # ST_WRAPPER_FINALIZE=1 and the arbiter in record mode, the timing
+        # stubbed: the grid_reduce alternative's launch carries the finalize
+        import json
+        import tempfile
+
+        fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
+        seen: list[list[fusion.Launch]] = []
+        real: list[fusion.Timing] = []
+        measure = fusion._time_sequence
+
+        def timer(scheduler, launches, device, bound=None):
+            seen.append(list(launches))
+            if any(l.after for l in launches) and not real:
+                # one real capture of a sequence with a finalize: it runs
+                real.append(measure(scheduler, launches, device))
+            return fusion.Timing(1.0, 0, instrument="graph_replay")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.mix_order_reduction": False,
+                        "triton.schedule_tree_arbiter": True,
+                        "triton.schedule_tree_arbiter_mode": "record",
+                        "triton.schedule_tree_arbiter_budget": 100,
+                        "triton.schedule_tree_arbiter_log": path,
+                    }
+                ),
+                mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "1"}),
+                mock.patch.object(fusion, "_time_sequence", timer),
+            ):
+                torch.compile(fn)()
+            recs = [json.loads(ln) for ln in open(path)]
+        excluded = [r for r in recs if r.get("disposition") == "excluded"]
+        self.assertEqual(excluded, [])
+        # the measured alternatives include a grid_reduce (the wrapper form
+        # with partials) timed like the rest
+        timed = [
+            a["name"]
+            for r in recs
+            if r.get("kind") == "decision"
+            for a in r["alternatives"]
+            if a["timed"]
+        ]
+        self.assertTrue(any(n.startswith("grid_reduce") for n in timed), timed)
+        with_fin = [s for seq in seen for l in seq if l.after for s in l.after]
+        self.assertTrue(with_fin, [[l.after for l in seq] for seq in seen])
+        pat = r"^_fin\d+ = \{\w+\}\[\d+:\d+\](\.view\(torch\.\w+\))?\.view\(\d+, \d+\)\.sum\(dim=0\)(\.to\(torch\.\w+\))?$"
+        for stmt in with_fin:
+            self.assertRegex(stmt, pat)
+        # the capture itself succeeded (a failed capture falls back to do_bench)
+        self.assertEqual(len(real), 1)
+        self.assertEqual((real[0].failed, real[0].instrument), ("", "graph_replay"))
+        self.assertTrue(math.isfinite(real[0].ms) and real[0].ms > 0, real[0])
+
     def test_arbiter_records_every_decision(self):
         # the feedback record: the model's order and verdicts, the times, the
         # winner, whether the model's own choice (its first "take") won and
@@ -1957,12 +2047,16 @@ class TestScheduleTreeFusion(TestCase):
             return types.SimpleNamespace(
                 renames=renames,
                 emitter=types.SimpleNamespace(
-                    p=types.SimpleNamespace(partials=partials)
+                    p=types.SimpleNamespace(partials=partials), workspace={}
                 ),
             )
 
+        # a partial whose workspace is no argument of the kernel: the
+        # sequence cannot spell its finalize
+        unspellable = {"buf3": types.SimpleNamespace(rtype="sum", ws=None)}
+
         self.assertFalse(fusion.has_wrapper_finalize(fake_plan({}, {})))
-        self.assertTrue(fusion.has_wrapper_finalize(fake_plan({"buf3": object()}, {})))
+        self.assertTrue(fusion.has_wrapper_finalize(fake_plan(unspellable, {})))
         self.assertTrue(fusion.has_wrapper_finalize(fake_plan({}, {"buf1": "buf2"})))
         self.assertFalse(
             fusion.has_wrapper_finalize(types.SimpleNamespace(renames={}, emitter=None))
@@ -1983,7 +2077,7 @@ class TestScheduleTreeFusion(TestCase):
             launches = fusion.Sides(None, [node]).launches()
             self.assertEqual([l.src for l in launches], ["plan"])
             il.assert_not_called()
-        node.plan = fake_plan({"buf3": object()}, {})
+        node.plan = fake_plan(unspellable, {})
         with self.assertRaises(NotImplementedError):
             fusion.Sides(None, [node]).launches()
 

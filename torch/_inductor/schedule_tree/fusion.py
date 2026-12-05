@@ -1907,6 +1907,10 @@ class Launch:
     # snapshot before every rep, and the workspaces it expects zeroed
     mutated: list[str] = dataclasses.field(default_factory=list)
     zeroed: list[str] = dataclasses.field(default_factory=list)
+    # eager statements the sequence runs after the kernel, as the wrapper
+    # would (a split reduction's finalize of its partials): `{buffer}`
+    # names an argument of the sequence and is rendered as its slot
+    after: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -2044,8 +2048,9 @@ def _wall_cap_s(st: dict[str, Any]) -> float:
 def has_wrapper_finalize(plan: Plan) -> bool:
     """A plan whose execution goes on after its kernel: partials the
     wrapper reduces (finalize_partials) or absorbed finalizes it writes.
-    The arbiter's sequences are kernels only, so such a plan cannot be
-    compared yet (a candidate would win by omitting that work)."""
+    The arbiter's sequence carries the partials' finalize as after-statements
+    of the plan's Launch (_finalize_statements); a rename alone is a
+    rebinding with no work after the kernel."""
     p = plan.emitter.p if plan.emitter is not None else None
     return bool(plan.renames) or bool(p is not None and p.partials)
 
@@ -2070,7 +2075,8 @@ def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, st
     from ..codecache import code_hash
 
     text = "\n".join(
-        f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}" for l in launches
+        f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}|{';'.join(l.after)}"
+        for l in launches
     )
     return (str(device), code_hash(text))
 
@@ -2261,7 +2267,22 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     for i, l in enumerate(launches):
         call_args = [f"args[{slots[n]}]" for n in l.args] + list(l.extra)
         body.append(f"        triton_{i}.run({', '.join(call_args)}, stream=stream)")
+        for stmt in l.after:
+            body.append(f"        {stmt.format_map(_SlotNames(slots))}")
     return "\n".join(head + body) + "\n"
+
+
+class _SlotNames(dict):  # type: ignore[type-arg]
+    """`{buffer}` in a Launch's after-statement -> `args[slot]`; a buffer the
+    sequence does not name is an error, not a NameError at replay."""
+
+    def __missing__(self, name: str) -> str:
+        raise AssertionError(f"arbiter: after-statement names {name}, not an argument")
+
+    def __getitem__(self, name: str) -> str:
+        if name not in self:
+            return self.__missing__(name)
+        return f"args[{dict.__getitem__(self, name)}]"
 
 
 def _poisons_context(e: BaseException) -> bool:
@@ -3031,12 +3052,69 @@ def _inductor_launch(scheduler: Scheduler, node: BaseSchedulerNode) -> Launch:
         metrics.generated_kernel_count = count
 
 
+def _finalize_statements(plan: Plan) -> list[str] | None:
+    """The wrapper's finalize of a plan's partials as eager statements for
+    the arbiter's sequence (triton_emit.finalize_partials' spelling: the
+    workspace slab viewed [parts, numel] and reduced over dim 0, cast to
+    the output's dtype), each `{buffer}` an argument of the kernel; None
+    when a partial cannot be spelled (its workspace is not an argument, a
+    reduction without a finalize op), the candidate staying excluded."""
+    from .structure import FINALIZE_OPS
+
+    emitter = plan.emitter
+    if emitter is None:
+        return None
+    partials = emitter.p.partials
+    for part in partials.values():
+        if part.rtype not in FINALIZE_OPS or part.ws not in emitter.workspace:
+            return None
+    if not partials:
+        return []
+    hint = V.graph.sizevars.optimization_hint
+    args = OrderedSet(emitter.k.args.python_argdefs()[1])
+    out: list[str] = []
+    for i, (buf, part) in enumerate(partials.items()):
+        if buf in V.graph.removed_buffers:
+            continue
+        op = FINALIZE_OPS[part.rtype]
+        buffer = V.graph.try_get_buffer(buf)
+        if buffer is not None and isinstance(
+            buffer.get_output_spec(), ir.NonOwningLayout
+        ):
+            # the wrapper writes through a view of another buffer with a
+            # copy_ kernel of its own after the reduce: not spelled here
+            return None
+        _, outer, off = emitter.workspace[part.ws]
+        if outer not in args:
+            return None
+        parts, numel = (hint(x) for x in part.ws.shape)
+        if part.ws in emitter.ws_bytes:
+            boff, nbytes = (hint(x) for x in emitter.ws_bytes[part.ws])
+            slab = f"{{{outer}}}[{boff}:{boff + nbytes}].view({part.ws.dtype})"
+        else:
+            lo = hint(off)
+            slab = f"{{{outer}}}[{lo}:{lo + parts * numel}]"
+        stmt = f"_fin{i} = {slab}.view({parts}, {numel}).{op}(dim=0)"
+        if part.dtype != part.ws.dtype:
+            stmt += f".to({part.dtype})"
+        out.append(stmt)
+    return out
+
+
 def _plan_launch(plan: Plan, device: torch.device) -> Launch:
-    """A plan's kernel, from the planning emission (no second lowering)."""
+    """A plan's kernel, from the planning emission (no second lowering),
+    with the wrapper's finalize of its partials as after-statements."""
     if plan.emitter is None:
         raise AssertionError("arbiter: a plan without its emission")
+    after = _finalize_statements(plan)
+    if after is None:
+        raise NotImplementedError(
+            "arbiter: the plan carries finalize work the sequence cannot spell"
+        )
     with V.graph.set_current_device(device):
-        return _launch_of(plan.emitter.k, plan.src, device)
+        launch = _launch_of(plan.emitter.k, plan.src, device)
+        launch.after = after
+        return launch
 
 
 class Sides:
@@ -3062,18 +3140,19 @@ class Sides:
 def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
     """A side as it will execute: a node the tree already fused in an
     earlier round runs its own plan (ScheduleTreeFusedNode.plan), not
-    Inductor's codegen of its member nodes; a plan with wrapper finalize
-    work is not comparable yet (declined, the incumbent stands); any other
+    Inductor's codegen of its member nodes, its partials' finalize as the
+    launch's after-statements; a plan whose finalize the sequence cannot
+    spell is not comparable (declined, the incumbent stands); any other
     node runs as Inductor emits it."""
     if isinstance(node, ScheduleTreeFusedNode):
-        if has_wrapper_finalize(node.plan) or node.absorbed:
+        if node.absorbed or node.plan.emitter is None:
             raise NotImplementedError(
-                f"arbiter: the incumbent {node.get_name()} carries wrapper finalize work, not comparable yet"
+                f"arbiter: the incumbent {node.get_name()} carries finalize work the sequence cannot spell"
             )
         device = node.get_device()
         if device is None:
             raise AssertionError(f"{node.get_name()}: no device")
-        return [_plan_launch(node.plan, device)]
+        return [_plan_launch(node.plan, device)]  # NotImplementedError when unspellable
     return [_inductor_launch(scheduler, node)]
 
 
@@ -3185,19 +3264,20 @@ def fusion_alternatives(
         if plan is None:
             whys.append(f"{cand}: {why}")
             continue
-        if has_wrapper_finalize(plan):
-            # the wrapper reduces its partials and writes absorbed finalizes
-            # after the kernel: work the sequence cannot carry yet
-            why = (
-                "wrapper form with finalize work outside the kernel, not comparable yet"
-            )
+        try:
+            launch = _plan_launch(plan, device)
+        except NotImplementedError as e:
+            # the wrapper reduces its partials after the kernel in a form the
+            # sequence cannot spell (no finalize op, a workspace that is not
+            # an argument, a destination written through a view): excluded
+            why = str(e)
             whys.append(f"{cand}: {why}")
             record_disposition("excluded", str(cand), why)
             continue
         alts.append(
             Alternative(
                 str(cand),
-                [_plan_launch(plan, device)],
+                [launch],
                 predicted,
                 ("wrapper", cand, rz, plan),
                 verdict,
