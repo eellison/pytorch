@@ -222,9 +222,12 @@ class Cmp:
             return sympy.expand(num)
         if not self.sv.statically_known_gt(den, 0):
             return None
-        if self.sv.statically_known_multiple_of(
-            num, den
-        ) or self.sv.statically_known_equals(num, den * FloorDiv(num, den)):
+        # a view's guard states num == m*(num//m) for its own m (32 for
+        # x.view(s // 32, 32, ...)); a multiple m of den proves den | num too
+        mults = [den * 2**j for j in range(7)] if den.is_Integer else [den]
+        if self.sv.statically_known_multiple_of(num, den) or any(
+            self.sv.statically_known_equals(num, m * FloorDiv(num, m)) for m in mults
+        ):
             return FloorDiv(num, den)
         return None
 

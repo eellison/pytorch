@@ -638,8 +638,8 @@ class TestScheduleTreeFusion(TestCase):
 
         _, codes, static_status = compile_(False, True)
         n_static = len(kernel_names(codes))
-        off, codes, _ = compile_(True, False)
-        self.assertGreater(len(kernel_names(codes)), n_static)
+        off, off_codes, _ = compile_(True, False)
+        self.assertGreater(len(kernel_names(off_codes)), n_static)
         cfn, codes, status = compile_(True, True)
         self.assertEqual(status, static_status)
         # Inductor's own grouping around the tree's kernel may differ with
@@ -652,6 +652,26 @@ class TestScheduleTreeFusion(TestCase):
             x = torch.randn(r, cols, device=GPU_TYPE, dtype=torch.bfloat16)
             for o, e in zip(cfn(x), off(x)):
                 self.assertEqual(o.view(torch.uint8), e.view(torch.uint8))
+        return src, off_codes[0]
+
+    @staticmethod
+    def _divisible_ks(src):
+        """{ks arg: has tt.divisibility 16} over the kernels in src."""
+        out = {}
+        for m in re.finditer(
+            r"'signature': \{(.*?)\}.*?'configs': \[\{(.*?)\}\]\}", src
+        ):
+            names = re.findall(r"'(\w+)':", m.group(1))
+            hinted = {
+                int(i)
+                for i in re.findall(
+                    r"\((\d+),\): \[\['tt.divisibility', 16\]\]", m.group(2)
+                )
+            }
+            for i, n in enumerate(names):
+                if n.startswith("ks"):
+                    out[n] = out.get(n, False) or i in hinted
+        return out
 
     def test_dynamic_nvfp4_block_fuses(self):
         # the packed-pair read of the scale is 4096*ModularIndexing(4096*p0 +
@@ -689,7 +709,12 @@ class TestScheduleTreeFusion(TestCase):
             )
             return x_row, x_col.t().contiguous(), ra, ca
 
-        self._dynamic_rows(fn, [2048, 352, 1024], 1024)
+        src, off_src = self._dynamic_rows(fn, [2048, 352, 1024], 1024)
+        # the transposed store's stride ks0 is s, a multiple of 32 by the
+        # view's guard: the tree hints it 16-divisible (st.global vectorizes),
+        # Inductor's own kernels do not, and no guard is added
+        self.assertEqual(self._divisible_ks(src), {"ks0": True})
+        self.assertEqual(self._divisible_ks(off_src), {"ks0": False})
 
     @parametrize("dynamic", ["rows", "rows_and_cols"])
     @inductor_config.patch(
@@ -7172,6 +7197,8 @@ split node var op1.d1 -> (l1[469], l0[64])
             )
             self.assertEqual(cmp.div(s, 32), FloorDiv(s, 32))
             self.assertTrue(cmp.divides(32, s))
+            self.assertTrue(cmp.divides(16, s))  # through the guard's 32
+            self.assertFalse(cmp.divides(64, s))
             # a proof-only rational never reaches an index or a size: under a
             # function the exact quotient keeps its FloorDiv spelling
             for e in [
@@ -7191,6 +7218,7 @@ split node var op1.d1 -> (l1[469], l0[64])
             self.assertFalse(cmp.eq(FloorDiv(t + 31, 32), FloorDiv(t, 32)))
             self.assertFalse(cmp.eq(32 * FloorDiv(t, 32), t))
             self.assertFalse(cmp.divides(32, t))
+            self.assertFalse(cmp.divides(16, t))
             self.assertEqual(cmp.canon_size(32 * FloorDiv(t, 32)), 32 * FloorDiv(t, 32))
 
     def test_symbolic_place_split(self):
