@@ -89,12 +89,12 @@ Named declines the per-nest budgets do not replace; each goes when the
 arbiter (`eellison/st-arbiter`) prices the plan it holds back. No threshold
 is to be invented in their place.
 
-- `realization._realize_generalized_levels`: "N sibling levels of pointwise
-  members (no cost model)" (pointwise members on three or more sibling
-  levels). Lifted with per-nest scoping and the per-thread budget in place,
-  A_rope_packed_qkv went 106 -> 3985 us on the catalog's remote run
-  (st-cfg2 val1, 2026-12-02); no priced input explains it. The arbiter
-  prices a pointwise program over sibling tiles; the decline goes then.
+- `realization._realize_generalized_levels`'s "N sibling levels of pointwise
+  members (no cost model)" is gone (MIXORDER_FP_PLAN.md 3ag): A_rope with it
+  lifted is a 1.07x win on this tip (105.7 against 107.3 us); the 106 -> 3985
+  us of st-cfg2 val1 was a kernel-wide state price (262144 x live for tensors
+  of 8192 and 2048), which the per-value contract no longer charges. Its
+  other candidates are refused by the collapse rule or the estimate.
 - The serial-steps cap (> 1024 dependent loop steps per program) retired
   on the integration branch into the cost model's latency term
   (cost.py `latency_bytes`, GUARDS "latency"); T4b_Q4_row_col_fp8_minprog1
@@ -162,7 +162,37 @@ is to be invented in their place.
     graph's other kernels absorb. The instrument is settled (CUDA-graph
     replay); the inputs and placement are the next step.
 
-17. After the member join (`eellison/st-axisjoin`; agent_space/AXIS_JOIN.md,
+17. The store-span readers (interpret, interpret_check, invariants.tile_within_budget)
+    follow the emitter's generalized store branch (plan 3au-3av): a store's lanes
+    are its value's dims plus every tensor axis its address walks, less a
+    partial's chunk slot. Not modeled yet: a parity-mode store inside a
+    reduction, which the emitter broadcasts over every active tree
+    (triton_emit's parity branch), and a load whose mask spans a dim its
+    address does not (the mask-only axis), and a store whose mask spans a dim
+    its non-constant address does not (the readers take the mask's dims only
+    for a constant address; the emitter's spans ignore the mask too, Triton
+    broadcasts to the mask's shape -- st-maskspan fixed the emitter side,
+    the readers are to be checked against it). All need a naturally lowered
+    fixture before a rule.
+
+18. The issue term's sides are the Inductor-shaped lowering's statement count,
+    which can exceed the tree's for the same work (mbl_feed: 110.9M against
+    59.0M, plan 3am): a pricing asymmetry to revisit by counting both sides
+    from one spelling.
+
+19. The launch credit (2.1 us floor + 0.45 us) declines pointwise_bd36's
+    1 us win on a launch-bound 8-10 us graph (saved 5.1 MB against the margin
+    of its 31 MB; plan 3au): calibration's / the arbiter's row, with the
+    size-dependent finalize (finalize_bench: 32 KB 2.8 us ... 6 MB 8-17) and
+    step_bytes' missing sector amplification as the measured-input fixes
+    behind it.
+
+20. The generator's primary warps for a persistent kernel follow the largest
+    nest's own tile (3aw); the config agent's items: the primary from the
+    live tile rather than the step, and the member order deciding which
+    split gets which range tree (T7b), to be canonicalized.
+
+21. After the member join (`eellison/st-axisjoin`; agent_space/AXIS_JOIN.md,
     Astra a_axisjoin.txt / a_axisjoin2.txt, Fable f_axisjoin.txt). A member
     is built from `LoopBody.merge_loops()` of its node's body, so joined
     vars carry their structure in unify's chain, not in their shape. Open:

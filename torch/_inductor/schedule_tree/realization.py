@@ -41,12 +41,14 @@ from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normaliz
 from ..utils import prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
+    candidates,
     ConfigInputs,
     lane_floor,
     live_estimate,
     MAX_GRID,
     Nest,
     persistent_fits,
+    program_tile,
     SECTOR_LINE,
     step_live,
     store_floor_of,
@@ -178,6 +180,8 @@ def unconfigured(real: Realization) -> str | None:
         pinned = {k: int(b) for k, b in plan.min_blocks.items() if int(b) > 1}
         if pinned:
             return f"one program under pinned blocks {pinned}: not configured"
+    if plan.configs is not None and not candidates(plan.configs):
+        return "no candidate under the tile budget after its floors: not configured"
     return None
 
 
@@ -967,9 +971,12 @@ def _level_roles(
     """Tile or seq per reduce level, decided in `levels` order (the lane
     first, then outer to inner) from the final roles of the levels outside
     it: a level is a tile iff, in every nest (path, nest live, chunk) holding
-    it, the program's state (the chunk, the tiles outside it, its own
-    extent, times the nest's live values) fits the register budget. The
-    order the nests are visited in does not enter."""
+    it, the program's state (the chunk, the tiles outside it on that path,
+    its own extent, times the nest's live values: program_tile, the one
+    arithmetic every budget reads) fits the register budget. The order the
+    nests are visited in does not enter, and a sibling path's tile does not
+    multiply in: it is a separate tensor in the emitted kernel (every value
+    keeps the shape of the dims it spans)."""
     roles: dict[str, str] = {}
     for a in levels:
         extent = sizes[a]
@@ -981,13 +988,16 @@ def _level_roles(
             outside = ([lane_atom] if lane_atom in path and a != lane_atom else []) + (
                 inner[: inner.index(a)] if a in inner else []
             )
-            tiles = chunk * math.prod(
-                next_power_of_2(int(sizes[b]))
+            own = {
+                b: next_power_of_2(int(sizes[b]))
                 for b in outside
                 if roles.get(b) == "tile"
-            )
+            }
             tile = persistent_fits(
-                grid_floor * tiles * next_power_of_2(int(extent)), nest_live
+                program_tile(
+                    grid_floor * chunk, own, {a: next_power_of_2(int(extent))}
+                ),
+                nest_live,
             )
         roles[a] = "tile" if tile else "seq"
     return roles
@@ -1138,14 +1148,6 @@ def _realize_generalized_levels(
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
-    if n_r > 2 and not any(m.is_reduction for m in members):
-        # a stopgap (TODO.md, "Stopgaps still standing"): pointwise members
-        # on three or more sibling levels, which the per-nest budgets do not
-        # price (A_rope_packed_qkv: 106 us -> 3985 us with this lifted,
-        # per-nest scoping and the per-thread budget in place). Its
-        # replacement is the arbiter (eellison/st-arbiter); no threshold
-        # stands in for it here
-        return None, f"{n_r} sibling levels of pointwise members (no cost model)"
     # a level a member iterates but does not reduce, nested inside a level
     # it reduces, must be a tile for it: its carry across the outer loop
     # has no slot for a dim the inner loop steps through in chunks (the
@@ -1417,6 +1419,11 @@ def _realize_generalized_levels(
                 )
                 for seq, tiles, loop_live, nest_live in nest_specs
             ],
+            floors={
+                k[: -len("BLOCK")].lower(): int(b)
+                for k, b in min_blocks.items()
+                if int(b) > 1
+            },
             hints={
                 p: next_power_of_2(_hint(numels[p]))
                 for p, r in roles.items()

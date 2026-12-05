@@ -22,6 +22,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from .. import config
 from ..runtime.hints import DeviceProperties
@@ -436,6 +437,130 @@ def no_block1_loop(
 
 
 # the checks that read the realization alone, run before lowering and emission
+def tile_within_budget(
+    kernel: Kernel,
+    real: Realization,
+    prog: Any,
+    src: str,
+    members: list[Member],
+    device: Any,
+) -> list[str]:
+    """A looped kernel's emitted step fits the generator's per-thread budget,
+    restated from the other end: the step is the widest tensor the Program
+    materializes (a load's out or a store's value at the blocks of the dims
+    it spans: the emitter keeps every value at its own span, so a sibling
+    tree's block does not multiply in), the blocks are the emitted text's
+    tile constants and each config's kwargs (the runtime's floors applied),
+    the live values per element the generator's own per-nest estimate (the
+    plan's config inputs; configs.step_live without them), the budget
+    LOOP_STATE_BUDGET at the config's own warps. The LN backward one-program kernel's {R2 8, R1 4} step (1024 x 8
+    x 4 x 3 live: 192 words a thread at 16 warps) fails it; T7's steps span
+    two of its four trees at a time and pass. A persistent kernel's tile is
+    not declined here: its policy (configs.persistent_fits with the model's
+    live estimate) names kernels ptxas compiles cleanly (a welford's three
+    components are not three tiles to it), so that comparison is
+    modelcheck's note until the register probe replaces the estimate."""
+    plan = real.inductor
+    if plan.persistent:
+        return []
+    consts = {
+        m.group(1).lower(): int(m.group(2))
+        for m in re.finditer(
+            r"^\s*([XYZR]\w*BLOCK): tl\.constexpr = (\d+)\s*$", src, re.MULTILINE
+        )
+    }
+    m = re.search(r"configs=\[(.*?)\],\n", src, re.DOTALL)
+    cfgs: list[dict[str, Any]] = []
+    if m is not None:
+        try:
+            cfgs = list(eval("[" + m.group(1) + "]"))  # the decorator's literal list
+        except Exception:
+            cfgs = []
+    if not cfgs:
+        cfgs = [{}]
+    # the live values per element the generator budgeted the nests with
+    # (one source for the two readings: the tile is restated here, the live
+    # count is the generator's own); a plan without config inputs falls back
+    # to the members' carries plus the step's loads
+    if plan.configs is not None and plan.configs.nests:
+        live = max(n.live for n in plan.configs.nests)
+    else:
+        rtypes = [mm.rtype for mm in members if mm.is_reduction]
+        live = configs.step_live(rtypes)
+    spans: list[list[str]] = []
+    if prog is not None:
+        chunked = next((g for g in real.grid if g.chunk is not None), None)
+        for st in _statements(prog.body):
+            if isinstance(st, (Load, Store)):
+                moved = st.value if isinstance(st, Store) else st.out
+                # the address's dims as the emitter reads them: simplified
+                # with the indices' ranges (i // 16 with i < 16 spans nothing)
+                addressed = OrderedSet([d.name for d in prog.index_dims(st.index)])
+                dims = OrderedSet([d.name for d in moved.dims]) & addressed
+                if isinstance(st, Store):
+                    # a store's tensor is its value's dims and every tree its
+                    # address spans (the emitter keeps those active: a value
+                    # stored across a tile is written by every lane; a
+                    # constant address takes the mask's), except a chunked
+                    # dim a partial's address reads only through its slot
+                    if not addressed and st.mask is not None:
+                        addressed = OrderedSet([d.name for d in st.mask.dims])
+                    dims = OrderedSet([d.name for d in moved.dims])
+                    own: dict[str, list[Any]] = {}
+                    for ix in prog.indices:
+                        own.setdefault(ix.dim.name, []).append(ix.sym)
+                    for d in addressed:
+                        if chunked is not None and d == chunked.dim.name:
+                            syms = own.get(d, [])
+                            slots = [
+                                FloorDiv(sym, chunked.chunk)
+                                for sym in syms
+                                if st.index.has(FloorDiv(sym, chunked.chunk))
+                            ]
+                            if slots and st.buf.role in ("workspace", "out"):
+                                # the partial's row, when no index of the dim
+                                # (every digit) and no gathered value spanning
+                                # it remains beside the slot
+                                rest = st.index
+                                for slot in slots:
+                                    rest = rest.subs(slot, sympy.Dummy("slot"))
+                                through_gather = any(
+                                    d in (dd.name for dd in prog.indirect[s2].dims)
+                                    for s2 in rest.free_symbols
+                                    if s2 in prog.indirect
+                                )
+                                if (
+                                    not any(sym in rest.free_symbols for sym in syms)
+                                    and not through_gather
+                                ):
+                                    continue
+                        dims.add(d)
+                spans.append([d.lower() + "block" for d in dims])
+    out = []
+    for c in cfgs:
+        blocks = {k.lower(): int(v) for k, v in c.items() if k.endswith("BLOCK")}
+        all_blocks = {**consts, **blocks}
+        if spans:
+            elems = max(
+                (math.prod(all_blocks.get(k, 1) for k in span) for span in spans),
+                default=0,
+            )
+        else:
+            elems = math.prod(all_blocks.values()) if all_blocks else 0
+        if not elems:
+            continue
+        threads = 32 * int(c.get("num_warps", 4))
+        words = -(-elems * live // threads)
+        if words > configs.LOOP_STATE_BUDGET_PER_THREAD:
+            out.append(
+                f"{elems} elements x {live} live per step, {words} words a thread"
+                f" over {configs.LOOP_STATE_BUDGET_PER_THREAD} ({threads} threads)"
+                f" under {c or consts}"
+            )
+            break
+    return out
+
+
 REALIZATION_CHECKS = (
     "blocks_pow2",
     "floors_fit",
@@ -451,6 +576,7 @@ CHECKS: list[tuple[str, Any, bool]] = [
     ("aranges_pow2", aranges_pow2, True),
     ("symbols_bound", symbols_bound, True),
     ("storage_consistent", storage_consistent, True),
+    ("tile_within_budget", tile_within_budget, True),
     ("grid_not_collapsed", grid_not_collapsed, False),
     ("coalesced", coalesced, False),
     ("no_block1_loop", no_block1_loop, False),

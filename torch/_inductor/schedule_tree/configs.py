@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 from torch.utils._ordered_set import OrderedSet
 
@@ -33,6 +37,11 @@ REGS_PER_THREAD = 64
 # with it; 64 regs per thread at 512 threads (the sink backward's lane 256 at
 # 16 warps fits, 512 spills: agent_space/sink/run_cfgs.log)
 LOOP_STATE_BUDGET = 32768
+# the same budget per thread: the program budget at the eight warps it was
+# measured for (128 words a thread); what the emitted candidates and the
+# invariant are held to (Fable, f_regs9: a per-program budget misreads a
+# 16-warp step by two)
+LOOP_STATE_BUDGET_PER_THREAD = LOOP_STATE_BUDGET // (32 * 8)
 # the widest lane block offered: the loop budget's own cap at 16 warps and
 # live 1 (32768 / 16), and the runtime's reduction tile budget halves blocks
 # above it (TRITON_MAX_BLOCK); the sink backward's sweep spilled at 512 with
@@ -71,6 +80,36 @@ def persistent_programs(device: Any) -> int:
     it, as a candidate like RSPLIT_SIZE)."""
 
     return PERSISTENT_WAVES * DeviceProperties.create(device).multi_processor_count
+
+
+def program_tile(
+    grid: int,
+    tiles: Mapping[str, int],
+    loops: Mapping[str, int],
+    floors: Mapping[str, int] | None = None,
+) -> int:
+    """The elements one program's tile holds for one materialized value: the
+    grid block times the padded extent of each tile tree the value spans
+    times the nest's loop blocks, each no lower than its floor (the runtime
+    raises a block to its floor before compiling). Per value, not per
+    kernel: sibling persistent trees are separate tensors in the emitted
+    kernel (every value keeps the shape of the dims it spans; the emitted
+    RBLOCK = R0_BLOCK * R1_BLOCK * ... is a numel constant), so a caller
+    passes the trees one value spans -- the realization a path's own tiles,
+    the generator a nest's own (Nest.tile) -- and the kernel's state is the
+    maximum over its values. The one definition every budget reads: the
+    realization's tile roles, the generator's candidates and the model's
+    state; the invariant restates it from the emitted text. A 1024-tile
+    beside loops of 8 and a floored 4 is 32K (the LN backward one-program
+    kernel that tripped LLVM); three 256-wide siblings are a 256-element
+    tile, not 2^24 (T7b)."""
+    floors = floors or {}
+    out = grid
+    for p, n in tiles.items():
+        out *= max(int(n), floors.get(p, 1))
+    for p, b in loops.items():
+        out *= max(int(b), floors.get(p, 1))
+    return out
 
 
 def persistent_fits(elems: int, live: int) -> bool:
@@ -146,6 +185,8 @@ class ConfigInputs:
     # the output lane floor: (prefix, floor) of the block that extends a
     # store's short contiguous run to a full 128-byte line (DIM1_TARGET.md)
     store_floor: tuple[str, int] | None = None
+    # loop tree -> the floor the runtime raises its block to (min_blocks)
+    floors: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 SECTOR = 32  # bytes: the DRAM sector, the unit a strided access pays per element
@@ -260,8 +301,19 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     return [{**fixed, varying: v} for v in kept or [hint]]
 
 
+def _tiles(inp: ConfigInputs, nest: Nest) -> dict[str, int]:
+    """The tile trees a nest's values span: its own tile product (the
+    realization's per-path product), never the kernel's. Sibling persistent
+    trees are separate tensors in the emitted kernel (every value keeps the
+    shape of the dims it spans), so the state and the warps of a kernel with
+    three 256-wide siblings are a 256-element tile's (T7b: 2 warps), not a
+    2^24-element one's (8)."""
+    return {"": nest.tile}
+
+
 def _nest_state(g: int, nest: Nest, blocks: dict[str, int], inp: ConfigInputs) -> int:
-    return g * nest.tile * math.prod(blocks.get(p, 1) for p in nest.loops) * nest.live
+    loops = {p: blocks.get(p, 1) for p in nest.loops}
+    return program_tile(g, _tiles(inp, nest), loops, inp.floors) * nest.live
 
 
 def _widest(g: int, nest: Nest, inp: ConfigInputs, budget: int) -> int:
@@ -287,14 +339,14 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     budget = LOOP_STATE_BUDGET
     out: list[dict[str, int]] = []
     if inp.persistent:
+        tile = max((program_tile(1, _tiles(inp, n), {}) for n in inp.nests), default=1)
         for g in grids:
             ge = math.prod(g.values())
-            if out and not all(persistent_fits(ge * n.tile, n.live) for n in inp.nests):
+            if out and not all(persistent_fits(ge * tile, n.live) for n in inp.nests):
                 continue
-            elems = ge * max((n.tile for n in inp.nests), default=1)
+            elems = ge * tile
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
-        tile = max((n.tile for n in inp.nests), default=1)
         elems = math.prod(grids[0].values()) * tile
         live = max((n.live for n in inp.nests), default=2)
         if -(-elems // 32) * live <= REGS_PER_THREAD:
@@ -396,6 +448,33 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             if w != out[0]["num_warps"]:
                 out.append({**out[0], "num_warps": w})
     out = _powers_of_two(_unique(out))
+
+    def under_budget(c: dict[str, int]) -> bool:
+        g = math.prod(
+            v
+            for k, v in c.items()
+            if k.endswith("BLOCK") and k[:-5].lower() not in inp.hints
+        )
+        blocks = {k[:-5].lower(): v for k, v in c.items() if k.endswith("BLOCK")}
+        # at the config's own warps: the contract every offered config meets
+        # (invariants.tile_within_budget reads each the same way), so a
+        # warps-axis alternate that would hold more a thread than the budget
+        # at its fewer warps is not offered
+        threads = 32 * int(c.get("num_warps", 4))
+        return all(
+            _nest_state(g, n, blocks, inp) <= LOOP_STATE_BUDGET_PER_THREAD * threads
+            for n in inp.nests
+        )
+
+    # a candidate whose step holds more per thread than the budget at its
+    # warps (the per-program budget at the eight warps it was set for, so a
+    # wide floored step at 16 warps still passes) is never emitted: the LN
+    # backward one-program kernel's R2 8 / R1 4 step (192 words a thread at
+    # 16 warps), a 2048-element step's one-warp alternate (448 at 7 live)
+    # the floors may demand a step over the budget on their own (the dim1
+    # band's lane by its store rows): then the primary alone stands, as the
+    # realizer floored it, and the hard limit on the tile is the invariant's
+    out = [c for c in out if under_budget(c)] or out[:1]
     cap = 16 if inp.max_autotune else 8
     return out[:cap]
 
@@ -452,7 +531,9 @@ __all__ = [
     "ConfigInputs",
     "Nest",
     "LOOP_STATE_BUDGET",
+    "LOOP_STATE_BUDGET_PER_THREAD",
     "persistent_fits",
+    "program_tile",
     "REGS_PER_THREAD",
     "candidates",
     "grid_floor",
