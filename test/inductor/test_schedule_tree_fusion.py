@@ -4287,6 +4287,80 @@ class TestScheduleTreeFusion(TestCase):
             )
         self.assertEqual(cost.critical_path_bytes(few, dev), 0.0)
 
+    def test_cost_program_floor_is_the_ctas_an_sm_retires(self):
+        # plan 3as, shadowed: a kernel takes at least programs x t_CTA / SMs
+        # whatever its bytes (cta_bench: 524288 programs of one 1 KB row, 320
+        # us at 1-4 warps against 253 of bytes; 262144 programs of two rows
+        # are the bytes' 253; 16 warps 213 ns). Through the pricing paths: the
+        # candidate's time, a side's, and the decision; off unless the shadow
+        # context or PROGRAM_FLOOR says so
+        dev = cost.Device(132, 60 * 2**20)
+        mb = 2**20
+        one_row = cost.KernelCost(
+            "k", {"x": (512 * mb, 1.0)}, {"y": (2 * mb, 1.0)}, 524288,
+            live=2, realized_tile=512, realized_warps=4,
+        )  # fmt: skip
+        two_rows = dataclasses.replace(one_row, programs=262144, realized_tile=1024)
+        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+        self.assertEqual(cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev))
+        with cost.shadow_programs():
+            floor_us = cost.program_floor_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
+            self.assertAlmostEqual(floor_us, 524288 * 80e-9 / 132 * 1e6, delta=0.5)
+            bytes_us = cost.total_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
+            self.assertGreater(floor_us, bytes_us)  # one row a program: bound
+            self.assertEqual(
+                cost.time_bytes(one_row, dev), cost.program_floor_bytes(one_row, dev)
+            )
+            self.assertEqual(  # two rows a program: the bytes
+                cost.time_bytes(two_rows, dev),
+                cost.total_bytes(two_rows, dev) * cost.wave(two_rows, dev),
+            )
+            wide = dataclasses.replace(one_row, realized_warps=16)
+            self.assertAlmostEqual(
+                cost.program_floor_bytes(wide, dev)
+                / cost.program_floor_bytes(one_row, dev),
+                213 / 80,
+                delta=0.01,
+            )
+            # the sides are priced the same way: a side of a million tiny
+            # programs is its floor, not its bytes
+            total, lines = cost.base_bytes([one_row], dev)
+            self.assertEqual(total, cost.program_floor_bytes(one_row, dev))
+        # the decision: a candidate of 524288 one-row programs replacing a
+        # 700 MB side of 4096 long programs saves 186 MB by the bytes (taken
+        # with the floor off) and nothing once its floor (667 MB) is priced
+        side = dataclasses.replace(
+            one_row, loads={"x": (700 * mb, 1.0)}, programs=4096, realized_tile=65536
+        )
+        self.assertTrue(cost.fusion_decision([side], one_row, dev).profitable)
+        with cost.shadow_programs():
+            d = cost.fusion_decision([side], one_row, dev)
+            self.assertIn("programs' floor", d.text)
+            self.assertFalse(d.profitable, d.text)
+        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+
+    def test_programs_shadow_reprices_the_sides_at_their_own_config(self):
+        # Astra's over-credit shape for the per-program floor (plan 3bc): many
+        # narrow rows (a row sum over 64 bf16 per row, 2^20 rows) feeding a
+        # scalar sum. The side's row-sum kernel runs at an autotuned XBLOCK
+        # that is bytes-bound; priced at the model's off-chosen XBLOCK 8
+        # under the floor it looked 35 MB dearer and the split-16 fusion a
+        # take (forced: 100.9 us against 76.0 off, a loss). The shadow
+        # re-chooses the side's config under its term: the shadow declines
+        x = torch.randn(1 << 20, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x):
+            rows = x.float().sum(-1)
+            return rows, (rows * rows).sum()
+
+        _, names, fused, declined = self._decision(fn, (x,), "additive")
+        self.assertFalse(fused, [r.nodes for r in fused])
+        splits = [d for d in declined if "(split 16)" in d and "programs shadow" in d]
+        self.assertTrue(splits, declined[:2])
+        text = splits[0]
+        head = text.split("(lanes)")[0]  # the split-16 clause and its notes
+        self.assertIn("[programs shadow: decline", head, head[-600:])
+
     def test_program_tile_is_the_product_of_the_trees_after_floors(self):
         # plan 3aa (a): the emitter allocates a program's tile as the product
         # of its range trees (RBLOCK = R0_BLOCK * R1_BLOCK * ...), so one

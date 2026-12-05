@@ -1045,6 +1045,7 @@ def _cost_alone(
             k, r = rz.kernel, rz.real
         cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
         cache[("real", id(node))] = r
+        cache[("kr", id(node))] = (k, r)
     return cache[id(node)]
 
 
@@ -1541,12 +1542,33 @@ def _internal_text(e: Exception) -> str:
 CHUNKS = (16, 32, 64, 128, 256)  # rows per program the move tries, smallest first
 
 
+def _repriced(
+    scheduler: Scheduler,
+    base: list[KernelCost],
+    sources: list[tuple[str, Any, Any]] | None,
+) -> list[KernelCost]:
+    """The sides priced again under the active terms (a shadow context): each
+    side's fastest config is re-chosen as `kernel_cost` would with the term
+    on, instead of the config the live pricing cached -- a side priced at
+    its off-chosen config under a floor it would have avoided over-credits
+    the fusion (PERCTA_narrow_rows_scalar: XBLOCK 8 at 167 MB under the
+    programs' floor where XBLOCK 32 is 132). The epilogue flag is the live
+    base's."""
+    if not sources or len(sources) != len(base):
+        return base
+    return [
+        dataclasses.replace(cost.kernel_cost(n, k, r, scheduler), epilogue=b.epilogue)
+        for (n, k, r), b in zip(sources, base)
+    ]
+
+
 def select(
     scheduler: Scheduler,
     base: list[KernelCost],
     realized: list[tuple[Candidate, Realized]],
     device: torch.device,
     prune: bool = True,
+    base_sources: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[list[tuple[Candidate, Candidate, Realized, float]], str]:
     """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
@@ -1565,12 +1587,17 @@ def select(
     # the gate's forced mode; under the arbiter (prune=False) the model only
     # orders the candidates, the measurement decides
     bypass = not prune or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    # the sides under each shadow's term, their configs re-chosen there
+    with cost.shadow_chain():
+        base_chain = _repriced(scheduler, base, base_sources)
+    with cost.shadow_programs():
+        base_programs = _repriced(scheduler, base, base_sources)
     for cand, rz in realized:
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
             continue
 
-        def decide() -> tuple[KernelCost, Decision]:
+        def decide(base: list[KernelCost] = base) -> tuple[KernelCost, Decision]:
             kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
             options = [kc]
             if cand.kind == "grid_reduce" and kc.rows and cand.chunk:
@@ -1585,8 +1612,12 @@ def select(
         # the per-program chain's verdict, recorded beside the decision's
         # own while the term is off (the held-out run reads it out of sample)
         with cost.shadow_chain():
-            _, shadow = decide()
+            _, shadow = decide(base_chain)
         chain = f" [chain shadow: {'take' if shadow.profitable else 'decline'}, saved {shadow.saved / 2**20:.1f} MB, added {shadow.added / 2**20:.1f} MB]"
+        # the per-program floor's verdict, recorded the same way (plan 3as)
+        with cost.shadow_programs():
+            _, shadow_p = decide(base_programs)
+        chain += f" [programs shadow: {'take' if shadow_p.profitable else 'decline'}, saved {shadow_p.saved / 2**20:.1f} MB]"
         if not (decision.profitable or bypass):
             notes.append(f"{cand}: {decision.text}{chain}")
             continue
@@ -3248,6 +3279,7 @@ def fuse_candidates(
     pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
     side_programs: Callable[[], list[Program | None]] | None = None,
     sides: Sides | None = None,
+    base_sources: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -3294,7 +3326,14 @@ def fuse_candidates(
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
     arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
-    scored, text = select(scheduler, base, realized, device, prune=not arbiter_on)
+    scored, text = select(
+        scheduler,
+        base,
+        realized,
+        device,
+        prune=not arbiter_on,
+        base_sources=base_sources,
+    )
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
     if arbiter_on:
@@ -3601,6 +3640,11 @@ def _try_fuse(
             c = dataclasses.replace(c, epilogue=consumed)
         base.append((c, why))
     costs = [c for c, _ in base if c is not None]
+    sources = [
+        (n.get_name(), *cache[("kr", id(n))])
+        for n in [a, b] + [f for _, f in pending]
+        if ("kr", id(n)) in cache
+    ]
     if len(costs) < len(base):
         why = "; ".join(w for c, w in base if c is None)
         log.debug(
@@ -3638,7 +3682,14 @@ def _try_fuse(
         for s, f in pending:
             trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
         plan, why = fuse_candidates(
-            scheduler, members, costs, trial, dict(pending), side_programs, sides=sides
+            scheduler,
+            members,
+            costs,
+            trial,
+            dict(pending),
+            side_programs,
+            sides=sides,
+            base_sources=sources,
         )
         if plan is not None:
             # a node-form member's finalize stays a graph node, and the pair
@@ -3658,6 +3709,7 @@ def _try_fuse(
         renames,
         side_programs=side_programs,
         sides=Sides(scheduler, [a, b]),
+        base_sources=sources[:2],
     )
     if plan is None:
         log.debug(
