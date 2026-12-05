@@ -97,9 +97,15 @@ class TestScheduleTreeScalarBridge(TestCase):
         # operands through shared memory: 1540 st.shared, 103 bar.sync)
         # (under force_disable_caches the compile runs in a fresh Triton cache
         # under Inductor's cache root: triton_audit finds the artifact there)
-        ttgir_path = triton_audit._artifact(cache, name, ".ttgir", None)
-        self.assertIsNotNone(ttgir_path, "no TTGIR for the kernel")
-        ttgir = open(ttgir_path).read()
+        from torch._inductor.codecache import PyCodeCache
+
+        launchers = triton_audit.launchers_of([PyCodeCache.load(code)])
+        self.assertIn(name, launchers)
+        (m,) = triton_audit.audit(cache, [name], launchers)
+        self.assertTrue(m.found, "no artifact of the winning compile")
+        path = triton_audit._artifact(cache, name, ".ttgir", launchers[name][1])
+        with open(path) as f:
+            ttgir = f.read()
         wide = [
             l
             for l in ttgir.splitlines()
@@ -108,9 +114,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertEqual(wide, [])
         # the row reduces across warps store a few values each (4 in the
         # scalar spelling); the [1, 1, 1] bridges stored 1540
-        ptx = open(triton_audit._artifact(cache, name, ".ptx", None)).read()
-        self.assertLessEqual(ptx.count("st.shared"), 16)
-        m = triton_audit.metrics_of(name, ttgir, ptx)
+        self.assertLessEqual(m.st_shared, 16)
         self.assertEqual(m.hits(), [])
 
 

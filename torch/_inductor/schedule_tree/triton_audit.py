@@ -15,6 +15,7 @@ import glob
 import math
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 from torch.utils._ordered_set import OrderedSet
@@ -43,8 +44,8 @@ class Metrics:
     # than one warp: a cross-warp reduce of a strided axis through shared
     # memory on every trip (908's 84a4 / 42c6: 2.6M wavefronts); Inductor's
     # kernel reduces such an axis in a register loop
-    cross_warp_reduces: int = 0
-    max_reduce_warps: int = 0  # the most warps a cross-warp reduce spans
+    cross_warp_reduces: int = 0  # reduces of an axis no thread holds two elements of
+    max_reduce_warps: int = 0  # the most warps such a reduce spans
     n_regs: int | None = None
     n_spills: int | None = None
     found: bool = True
@@ -52,9 +53,8 @@ class Metrics:
     def hits(self, whitelist: dict[str, str] | None = None) -> list[str]:
         """The findings; a whitelisted kernel (name pattern -> reason) has none."""
         if whitelist:
-            for pat, why in whitelist.items():
-                if re.search(pat, self.kernel):
-                    return []
+            if any(re.search(pat, self.kernel) for pat in whitelist):
+                return []
         out = []
         # one wide conversion is a transposed store's or a column reduce's
         # (Inductor's own kernels have it); two or more, or one with the
@@ -115,6 +115,11 @@ def _artifact(
             )
             if exact:
                 return exact[0]
+    if kernel_hash:
+        # the winner is known but its artifact is not: no other compile of the
+        # name stands in for it (a losing config's text would be audited
+        # against the winner's registers)
+        return None
     files = [
         f
         for root in _roots(cache_dir)
@@ -142,9 +147,10 @@ def metrics_of(kernel: str, ttgir: str, ptx: str) -> Metrics:
     m.local_allocs = len(re.findall(r"\bttg\.local_alloc\b", ttgir))
     m.reduces = len(re.findall(r"\btt\.(reduce|scan|sort)\b", ttgir))
     layouts = {
-        name: (order.split(","), warps.split(","))
-        for name, warps, order in re.findall(
-            r"(#\w+) = #ttg\.blocked<\{[^}]*warpsPerCTA = \[([^\]]*)\], order = \[([^\]]*)\]",
+        name: (spt.split(","), tpw.split(","), warps.split(","))
+        for name, spt, tpw, warps in re.findall(
+            r"(#\w+) = #ttg\.blocked<\{sizePerThread = \[([^\]]*)\], threadsPerWarp = \[([^\]]*)\],"
+            r" warpsPerCTA = \[([^\]]*)\]",
             ttgir,
         )
     }
@@ -153,10 +159,19 @@ def metrics_of(kernel: str, ttgir: str, ptx: str) -> Metrics:
         ttgir,
         re.DOTALL,
     ):
-        order, warps = layouts.get(lay, ([], []))
-        if order and warps and order[0].strip() != axis:
-            n = int(warps[int(axis)].strip() or 1)
-            if n > 1:
+        spt, tpw, warps = layouts.get(lay, ([], [], []))
+        a = int(axis)
+        if len(warps) > a and len(tpw) > a and len(spt) > a:
+            # the reduced axis holds one element per thread and one thread per
+            # warp: every pair meets through shared memory, across the warps
+            # (908's 84a4 / 42c6 at 16 warps); a row reduce lays the warp's
+            # threads along the axis and combines in registers first
+            n = int(warps[a].strip() or 1)
+            if (
+                n > 1
+                and int(tpw[a].strip() or 1) == 1
+                and int(spt[a].strip() or 1) == 1
+            ):
                 m.cross_warp_reduces += 1
                 m.max_reduce_warps = max(m.max_reduce_warps, n)
     m.st_shared = len(re.findall(r"\bst\.shared", ptx))
@@ -180,7 +195,7 @@ def audit(
         if t is None or p is None:
             out.append(Metrics(name, found=False))
             continue
-        m = metrics_of(name, open(t).read(), open(p).read())
+        m = metrics_of(name, Path(t).read_text(), Path(p).read_text())
         if l is not None:
             m.n_regs = getattr(l, "n_regs", None)
             m.n_spills = getattr(l, "n_spills", None)
@@ -202,17 +217,26 @@ def launchers_of(modules: list[Any]) -> dict[str, tuple[Any, str | None]]:
             ):
                 continue
             launcher = obj.launchers[0]
-            cfg = launcher.config
-            results = [
-                r
-                for r in getattr(obj, "compile_results", [])
-                if getattr(r, "config", None) is cfg
-            ]
-            h = (
-                getattr(getattr(results[0], "kernel", None), "hash", None)
-                if results
-                else None
-            )
+            # the winner's cache directory: the launcher's cache_hash (the
+            # base32 path key Triton names the directory by), else the key of
+            # its compile result's kernel hash
+            h = getattr(launcher, "cache_hash", None)
+            if not h:
+                cfg = launcher.config
+                results = [
+                    r
+                    for r in getattr(obj, "compile_results", [])
+                    if getattr(r, "config", None) is cfg
+                ]
+                raw = (
+                    getattr(getattr(results[0], "kernel", None), "hash", None)
+                    if results
+                    else None
+                )
+                if raw:
+                    from ..runtime.runtime_utils import triton_hash_to_path_key
+
+                    h = triton_hash_to_path_key(raw)
             out[name] = (launcher, h)
     return out
 

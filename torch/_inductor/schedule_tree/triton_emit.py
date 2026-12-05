@@ -1931,7 +1931,7 @@ class Emitter:
         kernel), as TritonKernel.reduction does before masking and reducing: a
         constant or a sub-tile value would otherwise reduce to a single lane."""
         k = self.k
-        if v in self.entered:
+        if v in self.entered and (shape is None or getattr(v, "shape", None) != ()):
             return v
         if shape is None:
             if not k.parity:
