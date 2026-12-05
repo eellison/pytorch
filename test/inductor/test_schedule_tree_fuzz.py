@@ -30,14 +30,23 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 import traceback
 
+
+# Triton's artifacts of every compiled kernel land here: the Triton audit
+# (schedule_tree.triton_audit) reads the tree kernels' TTGIR / PTX back
+os.environ.setdefault("TRITON_CACHE_DIR", tempfile.mkdtemp(prefix="st_fuzz_triton_"))
+
 import torch
 from torch._inductor import config as inductor_config
-from torch._inductor.schedule_tree import fusion, invariants
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.schedule_tree import fusion, invariants, triton_audit
+from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.utils._ordered_set import OrderedSet
 
 
 DEV = "cuda"
@@ -478,7 +487,7 @@ def compile_run(src, inputs, mode):
         patch["triton.schedule_tree_shadow_log"] = True  # the spellings taken
     with inductor_config.patch(patch):
         cfn = torch.compile(fn, fullgraph=True, dynamic=False)
-        out = cfn(*inputs)
+        out, codes = run_and_get_code(cfn, *inputs)
     torch.cuda.synchronize()
     internal = [
         r.why
@@ -494,7 +503,27 @@ def compile_run(src, inputs, mode):
         for r in fusion.shadow_log
         if r.status != "fallback"
     ]
-    return [o.detach() for o in out], internal, declines, observed, taken
+    # what Triton made of the kernels: wide layout conversions, shared memory
+    # a reduce does not explain, spills (triton_audit); every kernel of the
+    # compile, the tree's marked, so a hit kind Inductor's own spelling shows
+    # is the graph's, not the tree's (evaluate compares the two compiles)
+    tree = OrderedSet(
+        r.kernel_name
+        for r in fusion.shadow_log
+        if r.status != "fallback" and r.kernel_name and r.realizer != "inductor"
+    )
+    # the generated modules by their text (PyCodeCache.modules does not list
+    # a compile's wrapper); their autotuners picked their launchers in the call
+    mods = [PyCodeCache.load(c) for c in codes if "async_compile.triton(" in c]
+    launchers = triton_audit.launchers_of(mods)
+    audit = triton_audit.audit(
+        os.environ["TRITON_CACHE_DIR"], list(launchers), launchers
+    )
+    audit = (
+        [m for m in audit if m.kernel in tree],
+        [m for m in audit if m.kernel not in tree],
+    )
+    return [o.detach() for o in out], internal, declines, observed, taken, audit
 
 
 def close(a, b):
@@ -517,11 +546,13 @@ def evaluate(src, gen, seed):
     except Exception as e:
         return ["eager-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        ref, _, _, _, _ = compile_run(src, inputs, "off")
+        ref, _, _, _, _, (_, off_audit) = compile_run(src, inputs, "off")
     except Exception as e:
         return ["off-compile-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        out, internal, declines, observed, taken = compile_run(src, inputs, "take_all")
+        out, internal, declines, observed, taken, audit = compile_run(
+            src, inputs, "take_all"
+        )
     except Exception as e:
         text = "".join(traceback.format_exception_only(type(e), e))
         # the Triton error sits at the end of a subprocess traceback: keep both ends
@@ -541,6 +572,12 @@ def evaluate(src, gen, seed):
         classes.append(f"invariant:{check}")
         detail.setdefault("declines", []).append(f"{check}: {text}"[:300])
     detail["observed"] = [f"{c}: {t}"[:200] for c, t in observed[:5]]
+    tree_audit, other_audit = audit
+    for kernel, hit in triton_audit.new_hits(tree_audit, other_audit + off_audit):
+        classes.append(
+            "triton:" + hit.split(" x")[0].split(" at ")[0].strip("0123456789 ")
+        )
+        detail.setdefault("triton", []).append(f"{kernel[:60]}: {hit}")
     bad = [i for i, (a, b) in enumerate(zip(ref, out)) if not close(a, b)]
     if bad:
         classes.append("numerics")
