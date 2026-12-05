@@ -6405,6 +6405,127 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out[1], ref[1])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_rand_over_strided_rows_with_the_lane_mid_tile_keeps_inductor_stream(self):
+        # the core set's pointwise_350819a7c609: two dropout masks over
+        # [16, 128, 768] and the first row of each batch selected out. The
+        # tree holds the 128 rows as r0 and splits the contiguous 768 over x
+        # programs, so the tile is (y, x, r0) with the stride-1 dim in the
+        # middle and x a grid block; TritonOverrides.rand there drew one
+        # value per Philox round, twice the issue of Inductor's 1-D rand4x
+        # kernel (15.0 vs 6.3 + 1.2 us). The row draw takes its bases at run
+        # time (the row's least offset, the program offset included) and the
+        # [rows, lane] draw is permuted into the tile, so the stream is
+        # Inductor's and the outputs are bitwise the flag-off compile's
+        def fn(a, b):
+            m1 = torch.rand_like(a) > 0.1
+            m2 = torch.rand_like(a) > 0.10009765625
+            y = (
+                m1.to(a.dtype)
+                * (a + m2.to(a.dtype) * b.view(16, 128, 768).to(a.dtype) * (1 / 0.9))
+                * (1 / 0.9)
+            )
+            return m1, m2, y.to(torch.bfloat16), y[:, 0, :].to(torch.bfloat16)
+
+        a = torch.randn(16, 128, 768, device=GPU_TYPE)
+        b = torch.randn(2048, 768, device=GPU_TYPE, dtype=torch.bfloat16)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch.manual_seed(0)
+            ref, off_codes = run_and_get_code(torch.compile(fn), a, b)
+        self.assertIn("rand4x(", "\n".join(off_codes))
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        torch.manual_seed(0)
+        out, codes = run_and_get_code(torch.compile(fn), a, b)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.status, r.why) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", src)), 1)
+        self.assertIn("rand4x_rows(", src)
+        self.assertIn("tl.permute(", src)
+        self.assertNotIn("tl.rand(", src)
+        for o, r in zip(out, ref):
+            self.assertTrue(
+                torch.equal(
+                    o.contiguous().view(torch.uint8), r.contiguous().view(torch.uint8)
+                )
+            )
+
+    def test_rand4x_rows_is_the_four_per_round_stream_at_any_lane(self):
+        # rand4x_rows / randn4x_rows against Inductor's rand4x over one flat
+        # block covering the same offsets: rows from any base, lane blocks of
+        # 1 and 2 (the per-element path), of 16 (the joined path), and bases
+        # beyond the int32 sign (the uint32 counter the helpers take)
+        import triton
+        import triton.language as tl
+
+        from torch._inductor.runtime import triton_helpers
+
+        @triton.jit
+        def rows_kernel(
+            bases_ptr,
+            out_ptr,
+            seed,
+            ROWS: tl.constexpr,
+            LANE: tl.constexpr,
+            NORMAL: tl.constexpr,
+        ):
+            bases = tl.load(bases_ptr + tl.arange(0, ROWS))[:, None]
+            if NORMAL:
+                r = triton_helpers.randn4x_rows(seed, bases, LANE)
+            else:
+                r = triton_helpers.rand4x_rows(seed, bases, LANE)
+            tl.store(
+                out_ptr
+                + tl.arange(0, ROWS)[:, None] * LANE
+                + tl.arange(0, LANE)[None, :],
+                r,
+            )
+
+        @triton.jit
+        def flat_kernel(out_ptr, seed, base, BLOCK: tl.constexpr, NORMAL: tl.constexpr):
+            offsets = base + tl.arange(0, BLOCK)
+            if NORMAL:
+                r = triton_helpers.randn4x(seed, offsets.to(tl.uint32), BLOCK)
+            else:
+                r = triton_helpers.rand4x(seed, offsets.to(tl.uint32), BLOCK)
+            tl.store(out_ptr + tl.arange(0, BLOCK), r)
+
+        seed = 1234567
+        for normal in (False, True):
+            for base0, lane, step in (
+                (0, 16, 64),
+                (8, 2, 6),
+                (0, 1, 3),
+                (2**31 - 8, 16, 64),
+                (2**31 - 6, 2, 2),
+            ):
+                rows = 4
+                bases = torch.tensor(
+                    [base0 + i * step for i in range(rows)],
+                    dtype=torch.int64,
+                    device=GPU_TYPE,
+                )
+                out = torch.empty(rows, lane, device=GPU_TYPE)
+                rows_kernel[(1,)](
+                    bases.to(torch.int32),
+                    out,
+                    seed,
+                    ROWS=rows,
+                    LANE=lane,
+                    NORMAL=normal,
+                )
+                flat = torch.empty(256, device=GPU_TYPE)
+                first = (base0 // 4) * 4
+                flat_kernel[(1,)](flat, seed, first, BLOCK=256, NORMAL=normal)
+                want = torch.stack(
+                    [flat[b - first : b - first + lane] for b in bases.tolist()]
+                )
+                self.assertTrue(
+                    torch.equal(out.view(torch.int32), want.view(torch.int32)),
+                    (normal, base0, lane, step, (out - want).abs().max().item()),
+                )
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_scan_fused_with_consumer(self):
         # the tree fuses a scan with the pointwise reading its output at the
         # same lane (the legality admission of a write along the reduced

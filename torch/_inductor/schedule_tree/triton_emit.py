@@ -1249,7 +1249,7 @@ class Emitter:
             # TritonOverrides.rand would fall back to one value per round
             tile = self.rand_tile(s)
             if tile is not None:
-                rows, lane, dense, base, addends = tile
+                rows, lane, dense, inner_axis = tile
                 seed, off = args[0], args[1]
                 shape = ", ".join(map(str, off.shape))
                 if dense:
@@ -1258,22 +1258,25 @@ class Emitter:
                     n = f"{rows}*{lane}" if rows != "1" else lane
                     draw = f"triton_helpers.{helper}({seed}, tl.reshape({off}, [{n}]), {n})"
                 else:
-                    # strided rows: each row's draw from its first offset (the
-                    # offset with the lane index at 0, plus the stream offset)
+                    # strided rows: each row's draw from its first offset, the
+                    # row's least as the uint32 counter it is (a contiguous
+                    # run; a grid or loop block's program offset included; a
+                    # signed min would misplace a run across the int32 sign)
                     helper = "rand4x_rows" if s.name == "rand" else "randn4x_rows"
-                    inner_axis = self.k.axis[
-                        next(d for d in s.args[1].dims if self.block_name(d) == lane)
-                    ]
-                    bshape = [
-                        "1" if i == inner_axis else str(x)
-                        for i, x in enumerate(off.shape)
-                    ]
-                    first = " + ".join(
-                        [self.k.index_to_str(base.xreplace(self.sub))]
-                        + [str(self.arg(a)) for a in addends]
-                    )
-                    bases = f"tl.reshape(tl.broadcast_to({first}, [{', '.join(bshape)}]), [{rows}, 1])"
+                    bases = f"tl.reshape(tl.min({off}.to(tl.uint32), axis={inner_axis}, keep_dims=True), [{rows}, 1])"
                     draw = f"triton_helpers.{helper}({seed}, {bases}, {lane})"
+                    after = [
+                        str(x) for x in off.shape[inner_axis + 1 :] if str(x) != "1"
+                    ]
+                    if after:
+                        # the lane dim is not the tile's innermost: the draw
+                        # is [rows, lane] with the rows after the lane dim
+                        # fastest; move the lane past them
+                        before = [
+                            str(x) for x in off.shape[:inner_axis] if str(x) != "1"
+                        ]
+                        a, b = "*".join(before) or "1", "*".join(after)
+                        draw = f"tl.permute(tl.reshape({draw}, [{a}, {b}, {lane}]), (0, 2, 1))"
                 self.val[s.out] = self.k.cse.generate(
                     self.k.compute,
                     f"tl.reshape({draw}, [{shape}])",
@@ -1354,25 +1357,25 @@ class Emitter:
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
 
-    def rand_tile(self, s: Op) -> tuple[str, str, bool, sympy.Expr, list[Value]] | None:
-        """A random op's tile as (rows, lane, dense, base, addends): rows and
-        lane are products of block names, when each row of its stream offsets
-        is one contiguous run from a multiple of four: the offset is linear
-        in the tile's indices, the innermost tile dim (Triton's fastest axis)
-        is a whole power-of-two persistent tile at stride 1, and every other
-        coefficient and the constant are multiples of four. `dense`: the rows
-        are adjacent too (the coefficients, inner to outer, are those of a
-        row-major walk of whole persistent tiles), one run over the flat
-        block. `base` is the index with the lane index at 0 (a row's first
-        offset) and `addends` the scalar stream offsets added to it. Else
-        None."""
+    def rand_tile(self, s: Op) -> tuple[str, str, bool, int] | None:
+        """A random op's tile as (rows, lane, dense, lane_axis): rows and lane
+        are products of block names, when each row of its stream offsets is
+        one contiguous run from a multiple of four: the offset is linear in
+        the tile's indices, the lane dim (the stride-1 one; the innermost
+        tile dim when it qualifies) is a whole power-of-two persistent tile
+        or a grid or loop block (a power-of-two block of at least four, the
+        helper's compile-time check), and every other coefficient and the
+        constant are multiples of four. `dense`: the lane dim is innermost
+        and persistent and the rows are adjacent too (the coefficients, inner
+        to outer, are those of a row-major walk of whole persistent tiles),
+        one run over the flat block. `lane_axis` is the lane dim's tile axis.
+        Else None."""
         off = s.args[1]
         if not isinstance(off, Value):
             return None
         if self.producer is None:
             self.producer = {v: st for st in walk(self.p.body) for v in defs(st)}
         expr, v = None, off
-        addends: list[Value] = []
         while expr is None:
             st = self.producer.get(v)
             if not isinstance(st, Op):
@@ -1387,7 +1390,6 @@ class Emitter:
                 ]
                 if len(spanned) != 1 or not isinstance(spanned[0], Value):
                     return None
-                addends += [a for a in st.args if isinstance(a, Value) and not a.dims]
                 v = spanned[0]
             elif st.name in ("index_expr", "value_expr"):
                 # value_expr: Inductor's pre-codegen rewrite of an index_expr
@@ -1401,32 +1403,56 @@ class Emitter:
         if not dims:
             return None
         sv = V.graph.sizevars
-        inner = dims[-1]
-        e = inner.extent
-        if (
-            inner in self.p.grid_dims
-            or self.p.is_loop(inner)
-            or not (e.is_Integer and int(e) >= 4 and is_power_of_2(int(e)))
-        ):
-            return None
         syms = [ix.sym for ix in self.p.indices if expr.has(ix.sym)]
         const = expr.subs(dict.fromkeys(syms, 0))
         if not sv.statically_known_multiple_of(const, 4):
             return None
+        coeff: dict[Any, Any] = {}
         for ix in self.p.indices:
             if ix.sym not in syms:
                 continue
             c = expr.coeff(ix.sym)
             if (expr - c * ix.sym).has(ix.sym):
                 return None
-            if ix.dim is inner:
-                if ix.divisor != 1 or ix.length != e or c != 1:
-                    return None
-            elif not sv.statically_known_multiple_of(c, 4):
-                return None
-        if not any(ix.dim is inner for ix in self.p.indices if ix.sym in syms):
-            return None
+            coeff[ix] = c
+
         grid = self.p.grid_dims
+
+        def blocked(d: Dim) -> bool:
+            return d in grid or self.p.is_loop(d)
+
+        def whole_lane(d: Dim) -> bool:
+            # the stride-1 dim: one index, undivided, the whole extent; a
+            # persistent tile must be a power of two of at least four (a grid
+            # or loop block's size is the helper's compile-time check)
+            e = d.extent
+            ixs = [ix for ix in coeff if ix.dim is d]
+            return (
+                len(ixs) == 1
+                and ixs[0].divisor == 1
+                and ixs[0].length == e
+                and coeff[ixs[0]] == 1
+                and (
+                    blocked(d)
+                    or (e.is_Integer and int(e) >= 4 and is_power_of_2(int(e)))
+                )
+            )
+
+        lanes = [d for d in dims if whole_lane(d)]
+        if not lanes:
+            return None
+        # the innermost tile dim when it qualifies (the dense case is open to
+        # it); else the stride-1 dim wherever the tile holds it, as in a tile
+        # whose innermost dim is the strided rows (x in the middle, r0 last)
+        inner = dims[-1] if dims[-1] in lanes else lanes[0]
+        e = inner.extent
+        for ix, c in coeff.items():
+            if ix.dim is not inner and not sv.statically_known_multiple_of(c, 4):
+                return None
+        rows = "*".join(self.block_name(d) for d in dims if d is not inner) or "1"
+        lane_axis = axis[inner]
+        if inner is not dims[-1] or blocked(inner):
+            return rows, self.block_name(inner), False, lane_axis
         dense, stride = True, e
         for d in reversed(dims[:-1]):
             ixs = [ix for ix in self.p.indices if ix.dim is d and ix.sym in syms]
@@ -1450,10 +1476,7 @@ class Emitter:
                 dense = d is dims[0]
                 break
             stride = stride * x
-        rows = "*".join(self.block_name(d) for d in dims[:-1]) or "1"
-        inner_syms = [ix.sym for ix in self.p.indices if ix.dim is inner]
-        base = expr.subs(dict.fromkeys(inner_syms, 0))
-        return rows, self.block_name(inner), dense, base, addends
+        return rows, self.block_name(inner), dense, lane_axis
 
     @contextlib.contextmanager
     def active(self, prefixes: Iterable[str]) -> Iterator[None]:

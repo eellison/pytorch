@@ -575,25 +575,52 @@ def randn4x(seed, offsets, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _rows_4x_select(r0, r1, r2, r3, component):
+    return tl.where(
+        component == 0,
+        r0,
+        tl.where(component == 1, r1, tl.where(component == 2, r2, r3)),
+    )
+
+
+@triton.jit
 def rand4x_rows(seed, bases, LANE: tl.constexpr):
     """rand4x over each row of a [rows, LANE] block of offsets whose rows are
-    contiguous runs from `bases` ([rows, 1], each a multiple of four): the
-    stream of rand4x over the flattened block when the rows are adjacent,
-    and of any one row otherwise (the row's four-per-round draw)."""
+    contiguous runs from `bases` ([rows, 1]): the stream of rand4x over the
+    flattened block when the rows are adjacent, and of any one row otherwise
+    (the row's four-per-round draw): element o is component o % 4 of round
+    o // 4. A LANE that is a positive multiple of four draws a row's four
+    per round at once, which requires its base to be a multiple of four
+    (the emitter's rand_tile proves that from the index); any other LANE
+    draws one element at a time from any base. Offsets are Inductor's int32
+    element positions read as uint32 counters, so a row lies in
+    [0, 2**31 + LANE) and never wraps the counter."""
     bases = bases.to(tl.uint32)
     seed = tl.min(tl.min(seed + bases * 0, axis=1), axis=0)
-    reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
-    r0, r1, r2, r3 = tl.rand4x(seed, reduced)
-    return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE])
+    if LANE >= 4 and LANE % 4 == 0:
+        reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
+        r0, r1, r2, r3 = tl.rand4x(seed, reduced)
+        return tl.reshape(
+            tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE]
+        )
+    offsets = bases + tl.arange(0, LANE)[None, :]
+    r0, r1, r2, r3 = tl.rand4x(seed, offsets // 4)
+    return _rows_4x_select(r0, r1, r2, r3, offsets % 4)
 
 
 @triton.jit
 def randn4x_rows(seed, bases, LANE: tl.constexpr):
     bases = bases.to(tl.uint32)
     seed = tl.min(tl.min(seed + bases * 0, axis=1), axis=0)
-    reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
-    r0, r1, r2, r3 = tl.randn4x(seed, reduced)
-    return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE])
+    if LANE >= 4 and LANE % 4 == 0:
+        reduced = bases // 4 + tl.arange(0, LANE // 4)[None, :]
+        r0, r1, r2, r3 = tl.randn4x(seed, reduced)
+        return tl.reshape(
+            tl.join(tl.join(r0, r2), tl.join(r1, r3)), [bases.shape[0], LANE]
+        )
+    offsets = bases + tl.arange(0, LANE)[None, :]
+    r0, r1, r2, r3 = tl.randn4x(seed, offsets // 4)
+    return _rows_4x_select(r0, r1, r2, r3, offsets % 4)
 
 
 @triton.jit
