@@ -2271,11 +2271,26 @@ class TestScheduleTreeFusion(TestCase):
         cfn = self._check(fn, (scores, sinks), 1, 1, dict(rtol=1e-2, atol=1e-2))
         _, codes = run_and_get_code(cfn, scores, sinks)
         src = codes[0]
-        # the lane tree r0_ is the last tensor axis; the epilogue's tile r1_
-        # is a size-1 axis of the loop's carries
-        self.assertIn("R1_BLOCK: tl.constexpr = 2048", src)
-        self.assertRegex(src, r"tl\.full\(\[XBLOCK, 1, R0_BLOCK\], float\(\"-inf\"\)")
+        # the invariant: the 2048-wide epilogue is one whole persistent tree
+        # and no tensor spans it together with another r tree's block (the
+        # 2048x blow-up spanned both). The spelling has moved twice since
+        # the test was written, both on purpose: the st-weird merge made the
+        # store's 2048 run the lane tree (r0_, last), so the 2049 loop became
+        # r1_ with carries [XBLOCK, R1_BLOCK, 1]; the lone-kernel retile then
+        # peeled the sink column and dropped the loop. When a loop is
+        # spelled, its carries span its own block and are a size-1 axis of
+        # the tile
+        tile = re.search(r"(R\d)_BLOCK: tl\.constexpr = 2048\n", src)
+        self.assertIsNotNone(tile, src[:2000])
+        for lp in re.findall(r"for (r\d)_offset in tl\.range", src):
+            loop = lp.upper()
+            self.assertNotEqual(loop, tile.group(1))
+            self.assertRegex(
+                src,
+                rf"tl\.full\(\[XBLOCK, (?:1, {loop}_BLOCK|{loop}_BLOCK, 1)\], float\(\"-inf\"\)",
+            )
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
+        self.assertNotIn("R0_BLOCK, R1_BLOCK]", src)
 
     def test_carry_across_a_nested_loop_declines(self):
         # visformer's channel statistics (MOD_TILING.md 5b): two reductions of
