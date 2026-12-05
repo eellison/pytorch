@@ -47,6 +47,7 @@ from ..runtime.runtime_utils import next_power_of_2
 from ..utils import prefix_is_reduction
 from ..virtualized import V
 from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
+from .device import B200, DeviceConstants, H100
 from .realization import tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
 
@@ -68,113 +69,24 @@ MARGIN = 1.2  # the saving must exceed the cost by this factor (model error)
 AUDIT_FRACTION = float(
     os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_AUDIT_FRACTION", "0.05")
 )
-# an L2-resident re-read costs bytes / L2_REREAD; a footprint is resident up to
-# L2_FRACTION of the device's L2 (the window of traffic since the touch for the
-# sides' credit, the capacity for an in-kernel re-read). Measured by
-# agent_space/remote_bundle/l2_rate_bench.py on an H100 (60 MB L2), one
-# streaming Triton kernel per point: a 16-40 MB footprint re-read in-kernel
-# streams at 23.9-25.3 TB/s against the DRAM stream's 2.25 (10.6-11.2x: the
-# plateau), 48 MB at 9.1x, 64 MB at 5.9x, 128 MB at 1.0x; a program's own
-# 16 KB slice re-read back to back at 10.5x, a 64 KB slice (256 MB in all)
-# at 1.2x. (The earlier 1.4 was agent_space/mo/l2_bench.py's torch.sum of
-# 2-32 MB tensors, launch-bound at those sizes.)
-L2_REREAD = 11.0
-L2_FRACTION = 40 / 60
-# a store's amplified sectors the kernel completes (the store covers its
-# buffer: the sector's other bytes come from other lanes or programs) are
-# merged in L2 at a fraction of the sector price while the buffer is
-# resident: agent_space/microbench/store_amp.py (H100, Dec 3), a byte per
-# lane 128 B apart beside a 34 MB stream, 0.24 of the price into 0.5 MB,
-# 0.26 / 0.35 into 2 / 8 MB with the rows completed; sectors never
-# completed cost 2.8 to 3.3x (a read-modify-write), the model's 1.0 there
-# stands (sum_30fd's x16 store on 38 MB measured as part of its 36x)
-STORE_SECTOR_COMPLETED = 0.3
-STORE_COMPLETED_BYTES = 8 * 2**20  # the measured range of the discount
-# the sides' credit for a buffer the previous kernel touched is another
-# measurement (l2_rate_bench.py `cross`: 20 producer + consumer pairs back to
-# back, the consumer a one-pass stream of the producer's input, less the
-# producers alone, against the same after a 512 MB flush): the consumer runs
-# 1.10x faster at 8 MB, 1.20x at 16 MB, and no faster from 24 MB on (0.75-0.98:
-# the producer's dirty lines are written back under it). A kernel-to-kernel
-# re-read is not the in-kernel stream: the launch, the ramp and the write-back
-# are in its time.
-L2_CREDIT = 1.2
-L2_CREDIT_FRACTION = 16 / 60
 # an on-chip in-kernel re-read charged at the L2 rate (False: no bytes, the
 # phases alone; the table's A/B of section 3f)
 REREAD_CHARGE = True
 L2_BYTES: int | None = None  # overrides the device's L2 size (tests)
-# the bytes currency's rate: what a streaming kernel moves per second on an
-# H100 (l2_rate_bench.py: a read stream 2.25 TB/s, torch copy_ 2.18 TB/s
-# moved, torch.sum 2.20; Inductor's T6 row kernel 50 MB in 22.6 us = 2.2;
-# peak is 3.35)
-BANDWIDTH = 2.2e12
-# one dependent global-memory round trip as a streaming kernel's programs
-# see it. agent_space/remote_bundle/latency_bench.py bounds it on an H100: a
-# pointer chase alone is 0.16-0.36 us a hop, a chase starved beside a
-# bandwidth-bound kernel on another stream 2-10 us depending on the overlap;
-# a kernel's own loads queue behind its own traffic, and the table's kernels
-# put that at about 2 us (T6 bf16's fused kernel: 43.7 us for 23.3
-# register-file rounds x 2 passes; the LN bwd row kernel, the stacked
-# rmsnorm). The one constant the kernels set within the bench's bounds.
-ROUND_SECONDS = 2.0e-6
-# one load's round trip as a streaming program sees it, and what a warp
-# keeps on the way: agent_space/remote_bundle/persm_bench.py (an H100, 1 GB
-# read once; 448 rows of programs x warps x block x stages, none of which
-# spills by Triton's n_spills: persm_spills.py) fits
-# rate = min(BANDWIDTH, resident x min(step, warps x W) / L0) at L0 0.44 us
-# and W 1 KB (32 B a thread): median error 5%, mean 14%; the step alone (no
-# per-warp cap) is wrong by 13x at its worst, and num_stages changes no row
-# (the loop is not pipelined). The 2x misses are the 1-2 warp rows at 256 B
-# a thread (80 registers, the loads serialized under the budget): register
-# pressure is the realizer's per-thread budget and the state guard's, not
-# this term's. L0 holds from 14% to 100% of the bandwidth: the full rate
-# needs 0.95 MB in flight, 7 KB an SM.
-STREAM_ROUND_SECONDS = 0.44e-6
-WARP_OUTSTANDING_BYTES = 1024
-# a kernel's fixed costs, measured (agent_space/microbench/launch_gap.py,
-# H100, do_bench of k back-to-back copy kernels, k = 1 .. 8): a kernel takes
-# 2.1 us at least (64 KB: 5.26 us for one, +2.10 per extra; 1 MB: +2.27),
-# and above that floor one more launch in a sequence costs 0.45 us (8 MB:
-# +4.20 us per kernel of 3.8 us of bytes). The 3.0 us credit per launch
-# saved (T7's three ~6 us kernels, near the floor) over-priced the fusion
-# of a launch-bound pair (18 of the primary gate's 25 taken-and-slower rows
-# are under 100 us): a side under the floor is priced at the floor, and the
-# launch saved at the gap
-KERNEL_FLOOR_SECONDS = 2.1e-6
-LAUNCH_SECONDS = 0.45e-6
-# a looped program's trip (a step's loads, the fold, the next step),
-# measured on synthetic kernels (agent_space/microbench/trip_bench.py, H100,
-# 64 trips, num_stages 1): a fixed 0.17 - 0.2 us per trip plus the step's
-# bytes at the CTA's own bandwidth, about 4 / 10 / 15 GB/s for 1 / 4 / 16
-# warps (a single CTA keeps 3 - 12 KB in flight whatever its step; the
-# warp-outstanding rule above reads 2.3 GB/s a warp), the SM's share of
-# the device (15.5 GB/s) reached with 2 - 4 CTAs per SM. A kernel whose
+# the measured constants (bandwidth, round trips, floors, L2 rates) are the
+# device's: device.py's table, `Device.k`
+# the per-program critical path (device.py's trip constants): a kernel whose
 # programs are few and long (the primary gate's program collapse: a wide
 # producer fused into a 128 - 1024-program consumer) takes at least its
 # waves of programs x trips x that trip: `critical_path_bytes`. Off until
 # checked against the forced collapse rows' residuals (plan 3v)
-TRIP_FIXED_SECONDS = 0.2e-6
-CTA_BANDWIDTH_1WARP = 4.0e9  # bytes per second one CTA of one warp streams
-SM_SHARE_BANDWIDTH = 15.5e9  # one SM's share of the measured 2.05 TB/s
 CRITICAL_PATH = False
-# the per-program floor (plan 3as, DESIGN_per_cta.md): an SM retires CTAs at a
-# rate independent of their bytes once the bytes per program are small --
-# cta_bench: 1 KB and 256 B rows at fixed total bytes, 80 ns per CTA per SM at
-# 1-4 warps, 105 at 8, 213 at 16 (the mean_sum body itself 81-83; the
-# production kernel implies 111: the table is a lower bound). A kernel takes
-# at least programs x t_CTA / SMs; mean_sum_60b7's lane spelling (1,152,000
-# programs of 1 KB) is 707 us by it against 538 of bytes, and the split
-# spelling's 72,000 programs are not bound. Off (shadowed) until read against
-# the census (plan 3as-3bg: shadowed one batch, then on); `shadow_programs`
-# prices with it on when it is off
-T_CTA_SECONDS = {4: 80e-9, 8: 105e-9, 16: 213e-9}
+# the per-program floor (plan 3as, DESIGN_per_cta.md; device.py's
+# t_cta_seconds): a kernel takes at least programs x t_CTA / SMs;
+# mean_sum_60b7's lane spelling (1,152,000 programs of 1 KB) is 707 us by it
+# against 538 of bytes, and the split spelling's 72,000 programs are not
+# bound. `shadow_programs` prices with it on when it is off
 PROGRAM_FLOOR = True
-# today's eager per-output finalize (the wrapper's view().sum(dim=0), aten's
-# reduce_kernel): a fixed cost whatever the partials' size, 6.1 us at 196 KB
-# and 7.5 us at 6 MB on an H100 (probe2, kineto); MO2 makes it a kernel of
-# its own and retires this
-FINALIZE_SECONDS = 6.0e-6
 # the guards, by name; a test lifts one to show what it alone declines
 GUARDS = ("amplification", "occupancy", "latency", "state")
 
@@ -186,6 +98,12 @@ class Device:
     regfile_bytes: int = 256 * 2**10  # one SM's register file
     warp_slots: int = 64  # resident warps an SM holds
     blocks: int = 32  # resident programs an SM holds
+    k: DeviceConstants = H100  # the measured constants it is priced with
+
+    def bytes_of(self, seconds: float) -> float:
+        """Seconds in the decision's currency, bytes at the bandwidth: the
+        one place a time is converted."""
+        return seconds * self.k.bandwidth
 
 
 @functools.cache
@@ -194,7 +112,9 @@ def _device(index: int) -> Device:
     l2 = getattr(props, "L2_cache_size", None) or 50 * 2**20
     regs = getattr(props, "regs_per_multiprocessor", None) or 64 * 2**10
     threads = getattr(props, "max_threads_per_multi_processor", None) or 2048
-    return Device(props.multi_processor_count, l2, regs * 4, threads // 32)
+    sms = props.multi_processor_count
+    b200 = (props.major, props.minor) == (10, 0) and sms == 148
+    return Device(sms, l2, regs * 4, threads // 32, k=B200 if b200 else H100)
 
 
 def device_constants(device: torch.device) -> Device:
@@ -215,19 +135,19 @@ def rsplit_xblock(chunk: int, cols: int) -> int:
     return min(max(chunk // 32, 4 if cols <= 512 else 1), 16)
 
 
-def launch_bytes() -> float:
-    return LAUNCH_SECONDS * BANDWIDTH
+def launch_bytes(dev: Device) -> float:
+    return dev.bytes_of(dev.k.launch_seconds)
 
 
-def floor_bytes() -> float:
+def floor_bytes(dev: Device) -> float:
     """A kernel's least time, in bytes at the bandwidth."""
-    return KERNEL_FLOOR_SECONDS * BANDWIDTH
+    return dev.bytes_of(dev.k.kernel_floor_seconds)
 
 
 def issue_seconds(elements: int, dev: Device) -> float:
     """Statement-elements at a streaming program's issue rate (the SMs' fp32
     lanes at the clock; configs.ISSUE_*), the issue term's currency before
-    `decide` prices it in bytes at BANDWIDTH."""
+    `decide` prices it in bytes at the bandwidth."""
     return elements / (dev.sms * ISSUE_LANES_PER_SM * ISSUE_CLOCK_HZ)
 
 
@@ -321,6 +241,12 @@ class KernelCost:
     def realized_state(self) -> int:
         return self.realized_tile * self.live * 4
 
+    @property
+    def priced_warps(self) -> int:
+        """The realized warps, or Inductor's rule for the tile where the
+        primary pick names none: one element per thread, 1 to 8 warps."""
+        return self.realized_warps or max(1, min(8, self.realized_tile // 256))
+
     def with_chunk(self, k: int) -> KernelCost:
         programs = max(1, -(-self.rows // k))
         return dataclasses.replace(self, programs=programs, chunk=k)
@@ -331,6 +257,7 @@ def saving_bound(
     writes_a: dict[str, int],
     reads_b: dict[str, int],
     writes_b: dict[str, int],
+    dev: Device,
 ) -> tuple[float, float]:
     """An upper bound of the bytes a fusion of two sides can save, from
     their dependency sets alone (no realization): shared reads once instead
@@ -343,7 +270,7 @@ def saving_bound(
     inter += sum(2 * b for buf, b in writes_b.items() if buf in reads_a)
     total_a = sum(reads_a.values()) + sum(writes_a.values())
     total_b = sum(reads_b.values()) + sum(writes_b.values())
-    return shared + inter + launch_bytes(), max(1.0, min(total_a, total_b))
+    return shared + inter + launch_bytes(dev), max(1.0, min(total_a, total_b))
 
 
 def reread_cost(k: KernelCost, dev: Device) -> tuple[float, int]:
@@ -353,7 +280,7 @@ def reread_cost(k: KernelCost, dev: Device) -> tuple[float, int]:
     register file / L1 with its resident neighbours or in L2 across every
     resident program (the device's own sizes: register file, block and warp
     slots, L2; no threshold), is served at
-    the L2 rate (the sides' credit, `L2_REREAD`) and is no DRAM round trip;
+    the L2 rate (`l2_reread`) and is no DRAM round trip;
     otherwise it is DRAM again: full bytes and a pass of round trips."""
     if not k.reread_bytes:
         return 0.0, 1
@@ -365,10 +292,10 @@ def reread_cost(k: KernelCost, dev: Device) -> tuple[float, int]:
     per_sm = resident_per_sm(k, dev)
     on_chip = (
         per_program * per_sm <= dev.regfile_bytes
-        or per_program * resident_programs(k, dev) <= L2_FRACTION * dev.l2_bytes
+        or per_program * resident_programs(k, dev) <= dev.k.l2_fraction * dev.l2_bytes
     )
     if on_chip:
-        return (k.reread_bytes / L2_REREAD if REREAD_CHARGE else 0.0), 1
+        return (k.reread_bytes / dev.k.l2_reread if REREAD_CHARGE else 0.0), 1
     return k.reread_bytes, k.phases
 
 
@@ -377,8 +304,7 @@ def resident_per_sm(k: KernelCost, dev: Device) -> int:
     slots at the realized warps (Inductor's rule for the tile where the
     primary pick names none: one element per thread, 1 to 8 warps), and the
     register file over the realized step's state."""
-    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
-    slots = min(dev.blocks, max(1, dev.warp_slots // warps))
+    slots = min(dev.blocks, max(1, dev.warp_slots // k.priced_warps))
     if k.residency_pin:
         return max(1, min(slots, k.residency_pin))
     return min(slots, max(1, dev.regfile_bytes // max(1, k.realized_state)))
@@ -394,8 +320,7 @@ def in_flight_bytes(k: KernelCost, dev: Device) -> float:
     step loads (the active lanes' bytes: `step_bytes`), no more than its
     warps keep outstanding (persm_bench: 1 KB a warp), times the programs
     resident."""
-    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
-    per_program = min(k.step_bytes, warps * WARP_OUTSTANDING_BYTES)
+    per_program = min(k.step_bytes, k.priced_warps * dev.k.warp_outstanding_bytes)
     return resident_programs(k, dev) * per_program
 
 
@@ -406,7 +331,7 @@ def starvation(k: KernelCost, dev: Device) -> float:
     recorded)."""
     if not k.step_bytes:
         return 1.0
-    needed = BANDWIDTH * STREAM_ROUND_SECONDS
+    needed = dev.bytes_of(dev.k.stream_round_seconds)
     return max(1.0, needed / max(in_flight_bytes(k, dev), 1.0))
 
 
@@ -424,13 +349,13 @@ def latency_bytes(k: KernelCost, dev: Device) -> float:
     on-chip row adds none: `reread_cost`; bf16 halves the bytes and not the
     rounds: T6 bf16's looped kernel loses where fp32 wins). By bytes in
     flight: a stream runs at the bandwidth only while the bytes its resident
-    programs keep in flight cover the bandwidth-delay product (BANDWIDTH x
-    STREAM_ROUND_SECONDS); fewer or smaller steps (Q5's 64 programs) stream
+    programs keep in flight cover the bandwidth-delay product (bandwidth x
+    stream_round_seconds); fewer or smaller steps (Q5's 64 programs) stream
     at that fraction (`starvation`). The step is the emitted configuration's primary
     pick (kernel_cost)."""
     rounds = k.numel * 4 * k.live / (dev.sms * dev.regfile_bytes)
     phases = reread_cost(k, dev)[1] if k.reread_bytes else k.phases
-    by_state = rounds * phases * ROUND_SECONDS * BANDWIDTH
+    by_state = dev.bytes_of(rounds * phases * dev.k.round_seconds)
     return max(by_state, total_bytes(k, dev) * starvation(k, dev))
 
 
@@ -446,11 +371,12 @@ def wave(k: KernelCost, dev: Device) -> float:
     return math.ceil(k.programs / dev.sms) * dev.sms / k.programs
 
 
-def cta_bandwidth(warps: int) -> float:
+def cta_bandwidth(warps: int, dev: Device) -> float:
     """What one resident CTA streams on its own: 4 GB/s a warp's worth,
     growing as the square root of its warps (4 / 8 / 16 GB/s at 1 / 4 / 16,
     the measured 4 / 10 / 15), no more than the SM's share."""
-    return min(SM_SHARE_BANDWIDTH, CTA_BANDWIDTH_1WARP * math.sqrt(max(1, warps)))
+    one_warp = dev.k.cta_bandwidth_1warp
+    return min(dev.k.sm_share_bandwidth, one_warp * math.sqrt(max(1, warps)))
 
 
 def critical_path_bytes(k: KernelCost, dev: Device) -> float:
@@ -461,7 +387,6 @@ def critical_path_bytes(k: KernelCost, dev: Device) -> float:
     bandwidths, no more than the SM's share). 0 while CRITICAL_PATH is off."""
     if not (CRITICAL_PATH or _shadow_chain) or k.programs <= 0 or not k.step_bytes:
         return 0.0
-    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
     per_sm = min(resident_per_sm(k, dev), max(1, -(-k.programs // dev.sms)))
     rounds = math.ceil(k.programs / max(1, dev.sms * per_sm))
     # one program's own chain: its trips, once per pass (a looped
@@ -470,21 +395,21 @@ def critical_path_bytes(k: KernelCost, dev: Device) -> float:
     # the programs resident together overlap their chains (a round takes
     # one chain), and where their streams add up to more than the SM's
     # share the bytes term is the longer one
-    trip = TRIP_FIXED_SECONDS + k.step_bytes / cta_bandwidth(warps)
-    return rounds * k.trips * k.phases * trip * BANDWIDTH
+    trip = dev.k.trip_fixed_seconds + k.step_bytes / cta_bandwidth(k.priced_warps, dev)
+    return dev.bytes_of(rounds * k.trips * k.phases * trip)
 
 
 _shadow_chain = False
 _shadow_programs = False
 
 
-def t_cta(warps: int) -> float:
-    """Seconds an SM spends retiring one CTA of `warps` warps (T_CTA_SECONDS:
+def t_cta(warps: int, dev: Device) -> float:
+    """Seconds an SM spends retiring one CTA of `warps` warps (t_cta_seconds:
     the measured points, the next measured warp count above)."""
-    for w in sorted(T_CTA_SECONDS):
+    for w, seconds in dev.k.t_cta_seconds:
         if warps <= w:
-            return T_CTA_SECONDS[w]
-    return T_CTA_SECONDS[max(T_CTA_SECONDS)]
+            return seconds
+    return dev.k.t_cta_seconds[-1][1]
 
 
 def program_floor_bytes(k: KernelCost, dev: Device) -> float:
@@ -493,8 +418,7 @@ def program_floor_bytes(k: KernelCost, dev: Device) -> float:
     no shadow asks for it."""
     if not (PROGRAM_FLOOR or _shadow_programs) or k.programs <= 0:
         return 0.0
-    warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
-    return k.programs * t_cta(warps) / dev.sms * BANDWIDTH
+    return dev.bytes_of(k.programs * t_cta(k.priced_warps, dev) / dev.sms)
 
 
 def floors_bytes(k: KernelCost, dev: Device) -> float:
@@ -502,7 +426,9 @@ def floors_bytes(k: KernelCost, dev: Device) -> float:
     path, the kernel floor, the per-program floor; the one maximum every
     pricing of a kernel's time reads (time_bytes, the sides in base_bytes,
     the candidate in fusion_decision)."""
-    return max(critical_path_bytes(k, dev), floor_bytes(), program_floor_bytes(k, dev))
+    return max(
+        critical_path_bytes(k, dev), floor_bytes(dev), program_floor_bytes(k, dev)
+    )
 
 
 @contextlib.contextmanager
@@ -553,7 +479,7 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
     lines = []
     moved = 0  # bytes moved so far; a buffer's last touch is a point on it
     last: dict[str, int] = {}
-    window = L2_CREDIT_FRACTION * dev.l2_bytes
+    window = dev.k.l2_credit_fraction * dev.l2_bytes
     for k in kernels:
         nbytes = 0.0
         for buf, (b, amp) in k.loads.items():
@@ -562,7 +488,7 @@ def base_bytes(kernels: list[KernelCost], dev: Device) -> tuple[float, list[str]
             # window is never resident whole)
             room = window - (moved - last[buf]) if buf in last else 0.0
             hit = min(b, max(0.0, room))
-            nbytes += (hit / L2_CREDIT + (b - hit)) * amp
+            nbytes += (hit / dev.k.l2_credit + (b - hit)) * amp
             last[buf] = moved + int(b)
         for buf, (b, amp) in k.stores.items():
             nbytes += b * amp
@@ -610,7 +536,7 @@ def guards(k: KernelCost, dev: Device) -> list[str]:
             f"latency ({latency_bytes(k, dev) / 2**20:.0f} MB of round trips over {total_bytes(k, dev) / 2**20:.0f} MB of bytes"
             + (
                 f"; x{starvation(k, dev):.1f} starved: {in_flight_bytes(k, dev) / 2**20:.1f} MB in flight"
-                f" of the {BANDWIDTH * STREAM_ROUND_SECONDS / 2**20:.1f} the bandwidth needs,"
+                f" of the {dev.bytes_of(dev.k.stream_round_seconds) / 2**20:.1f} the bandwidth needs,"
                 f" {resident_programs(k, dev)} resident programs x {k.step_bytes / 2**10:.1f} KB steps)"
                 if starvation(k, dev) > 1
                 else ")"
@@ -686,12 +612,12 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     programs_floor = program_floor_bytes(cand, dev)
     reread, dram_phases = reread_cost(cand, dev)
     where = "on chip" if dram_phases == 1 else "from DRAM"
-    saved = bytes_base - nbytes + launches * launch_bytes()
+    saved = bytes_base - nbytes + launches * launch_bytes(dev)
     added = 2 * cand.partial_bytes + cand.finalize_out_bytes
-    added += cand.finalizes * FINALIZE_SECONDS * BANDWIDTH
+    added += dev.bytes_of(cand.finalizes * dev.k.finalize_seconds)
     # the issue beyond the sides is per lane, masked lanes included
-    added += cand.issue * BANDWIDTH / max(cand.fill, 1e-6)
-    added += cand.finalize_launches * launch_bytes()
+    added += dev.bytes_of(cand.issue) / max(cand.fill, 1e-6)
+    added += cand.finalize_launches * launch_bytes(dev)
     lines = [
         f"{cand.name}: {nbytes / 2**20:.1f} MB ({len(cand.loads)} loads,"
         f" {len(cand.stores)} stores"
@@ -736,7 +662,7 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     # bytes or its round trips plus the launches the candidate saves; the
     # candidate at its bytes or round trips plus what it adds
     launches = len(base) - 1 - sum(k.epilogue for k in base)
-    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes(dev)
     mine = max(decision.bytes, latency_bytes(cand, dev)) + decision.added
     decision.ratio = mine / max(sides, 1.0)
     return decision
@@ -747,7 +673,9 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
 # model's margin; the stream round trip at the spread of its measurements
 # (persm_bench 0.44 us against the catalog agent's 0.8-1.0 us per dependent
 # step on the split channel-statistics kernels, BB_SLOW_ROWS.md 2)
-STREAM_ROUND_ERROR = 1.0e-6 / STREAM_ROUND_SECONDS
+# A ratio of H100's two numbers: whether it holds on a device whose round
+# trip differs (a B200's 0.77 us would be moved to 1.75) is that device's data
+STREAM_ROUND_ERROR = 1.0e-6 / H100.stream_round_seconds
 
 
 def predicted_ratio(base: list[KernelCost], cand: KernelCost, dev: Device) -> float:
@@ -789,7 +717,7 @@ def unsure(
         return []
     out = []
     ratio = predicted_ratio(base, cand, dev)
-    band = calibrated_band(family)
+    band = calibrated_band(family, dev.k)
     if band is not None:
         # the ledger's band (calibration.py): the model's own error quantile
         # over measured decisions, per family where the ledger has enough
@@ -800,10 +728,10 @@ def unsure(
     # the absolute band: a gain or loss within a kernel's floor is inside
     # the measurement's own noise on a launch-bound pair (Fable, Dec 3)
     launches = len(base) - 1 - sum(k.epilogue for k in base)
-    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes()
-    if abs(sides - ratio * sides) < floor_bytes():
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes(dev)
+    if abs(sides - ratio * sides) < floor_bytes(dev):
         out.append(
-            f"gain {abs(sides - ratio * sides) / BANDWIDTH * 1e6:.1f} us under a kernel's floor"
+            f"gain {abs(sides - ratio * sides) / dev.k.bandwidth * 1e6:.1f} us under a kernel's floor"
         )
     if plan_change:
         out.append("plan change")
@@ -830,23 +758,22 @@ def unsure_terms(base: list[KernelCost], cand: KernelCost, dev: Device) -> list[
     sure = d0.profitable
     out = []
 
-    def flips(**attrs: Any) -> bool:
+    def flips(k: DeviceConstants, **attrs: Any) -> bool:
         with _patched(**attrs):
-            return fusion_decision(base, cand, dev).profitable != sure
+            moved = dataclasses.replace(dev, k=k)
+            return fusion_decision(base, cand, moved).profitable != sure
 
-    for name, attrs in (
-        ("bytes", {"MARGIN": 1.0}),
-        ("bytes", {"MARGIN": MARGIN * MARGIN}),
-        ("waves", {"GUARDS": tuple(g for g in GUARDS if g != "occupancy")}),
-        (
-            "latency",
-            {"STREAM_ROUND_SECONDS": STREAM_ROUND_SECONDS * STREAM_ROUND_ERROR},
-        ),
-        ("latency", {"GUARDS": tuple(g for g in GUARDS if g != "latency")}),
-        ("reread", {"REREAD_CHARGE": False}),
-        ("reread", {"L2_REREAD": 1.0}),
+    slow = dev.k.stream_round_seconds * STREAM_ROUND_ERROR
+    for name, k, attrs in (
+        ("bytes", dev.k, {"MARGIN": 1.0}),
+        ("bytes", dev.k, {"MARGIN": MARGIN * MARGIN}),
+        ("waves", dev.k, {"GUARDS": tuple(g for g in GUARDS if g != "occupancy")}),
+        ("latency", dataclasses.replace(dev.k, stream_round_seconds=slow), {}),
+        ("latency", dev.k, {"GUARDS": tuple(g for g in GUARDS if g != "latency")}),
+        ("reread", dev.k, {"REREAD_CHARGE": False}),
+        ("reread", dataclasses.replace(dev.k, l2_reread=1.0), {}),
     ):
-        if name not in out and flips(**attrs):
+        if name not in out and flips(k, **attrs):
             out.append(name)
     if cand.issue and "issue" not in out:
         scaled = dataclasses.replace(cand, issue=cand.issue * MARGIN)
@@ -859,7 +786,8 @@ def unsure_terms(base: list[KernelCost], cand: KernelCost, dev: Device) -> list[
 
 
 class _patched:
-    """Module constants set for a block (the unsure band's perturbations)."""
+    """Module constants set for a block (the unsure band's perturbations; a
+    device's measured constant is moved on its table instead)."""
 
     def __init__(self, **attrs: Any) -> None:
         self.attrs = attrs
@@ -896,19 +824,22 @@ def decision_family(rtypes: Any) -> str:
 FINGERPRINT_SOURCES = ("cost.py", "configs.py", "realization.py", "structure.py")
 
 
-def model_fingerprint() -> str:
+def model_fingerprint(k: DeviceConstants = H100) -> str:
     """A hash of the priced constants and the guard set (the upper-case module
-    constants, as patched) and of the pricing modules' source
+    constants, as patched), of the device's table `k` (its name with its
+    values: a band fitted on one device's ledger is not another's, whatever
+    their tables hold) and of the pricing modules' source
     (FINGERPRINT_SOURCES): a calibration is valid for the model it was fitted
     under, and a code change without a constant change still moves it."""
     g = globals()
     items = sorted(
-        (k, repr(g[k]))
-        for k in g
-        if re.fullmatch(r"[A-Z][A-Z0-9_]+", k)
-        and k not in ("MODEL_FINGERPRINT", "AUDIT_FRACTION")  # not priced
-        and isinstance(g[k], (int, float, bool, str, tuple))
+        (name, repr(g[name]))
+        for name in g
+        if re.fullmatch(r"[A-Z][A-Z0-9_]+", name)
+        and name not in ("MODEL_FINGERPRINT", "AUDIT_FRACTION")  # not priced
+        and isinstance(g[name], (int, float, bool, str, tuple))
     )
+    items += [(f"k.{name}", repr(v)) for name, v in dataclasses.asdict(k).items()]
     h = hashlib.sha1("\n".join(f"{k}={v}" for k, v in items).encode())
     here = os.path.dirname(os.path.abspath(__file__))
     for name in FINGERPRINT_SOURCES:
@@ -921,29 +852,32 @@ def model_fingerprint() -> str:
 
 
 @functools.lru_cache(None)
-def _calibration() -> dict[str, Any] | None:
+def _calibration(k: DeviceConstants = H100) -> dict[str, Any] | None:
     """calibration.py's table when it was fitted under this model's
-    fingerprint; None (the MARGIN rule stands) when absent or stale, said once."""
+    fingerprint on the device of table `k`; None (the MARGIN rule stands) when
+    absent or stale, said once."""
     try:
         from .calibration import CALIBRATION
     except ImportError:
         return None
-    if CALIBRATION.get("fingerprint") != MODEL_FINGERPRINT:
+    fingerprint = model_fingerprint(k)
+    if CALIBRATION.get("fingerprint") != fingerprint:
         log.warning(
-            "schedule_tree: calibration.py was fitted under model %s, this is %s:"
+            "schedule_tree: calibration.py was fitted under model %s, this is %s (%s):"
             " the MARGIN band stands until the ledger is re-fitted",
             CALIBRATION.get("fingerprint"),
-            MODEL_FINGERPRINT,
+            fingerprint,
+            k.name,
         )
         return None
     return CALIBRATION
 
 
-def calibrated_band(family: str | None) -> float | None:
+def calibrated_band(family: str | None, k: DeviceConstants = H100) -> float | None:
     """The unsure band for `family`: the quantile of |log(pred / truth)| over
     the ledger's measured decisions, the family's own when it had
     `min_family_n` rows, else the global one; None without a valid calibration."""
-    cal = _calibration()
+    cal = _calibration(k)
     if cal is None:
         return None
     fam = cal.get("families", {}).get(family or "")
@@ -1484,12 +1418,12 @@ def kernel_costs(
             itemsize = V.graph.get_dtype(buf).itemsize
             nbytes = min(numel, sum(spellings.values())) * itemsize
             if not store:
-                nbytes = int(nbytes * (1 + (copies.get(buf, 1) - 1) / L2_REREAD))
+                nbytes = int(nbytes * (1 + (copies.get(buf, 1) - 1) / dev.k.l2_reread))
             amp = amp_of(list(touches.get((buf, store), {}).values()), itemsize)
             raw_amps[buf] = amp
             covered = sum(spellings.values()) >= numel
-            if store and covered and numel * itemsize <= STORE_COMPLETED_BYTES:
-                amp = 1 + (amp - 1) * STORE_SECTOR_COMPLETED
+            if store and covered and numel * itemsize <= dev.k.store_completed_bytes:
+                amp = 1 + (amp - 1) * dev.k.store_sector_completed
             (stores if store else loads)[buf] = (int(nbytes), amp)
         node = kernel.finalize.get("chunk") == "node"
         out_bytes = sum(

@@ -4593,18 +4593,16 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_profitability_l2_credit(self):
         # the sides' credit on hand-built kernels: a buffer the previous
-        # kernel touched is read back at L2_CREDIT for the part a window of
-        # L2_CREDIT_FRACTION x L2 still holds past the traffic since the touch
+        # kernel touched is read back at l2_credit for the part a window of
+        # l2_credit_fraction x L2 still holds past the traffic since the touch
         # (l2_rate_bench.py `cross`: 1.2x within 16 MB, none from 24 MB); the
         # rest, and a re-read after a producer that moved more than the
         # window, at full cost; with no L2 at all nothing is discounted
         mb = 2**20
-        dev = cost.Device(132, 60 * mb)  # window 16 MB
         # hand-built kernels of a few MB sit under the kernel floor; the
         # test reads the credit alone
-        floor_off = unittest.mock.patch.object(cost, "KERNEL_FLOOR_SECONDS", 0.0)
-        floor_off.start()
-        self.addCleanup(floor_off.stop)
+        no_floor = dataclasses.replace(cost.H100, kernel_floor_seconds=0.0)
+        dev = cost.Device(132, 60 * mb, k=no_floor)  # window 16 MB
 
         def kernel(name, loads, stores):
             # 8 whole waves of 132 SMs: no wave quantization in the bytes
@@ -4622,20 +4620,21 @@ class TestScheduleTreeFusion(TestCase):
 
         # touched at 4 MB, 4 MB written since: 12 MB of room, the 4 MB re-read whole
         near = [kernel("producer", {"x": 4}, {"y": 4}), kernel("reread", {"x": 4}, {})]
-        self.assertAlmostEqual(extra(near), 4 * mb / cost.L2_CREDIT, delta=1)
+        self.assertAlmostEqual(extra(near), 4 * mb / dev.k.l2_credit, delta=1)
         # 16 MB re-read with 8 MB of room: half credited, half from DRAM
         part = [
             kernel("producer", {"x": 16}, {"y": 8}),
             kernel("reread", {"x": 16}, {}),
         ]
-        self.assertAlmostEqual(extra(part), 8 * mb / cost.L2_CREDIT + 8 * mb, delta=1)
+        self.assertAlmostEqual(extra(part), 8 * mb / dev.k.l2_credit + 8 * mb, delta=1)
         far = [
             kernel("producer", {"x": 16}, {"y": 64}),
             kernel("reread", {"x": 16}, {}),
         ]
         self.assertEqual(extra(far), 16 * mb)
         with unittest.mock.patch.object(cost, "L2_BYTES", 1):
-            none = cost.device_constants(torch.device("cpu"))
+            cpu = cost.device_constants(torch.device("cpu"))
+            none = dataclasses.replace(cpu, k=no_floor)
             total, _ = cost.base_bytes(near, none)
             base, _ = cost.base_bytes(near[:1], none)
         self.assertEqual(total - base, 4 * mb)
@@ -4666,7 +4665,7 @@ class TestScheduleTreeFusion(TestCase):
     def test_guard_latency_in_flight(self):
         # Little's law in bytes on hand-built costs: a kernel whose resident
         # programs keep less in flight than the bandwidth-delay product
-        # (BANDWIDTH x STREAM_ROUND_SECONDS, 0.95 MB) streams at that
+        # (bandwidth x stream_round_seconds, 0.95 MB) streams at that
         # fraction. 64 programs of 4 KB steps (Q5's shape) have 256 KB in
         # flight, a 3.7x factor, and fail the guard; 1056 programs of 8 KB
         # steps at 4 warps keep 4 KB each (1 KB a warp outstanding) and
@@ -4750,7 +4749,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.in_flight_bytes(k, dev), 1056 * 32 * 9 * 4)
         # the issue price alone sees the padded lanes
         d = cost.fusion_decision([k], dataclasses.replace(k, issue=1e-6), dev)
-        self.assertAlmostEqual(d.added, 1e-6 * cost.BANDWIDTH / (9 / 16), delta=1)
+        self.assertAlmostEqual(d.added, dev.bytes_of(1e-6) / (9 / 16), delta=1)
 
     def test_cost_live_components(self):
         # Astra #5: the fp32 values a reduction holds per element are its
@@ -4789,7 +4788,7 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertEqual(cost.critical_path_bytes(few, dev), 0.0)
         with cost.shadow_chain():
-            chain = cost.critical_path_bytes(few, dev) / cost.BANDWIDTH
+            chain = cost.critical_path_bytes(few, dev) / dev.k.bandwidth
             self.assertAlmostEqual(
                 chain * 1e6, 14 * (0.2 + 16.6 * 1024 / 15.5e3), delta=0.5
             )
@@ -4828,9 +4827,9 @@ class TestScheduleTreeFusion(TestCase):
                 cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev)
             )
         with cost.shadow_programs():
-            floor_us = cost.program_floor_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
+            floor_us = cost.program_floor_bytes(one_row, dev) / dev.k.bandwidth * 1e6
             self.assertAlmostEqual(floor_us, 524288 * 80e-9 / 132 * 1e6, delta=0.5)
-            bytes_us = cost.total_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
+            bytes_us = cost.total_bytes(one_row, dev) / dev.k.bandwidth * 1e6
             self.assertGreater(floor_us, bytes_us)  # one row a program: bound
             self.assertEqual(
                 cost.time_bytes(one_row, dev), cost.program_floor_bytes(one_row, dev)
@@ -5097,8 +5096,8 @@ class TestScheduleTreeFusion(TestCase):
             self.assertTrue(band[0] <= r <= band[1], r)
             flags = cost.unsure(base, k, dev)
             self.assertEqual(flags[0], f"ratio {r:.2f}", flags)
-            sides = sum(cost.time_bytes(b, dev) for b in base) + cost.launch_bytes()
-            gain = abs(sides - r * sides) < cost.floor_bytes()
+            sides = sum(cost.time_bytes(b, dev) for b in base) + cost.launch_bytes(dev)
+            gain = abs(sides - r * sides) < cost.floor_bytes(dev)
             self.assertEqual(any(f.startswith("gain ") for f in flags), gain, flags)
             self.assertEqual(len(flags), 2 if gain else 1, flags)
 
@@ -5212,6 +5211,26 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(cost, "MARGIN", 1.5):
             self.assertNotEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
         self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
+        # and the device's table, its name included: a band fitted on an
+        # H100's ledger is not a B200's while the B200 table copies H100's
+        self.assertEqual(dataclasses.replace(cost.B200, name="H100"), cost.H100)
+        self.assertNotEqual(cost.model_fingerprint(cost.B200), cost.MODEL_FINGERPRINT)
+        b200 = dataclasses.replace(dev, k=cost.B200)
+        self.assertEqual(cost.predicted_ratio(base, clear, b200), ratio)
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch._inductor.schedule_tree.calibration": types.SimpleNamespace(
+                    CALIBRATION=table
+                )
+            },
+        ):
+            self.assertIsNone(cost.calibrated_band("pointwise", cost.B200))
+            self.assertEqual(cost.unsure(base, clear, b200, family="pointwise"), [])
+            self.assertEqual(len(cost.unsure(base, clear, dev, family="pointwise")), 1)
+        cost._calibration.cache_clear()
+        slow = dataclasses.replace(cost.H100, kernel_floor_seconds=3.0e-6)
+        self.assertNotEqual(cost.model_fingerprint(slow), cost.MODEL_FINGERPRINT)
 
     def test_audit_sample_is_deterministic_and_sparse(self):
         # a sure decision is still measured for AUDIT_FRACTION of the sequence
@@ -5238,7 +5257,7 @@ class TestScheduleTreeFusion(TestCase):
     def test_cost_reread_footprint_not_volume(self):
         # Astra #8: three passes over a 32 MiB buffer are 64 MiB of re-read
         # volume with a 32 MiB footprint; at one program per SM that
-        # footprint sits in L2 (under L2_FRACTION x 60 MiB), charged at the
+        # footprint sits in L2 (under l2_fraction x 60 MiB), charged at the
         # L2 rate with no DRAM pass; the volume read as the footprint
         # (a cost with none recorded) is from DRAM
         mb = 2**20
@@ -5255,7 +5274,7 @@ class TestScheduleTreeFusion(TestCase):
             reread_bytes=64 * mb,
             reread_footprint=32 * mb,
         )
-        self.assertEqual(cost.reread_cost(k, dev), (64 * mb / cost.L2_REREAD, 1))
+        self.assertEqual(cost.reread_cost(k, dev), (64 * mb / dev.k.l2_reread, 1))
         dram = dataclasses.replace(k, reread_footprint=0.0)
         self.assertEqual(cost.reread_cost(dram, dev), (64 * mb, 3))
 
@@ -6066,7 +6085,7 @@ class TestScheduleTreeFusion(TestCase):
         # no guard fails -- and the decision is flagged unsure (its ratio is
         # inside the band), the arbiter's row, not a take or a sure decline.
         # Measured: the row kernel form 117.5 us against the three-kernel form
-        # 119.2 (fwd + bwd, graph replay); FINALIZE_SECONDS alone (6 us against
+        # 119.2 (fwd + bwd, graph replay); finalize_seconds alone (6 us against
         # 2.79 measured for this partial) errs by more than that gap
         H, R, N = 4, 256, 1024
 
@@ -6587,7 +6606,7 @@ class TestScheduleTreeFusion(TestCase):
         # loads are priced the same way) and the two stores' amplification
         # (the scale, a byte per lane 128 apart; the packed bytes, 16 per
         # lane), real in the compiled layout, is priced at the measured
-        # fraction of a completed sector (STORE_SECTOR_COMPLETED). The
+        # fraction of a completed sector (store_sector_completed). The
         # estimate names no amplification of the input; the numerics are
         # exact
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)

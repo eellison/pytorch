@@ -304,7 +304,8 @@ def census(
     limits = limits or DeviceLimits()
     warps = p.warps
     launches = len(base) - 1 - sum(k.epilogue for k in base)
-    sides = sum(cost.time_bytes(k, dev) for k in base) + launches * cost.launch_bytes()
+    sides = sum(cost.time_bytes(k, dev) for k in base)
+    sides += launches * cost.launch_bytes(dev)
 
     def verdict(k: Any) -> tuple[bool, float]:
         # one fusion_decision per residency: predicted_ratio's reading of it
