@@ -71,6 +71,7 @@ from .realization import (
     tensor_axes,
     unconfigured,
 )
+from .regs import pin_config, unpin_config
 from .retile import group_gain
 from .structure import (
     contiguous_atom,
@@ -105,8 +106,8 @@ class Plan:
     estimate: str = ""  # the fusion decision's decision text (post-pass plans)
     # the config the arbiter measured the kernel at: every emission of this
     # plan (the codegen re-plan of a fused node included) writes it into
-    # the kernel's text
-    frozen: dict[str, Any] | None = None
+    # the kernel's text when the emission is the measured kernel
+    frozen: FrozenConfig | None = None
     # the interpreter's facts for the sides the plan replaces (plan 3w,
     # shadow): one summary per side, from each side's own Program
     interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -960,14 +961,15 @@ def plan_kernel(
     partition: dict[str, dict[sympy.Symbol, Partition]] | None = None,
     retile: bool = False,
     generalized: bool = False,
-    frozen: dict[str, Any] | None = None,
+    frozen: FrozenConfig | None = None,
     baseline_programs: int | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
     realizes with Inductor's combo kwargs and emits the body alone onto the
     combo's shared args. `frozen`: the config the arbiter measured this
-    kernel at, written into the emission's text (no autotune at run)."""
+    kernel at, written into the emission's text (no autotune at run) only
+    when the emission is the kernel that was measured."""
     if realized is None:
         realized, why = realize_candidate(
             scheduler,
@@ -1024,7 +1026,9 @@ def plan_kernel(
                     if m.body is not None and m.body is not m.snode._body:
                         backend._prepare_loop_body(m.body)  # the joined body
             prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
-            emitter = Emitter(prog, snodes, real, inplace=codegen, frozen=frozen)
+            emitter = Emitter(
+                prog, snodes, real, inplace=codegen, frozen=frozen and frozen.config
+            )
             if combo is None:
                 src = emitter.source()
             else:
@@ -1041,6 +1045,18 @@ def plan_kernel(
     bad = invariants.check(kernel, real, emitter.p, src, members, device)
     if bad:
         return None, Decline("invariant: " + "; ".join(bad), "invariant")
+    if frozen is not None and not frozen.matches(src):
+        # another kernel than the one measured (a codegen in-place decision,
+        # another realization): its config is not a measured fact for this
+        # text, which may not even take its block arguments
+        src = unpin_config(src)
+        record_disposition(
+            "codegen",
+            snodes[0].get_name(),
+            "frozen config dropped: the emission is not the measured kernel",
+            frozen=frozen.config,
+        )
+        frozen = None
     plan = Plan(
         kernel,
         real,
@@ -1795,7 +1811,7 @@ def _take_node_form(
     renames: dict[str, str],
     pending: dict[BaseSchedulerNode, SchedulerNode],
     gate: bool = True,
-    frozen: dict[str, Any] | None = None,
+    frozen: FrozenConfig | None = None,
 ) -> tuple[Plan | None, str, Callable[[], None]]:
     """MO2: a taken grid-reduce candidate as the node form. Its column
     members, lowering-split pairs restored to their unsplit form for this
@@ -2350,13 +2366,44 @@ def _kernel_stats(autotuners: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
-def frozen_of(timing: Timing | None, index: int = 0) -> dict[str, Any] | None:
-    """The config a measured sequence's kernel ran at, to freeze into its
-    codegen emission; None when the sequence was not timed or the kernel
-    has no config (a mocked timing)."""
-    if timing is None or index >= len(timing.kernels):
+@dataclasses.dataclass(frozen=True)
+class FrozenConfig:
+    """A config a measurement chose, bound to the function text of the
+    kernel it was measured on: it is written into a kernel's text only when
+    that kernel is the measured one."""
+
+    config: dict[str, Any]
+    text: str
+
+    def matches(self, src: str) -> bool:
+        return kernel_text(src) == self.text
+
+    def pin(self, src: str, name: str) -> str:
+        """src with the config frozen in when src is the measured kernel;
+        otherwise src as it is (it autotunes), the miss recorded."""
+        if self.matches(src):
+            return pin_config(src, self.config)
+        record_disposition(
+            "codegen",
+            name,
+            "frozen config dropped: the emission is not the measured kernel",
+            frozen=self.config,
+        )
+        return src
+
+
+def frozen_of(
+    timing: Timing | None, launches: list[Launch], index: int = 0
+) -> FrozenConfig | None:
+    """The config a measured sequence's kernel ran at, bound to that
+    kernel's text, to freeze into its codegen emission; None when the
+    sequence was not timed or the kernel has no config (a mocked timing)."""
+    if timing is None or index >= min(len(timing.kernels), len(launches)):
         return None
-    return timing.kernels[index].get("config_dict")
+    cfg = timing.kernels[index].get("config_dict")
+    if not cfg:
+        return None
+    return FrozenConfig(cfg, kernel_text(launches[index].src))
 
 
 def kernel_text(src: str) -> str:
@@ -2518,12 +2565,19 @@ def _time_sequence(
                 for at, ls in zip(autotuners, full):
                     if len(ls) > 1:
                         at.launchers = ls[:1]
-                run()
-                iface.synchronize(index)
-                screen = timed(reps=5, short=True)
-                for at, ls in zip(autotuners, full):
-                    if len(ls) > 1:
-                        at.launchers = ls
+                try:
+                    run()
+                    iface.synchronize(index)
+                    screen = timed(reps=5, short=True)
+                finally:
+                    for at, ls in zip(autotuners, full):
+                        if len(ls) > 1:
+                            at.launchers = ls
+                            # the screen's one-launcher run() cached the
+                            # primary launcher as run()'s fast path; left
+                            # there, every later call (the autotune, the
+                            # timing, the pin below) runs the primary config
+                            at._cached_launcher = None
                 if screen > bound and screen >= ARBITER_ABORT_FLOOR_MS:
                     return Timing(
                         screen,
@@ -3527,7 +3581,7 @@ def _arbitrated(
             chosen, arb_why = arb.chosen, arb.why
     form, cand, rz, plan = chosen.payload
     timing = arb.timings.get(chosen.name) if "arb" in locals() else None
-    frozen = frozen_of(timing)
+    frozen = frozen_of(timing, chosen.launches)
     if form == "node":
         plan, why, _ = _take_node_form(
             scheduler,
@@ -3576,18 +3630,21 @@ def _freeze_sides(sides: Sides, timing: Timing | None) -> None:
     table = getattr(V.graph, "frozen_node_configs", None)
     if table is None:
         return
-    for node, k in zip(sides.nodes, timing.kernels):
-        cfg = k.get("config_dict")
-        if cfg:
-            table[frozenset(n.get_name() for n in node.get_nodes())] = cfg
+    launches = sides.launches()
+    if len(launches) != len(sides.nodes):
+        return
+    for i, node in enumerate(sides.nodes):
+        frozen = frozen_of(timing, launches, i)
+        if frozen is not None:
+            table[frozenset(n.get_name() for n in node.get_nodes())] = frozen
 
 
-def frozen_for_nodes(snodes: list[BaseSchedulerNode]) -> dict[str, Any] | None:
+def frozen_for_nodes(snodes: list[BaseSchedulerNode]) -> FrozenConfig | None:
     table = getattr(V.graph, "frozen_node_configs", None) or {}
     return table.get(frozenset(s.get_name() for s in snodes))
 
 
-def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -> None:
+def _pin_check(chosen: Alternative, plan: Plan, frozen: FrozenConfig | None) -> None:
     """The measured kernel against the one that will run: the codegen
     emission's function text must be the measured launch's (then the
     frozen config is the measured identity); a miss (in-place reuse the
@@ -3605,7 +3662,7 @@ def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -
         if hit
         else "pin miss: the codegen emission differs from the measured kernel",
         pin_hit=hit,
-        frozen=frozen,
+        frozen=frozen and frozen.config,
     )
     if not hit:
         log.debug(
@@ -4544,7 +4601,7 @@ def _arbitrated_lone(
     arb = arbitrate(scheduler, alts, "lone kernel", device, region=list(names))
     chosen = arb.chosen or alts[0]
     kw, moves = chosen.payload
-    frozen = frozen_of(arb.timings.get(chosen.name))
+    frozen = frozen_of(arb.timings.get(chosen.name), chosen.launches)
     plan, why = plan_or_decline(scheduler, snodes, codegen=True, frozen=frozen, **kw)
     if plan is None:
         return None, why
