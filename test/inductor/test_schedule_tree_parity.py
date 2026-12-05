@@ -1581,10 +1581,10 @@ class TestScheduleTreeParity(TestCase):
 
         orig = structure.Member.from_scheduler_node
 
-        def early(snode):
+        def early(snode, *args, **kw):
             SIMDScheduling._prepare_loop_body(snode._body)
             SIMDScheduling._prepare_loop_body(snode._body)
-            return orig(snode)
+            return orig(snode, *args, **kw)
 
         x = torch.randn(4096, device=GPU_TYPE)
         prep = mock.patch.object(
