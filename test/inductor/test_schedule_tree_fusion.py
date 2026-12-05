@@ -1486,6 +1486,65 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any("-> inductor" in d for d in declines), declines)
 
     @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_drops_a_take_on_a_pin_miss(self):
+        # a take decided by measurement runs the kernel that was measured or
+        # is not taken: when the codegen emission is not the measured launch's
+        # text (the pin check's miss, forced here by a kernel_text that never
+        # compares equal) Inductor's kernels, the measured default, stand, the
+        # node form's re-split is undone and the record says the take was
+        # dropped. The control compile, the pin check untouched, takes it.
+        import itertools
+        import json
+
+        x = torch.randn(4, 2**18, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        ref = fn(x)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        off = kernel_names(codes)
+
+        def timer(scheduler, launches, device, bound=None):
+            return (1.0 if len(launches) >= len(off) else 0.5), 0, False
+
+        count = itertools.count()
+        for miss in (False, True):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            feedback = os.path.join(tempfile.mkdtemp(), "arbiter.jsonl")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(cost, "PROGRAM_FLOOR", False))
+                stack.enter_context(mock.patch.object(fusion, "_time_sequence", timer))
+                log_patch = {"triton.schedule_tree_arbiter_log": feedback}
+                stack.enter_context(inductor_config.patch(log_patch))
+                declines = stack.enter_context(self._declines())
+                if miss:
+                    unequal = lambda src: str(next(count))  # noqa: E731
+                    stack.enter_context(
+                        mock.patch.object(fusion, "kernel_text", unequal)
+                    )
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self._close(out, ref, dict(rtol=1e-4, atol=1e-2))
+            with open(feedback) as f:
+                recs = [json.loads(ln) for ln in f]
+            decided = [r for r in recs if r["kind"] == "decision"]
+            self.assertTrue(decided and decided[0]["chosen"] != "inductor", decided)
+            pins = [
+                (r["pin_hit"], r["dropped"])
+                for r in recs
+                if r.get("disposition") == "codegen"
+            ]
+            self.assertEqual(pins, [(not miss, miss)], recs)
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertEqual(bool(fused), not miss, [(r.nodes, r.why) for r in fused])
+            self.assertEqual(
+                len(kernel_names(codes)) == len(off), miss, kernel_names(codes)
+            )
+            self.assertEqual(any("pin miss" in d for d in declines), miss, declines)
+
+    @inductor_config.patch(ARBITER_ON)
     def test_arbiter_decides_the_lane_group(self):
         # T5's amax_sum (test_retile_lane_group_across_reduction): the digit
         # split's lane group, which the roofline takes today, is a candidate

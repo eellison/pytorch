@@ -3537,8 +3537,9 @@ def _arbitrated(
     form, cand, rz, plan = chosen.payload
     timing = arb.timings.get(chosen.name) if "arb" in locals() else None
     frozen = frozen_of(timing)
+    undo = None
     if form == "node":
-        plan, why, _ = _take_node_form(
+        plan, why, undo = _take_node_form(
             scheduler,
             snodes,
             cand,
@@ -3569,7 +3570,18 @@ def _arbitrated(
         plan.estimate = f"{arb_why}; {text}"
     else:
         plan.estimate = f"{arb_why}; {text}"
-    _pin_check(chosen, plan, frozen)
+    record = config.triton.schedule_tree_arbiter_mode == "record"
+    decided = timing is not None and not record
+    if not _pin_check(chosen, plan, frozen, drops=decided) and decided:
+        # the measurement decided for a kernel that will not run: Inductor's
+        # kernels, the measured default, stand at their measured configs
+        if undo is not None:
+            undo()
+        _freeze_sides(sides, arb.timings.get(alts[0].name))
+        return None, Decline(
+            f"{arb_why}; pin miss: the codegen emission is not the measured kernel; estimate: {text}; {'; '.join(whys)}",
+            "policy",
+        )
     return plan, ""
 
 
@@ -3596,31 +3608,37 @@ def frozen_for_nodes(snodes: list[BaseSchedulerNode]) -> dict[str, Any] | None:
     return table.get(frozenset(s.get_name() for s in snodes))
 
 
-def _pin_check(chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None) -> None:
+def _pin_check(
+    chosen: Alternative, plan: Plan, frozen: dict[str, Any] | None, drops: bool = False
+) -> bool:
     """The measured kernel against the one that will run: the codegen
     emission's function text must be the measured launch's (then the
     frozen config is the measured identity); a miss (in-place reuse the
     planning emission did not take, another emission) is recorded as the
-    feedback's `pin_hit` and logged, never raised."""
+    feedback's `pin_hit` and logged, never raised. `drops`: the caller
+    drops a take that misses (a decision made by measurement)."""
     if not chosen.launches or plan.emitter is None:
-        return
+        return True
     measured = kernel_text(chosen.launches[0].src)
     final = kernel_text(plan.src)
     hit = measured == final
+    miss = "pin miss: the codegen emission differs from the measured kernel"
     record_disposition(
         "codegen",
         chosen.name,
         "pin hit: the codegen emission is the measured kernel"
         if hit
-        else "pin miss: the codegen emission differs from the measured kernel",
+        else miss + ("; the take is dropped" if drops else ""),
         pin_hit=hit,
         frozen=frozen,
+        dropped=drops and not hit,
     )
     if not hit:
         log.debug(
             "schedule_tree: arbiter: %s: the codegen emission differs from the measured kernel",
             chosen.name,
         )
+    return hit
 
 
 def fuse_candidates(
