@@ -46,6 +46,11 @@ class TestScheduleTreeRegs(TestCase):
         self.assertEqual(regs.residency(59, 1, 512, dev)[0], 32)
         # 2 warps at 32 regs: 2048 per CTA, the block cap again
         self.assertEqual(regs.residency(32, 2, 512, dev)[0], 32)
+        # 2 warps at 180 regs: 6144 per warp, 10 warps by registers, 8 after
+        # the warp allocation granularity: 4 CTAs (the API's number)
+        self.assertEqual(regs.residency(180, 2, 2048, dev), (4, "regs"))
+        # 8 warps at 64 regs: 2048 per warp, 32 warps: 4 CTAs
+        self.assertEqual(regs.residency(64, 8, 8192, dev)[0], 4)
 
     def _pack(self):
         # Q1's pack: two loads at 2i and 2i + 1 (bf16, stride 2: no vector)

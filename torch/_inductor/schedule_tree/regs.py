@@ -46,10 +46,12 @@ from .loopir import Load, Loop, Program, Store
 SCHEMA = 2
 BAND = 1.4  # the prior's band for the verdict-sensitivity test (f_regs_prior)
 REG_ALLOC_UNIT = 256  # registers, per warp
-# a CTA's warps are not rounded for register allocation on sm_90
-# (cuOccupancyMaxActiveBlocksPerMultiprocessor: a 1-warp CTA at 59 regs gets
-# 32 CTAs/SM, the block cap, not the 8 a 4-warp rounding would give)
-WARP_ALLOC_GRANULARITY = 1
+# the SM's warps-by-registers count rounds down to this (the occupancy
+# calculator's warp allocation granularity); it is not a rounding of a CTA's
+# warps: cuOccupancyMaxActiveBlocksPerMultiprocessor on H100 gives 32 CTAs/SM
+# for a 1-warp CTA at 59 regs (the block cap), 4 for a 2-warp CTA at 180 regs
+# (10 warps by registers, 8 after the rounding)
+WARP_ALLOC_GRANULARITY = 4
 REG_CEILING = 255
 
 
@@ -262,13 +264,16 @@ def residency(
     occupancy calculator's rules: per-thread allocation in units of 8, a
     warp's registers in units of 256), with the warp and block slots and the
     shared memory; (ctas, the limiting resource). Checked against
-    cuOccupancyMaxActiveBlocksPerMultiprocessor on H100 at 1 / 2 / 4 warps."""
+    cuOccupancyMaxActiveBlocksPerMultiprocessor on H100 at 1 / 2 / 4 / 8
+    warps, 31 to 180 registers (6 of 6)."""
     dev = dev or DeviceLimits()
     r = min(REG_CEILING, max(1, int(math.ceil(regs / 8.0)) * 8))
     per_warp = -(-(r * 32) // REG_ALLOC_UNIT) * REG_ALLOC_UNIT
-    cta_warps = -(-warps // WARP_ALLOC_GRANULARITY) * WARP_ALLOC_GRANULARITY
+    warps_by_regs = (
+        (dev.regs_per_sm // per_warp) // WARP_ALLOC_GRANULARITY * WARP_ALLOC_GRANULARITY
+    )
     by = {
-        "regs": max(1, dev.regs_per_sm // (per_warp * cta_warps)),
+        "regs": max(1, warps_by_regs // warps),
         "warps": max(1, dev.warps_per_sm // warps),
         "blocks": dev.blocks_per_sm,
     }
