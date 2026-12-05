@@ -960,13 +960,16 @@ def plan_kernel(
     generalized: bool = False,
     frozen: FrozenConfig | None = None,
     baseline_programs: int | None = None,
+    recompute_reloads: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
     realizes with Inductor's combo kwargs and emits the body alone onto the
     combo's shared args. `frozen`: the config the arbiter measured this
     kernel at, written into the emission's text (no autotune at run) only
-    when the emission is the kernel that was measured."""
+    when the emission is the kernel that was measured. `recompute_reloads`:
+    a read-back of a buffer an earlier loop stored is recomputed from its
+    pointwise producer where exact (lower.Lowering)."""
     if realized is None:
         realized, why = realize_candidate(
             scheduler,
@@ -1022,7 +1025,9 @@ def plan_kernel(
                 for m in members:
                     if m.body is not None and m.body is not m.snode._body:
                         backend._prepare_loop_body(m.body)  # the joined body
-            prog = lower(str(Placeholder.KERNEL_NAME), kernel, real, renames)
+            prog = lower(
+                str(Placeholder.KERNEL_NAME), kernel, real, renames, recompute_reloads
+            )
             emitter = Emitter(
                 prog, snodes, real, inplace=codegen, frozen=frozen and frozen.config
             )
