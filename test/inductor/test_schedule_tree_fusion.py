@@ -403,6 +403,167 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    @contextlib.contextmanager
+    def _members(self):
+        """The members the post-pass builds while the block runs, as
+        (name, [ranges]); `joined` names the members built from a joined
+        body rather than the node's own."""
+
+        class Seen(list):
+            joined: OrderedSet[str]
+
+        seen = Seen()
+        seen.joined = OrderedSet()
+        orig = structure.Member.from_scheduler_node
+
+        def spy(snode, partition=None):
+            m = orig(snode, partition)
+            seen.append((m.name, [int(m.ranges[v]) for v in m.vars]))
+            if m.body is not snode._body:
+                seen.joined.add(m.name)
+            return m
+
+        structure.Member.from_scheduler_node = staticmethod(spy)
+        try:
+            yield seen
+        finally:
+            structure.Member.from_scheduler_node = staticmethod(orig)
+
+    def _taken_dims(self):
+        taken = [r for r in fusion.shadow_log if r.status != "fallback"]
+        return [[(int(d["extent"]), d["kind"]) for d in r.dims] for r in taken]
+
+    @staticmethod
+    def _bn_pair(x, w, b):
+        # var_mean_mean_1fc0's BatchNorm-training pair: the channel stats
+        # over (n, h, w) beside normalize, relu6 and the mean over (h, w)
+        c = x.shape[1]
+        red, sp = tuple(range(x.dim())), tuple(range(2, x.dim()))
+        red = tuple(d for d in red if d != 1)
+        shape = (1, c) + (1,) * (x.dim() - 2)
+        var, mean = torch.var_mean(x.float(), red, correction=0, keepdim=True)
+        y = (x.float() - mean) * torch.rsqrt(var + 1e-5) * w.view(shape) + b.view(shape)
+        y = y.to(torch.bfloat16).float().clamp(0, 6)
+        return y.mean(sp), var.flatten(), mean.flatten()
+
+    @parametrize("flat", [False, True])
+    @parametrize("merged_at_creation", [False, True])
+    def test_member_joins_its_contiguous_spatial_pair(self, flat, merged_at_creation):
+        # The body of an NCHW node keeps h and w as two loop vars under
+        # loop_ordering_after_fusion (Inductor merges them after fusion and
+        # skips tree nodes; with the flag off, fbcode's default, the body
+        # arrives merged), so the tree realized each as its own tile dim and
+        # the lane ran 7 elements. The member arrives with the pair joined,
+        # as Inductor's merge_loops would do it: the kernel for [n, c, 7, 7]
+        # is the kernel for [n, c, 49], under either setting of the flag
+        x = torch.randn(8, 64, 7, 7, device=GPU_TYPE, dtype=torch.bfloat16)
+        w, b = torch.randn(64, device=GPU_TYPE), torch.randn(64, device=GPU_TYPE)
+        if flat:
+            x = x.reshape(8, 64, 49)
+        patch = {
+            "triton.schedule_tree_mode": "take_all",
+            "loop_ordering_after_fusion": not merged_at_creation,
+        }
+        with self._members() as members, inductor_config.patch(patch):
+            self._check(self._bn_pair, (x, w, b), 2, 2, tol=dict(rtol=2e-2, atol=5e-2))
+        stats = [r for n, r in members if len(r) >= 3]
+        self.assertTrue(stats, members)
+        self.assertTrue(all(49 in r and 7 not in r for r in stats), members)
+        dims = self._taken_dims()
+        self.assertTrue(any((49, "block") in d for d in dims), dims)
+        self.assertNotIn(7, [e for d in dims for e, _ in d])
+
+    def test_join_undone_when_another_member_reads_the_pair_apart(self):
+        # The spatial sum's member has (h, w) as one var of 49; the consumer
+        # reads a second input transposed (49*c + w//7 + 7*(w % 7) over its
+        # own 49), which tells the two digits apart: unify splits the joined
+        # var at 7 and the kernel has the pair as two atoms again
+        x = torch.randn(64, 7, 7, device=GPU_TYPE)
+        y = torch.randn(64, 7, 7, device=GPU_TYPE)
+
+        def f(x, y):
+            s = x.sum((1, 2))
+            return s, x - s[:, None, None] + y.transpose(1, 2)
+
+        with (
+            self._members() as members,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            self._check(f, (x, y), 1, 1)
+        self.assertTrue(all(r == [64, 49] for _, r in members), members)
+        dims = self._taken_dims()
+        self.assertEqual(len(dims), 1, dims)
+        self.assertEqual(sorted(e for e, _ in dims[0]), [7, 7, 64], dims)
+
+    def test_lane_candidate_spans_an_outer_run_of_a_joined_var(self):
+        # a total sum's [C, A, B] is one var; the row sums are parallel over
+        # (C, A): the lane grid-reduce takes that outer run of the joined var
+        # (C whole and A, the outer atom of the (A, B) pair unify split back)
+        # across the grid, one program per row, not C alone or nothing
+        x = torch.randn(16, 512, 1024, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(), x.sum(-1)
+
+        patch = {"triton.schedule_tree_mode": "take_all", "split_reductions": False}
+        with inductor_config.patch(patch):
+            self._check(f, (x,), 1, 1, tol=dict(rtol=1e-3, atol=1e-1))
+        dims = self._taken_dims()
+        self.assertEqual(len(dims), 1, dims)
+        self.assertIn((16 * 512, "grid"), dims[0], dims)
+
+    def test_lane_candidate_mixes_a_whole_var_and_an_outer_run(self):
+        # the same pair on a strided input: C does not join A (its stride is
+        # twice A's extent times B), so the total sum's member is [C, A*B]
+        # and the row sums' [C, A | B]; the lane selection is C whole plus
+        # the outer run of the joined (A, B) var, across the grid together
+        x = torch.randn(32, 512, 1024, device=GPU_TYPE)[::2]
+
+        def f(x):
+            return x.sum(), x.sum(-1)
+
+        patch = {"triton.schedule_tree_mode": "take_all", "split_reductions": False}
+        with self._members() as members, inductor_config.patch(patch):
+            self._check(f, (x,), 1, 1, tol=dict(rtol=1e-3, atol=1e-1))
+        self.assertIn([16, 512 * 1024], [r for _, r in members], members)
+        dims = self._taken_dims()
+        self.assertEqual(len(dims), 1, dims)
+        self.assertIn((16 * 512, "grid"), dims[0], dims)
+
+    def test_joined_body_is_memoized_for_a_no_op(self):
+        calls = []
+
+        class Body:
+            sizes = ((4,), (8,))
+
+            def merge_loops(self):
+                calls.append(self)
+                return self
+
+        body = Body()
+        for _ in range(3):
+            self.assertIs(structure.joined_body(body), body)
+        self.assertEqual(len(calls), 1)
+
+    def test_no_join_when_an_access_reads_one_var_of_the_pair(self):
+        # a per-column bias is read at the inner var alone: the pair is not
+        # one run for every access of the member, so it stays two vars
+        x = torch.randn(64, 7, 7, device=GPU_TYPE)
+        bias = torch.randn(7, device=GPU_TYPE)
+
+        def f(x, bias):
+            y = x + bias
+            return y.sum((1, 2)), (y * 2).sum((1, 2))
+
+        with (
+            self._members() as members,
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+        ):
+            self._check(f, (x, bias), 1, 1)
+        self.assertTrue(members)
+        self.assertEqual(list(members.joined), [], members)
+        self.assertTrue(all(r == [64, 7, 7] for _, r in members), members)
+
     @inductor_config.patch({"triton.nested_reduction": True})
     def test_nested_planner_stands_down(self):
         # rmsnorm + block amax is the nested planner's pair (small dim in r).
@@ -1043,6 +1204,39 @@ class TestScheduleTreeFusion(TestCase):
                 else "inductor 500.0 us, cut 1000.0 us -> inductor"
             )
             self.assertIn(f"arbiter (lone kernel): {want}", recs[0].estimate)
+
+    @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_keeping_inductor_restores_the_split(self):
+        # try_fuse cancels a lowering split to plan the pair unsplit and
+        # restores it when the pair is not taken; a rejection after the plan
+        # (here the arbiter keeping Inductor) must leave the split and its
+        # finalize as they were, or the partial runs with no second stage
+        x = torch.randn(4, 2**18, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        ref = fn(x)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        off = kernel_names(codes)
+        self.assertEqual(len(off), 3, off)  # row partial, its finalize, column sum
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+
+        def timer(scheduler, launches, device, bound=None):
+            return (0.5 if len(launches) >= len(off) else 1.0), 0, False
+
+        with (
+            mock.patch.object(fusion, "_time_sequence", timer),
+            self._declines() as declines,
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-2))
+        self.assertEqual(len(kernel_names(codes)), len(off), kernel_names(codes))
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(fused, [], [(r.nodes, r.why) for r in fused])
+        self.assertTrue(any("-> inductor" in d for d in declines), declines)
 
     @inductor_config.patch(ARBITER_ON)
     def test_arbiter_decides_the_lane_group(self):
@@ -2680,11 +2874,24 @@ class TestScheduleTreeFusion(TestCase):
             inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
         ):
             torch.compile(fn)(x, w)
+        # the contiguous [1024, 32, 128] member is one var (no access of the
+        # kernel tells its dims apart), so the holds are cuts of that var:
+        # the chunk at each program target the holds aim at and its double
         holds = [h for out in seen for h in out]
-        suffix = [h for h in holds if len(h) < 3]  # the tile holds all three
-        self.assertEqual([len(h) for h in suffix], [2, 1], holds)
-        self.assertEqual(sorted(suffix[0].values()), [32, 128], holds)
-        self.assertEqual(list(suffix[1].values()), [128], holds)
+        self.assertTrue(holds)
+        self.assertTrue(all(list(h) == [(next(iter(h))[0], 0)] for h in holds), holds)
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        device = x.device
+        sms = DeviceProperties.create(device).multi_processor_count
+        numel = x.numel()
+        offered = [next(iter(h.values())) for h in holds]
+        for want in (None, 4 * sms, 2 * fusion.persistent_programs(device)):
+            chunk = fusion.held_chunk(numel, device, 1, want)
+            self.assertIn(chunk, offered, (want, holds))
+            self.assertIn(2 * chunk, offered, (want, holds))  # the bracket's upper half
+        self.assertEqual(sorted(set(offered)), sorted(offered))  # no duplicates
+        self.assertTrue(all(numel % c == 0 for c in offered), offered)
 
     def test_held_replicated_declines_on_traffic(self):
         # negative control for the held move: the member without the cast's
@@ -2867,18 +3074,28 @@ class TestScheduleTreeFusion(TestCase):
             cfn = self._check(fn, (x, w, b), 1, 1, dict(rtol=2e-2, atol=2e-2))
         _, codes = run_and_get_code(cfn, x, w, b)
         src = codes[0]
+        # the 9 x 9 spatial pair arrives as one var of 81 (the member join), so
+        # the mean is one loop of 81 beside the channel tile, not two of 9
         self.assertIn("R0_BLOCK: tl.constexpr = 1024", src)
         self.assertIn("for r1_offset in tl.range(0, r1_numel, R1_BLOCK)", src)
-        self.assertIn("for r2_offset in tl.range(0, r2_numel, R2_BLOCK)", src)
+        self.assertNotIn("r2_numel", src)
         self.assertNotIn("R0_BLOCK : tl.constexpr", src)
         rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
         fp = rec.fingerprint
         self.assertEqual(fp["tile_blocks"], {"r0_": 1024})
-        self.assertEqual(fp["inductor_configs"], [])  # r2_: not Inductor's shape
+        self.assertTrue(fp["inductor_configs"])  # x, r0_, r1_: Inductor's shape
         self.assertEqual(fp["configs"][0]["XBLOCK"], 1)
         self.assertEqual(fp["configs"][1]["num_stages"], 2)
         self.assertNotIn("R0_BLOCK", fp["configs"][0])
-        self.assertIn(f"configs={fp['configs']!r}", src)
+        start = src.index("configs=[")
+        listed = ast.literal_eval(
+            src[start + len("configs=") : src.index("],", start) + 1]
+        )
+        # the default-mode list (triton_emit.default_list): the primary first
+        # and Inductor's picks; the analysis's stage variant is max_autotune's
+        self.assertEqual(listed[0], fp["configs"][0])
+        for c in fp["inductor_configs"]:
+            self.assertIn(c, listed)
 
     @mock.patch.dict(
         os.environ,
@@ -4770,7 +4987,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(dict(res["rules"]), {})
         self.assertEqual(res["semantic"], [])
         self.assertIn(f"'num_store': {n_store},", k1)
-        self.assertEqual(entry_lines(k1), entry_lines(k0))
+        # the same entries; their numbering is Inductor's for a merged body
+        # (loop_ordering_after_fusion off: `x2 = xindex % 196, x3 = ...`),
+        # where the OSS planner's unmerged node1 numbers them x4, x5
+        rhs = lambda lines: sorted(l.split(" = ", 1)[1] for l in lines)  # noqa: E731
+        self.assertEqual(rhs(entry_lines(k1)), rhs(entry_lines(k0)))
         recs = [r for r in fusion.shadow_log if r.realizer == "inductor-chunked"]
         self.assertEqual(len(recs), n_chunked, [r.why for r in fusion.shadow_log])
         rec = recs[0]
