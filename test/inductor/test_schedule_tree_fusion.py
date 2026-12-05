@@ -6930,6 +6930,22 @@ split node var op1.d1 -> (l1[469], l0[64])
       op1 (sum; par=['l2'] red=['l0'] red@grid=['l1'])""",
             )
 
+    def test_grid_reduce_levels_do_not_accumulate(self):
+        # one member list unified for several candidates (sides, fuse, each
+        # grid_reduce spelling): every Kernel starts from no grid level, so a
+        # partial is priced on this candidate's levels only (BB sum_sum_sum
+        # dynamic: five candidates left a 15-atom partial, 1e17 MB added)
+        members = [
+            _node("op0", [(d0, 4096)], [(d1, 768)], [("x", 768 * d0 + d1)], [("buf0", d0)], "sum"),
+            _node("op1", [(d0, 768)], [(d1, 4096)], [("x", d0 + 768 * d1), ("buf0", d1)], [("buf1", d0)], "sum"),
+        ]
+        for _ in range(3):
+            k = Kernel(members, split={("op1", 1): 64}, grid_reduced={"op1": d1})
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(k.by_name["op1"].grid_reduced, [k.grid[0]])
+        k = Kernel(members)
+        self.assertEqual(k.by_name["op1"].grid_reduced, [])
+
     def test_dynamic_ceil_split(self):
         # rows [s] against the lowering's 256-way split with a ceil block B
         g = _FakeGraph()

@@ -1284,6 +1284,11 @@ def unify(
     for m in members:
         m.var_splits, m.split_atom, m.bounded = {}, {}, OrderedSet()
         m.parallel, m.reduced, m.reads, m.writes = [], [], {}, {}
+        # a member is unified again for every candidate kernel (sides, fuse,
+        # each grid_reduce spelling): the levels a previous candidate placed
+        # across programs are not this one's (left over, 5 candidates gave
+        # BB sum_sum_sum's lanes a 15-atom partial priced at 1e17 MB)
+        m.grid_reduced, m.replicated = [], []
         seen: OrderedSet[str] = OrderedSet()
         for i, v in enumerate(m.vars):
             ch = chains[(m.name, v)]
