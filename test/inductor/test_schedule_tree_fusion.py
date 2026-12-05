@@ -4953,11 +4953,11 @@ class TestScheduleTreeFusion(TestCase):
         for r in fused:
             self.assertNotIn("grid_reduce", " ".join(r.moves), r.estimate)
 
-    def _flatten_off_and_on(self, fn, args, dynamic=None):
+    def _flatten_off_and_on(self, fn, args, dynamic=None, join=False):
         """The plain fusion of fn's two members forced with the minimal-rank
-        flatten off, then on; numerics against eager for both. Returns the
-        two compiles' tree kernel sources and the PTX of every config the
-        flattened one compiled, the primary first."""
+        flatten off, then on (the join as given); numerics against eager for
+        both. Returns the two compiles' tree kernel sources and the PTX of
+        every config the flattened one compiled, the primary first."""
         from torch._inductor.runtime import triton_heuristics
 
         ref = fn(*args)
@@ -4980,6 +4980,7 @@ class TestScheduleTreeFusion(TestCase):
             ptx.clear()
             patch = {
                 "triton.schedule_tree_flatten_levels": flat,
+                "triton.schedule_tree_join_levels": join,
                 "triton.schedule_tree_mode": "additive",
                 "compile_threads": 1,
             }
@@ -5020,6 +5021,18 @@ class TestScheduleTreeFusion(TestCase):
         for tree in ("r0", "r1"):
             self.assertRegex(on, rf"{tree}_index // 17\b")
             self.assertRegex(on, rf"{tree}_index % 17\b")
+
+    @inductor_config.patch(split_reductions=False)
+    def test_join_declined_for_a_partitioned_kernel(self):
+        # with h shared between the two nests the peeled form (w = 16 + 1)
+        # passes the tile budget; its remainder is replayed outside the
+        # nest's loop, where the shared tree is not reduced, so the join is
+        # declined for a kernel with pieces (it emitted a broadcast Triton
+        # rejects). Both flatten settings compile and match eager
+        a = torch.randn(64, 24, 18, 64, device=GPU_TYPE)
+        with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+            self._flatten_off_and_on(self._cropped_normalize, (a,), join=True)
+        self.assertIn("not reduced over a shared tree", "\n".join(cm.output))
 
     def test_flat_tree_beside_a_stored_product(self):
         # BB sum_30fd's shape: a cropped product stored beside its
@@ -5098,6 +5111,7 @@ class TestScheduleTreeFusion(TestCase):
             fusion.shadow_log.clear()
             patch = {
                 "triton.schedule_tree_join_levels": join,
+                "triton.schedule_tree_flatten_levels": False,
                 "triton.schedule_tree_mode": "additive",
                 "triton.persistent_reductions": persistent,
                 "compile_threads": 1,

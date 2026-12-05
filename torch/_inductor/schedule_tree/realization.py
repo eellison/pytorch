@@ -140,6 +140,9 @@ class InductorPlan:
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
     # kwargs are in kernel_kwargs and the Adapter keeps the unit r tree
     combo: bool = False
+    # config.triton.schedule_tree_join_levels found trees to share and the
+    # realization kept them apart: why
+    join_declined: str | None = None
 
 
 @dataclasses.dataclass
@@ -1254,9 +1257,17 @@ def _realize_generalized_levels(
     # tree and its group's keep their names, and every tree keeps its role:
     # a join the roles do not survive is not made
     joined: dict[str, list[str]] = {}  # tree -> the trees that share it
+    join_declined: str | None = None
     if config.triton.schedule_tree_join_levels:
         args = (kernel, tpaths, levels, digits, sizes, group, roles_atom)
         joins = dict(_joined_trees(*args))
+        if joins and kernel.pieces:
+            # a piece's remainder is replayed outside its nest's loop, where
+            # a tree shared with a sibling nest is not reduced (the replay
+            # is broadcast to the accumulator and does not compile)
+            join_declined = f"partitioned {sorted(kernel.pieces)}: the remainder is not reduced over a shared tree"
+            log.debug("join of %s declined: %s", joins, join_declined)
+            joins = {}
         onto = {t: tree for tree, others in joins.items() for t in others}
         jpaths = [list(OrderedSet(onto.get(t, t) for t in p)) for p in tpaths]
         jnests = [(p, live, chunk) for p, (_, live, chunk) in zip(jpaths, nests)]
@@ -1603,6 +1614,7 @@ def _realize_generalized_levels(
         store_lane=store_lane,
         tile_blocks=tile_blocks,
         configs=configs,
+        join_declined=join_declined,
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
     grid = [GridDim(dims[p], pinned.get(p)) for _, p in sorted(_launch_axes(layout))]

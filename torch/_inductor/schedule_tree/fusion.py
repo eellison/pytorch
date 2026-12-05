@@ -288,6 +288,8 @@ def _shadow_tree_record(
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
         )
+        if ip.join_declined is not None:
+            fingerprint["join_declined"] = ip.join_declined
     args: dict[str, str] = {}
     k = plan.emitter.k
     for buf, arg in getattr(k.args, "input_buffers", {}).items():
