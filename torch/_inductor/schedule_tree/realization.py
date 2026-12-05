@@ -1397,11 +1397,6 @@ def _realize_generalized_levels(
                 )
                 for seq, tiles, loop_live, nest_live in nest_specs
             ],
-            tiles=(
-                {r_prefix[a]: n for a, n in tile_extents.items() if a in r_prefix}
-                if persistent
-                else {}
-            ),
             floors={
                 k[: -len("BLOCK")].lower(): int(b)
                 for k, b in min_blocks.items()

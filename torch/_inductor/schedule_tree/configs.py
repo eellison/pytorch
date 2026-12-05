@@ -180,9 +180,6 @@ class ConfigInputs:
     # the output lane floor: (prefix, floor) of the block that extends a
     # store's short contiguous run to a full 128-byte line (DIM1_TARGET.md)
     store_floor: tuple[str, int] | None = None
-    # every tile tree of the kernel -> its padded extent (program_tile: a
-    # tile is allocated kernel-wide); empty: the nests' own tiles stand
-    tiles: dict[str, int] = dataclasses.field(default_factory=dict)
     # loop tree -> the floor the runtime raises its block to (min_blocks)
     floors: dict[str, int] = dataclasses.field(default_factory=dict)
 
@@ -300,7 +297,13 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
 
 
 def _tiles(inp: ConfigInputs, nest: Nest) -> dict[str, int]:
-    return inp.tiles if inp.tiles else {"": nest.tile}
+    """The tile trees a nest's values span: its own tile product (the
+    realization's per-path product), never the kernel's. Sibling persistent
+    trees are separate tensors in the emitted kernel (every value keeps the
+    shape of the dims it spans), so the state and the warps of a kernel with
+    three 256-wide siblings are a 256-element tile's (T7b: 2 warps), not a
+    2^24-element one's (8)."""
+    return {"": nest.tile}
 
 
 def _nest_state(g: int, nest: Nest, blocks: dict[str, int], inp: ConfigInputs) -> int:

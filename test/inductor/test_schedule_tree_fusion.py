@@ -3805,7 +3805,6 @@ class TestScheduleTreeFusion(TestCase):
             no_x_dim=True,
             programs=1,
             sms=132,
-            tiles={"r0_": 1024},
             floors={"r1_": 4},
         )
         cands = configs.candidates(inp)
@@ -3813,7 +3812,7 @@ class TestScheduleTreeFusion(TestCase):
         for c in cands:
             tile = configs.program_tile(
                 1,
-                inp.tiles,
+                {"r0_": 1024},
                 {"r1_": c.get("R1_BLOCK", 1), "r2_": c.get("R2_BLOCK", 1)},
                 inp.floors,
             )
@@ -5406,6 +5405,22 @@ class TestScheduleTreeFusion(TestCase):
     def test_t7b_mla_indexer_96_160(self):
         fn = lambda *a: t7_mla(*a, split=(96, 160))  # noqa: E731
         self._check(fn, _mla_args(96), 1, 1, tol=dict(rtol=1e-3, atol=1e-3))
+
+    def test_t7b_primary_warps_follow_the_nests_own_tile(self):
+        # the config agent's probe (CANONICAL_TREES.md): T7b's three
+        # persistent sibling trees (256, 128, 256) are separate tensors in
+        # the emitted kernel, so the generator's primary is sized by the
+        # largest nest's own tile (256 elements: 2 warps), not by the
+        # kernel-wide product (2^23: 8 warps, 4.0 -> 4.4 us by replay)
+        fn = lambda *a: t7_mla(*a, split=(96, 160))  # noqa: E731
+        args = _mla_args(96)
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        src = next(c for c in codes if "r2_" in c and "configs=[" in c)
+        first = re.search(r"configs=\[\{([^}]*)\}", src).group(1)
+        warps = int(re.search(r"'num_warps': (\d+)", first).group(1))
+        self.assertEqual(warps, 2, first)
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
 
     def test_ao_blockwise_weight_128x128(self):
         w = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
