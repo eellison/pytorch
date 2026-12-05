@@ -8533,6 +8533,143 @@ class TestScheduleTreeFusion(TestCase):
             forms = self._window_forms(fn, self._bn_args(8), tol=tol, fused=False)
         self.assertEqual(forms, [None])
 
+    def _lowered(self, fn, *args, **patch):
+        from torch._inductor.graph import GraphLowering
+
+        graphs = []
+        orig = GraphLowering.__init__
+
+        def init(self, *a, **k):
+            orig(self, *a, **k)
+            graphs.append(self)
+
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(patch),
+            mock.patch.object(GraphLowering, "__init__", init),
+        ):
+            torch.compile(fn)(*args)
+        (g,) = graphs
+        return g
+
+    def test_lowering_records_its_reduction_splits(self):
+        # GraphLowering.split_events: one record per split lowering made, the
+        # nodes bound by identity; a block split carries its stage as lowering
+        # resolved it (parts are SM-derived: nothing below names a count)
+        def bound(g, e):
+            for buf, node in zip(e.partials, e.partial_nodes):
+                self.assertTrue(any(b is buf for b in g.buffers))
+                self.assertIs(buf.data, node)
+            for final in e.finals:
+                hits = [b for b in g.buffers if b is final or b.data is final]
+                self.assertEqual(len(hits), 1)
+
+        def block(fn, *args):
+            g = self._lowered(fn, *args)
+            (e,) = g.split_events
+            self.assertEqual(
+                (e.kind, e.cls_name, e.children), ("block", "Reduction", ())
+            )
+            bound(g, e)
+            s, (node,), (final,) = e.stage, e.partial_nodes, e.finals
+            self.assertEqual(list(node.ranges), [*s.ranges, s.parts])
+            self.assertEqual(list(node.reduction_ranges), [s.block])
+            self.assertEqual(list(final.reduction_ranges), [s.parts])
+            self.assertEqual(s.numel, math.prod(s.reduction_ranges))
+            self.assertEqual(s.masked, s.parts * s.block != s.numel)
+            self.assertGreaterEqual(s.parts * s.block, s.numel)
+            return e
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE)
+        e = block(lambda x: x.sum(), x)
+        s = e.stage
+        self.assertEqual((e.reduction_type, s.default, s.dense_dim), ("sum", 0, None))
+        self.assertEqual((s.ranges, s.reduction_ranges), ((), (4096, 4096)))
+        self.assertFalse(s.masked)
+        # a ragged extent: the captured predicate is lowering's need_mask
+        e = block(lambda x: x.sum(), torch.randn(4099, 4001, device=GPU_TYPE))
+        self.assertTrue(e.stage.masked)
+        # the output's dims stay in front of the parts
+        e = block(lambda x: x.amax(dim=1), torch.randn(8, 1 << 21, device=GPU_TYPE))
+        self.assertEqual((e.reduction_type, e.stage.ranges), ("max", (8,)))
+        self.assertEqual(e.stage.default, float("-inf"))
+        # half precision: partials in fp32, the final keeps the original src_dtype
+        e = block(lambda x: x.sum(), x.to(torch.bfloat16))
+        self.assertEqual(e.stage.dst_dtype, torch.bfloat16)
+        self.assertEqual(e.partial_nodes[0].dtype, torch.float32)
+        self.assertEqual(e.finals[0].src_dtype, torch.bfloat16)
+        # a transposed read: the dense dim lowering moved innermost
+        e = block(lambda x: x.t().sum(), x)
+        self.assertEqual(e.stage.dense_dim, 0)
+        self.assertIsNotNone(e.stage.reindex)
+
+        # the other kinds are recorded without a stage; one record per split
+        # lowering made (a ragged var's masked stage is the combine)
+        kinds = [
+            (lambda x: x.var(), x, "welford", "welford_reduce", 3),
+            (
+                lambda x: x.var(),
+                torch.randn(4099, 4001, device=GPU_TYPE),
+                "welford",
+                "welford_combine",
+                3,
+            ),
+            (
+                lambda x: torch.softmax(x, 0),
+                torch.randn(1 << 22, device=GPU_TYPE),
+                "online_softmax",
+                "online_softmax_reduce",
+                2,
+            ),
+            (
+                lambda x: (x * x.sum(1, keepdim=True)).sum(),
+                x,
+                "existing_ranges",
+                "sum",
+                1,
+            ),
+        ]
+        for fn, arg, kind, rtype, n in kinds:
+            g = self._lowered(fn, arg)
+            (e,) = g.split_events
+            self.assertEqual((e.kind, e.reduction_type, e.stage), (kind, rtype, None))
+            self.assertEqual((len(e.partials), len(e.finals)), (n, n))
+            bound(g, e)
+        g = self._lowered(
+            lambda x: torch.cumsum(x, 0), torch.randn(1 << 22, device=GPU_TYPE)
+        )
+        (e,) = g.split_events
+        self.assertEqual((e.kind, e.partials, len(e.finals)), ("scan", (), 1))
+        bound(g, e)
+
+        # a split whose input lowering split again names the stage made under it
+        y = torch.randn(1, 4096, device=GPU_TYPE)
+        g = self._lowered(lambda x, y: (x[:, :, None] * y[:, None, :]).sum(), y, y)
+        inner, outer = g.split_events
+        self.assertEqual((outer.kind, outer.children), ("block", (inner,)))
+        self.assertEqual((inner.kind, inner.children), ("block", ()))
+        self.assertIs(inner.finals[0], outer.partial_nodes[0])
+        for e in g.split_events:
+            bound(g, e)
+
+        # two splits of one graph are two records, neither under the other
+        g = self._lowered(lambda x: (x.amax(), (x * 2).sum()), x)
+        self.assertEqual(
+            [(e.reduction_type, e.children) for e in g.split_events],
+            [("max", ()), ("sum", ())],
+        )
+
+    def test_flag_off_lowering_records_nothing(self):
+        # the sink exists only under the tree flag, mix-order on or off
+        x = torch.randn(4096, 4096, device=GPU_TYPE)
+        for mix_order in (False, True):
+            patch = {
+                "triton.schedule_tree_fusion": False,
+                "triton.mix_order_reduction": mix_order,
+            }
+            for fn in (lambda x: x.sum(), lambda x: x.var()):
+                self.assertIsNone(self._lowered(fn, x, **patch).split_events)
+
 
 # ---------------------------------------------------------------- legality (no compile)
 
