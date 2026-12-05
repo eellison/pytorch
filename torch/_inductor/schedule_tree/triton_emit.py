@@ -33,7 +33,14 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import get_triton_version
 
 from .. import config, ir
-from ..codegen.common import ArgName, ConstexprArg, CSEVariable, DeferredLine, SizeArg
+from ..codegen.common import (
+    ArgName,
+    ConstexprArg,
+    CSEVariable,
+    DeferredLine,
+    RemovedArg,
+    SizeArg,
+)
 from ..codegen.simd import CantSplit, constant_repr, IterationRangesRoot
 from ..codegen.triton import (
     _ARG_ROOT_OPS,
@@ -798,6 +805,18 @@ class Emitter:
                 with self._ir_reads() if not k.parity else contextlib.nullcontext():
                     for n in self.nodes:
                         n.decide_inplace_update()
+                # a recomputed producer reads its inputs again after the
+                # kernel's first loop: none may share storage with an output
+                aliased = OrderedSet(
+                    name
+                    for buf in k.args.inplace_buffers.values()
+                    if not isinstance(buf, RemovedArg)
+                    for name in buf.other_names
+                )
+                if p.recompute_reads & aliased:
+                    raise NotImplementedError(
+                        f"schedule_tree: in-place reuse of {sorted(p.recompute_reads & aliased)}, read by a recomputed producer"
+                    )
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
                 self.entry[ix], self.sub[ix.sym] = e, e.symbol()
