@@ -6272,6 +6272,52 @@ class TestScheduleTreeFusion(TestCase):
                 lambda: lambda: torch.compile(f)(x, y), 2, n_defs=2
             )
 
+    def test_mix_order_policy_tuned_chunk_keeps_finalize_absorbed(self):
+        # the split-size autotune picks another chunk, so the pair is planned
+        # a second time over column sums the first plan already cancelled:
+        # they must still count as lowering-split (finalize absorbed, its
+        # buffer the kernel's output)
+        from torch._inductor.schedule_tree import policy
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        seen = []
+        plan_pair = policy._plan_pair
+
+        def spy(*args, **kwargs):
+            out = plan_pair(*args, **kwargs)
+            seen.append((out[0].real.inductor.chunk, [a.get_name() for a in out[1]]))
+            return out
+
+        def tuned(scheduler, snodes, plan, backend):
+            return plan.real.inductor.chunk * 2
+
+        metrics.reset()
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(f)(x)
+        total0 = metrics.generated_kernel_count
+        torch._dynamo.reset()
+        metrics.reset()
+        fusion.shadow_log.clear()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "replace"}),
+            unittest.mock.patch.object(policy, "_plan_pair", spy),
+            unittest.mock.patch.object(policy, "_tune_chunk", tuned),
+        ):
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1][0], 2 * seen[0][0])
+        self.assertEqual(len(seen[0][1]), 1)
+        self.assertEqual(seen[1][1], seen[0][1])
+        self.assertIn(f"'RSPLIT_SIZE': {seen[1][0]}", mix_order_kernel(codes))
+        self.assertEqual(metrics.generated_kernel_count, total0)
+        fallbacks = [r.why for r in fusion.shadow_log if r.status == "fallback"]
+        self.assertEqual(fallbacks, [])
+
     def test_mix_order_policy_internal_error(self):
         # an error inside planning is a named decline, not a failed compile:
         # the pair stays the planner's kernel
