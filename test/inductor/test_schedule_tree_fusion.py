@@ -1041,6 +1041,39 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIn(f"arbiter (lone kernel): {want}", recs[0].estimate)
 
     @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_keeping_inductor_restores_the_split(self):
+        # try_fuse cancels a lowering split to plan the pair unsplit and
+        # restores it when the pair is not taken; a rejection after the plan
+        # (here the arbiter keeping Inductor) must leave the split and its
+        # finalize as they were, or the partial runs with no second stage
+        x = torch.randn(4, 2**18, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        ref = fn(x)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        off = kernel_names(codes)
+        self.assertEqual(len(off), 3, off)  # row partial, its finalize, column sum
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+
+        def timer(scheduler, launches, device, bound=None):
+            return (0.5 if len(launches) >= len(off) else 1.0), 0, False
+
+        with (
+            mock.patch.object(fusion, "_time_sequence", timer),
+            self._declines() as declines,
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-2))
+        self.assertEqual(len(kernel_names(codes)), len(off), kernel_names(codes))
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(fused, [], [(r.nodes, r.why) for r in fused])
+        self.assertTrue(any("-> inductor" in d for d in declines), declines)
+
+    @inductor_config.patch(ARBITER_ON)
     def test_arbiter_decides_the_lane_group(self):
         # T5's amax_sum (test_retile_lane_group_across_reduction): the digit
         # split's lane group, which the roofline takes today, is a candidate
