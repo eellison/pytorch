@@ -830,6 +830,7 @@ def realize_candidate(
     generalized: bool = False,
     candidate: bool = False,
     baseline_programs: int | None = None,
+    reg_slack: int = 1,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -896,6 +897,7 @@ def realize_candidate(
                     combo_mask,
                     retile,
                     generalized,
+                    reg_slack,
                 )
                 if not isinstance(res, dict):
                     real = res
@@ -961,6 +963,7 @@ def plan_kernel(
     frozen: FrozenConfig | None = None,
     baseline_programs: int | None = None,
     recompute_reloads: bool = False,
+    reg_slack: int = 1,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -986,6 +989,7 @@ def plan_kernel(
             retile,
             generalized,
             baseline_programs=baseline_programs,
+            reg_slack=reg_slack,
         )
         if realized is None:
             return None, why

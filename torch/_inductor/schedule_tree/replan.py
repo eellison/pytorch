@@ -11,11 +11,24 @@ import collections
 import logging
 from typing import Any, TYPE_CHECKING
 
+import sympy
+
 from torch._dynamo.utils import counters
 from torch.utils._ordered_set import OrderedSet
 
+from .. import metrics
 from ..virtualized import V
-from .fusion import _emit, _emitted_stores, _ineligible, _members, Plan, plan_or_decline
+from . import fusion
+from .fusion import (
+    _emit,
+    _emitted_stores,
+    _ineligible,
+    _members,
+    _shadow_tree_record,
+    Plan,
+    plan_or_decline,
+    record_shadow,
+)
 from .loopir import Barrier, Loop, materialized, Program, walk
 
 
@@ -27,6 +40,9 @@ log = logging.getLogger(__name__)
 # a candidate whose program moves at most this fraction of the default's
 # bytes is taken without measurement (CE backward: 4.2 of 12.6 GB)
 BYTES_TAKE = 0.6
+# a tile the register estimate (configs.persistent_fits) rejects within this
+# many budgets is borderline: emitted both ways, measured at the first call
+BORDERLINE_SLACK = 2
 
 
 def repeated_passes(prog: Program) -> str | None:
@@ -71,9 +87,73 @@ def program_bytes(plan: Plan, scheduler: Scheduler, names: OrderedSet[str]) -> i
     return int(interpret.summary(prog, exe, numels)["bytes"])
 
 
+def _unpairable(plans: list[Plan]) -> str | None:
+    """Why the plans cannot sit behind one MultiKernel call, or None: the
+    call takes one argument list and benchmarks its kernels on the first
+    inputs, keeping the pick for every later call."""
+    if V.graph.cpp_wrapper:
+        return "cpp_wrapper"
+    calls = []
+    for plan in plans:
+        if plan.emitter is None:
+            raise AssertionError("schedule_tree: plan was not emitted")
+        k = plan.emitter.k
+        if plan.renames or plan.emitter.p.partials or k.args.workspace_args:
+            return "a split partial or a workspace"
+        # the numels TritonKernel.add_numel_to_call_args appends
+        numels = [
+            t.numel for t in k.range_trees if not t.is_reduction or k.inside_reduction
+        ]
+        if not all(isinstance(n, sympy.Integer) for n in numels):
+            return "a symbolic numel"
+        _, args, _, types = k.args.python_argdefs()
+        calls.append((args, types, numels, k.inplace_update_buffers))
+    if any(c != calls[0] for c in calls[1:]):
+        return "the forms' call arguments or in-place updates differ"
+    return None
+
+
+def _emit_pair(
+    snodes: list[BaseSchedulerNode], plans: list[Plan], backend: Any
+) -> None:
+    """`_emit` for the forms of one kernel behind a MultiKernel: the first
+    call times each (after its own autotune) and keeps the fastest."""
+    from ..codegen.multi_kernel import MultiKernel
+
+    kernels = []
+    for plan in plans:
+        if plan.emitter is None:
+            raise AssertionError("schedule_tree: plan was not emitted")
+        k = plan.emitter.k
+        metrics.generated_kernel_count += 1
+        k.kernel_name = backend.define_kernel(plan.src, snodes, k)
+        record_shadow(
+            lambda plan=plan, k=k: _shadow_tree_record(
+                snodes, plan, k.kernel_name, "tree", None
+            )
+        )
+        kernels.append(k)
+    multi = MultiKernel(kernels)
+    with V.set_kernel_handler(multi):
+        for snode in snodes:
+            snode.mark_run()
+    backend.codegen_comment(snodes, multi.kernel_name)
+    with V.graph.wrapper_code.kernel_profile_scope(multi.kernel_name, snodes):
+        multi.call_kernel(multi.kernel_name)
+    V.graph.removed_buffers |= multi.removed_buffers
+    V.graph.inplaced_to_remove |= multi.inplaced_to_remove
+    backend.free_buffers_in_scheduler()
+
+
 def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> bool:
     """Emit `node` through the tree when a re-plan pays; False leaves it to
-    the caller (Inductor's codegen, or the mode's own tree path)."""
+    the caller (Inductor's codegen, or the mode's own tree path). The
+    candidates are planned independently: the read-backs recomputed, and the
+    peel's cut as the register estimate realizes it and with every tile the
+    estimate rejects within BORDERLINE_SLACK budgets taken. The fewest
+    program bytes within BYTES_TAKE of the default's wins (the first on a
+    tie); the borderline form is emitted beside the estimate's own, and the
+    first call's measurement picks."""
     if _ineligible(scheduler, node) is not None:
         return False
     # the mix-order reduction codegen folds an op into an earlier kernel and
@@ -91,57 +171,110 @@ def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> 
         return False
     counters["inductor"]["schedule_tree_lone_candidate"] += 1
     name = node.get_name()
-    cand, why = plan_or_decline(
-        scheduler, snodes, inductor_only=True, recompute_reloads=True
-    )
-    if cand is None or cand.emitter is None:
-        log.debug(
-            "schedule_tree: lone %s (%s): recompute declined: %s", name, reason, why
-        )
-        return False
-    if str(cand.emitter.p) == str(base.emitter.p):
-        log.debug("schedule_tree: lone %s (%s): no read-back recomputed", name, reason)
-        return False
     ops = OrderedSet(s.get_name() for s in snodes)
-    try:
-        before = program_bytes(base, scheduler, ops)
-        after = program_bytes(cand, scheduler, ops)
-    except Exception:
-        # the interpreter does not evaluate every symbolic extent: no byte
-        # count, no take
-        log.debug(
-            "schedule_tree: lone %s (%s): not costed", name, reason, exc_info=True
-        )
+
+    def priced(plan: Plan, form: str) -> int | None:
+        try:
+            return program_bytes(plan, scheduler, ops)
+        except Exception:
+            # the interpreter does not evaluate every symbolic extent: no
+            # byte count, no take
+            log.debug(
+                "schedule_tree: lone %s (%s): %s not costed",
+                name,
+                reason,
+                form,
+                exc_info=True,
+            )
+            return None
+
+    before = priced(base, "default")
+    if before is None:
         counters["inductor"]["schedule_tree_lone_uncosted"] += 1
         return False
-    if after > BYTES_TAKE * before:
+    forms: dict[str, dict[str, Any]] = {
+        "recompute": {"inductor_only": True, "recompute_reloads": True}
+    }
+    proposed = fusion.PARTITION_PROPOSER(snodes) if fusion.PARTITION_PROPOSER else {}
+    if proposed:
+        peel = {
+            "inductor_only": False,
+            "partition": proposed,
+            "baseline_programs": base.real.programs,
+        }
+        forms["peel"] = peel
+        forms["both"] = {**peel, "reg_slack": BORDERLINE_SLACK}
+    progs = {"default": str(base.emitter.p)}
+    takes: dict[str, int] = {}
+    for form, kwargs in forms.items():
+        cand, why = plan_or_decline(scheduler, snodes, **kwargs)
+        if cand is None or cand.emitter is None:
+            log.debug(
+                "schedule_tree: lone %s (%s): %s declined: %s", name, reason, form, why
+            )
+            continue
+        progs[form] = str(cand.emitter.p)
+        if progs[form] == progs["default"]:
+            log.debug(
+                "schedule_tree: lone %s (%s): %s changes nothing", name, reason, form
+            )
+            continue
+        if form == "both" and progs[form] == progs.get("peel"):
+            continue  # no borderline tile
+        after = priced(cand, form)
+        if after is None:
+            continue
+        if after > BYTES_TAKE * before:
+            log.debug(
+                "schedule_tree: lone %s (%s): %s moves %d of %d bytes, not taken",
+                name,
+                reason,
+                form,
+                after,
+                before,
+            )
+            continue
+        takes[form] = after
+    if not takes:
+        return False
+    form = min(takes, key=takes.__getitem__)
+    if form == "both" and "peel" not in progs:
         log.debug(
-            "schedule_tree: lone %s (%s): recompute moves %d of %d bytes, not taken",
-            name,
-            reason,
-            after,
-            before,
+            "schedule_tree: lone %s: borderline tile without its looped form", name
         )
         return False
-    plan, why = plan_or_decline(
-        scheduler, snodes, codegen=True, inductor_only=True, recompute_reloads=True
-    )
-    if plan is None:
-        log.debug("schedule_tree: lone %s: codegen re-plan declined: %s", name, why)
+    plans = []
+    for f in (form, "peel") if form == "both" else (form,):
+        plan, why = plan_or_decline(scheduler, snodes, codegen=True, **forms[f])
+        if plan is None:
+            log.debug(
+                "schedule_tree: lone %s: codegen re-plan of %s declined: %s",
+                name,
+                f,
+                why,
+            )
+            return False
+        plans.append(plan)
+    if len(plans) > 1 and (why := _unpairable(plans)) is not None:
+        log.debug("schedule_tree: lone %s: forms not paired: %s", name, why)
         return False
     log.debug(
-        "schedule_tree: lone %s (%s): recompute taken, %d -> %d bytes",
+        "schedule_tree: lone %s (%s): %s taken, %d -> %d bytes",
         name,
         reason,
+        form,
         before,
-        after,
+        takes[form],
     )
-    counters["inductor"]["schedule_tree_lone_recompute"] += 1
+    counters["inductor"][f"schedule_tree_lone_{form}"] += 1
     from ..codegen.cuda_combined_scheduling import CUDACombinedScheduling
 
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
-    _emit(snodes, plan, backend)
+    if len(plans) > 1:
+        _emit_pair(snodes, plans, backend)
+    else:
+        _emit(snodes, plans[0], backend)
     return True
 
 

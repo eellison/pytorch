@@ -112,12 +112,13 @@ def program_tile(
     return out
 
 
-def persistent_fits(elems: int, live: int) -> bool:
+def persistent_fits(elems: int, live: int, slack: int = 1) -> bool:
     """Whether a persistent program of `elems` tile elements holding `live`
     values per element fits REGS_PER_THREAD at the generator's warps for the
-    tile (one per 128 elements, one to eight)."""
+    tile (one per 128 elements, one to eight). `slack` > 1 nominates a
+    borderline tile for measurement (replan.py); it decides nothing."""
     warps = _num_warps(max(1, elems // 128), max_num_warps=8, min_num_warps=1)
-    return -(-elems // (32 * warps)) * live <= REGS_PER_THREAD
+    return -(-elems // (32 * warps)) * live <= slack * REGS_PER_THREAD
 
 
 def lane_floor(extent_hint: int, elem_bytes: int) -> int:

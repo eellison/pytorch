@@ -3,6 +3,7 @@
 kernel the fuser left alone when its Inductor-shaped program makes repeated
 passes or reads back a buffer it stored in an earlier loop."""
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -10,6 +11,7 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
 from torch._inductor import metrics, virtualized
+from torch._inductor.codegen.multi_kernel import MultiKernelCall
 from torch._inductor.schedule_tree import replan
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
@@ -249,6 +251,92 @@ class TestLoneReplan(TestCase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertGreaterEqual(len(folded), 1)
         self.assertEqual(out, f(x), atol=1e-3, rtol=1e-4)
+
+    def _sink(self, w, sinks, mask):
+        # the HF gpt-oss spelling: the per-head sink column cat onto the
+        # masked scores, the row max subtracted (its indices kept, as
+        # autograd keeps them), softmax, the sink dropped
+        w = (w * 0.125).masked_fill(mask, float("-inf"))
+        col = sinks.reshape(1, -1, 1, 1).expand(*w.shape[:3], 1).to(w.dtype)
+        logits = torch.cat([w, col], -1)
+        mx, idx = logits.max(-1, keepdim=True)
+        return F.softmax(logits - mx, -1, dtype=logits.dtype)[..., :-1], idx
+
+    def _compile_sink(self, S, pick=None, patches=None):
+        H, Q = 4, 64
+        torch.manual_seed(0)
+        w = (torch.randn(1, H, Q, S, device=GPU_TYPE) * 4).to(torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE).to(torch.bfloat16)
+        mask = torch.rand(Q, S, device=GPU_TYPE) < 0.3
+        mask[0] = True  # every score masked: the sink alone
+        mask[1:4, :16] = False
+        w[0, 0, 1, 5] = w[0, 0, 1, 9] = 400.0  # a tie inside the row
+        w[0, 1, 2, 7] = sinks[1] * 8  # a tie with the sink
+        w[0, 1, 2, :7] = w[0, 1, 2, 8:] = -400.0
+        w[0, 2, 3, 11] = float("inf")
+        ref = self._sink(w, sinks, mask)
+        counters.clear()
+        torch._dynamo.reset()
+        cfg = {**ADDITIVE, "triton.schedule_tree_lone_replan": True, **(patches or {})}
+        bench = MultiKernelCall.benchmark_sub_kernels
+        if pick is not None:
+            bench = lambda *args, **kwargs: [float(i != pick) for i in range(2)]  # noqa: E731
+        with (
+            inductor_config.patch(cfg),
+            patch.dict(os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "1"}),
+            patch.object(MultiKernelCall, "benchmark_sub_kernels", bench),
+        ):
+            out, codes = run_and_get_code(torch.compile(self._sink), w, sinks, mask)
+        self.assertEqual(out[0], ref[0], atol=4e-3, rtol=0, equal_nan=True)
+        self.assertEqual(out[1], ref[1])
+        return codes[0]
+
+    @parametrize("pick", [0, 1, None])
+    def test_borderline_tile_emits_both_forms(self, pick):
+        # the peeled 2048-wide piece held in registers estimates 80 words a
+        # thread over a budget of 64, within BORDERLINE_SLACK: the persistent
+        # and the looped kernel are both emitted behind one call, and each
+        # is right when it is the one picked
+        code = self._compile_sink(2048, pick)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_both"], 1)
+        self.assertIn("multi_kernel_0.run(", code)
+        kernels = code.split("async_compile.triton(")[1:]
+        per = [k for k in kernels if "@triton_heuristics.persistent_reduction" in k]
+        self.assertEqual(len(per), 1)
+        self.assertEqual(sum("@triton_heuristics.reduction" in k for k in kernels), 1)
+        # one pass over the scores, the row max and its index reduced once
+        self.assertEqual(per[0].count("max_with_index("), 1)
+        self.assertEqual(per[0].count("tl.load(in_ptr1"), 1)
+
+    def test_peeled_tile_within_budget(self):
+        # a 1024-wide piece fits the budget: one persistent kernel, no pair,
+        # and the all-masked row's piece folds as (-inf, 0), not nan
+        code = self._compile_sink(1024)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_peel"], 1)
+        self.assertNotIn("multi_kernel", code)
+        self.assertIn("@triton_heuristics.persistent_reduction", code)
+
+    def test_tile_over_slack_stays_inductor(self):
+        # with no slack over the budget the peel stays looped, moving nearly
+        # the bytes of Inductor's own kernel, and is not taken
+        with patch.object(replan, "BORDERLINE_SLACK", 1):
+            code = self._compile_sink(2048)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_candidate"], 1)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_both"], 0)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_peel"], 0)
+        self.assertNotIn("multi_kernel", code)
+
+    def test_borderline_tile_without_persistent_reductions(self):
+        patches = {"triton.persistent_reductions": False}
+        code = self._compile_sink(2048, patches=patches)
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_both"], 0)
+        self.assertNotIn("multi_kernel", code)
+
+    def test_sink_flag_off(self):
+        patches = {"triton.schedule_tree_lone_replan": False}
+        with patch.object(replan, "replan_lone", side_effect=AssertionError):
+            code = self._compile_sink(2048, patches=patches)
+        self.assertNotIn("multi_kernel", code)
 
 
 if __name__ == "__main__":

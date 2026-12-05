@@ -423,6 +423,7 @@ def realize_inductor(
     combo_mask: bool | None = None,
     retile: bool = False,
     generalized: bool = False,
+    reg_slack: int = 1,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -438,13 +439,13 @@ def realize_inductor(
         # group) votes its lane over the inputs too; a tree-shaped fused
         # kernel keeps the linked vote
         return _realize_generalized(
-            kernel, snodes, chunked_only, lane_inputs=generalized
+            kernel, snodes, chunked_only, generalized, reg_slack
         )
     res, why = _realize_inductor_shaped(
         kernel, shape, snodes, backend, chunked_only, combo_mask, retile
     )
     if res is None and not inductor_only:
-        return _realize_generalized(kernel, snodes, chunked_only)
+        return _realize_generalized(kernel, snodes, chunked_only, reg_slack=reg_slack)
     return res, why
 
 
@@ -946,6 +947,7 @@ def _realize_generalized(
     snodes: list[Any],
     chunked_only: bool = False,
     lane_inputs: bool = False,
+    reg_slack: int = 1,
 ) -> tuple[Realization | Split | None, str]:
     """A chunked kernel (CHUNKED_ROWS.md) takes the chunked-grid plan or
     declines, never the per-level rules (which would read its grid-reduced
@@ -962,7 +964,7 @@ def _realize_generalized(
         return _realize_chunked(kernel, snodes, *shape)
     if chunked_only:
         return None, "chunked grid: not a chunked kernel"
-    return _realize_generalized_levels(kernel, snodes, lane_inputs)
+    return _realize_generalized_levels(kernel, snodes, lane_inputs, reg_slack)
 
 
 def _level_roles(
@@ -971,6 +973,7 @@ def _level_roles(
     lane_atom: str | None,
     grid_floor: int,
     sizes: dict[str, sympy.Expr],
+    reg_slack: int = 1,
 ) -> dict[str, str]:
     """Tile or seq per reduce level, decided in `levels` order (the lane
     first, then outer to inner) from the final roles of the levels outside
@@ -1002,13 +1005,14 @@ def _level_roles(
                     grid_floor * chunk, own, {a: next_power_of_2(int(extent))}
                 ),
                 nest_live,
+                reg_slack,
             )
         roles[a] = "tile" if tile else "seq"
     return roles
 
 
 def _realize_generalized_levels(
-    kernel: Kernel, snodes: list[Any], lane_inputs: bool = False
+    kernel: Kernel, snodes: list[Any], lane_inputs: bool = False, reg_slack: int = 1
 ) -> tuple[Realization | Split | None, str]:
     """A kernel Inductor has no node schedule for (sibling loops, a
     grid-reduced level, a member reducing part of a loop path, no grid
@@ -1126,7 +1130,9 @@ def _realize_generalized_levels(
         chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         nests.append((path, nest_live, chunk))
 
-    roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
+    roles_atom = _level_roles(
+        levels, nests, lane_atom, grid_floor, kernel.sizes, reg_slack
+    )
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
