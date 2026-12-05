@@ -2404,8 +2404,8 @@ def _replay_ms(
     # A collection inside the capture finalizes the kernels the tuning sweeps
     # dropped; unloading their modules (Triton's CompiledKernel.__del__,
     # StaticallyLaunchedTritonKernel.__del__) is refused on a capturing stream
-    # and invalidates the capture.
-    gc.collect()
+    # and invalidates the capture. With the collector off they stay pending
+    # until after it; collecting them here first costs 0.25-0.33 s per replay.
     gc_was_enabled = gc.isenabled()
     gc.disable()
     try:

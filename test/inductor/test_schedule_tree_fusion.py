@@ -927,8 +927,8 @@ class TestScheduleTreeFusion(TestCase):
         # A collection inside the replay's capture finalizes the kernels a
         # tuning sweep dropped; their module unload is refused on a capturing
         # stream and the capture fails (901), so the arbiter would fall back
-        # to do_bench. The replay collects before the capture and keeps the
-        # collector off inside it.
+        # to do_bench. The replay keeps the collector off inside the capture
+        # and leaves the dead kernels pending.
         from triton.compiler.compiler import CompiledKernel
 
         from torch._inductor.runtime import static_triton_launcher
@@ -952,13 +952,16 @@ class TestScheduleTreeFusion(TestCase):
         def call(args):
             if torch.cuda.is_current_stream_capturing():
                 enabled_in_capture.append(gc.isenabled())
-                gc.collect()
+                if gc.isenabled():  # stands in for an automatic collection
+                    gc.collect()
             torch.add(args[0], 1, out=args[1])
 
         mod = types.SimpleNamespace(call=call)
         patch = {"coordinate_descent_tuning": True, "force_disable_caches": True}
         gc.collect()
-        gc.disable()  # the sweep's losers stay pending until the replay
+        thresholds = gc.get_threshold()
+        # collector on but never triggered: the sweep's losers stay pending
+        gc.set_threshold(0)
         try:
             with inductor_config.patch(patch):
                 torch.compile(lambda a: (a * 2 + 1).sum())(x)
@@ -968,16 +971,23 @@ class TestScheduleTreeFusion(TestCase):
                 mock.patch.object(Static, "close", static_close),
             ):
                 ms = fusion._replay_ms(mod, [x, out], None, x.device, 5)
+                pending_after_replay = not unloads
+                gc.collect()
+        finally:
+            gc.set_threshold(*thresholds)
+        self.assertGreater(ms, 0)
+        self.assertEqual(enabled_in_capture, [False])
+        self.assertTrue(gc.isenabled())
+        self.assertTrue(pending_after_replay, "the replay collected")
+        self.assertTrue(unloads, "no dead kernel was pending: nothing was tested")
+        self.assertFalse(any(unloads), unloads)
+        # a caller that runs with the collector off stays that way
+        gc.disable()
+        try:
+            self.assertGreater(fusion._replay_ms(mod, [x, out], None, x.device, 5), 0)
             self.assertFalse(gc.isenabled())
         finally:
             gc.enable()
-        self.assertGreater(ms, 0)
-        self.assertTrue(unloads, "no dead kernel was pending: nothing was tested")
-        self.assertFalse(any(unloads), unloads)
-        # with the collector on: off inside the capture, back on after it
-        self.assertGreater(fusion._replay_ms(mod, [x, out], None, x.device, 5), 0)
-        self.assertEqual(enabled_in_capture, [False, False])
-        self.assertTrue(gc.isenabled())
 
     def test_arbiter_keeps_the_default_when_a_sequence_was_not_replayed(self):
         # a sequence the replay could not capture is timed by do_bench for the
