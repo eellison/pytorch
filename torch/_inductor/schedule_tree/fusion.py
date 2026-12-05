@@ -2604,21 +2604,35 @@ def _time_sequence(
                     if hasattr(at, "precompile"):
                         at.precompile()
                 full = [list(getattr(at, "launchers", []) or []) for at in autotuners]
-                for at, ls in zip(autotuners, full):
-                    if len(ls) > 1:
+                metas = [getattr(at, "inductor_meta", None) for at in autotuners]
+                for at, ls, meta in zip(autotuners, full, metas):
+                    if ls:
                         at.launchers = ls[:1]
+                    # the screen times the primary config as it is: a
+                    # one-launcher run() would otherwise start coordinate
+                    # descent from it, and a censored record would name a
+                    # config the screen did not run
+                    if meta is not None:
+                        at.inductor_meta = {
+                            **meta,
+                            "coordinate_descent_tuning": False,
+                            "combo_tuning_groups": None,
+                        }
                 try:
                     run()
                     iface.synchronize(index)
                     screen = timed(reps=5, short=True)
                 finally:
-                    for at, ls in zip(autotuners, full):
-                        if len(ls) > 1:
+                    for at, ls, meta in zip(autotuners, full, metas):
+                        if ls:
                             at.launchers = ls
-                            # the screen's one-launcher run() cached the
-                            # primary launcher as run()'s fast path; left
-                            # there, every later call (the autotune, the
-                            # timing, the pin below) runs the primary config
+                        if meta is not None:
+                            at.inductor_meta = meta
+                        # the screen's one-launcher run() cached the primary
+                        # launcher as run()'s fast path; left there, every
+                        # later call (the autotune, the timing, the pin
+                        # below) runs the primary config
+                        if hasattr(at, "_cached_launcher"):
                             at._cached_launcher = None
                 if screen > bound and screen >= ARBITER_ABORT_FLOOR_MS:
                     return Timing(
