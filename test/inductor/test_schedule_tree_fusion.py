@@ -5504,6 +5504,47 @@ class TestScheduleTreeFusion(TestCase):
                 small, (torch.randn(64, cols, device=GPU_TYPE), sink), tol=tol
             )
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_piece_store_read_in_kernel_resolves_by_index(self):
+        # a partitioned pointwise member stores one piece per replay (the row
+        # [0:1024], then the sink column [1024:1025]); a member of the same
+        # kernel reading the row piece got the sink column's value (the
+        # lowering kept one def per buffer, the last store, and the identity
+        # recompute forwarded it): rel err 0.94 on the product at the tip.
+        # The read resolves to the store at its own index
+        B, H, S = 2, 4, 1024
+
+        def exp_row(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            y = (x - x.amax(-1, keepdim=True)).exp()
+            return y, y[..., :-1] * s
+
+        def softmax_row(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            p = torch.softmax(x - x.amax(-1, keepdim=True), -1, dtype=x.dtype)
+            return p, p[..., :-1] * s
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        for fn in (exp_row, softmax_row):
+            codes, _ = self._peel_case(fn, (s, sinks), n_kernels=2)
+            # the row kernel's source alone (the wrapper holds the cat's too)
+            kernel = next(
+                k
+                for k in re.split(r"async_compile\.triton\(", "\n".join(codes))
+                if "1024 + 1025*" in k
+            )
+            stores = re.findall(r"tl\.store\((out_ptr\d+) \+ \((.*?)\),", kernel)
+            self.assertEqual(
+                len(stores), 3, stores
+            )  # the row piece, the sink column, the product
+            ((ptr, _),) = [(p, ix) for p, ix in stores if "1024 + 1025*" in ix]
+            self.assertTrue(
+                any(p == ptr and "r0_" in ix and "1025*" in ix for p, ix in stores),
+                stores,
+            )
+            self.assertTrue(any(p != ptr and "1024*" in ix for p, ix in stores), stores)
+
     def test_peel_sink_backward_row_kernel(self):
         # the sink attention backward (scores from q @ k^T, p @ v): the row
         # sum over S+1 (dP zero past S) is cut to S and shares its domain
