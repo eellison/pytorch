@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest import mock
 
@@ -71,7 +72,8 @@ class TestScheduleTreeDataset(TestCase):
             for i in range(3):
                 self.assertTrue(dataset.append("configs", {"i": i}))
             self.assertTrue(dataset.append("kernels", {"k": 1}))
-            dataset._write_counts()
+            # no exit, no flush: the counts on disk follow every row (a
+            # forked worker or a killed process leaves no atexit)
             rows = _rows(d, "configs")
             self.assertEqual([r["n"] for r in rows], [1, 2, 3])
             self.assertEqual([r["i"] for r in rows], [0, 1, 2])
@@ -91,6 +93,27 @@ class TestScheduleTreeDataset(TestCase):
             # the three files of one process share its tag
             tag = os.path.basename(counts)[len("counts.") : -len(".json")]
             self.assertEqual(os.path.basename(prov), f"prov.{tag}.json")
+
+    def test_rows_from_threads_are_numbered_in_file_order(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.dict(os.environ, {dataset.ENV: d}),
+        ):
+
+            def work(i):
+                for j in range(50):
+                    dataset.append("configs", {"i": i, "j": j})
+                    dataset.put_source(f"text {j}")
+
+            threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual([r["n"] for r in _rows(d, "configs")], list(range(1, 401)))
+            c = dataset.counts()
+            self.assertEqual(c["written"], {"configs": 400, "src": 50})
+            self.assertEqual(c["failed"], {})
 
     def test_a_failed_write_is_counted(self):
         # the sink under a regular file: every write fails, nothing raises,
@@ -132,6 +155,13 @@ class TestScheduleTreeDataset(TestCase):
         class Launcher:
             n_regs, n_spills, shared, cache_hash, config = 7, 0, 0, "H", None
 
+        class Config:
+            kwargs = {"XBLOCK": 8}
+            num_stages = 1
+
+            def __init__(self, num_warps):
+                self.num_warps = num_warps
+
         class Tuner:
             launchers: list = []
             benchmark_failure_reasons: dict = {}
@@ -144,7 +174,13 @@ class TestScheduleTreeDataset(TestCase):
                     self.bench(l)
                 self.launchers = self.launchers[:1]
 
+            def _precompile_config(self, cfg):
+                if cfg.num_warps == 64:
+                    raise RuntimeError("no such config")
+                return cfg
+
             def _coordinate_descent_tuning(self, launcher):
+                self._precompile_config(Config(64))
                 return launcher
 
             def _combo_sequential_autotune(self, launcher):
@@ -167,6 +203,9 @@ class TestScheduleTreeDataset(TestCase):
                     at.launchers = [Launcher(), bad]
                     at.autotune_to_one_config()
                     self.assertEqual(dataset.record_tuned(at), 1)
+                    # a config whose compile raises, and the search it ends
+                    with self.assertRaisesRegex(RuntimeError, "no such config"):
+                        at._coordinate_descent_tuning(at.launchers[0])
             finally:
                 dataset.uninstall(Tuner)
             self.assertIs(Tuner.bench, original)
@@ -178,8 +217,15 @@ class TestScheduleTreeDataset(TestCase):
                     ("bench", "inf", 2),
                     ("selected", None, None),
                     ("tuned", None, None),
+                    ("bench", "compile_error", 3),
+                    ("selected", None, None),
                 ],
             )
+            self.assertEqual(rows[4]["config"]["num_warps"], 64)
+            self.assertEqual(rows[4]["phase"], "coordesc")
+            self.assertIn("no such config", rows[5]["error"])
+            self.assertIsNone(rows[5]["config"])
+            self.assertIsNone(rows[2]["error"])
             self.assertEqual((rows[0]["time_ms"], rows[0]["n_regs"]), (1.5, 7))
             self.assertIsNone(rows[1]["time_ms"])
             self.assertEqual({r["phase"] for r in rows[:3]}, {"exhaustive"})

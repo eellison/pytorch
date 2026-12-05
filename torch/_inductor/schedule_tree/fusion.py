@@ -2608,6 +2608,10 @@ def _time_sequence(
                 for at, ls, meta in zip(autotuners, full, metas):
                     if ls:
                         at.launchers = ls[:1]
+                    # an autotuner reused from an earlier sequence may still
+                    # hold that run's fast-path launcher
+                    if hasattr(at, "_cached_launcher"):
+                        at._cached_launcher = None
                     # the screen times the primary config as it is: a
                     # one-launcher run() would otherwise start coordinate
                     # descent from it, and a censored record would name a

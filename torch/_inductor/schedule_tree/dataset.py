@@ -38,6 +38,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import weakref
 from typing import Any
@@ -68,6 +69,8 @@ META_KEYS = (
 )
 
 _START = time.time()
+# rows are numbered and written under one lock (compile threads share a file)
+_LOCK = threading.RLock()
 # per pid (a forked worker writes its own files)
 _state: dict[int, dict[str, Any]] = {}
 _warned = False
@@ -111,7 +114,9 @@ def counts() -> dict[str, Any]:
 def _fail(kind: str, e: BaseException) -> None:
     global _warned
     st = _st()
-    st["failed"][kind] = st["failed"].get(kind, 0) + 1
+    with _LOCK:
+        st["failed"][kind] = st["failed"].get(kind, 0) + 1
+    _write_counts()
     if not _warned:
         _warned = True
         print(
@@ -126,9 +131,15 @@ def _write_counts() -> None:
     st = _state.get(os.getpid())
     if d is None or st is None or not st["attempted"]:
         return
+    # rewritten after every row (a forked worker leaves through os._exit and
+    # a killed process leaves no atexit): the counts on disk are never more
+    # than one row behind
+    path = os.path.join(d, f"counts.{st['tag']}.json")
     try:
-        with open(os.path.join(d, f"counts.{st['tag']}.json"), "w") as f:
-            json.dump(counts(), f)
+        with _LOCK:
+            with open(path + ".tmp", "w") as f:
+                json.dump(counts(), f)
+            os.replace(path + ".tmp", path)
     except OSError as e:
         print(f"schedule_tree dataset: counts not written: {e}", file=sys.stderr)
 
@@ -150,30 +161,32 @@ def append(kind: str, row: dict[str, Any]) -> bool:
     if d is None:
         return False
     st = _st()
-    n = st["attempted"][kind] = st["attempted"].get(kind, 0) + 1
-    try:
-        os.makedirs(d, exist_ok=True)
-        if not st["prov"]:
-            st["prov"] = True
-            with open(os.path.join(d, f"prov.{st['tag']}.json"), "w") as f:
-                json.dump(provenance(), f, default=str)
-        line = json.dumps(
-            {
-                "schema": SCHEMA,
-                "kind": kind,
-                "n": n,
-                "t": time.time(),
-                "ctx": dict(CONTEXT),
-                **row,
-            },
-            default=str,
-        )
-        with open(os.path.join(d, f"{kind}.{st['tag']}.jsonl"), "a") as f:
-            f.write(line + "\n")
-    except (OSError, TypeError, ValueError) as e:
-        _fail(kind, e)
-        return False
-    st["written"][kind] = st["written"].get(kind, 0) + 1
+    with _LOCK:
+        n = st["attempted"][kind] = st["attempted"].get(kind, 0) + 1
+        try:
+            os.makedirs(d, exist_ok=True)
+            if not st["prov"]:
+                st["prov"] = True
+                with open(os.path.join(d, f"prov.{st['tag']}.json"), "w") as f:
+                    json.dump(provenance(), f, default=str)
+            line = json.dumps(
+                {
+                    "schema": SCHEMA,
+                    "kind": kind,
+                    "n": n,
+                    "t": time.time(),
+                    "ctx": dict(CONTEXT),
+                    **row,
+                },
+                default=str,
+            )
+            with open(os.path.join(d, f"{kind}.{st['tag']}.jsonl"), "a") as f:
+                f.write(line + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            _fail(kind, e)
+            return False
+        st["written"][kind] = st["written"].get(kind, 0) + 1
+    _write_counts()
     return True
 
 
@@ -184,22 +197,23 @@ def put_source(text: str) -> str | None:
         return None
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
     st = _st()
-    if key in st["sources"]:
-        return key
-    st["attempted"]["src"] = st["attempted"].get("src", 0) + 1
-    try:
-        path = os.path.join(d, "src", f"{key}.py")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if not os.path.exists(path):
-            tmp = f"{path}.{st['tag']}.tmp"
-            with open(tmp, "w") as f:
-                f.write(text)
-            os.replace(tmp, path)
-    except OSError as e:
-        _fail("src", e)
-        return key
-    st["sources"][key] = True
-    st["written"]["src"] = st["written"].get("src", 0) + 1
+    with _LOCK:
+        if key in st["sources"]:
+            return key
+        st["attempted"]["src"] = st["attempted"].get("src", 0) + 1
+        try:
+            path = os.path.join(d, "src", f"{key}.py")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if not os.path.exists(path):
+                tmp = f"{path}.{st['tag']}.tmp"
+                with open(tmp, "w") as f:
+                    f.write(text)
+                os.replace(tmp, path)
+        except OSError as e:
+            _fail("src", e)
+            return key
+        st["sources"][key] = True
+        st["written"]["src"] = st["written"].get("src", 0) + 1
     return key
 
 
@@ -312,7 +326,7 @@ _SMI = (
 )
 
 
-def device_state(index: int | None = 0) -> dict[str, Any]:
+def device_state(index: int | None = None) -> dict[str, Any]:
     """The GPU's clocks, power, temperature, utilization, throttle reasons and
     the number of compute processes on it (contention), now. NVML when it is
     importable, else one nvidia-smi query; {"error": ...} when neither works."""
@@ -320,7 +334,9 @@ def device_state(index: int | None = 0) -> dict[str, Any]:
 
     out: dict[str, Any] = {"t": time.time()}
     try:
-        uuid = "GPU-" + str(torch.cuda.get_device_properties(index or 0).uuid)
+        if index is None:
+            index = torch.cuda.current_device()
+        uuid = "GPU-" + str(torch.cuda.get_device_properties(index).uuid)
     except Exception as e:
         return {**out, "error": f"{type(e).__name__}: {e}"[:200]}
     out["uuid"] = uuid
@@ -485,6 +501,31 @@ def _bench_row(
     )
 
 
+def _compile_error_row(at: Any, cfg: Any, error: str) -> None:
+    ts = _tuner(at)
+    ts["order"] += 1
+    append(
+        "configs",
+        {
+            "event": "bench",
+            "kernel_key": ts["key"],
+            "tuner": ts["tuner"],
+            "search": ts["search"],
+            "phase": ts["phase"],
+            "order": ts["order"],
+            "config": _config_dict(cfg),
+            "time_ms": None,
+            "outcome": "compile_error",
+            "error": error,
+            "n_regs": None,
+            "n_spills": None,
+            "shared": None,
+            "cache_hash": None,
+            "bench_s": None,
+        },
+    )
+
+
 def record_tuned(at: Any) -> int | None:
     """A "tuned" row for an autotuner a measurement is about to be attributed
     to: the launcher it runs now, how many it still holds (1 once tuned) and
@@ -529,7 +570,7 @@ def _search(phase: str, fn: Any) -> Any:
             before, ts["phase"] = ts["phase"], phase
             ts["search"] += 1
             search = ts["search"]
-            index = getattr(getattr(self, "device_props", None), "index", 0)
+            index = getattr(getattr(self, "device_props", None), "index", None)
             state = device_state(index)
             candidates = [
                 _config_dict(getattr(l, "config", None))
@@ -538,38 +579,58 @@ def _search(phase: str, fn: Any) -> Any:
         except Exception as e:
             _fail("configs", e)
             return fn(self, *args, **kwargs)
+        result, error = None, None
         try:
             result = fn(self, *args, **kwargs)
+        except BaseException as e:
+            error = f"{type(e).__name__}: {e}"[:300]
+            raise
         finally:
             ts["phase"] = before
-        try:
-            launchers = getattr(self, "launchers", None) or []
-            winner = result if hasattr(result, "config") else None
-            if winner is None and len(launchers) == 1:
-                winner = launchers[0]
-            append(
-                "configs",
-                {
-                    "event": "selected",
-                    "kernel_key": ts["key"],
-                    "tuner": ts["tuner"],
-                    "search": search,
-                    "phase": phase,
-                    "benched": ts["order"],
-                    "candidates": candidates,
-                    "config": _config_dict(getattr(winner, "config", None)),
-                    "n_regs": getattr(winner, "n_regs", None),
-                    "n_spills": getattr(winner, "n_spills", None),
-                    "cache_hash": getattr(winner, "cache_hash", None),
-                    "device_before": state,
-                    "device_after": device_state(index),
-                },
-            )
-        except Exception as e:
-            _fail("configs", e)
+            _selected(self, ts, search, phase, candidates, result, error, state, index)
         return result
 
     return wrapped
+
+
+def _selected(
+    at: Any,
+    ts: dict[str, Any],
+    search: int,
+    phase: str,
+    candidates: list[Any],
+    result: Any,
+    error: str | None,
+    state: dict[str, Any],
+    index: int | None,
+) -> None:
+    """The search's terminal row: the launcher it leaves, or its error."""
+    try:
+        launchers = getattr(at, "launchers", None) or []
+        winner = result if hasattr(result, "config") else None
+        if winner is None and len(launchers) == 1 and error is None:
+            winner = launchers[0]
+        append(
+            "configs",
+            {
+                "event": "selected",
+                "kernel_key": ts["key"],
+                "tuner": ts["tuner"],
+                "search": search,
+                "phase": phase,
+                "error": error,
+                "benched": ts["order"],
+                "candidates": candidates,
+                "config": _config_dict(getattr(winner, "config", None)),
+                "n_regs": getattr(winner, "n_regs", None),
+                "n_spills": getattr(winner, "n_spills", None),
+                "cache_hash": getattr(winner, "cache_hash", None),
+                "device_before": state,
+                "device_after": device_state(index),
+            },
+        )
+    except Exception as e:
+        _fail("configs", e)
 
 
 def install(cls: Any) -> None:
@@ -599,14 +660,31 @@ def install(cls: Any) -> None:
             _fail("configs", e)
         return ms
 
+    precompile_config = cls._precompile_config
+
+    @functools.wraps(precompile_config)
+    def compiled(self: Any, cfg: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return precompile_config(self, cfg, *args, **kwargs)
+        except Exception as e:
+            # a config whose compile raises never reaches bench(): its row
+            if sink() is not None:
+                try:
+                    _compile_error_row(self, cfg, f"{type(e).__name__}: {e}"[:300])
+                except Exception as e2:
+                    _fail("configs", e2)
+            raise
+
     recorded._schedule_tree_dataset = True  # type: ignore[attr-defined]
     recorded._schedule_tree_original = {  # type: ignore[attr-defined]
         "bench": bench,
+        "_precompile_config": precompile_config,
         "autotune_to_one_config": cls.autotune_to_one_config,
         "_coordinate_descent_tuning": cls._coordinate_descent_tuning,
         "_combo_sequential_autotune": cls._combo_sequential_autotune,
     }
     cls.bench = recorded
+    cls._precompile_config = compiled
     cls.autotune_to_one_config = _search("exhaustive", cls.autotune_to_one_config)
     cls._coordinate_descent_tuning = _search("coordesc", cls._coordinate_descent_tuning)
     cls._combo_sequential_autotune = _search("combo", cls._combo_sequential_autotune)
