@@ -478,6 +478,20 @@ def tile_within_budget(
             cfgs = []
     if not cfgs:
         cfgs = [{}]
+    # Inductor's own configs for these hints are not the generator's offer.
+    # On an Inductor-shaped kernel (not generalized) they are the configs
+    # Inductor emits for the same loops anyway, so they are not a reason to
+    # decline the tree's kernel (CE backward: Inductor's R0_BLOCK 8192 at 4
+    # warps); a generalized emission's steps are the tree's own and stay
+    # held to the budget
+    theirs: list[dict[str, Any]] = []
+    if prog is not None and plan.configs is not None and not plan.generalized:
+        from .triton_emit import config_lists
+
+        loads = OrderedSet(
+            st.buf.name for st in _statements(prog.body) if isinstance(st, Load)
+        )
+        theirs = config_lists(real, device, len(loads), prog.n_reductions)[1]
     # the live values per element the generator budgeted the nests with
     # (one source for the two readings: the tile is restated here, the live
     # count is the generator's own); a plan without config inputs falls back
@@ -538,6 +552,8 @@ def tile_within_budget(
                 spans.append([d.lower() + "block" for d in dims])
     out = []
     for c in cfgs:
+        if c in theirs:
+            continue
         blocks = {k.lower(): int(v) for k, v in c.items() if k.endswith("BLOCK")}
         all_blocks = {**consts, **blocks}
         if spans:
