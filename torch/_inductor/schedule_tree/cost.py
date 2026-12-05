@@ -65,7 +65,9 @@ MARGIN = 1.2  # the saving must exceed the cost by this factor (model error)
 # the share of the decisions the model is sure of that the arbiter still
 # measures (a deterministic sample on the sequence key): the ledger's labels
 # where the model is confident, without which the band could only grow
-AUDIT_FRACTION = 0.05
+AUDIT_FRACTION = float(
+    os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_AUDIT_FRACTION", "0.05")
+)
 # an L2-resident re-read costs bytes / L2_REREAD; a footprint is resident up to
 # L2_FRACTION of the device's L2 (the window of traffic since the touch for the
 # sides' credit, the capacity for an in-kernel re-read). Measured by

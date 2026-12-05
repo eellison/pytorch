@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import os
 import socket
@@ -41,6 +42,9 @@ from .interpret import (
     Execution,
 )
 from .loopir import Load, Loop, Program, Store
+
+
+log = logging.getLogger(__name__)
 
 
 SCHEMA = 2
@@ -349,9 +353,16 @@ def dataset_dir() -> str | None:
     return os.environ.get("ST_REGISTER_DATASET_DIR") or None
 
 
+# writes append_row could not make (a_weekend15 (4)): counted, said once, read
+# by the harness into the run's manifest
+WRITE_FAILURES = 0
+
+
 def append_row(row: dict[str, Any]) -> str | None:
     """One row per (kernel, config) to a per-process shard of the register
-    dataset; the path, None when the directory is not writable."""
+    dataset; the path, None when the directory is not writable (counted in
+    WRITE_FAILURES, a warning the first time)."""
+    global WRITE_FAILURES
     d = dataset_dir()
     if d is None:
         return None
@@ -362,7 +373,12 @@ def append_row(row: dict[str, Any]) -> str | None:
         with open(path, "a") as f:
             f.write(json.dumps(row, default=str) + "\n")
         return path
-    except OSError:
+    except OSError as e:
+        WRITE_FAILURES += 1
+        if WRITE_FAILURES == 1:
+            log.warning(
+                "schedule_tree: the register dataset at %s is not writable: %s", d, e
+            )
         return None
 
 
