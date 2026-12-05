@@ -2479,6 +2479,14 @@ class triton:
     schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
         "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
     )
+    # Lone re-plan (schedule_tree.replan): a kernel the fuser left as it is,
+    # re-planned by the tree when its Inductor-shaped program makes more than
+    # one pass over a dim or reads back a buffer it stored in an earlier loop.
+    # Independent of the mode, so fusion (the post-pass) and codegen (this)
+    # stay separately measurable.
+    schedule_tree_lone_replan: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_LONE_REPLAN", "0") == "1"
+    )
     # Keep a ShadowRecord (with its lowered Program) per tree decision in
     # schedule_tree.fusion.shadow_log, for the census, the catalog and the
     # tests. Off, a compile retains no IR.

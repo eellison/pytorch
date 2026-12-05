@@ -5360,10 +5360,14 @@ def _codegen_mix_order_via_tree(
 def _codegen_via_schedule_tree(
     scheduler: Scheduler, node: BaseSchedulerNode, backend: BaseScheduling
 ) -> bool:
-    if (
-        not config.triton.schedule_tree_fusion
-        or config.triton.schedule_tree_mode == "additive"
-    ):
+    if not config.triton.schedule_tree_fusion:
+        return False
+    if config.triton.schedule_tree_lone_replan:
+        from .schedule_tree.replan import replan_lone
+
+        if replan_lone(scheduler, node, backend):
+            return True
+    if config.triton.schedule_tree_mode == "additive":
         return False
     from .schedule_tree.fusion import codegen_node_via_tree
 
