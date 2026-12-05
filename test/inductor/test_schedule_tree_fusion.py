@@ -2728,7 +2728,15 @@ class TestScheduleTreeFusion(TestCase):
         ref = fn(a0, a1)
         torch._dynamo.reset()
         fusion.shadow_log.clear()
-        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+        # the emitter is the test: the replicate plan is forced through the
+        # decision seam (the cost model's latency guard declines this
+        # 16384-program hold on a 1 MB graph: "3 MB of round trips over 1 MB
+        # of bytes", a launch-bound row the guard has no measurement for)
+        seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "held"}
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.dict(os.environ, seam),
+        ):
             out = torch.compile(fn, fullgraph=True)(a0, a1)
         self._close(out, ref, dict(rtol=1e-4, atol=1e-4))
         moves = [

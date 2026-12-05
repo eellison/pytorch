@@ -160,7 +160,10 @@ def _uniform_slot(prog: Program, expr: sympy.Expr, dim: str, exe: Execution) -> 
     one value per program (the partial store's row of a chunked grid), not a
     lane. The slot must be present; it is replaced by a fresh symbol, and the
     residual must name the dim neither by its index (a term multiplying the
-    index by its own slot) nor through a gathered value spanning it."""
+    index by its own slot) nor through a gathered value spanning it. Reads
+    the IR's index as written where _address_axes reads it range-simplified:
+    a digit the simplification would drop keeps the dim a lane here, the
+    conservative side."""
     chunk = exe.chunks.get(dim)
     if chunk is None:
         return False

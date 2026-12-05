@@ -1060,7 +1060,9 @@ def _realize_generalized_levels(
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
-    tile_extents: dict[str, int] = {}  # tile atom -> padded extent, kernel-wide
+    tile_extents: dict[
+        str, int
+    ] = {}  # tile atom -> padded extent (a path reads its own)
     for path in paths:
         # one reduce tree per level: the tree's loops are the structure (a
         # member may reduce one level and be parallel along another, which a
@@ -1073,10 +1075,11 @@ def _realize_generalized_levels(
         rtypes = carried_rtypes(under)
         nest_live = live_estimate(rtypes, loaded_tiles(under))
         # the chunk is the program's tile before any level is decided; a
-        # tile is allocated kernel-wide (program_tile), so a level fits
-        # beside every tile decided so far, this path's or a sibling's (two
-        # sibling tiles of 2048 and 1024 each fit alone and are a 2M-element
-        # program together: the sink forward pair at 240 ms)
+        # level fits beside the tiles decided so far on this path (per
+        # value: a sibling path's tile is a separate tensor in the emitted
+        # kernel and does not multiply in; the sink forward pair's two
+        # sibling tiles of 2048 and 1024 are judged apart, its 240 ms being
+        # the register probe's and the layout's, plan 3ag / 3az)
         chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         rest = [a for a in path if a not in lo_atoms]
         for a in [a for a in rest if a == lane_atom] + [

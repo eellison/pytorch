@@ -168,7 +168,11 @@ is to be invented in their place.
     partial's chunk slot. Not modeled yet: a parity-mode store inside a
     reduction, which the emitter broadcasts over every active tree
     (triton_emit's parity branch), and a load whose mask spans a dim its
-    address does not (the mask-only axis). Both need a naturally lowered
+    address does not (the mask-only axis), and a store whose mask spans a dim
+    its non-constant address does not (the readers take the mask's dims only
+    for a constant address; the emitter's spans ignore the mask too, Triton
+    broadcasts to the mask's shape -- st-maskspan fixed the emitter side,
+    the readers are to be checked against it). All need a naturally lowered
     fixture before a rule.
 
 18. The issue term's sides are the Inductor-shaped lowering's statement count,

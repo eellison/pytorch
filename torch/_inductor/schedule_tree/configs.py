@@ -88,16 +88,21 @@ def program_tile(
     loops: Mapping[str, int],
     floors: Mapping[str, int] | None = None,
 ) -> int:
-    """The elements one program's tile holds: the grid block times every
-    tile tree's padded extent (a tile is allocated kernel-wide: the emitter
-    spells RBLOCK = R0_BLOCK * R1_BLOCK * ...) times the nest's loop blocks,
-    each no lower than its floor (the runtime raises a block to its floor
-    before compiling). The one definition every budget reads: the
+    """The elements one program's tile holds for one materialized value: the
+    grid block times the padded extent of each tile tree the value spans
+    times the nest's loop blocks, each no lower than its floor (the runtime
+    raises a block to its floor before compiling). Per value, not per
+    kernel: sibling persistent trees are separate tensors in the emitted
+    kernel (every value keeps the shape of the dims it spans; the emitted
+    RBLOCK = R0_BLOCK * R1_BLOCK * ... is a numel constant), so a caller
+    passes the trees one value spans -- the realization a path's own tiles,
+    the generator a nest's own (Nest.tile) -- and the kernel's state is the
+    maximum over its values. The one definition every budget reads: the
     realization's tile roles, the generator's candidates and the model's
-    state; the invariant restates it from the emitted text. Two sibling
-    tiles of 2048 and 1024 are a 2M-element tile (the sink forward pair,
-    240 ms); a 1024-tile beside loops of 8 and a floored 4 is 32K (the LN
-    backward one-program kernel that tripped LLVM)."""
+    state; the invariant restates it from the emitted text. A 1024-tile
+    beside loops of 8 and a floored 4 is 32K (the LN backward one-program
+    kernel that tripped LLVM); three 256-wide siblings are a 256-element
+    tile, not 2^24 (T7b)."""
     floors = floors or {}
     out = grid
     for p, n in tiles.items():
