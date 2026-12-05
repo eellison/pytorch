@@ -516,11 +516,20 @@ def pin_config(src: str, config: dict[str, Any]) -> str:
     marker = "inductor_meta={"
     if marker not in src:
         raise ValueError("no inductor_meta in the kernel text")
+    # an earlier frozen choice (the arbiter's) gives way to this one
+    src = unpin_config(src)
+    return src.replace(marker, f"inductor_meta={{'frozen_config': {frozen!r}, ", 1)
+
+
+def unpin_config(src: str) -> str:
+    """The kernel text without a frozen config: the autotuner runs its list.
+    The key may lead inductor_meta (pin_config) or end it (TritonKernel)."""
     import re
 
-    # an earlier frozen choice (the arbiter's) gives way to this one
-    src = re.sub(r"'frozen_config': \{[^{}]*\}, ?", "", src, count=1)
-    return src.replace(marker, f"inductor_meta={{'frozen_config': {frozen!r}, ", 1)
+    def drop(m: re.Match[str]) -> str:
+        return ", " if m.group(1) and m.group(2) else ""
+
+    return re.sub(r"(, )?'frozen_config': \{[^{}]*\}(, ?)?", drop, src, count=1)
 
 
 def probe(
