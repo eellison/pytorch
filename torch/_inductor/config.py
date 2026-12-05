@@ -2487,6 +2487,14 @@ class triton:
     # every tree kernel, a failed one declines it by name. Off only for a
     # test that forces the shape a check refuses.
     schedule_tree_invariants: bool = True
+    # The default autotune list of a tree kernel with its own config inputs is
+    # the realization's ladder around its primary config instead of the
+    # generator's alternates followed by Inductor's configs for the same
+    # hints: a name in schedule_tree.configs.LADDERS, "" for off. max_autotune
+    # keeps the union.
+    schedule_tree_config_ladder: str = os.environ.get(
+        "TORCHINDUCTOR_SCHEDULE_TREE_CONFIG_LADDER", ""
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the

@@ -43,6 +43,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config as inductor_config
 from ..runtime.runtime_utils import next_power_of_2
 from ..utils import prefix_is_reduction
 from ..virtualized import V
@@ -889,6 +890,11 @@ def decision_family(rtypes: Any) -> str:
         return "sum_one" if len(ops) == 1 else "sum_chain"
     return "_".join(sorted(OrderedSet(ops)))
 
+
+# the generator of the list the model prices (_emitted_configs), as configured
+# when the module loads: a calibration fitted under one list is not the other's
+_LADDER = inductor_config.triton.schedule_tree_config_ladder
+CONFIG_LIST = f"ladder{_LADDER}" if _LADDER else "union"
 
 # the modules whose code prices a decision: a change to any of them, constants
 # or code, is a model change the calibration must be re-fitted for

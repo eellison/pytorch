@@ -449,23 +449,6 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
                 out.append({**out[0], "num_warps": w})
     out = _powers_of_two(_unique(out))
 
-    def under_budget(c: dict[str, int]) -> bool:
-        g = math.prod(
-            v
-            for k, v in c.items()
-            if k.endswith("BLOCK") and k[:-5].lower() not in inp.hints
-        )
-        blocks = {k[:-5].lower(): v for k, v in c.items() if k.endswith("BLOCK")}
-        # at the config's own warps: the contract every offered config meets
-        # (invariants.tile_within_budget reads each the same way), so a
-        # warps-axis alternate that would hold more a thread than the budget
-        # at its fewer warps is not offered
-        threads = 32 * int(c.get("num_warps", 4))
-        return all(
-            _nest_state(g, n, blocks, inp) <= LOOP_STATE_BUDGET_PER_THREAD * threads
-            for n in inp.nests
-        )
-
     # a candidate whose step holds more per thread than the budget at its
     # warps (the per-program budget at the eight warps it was set for, so a
     # wide floored step at 16 warps still passes) is never emitted: the LN
@@ -474,9 +457,143 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     # the floors may demand a step over the budget on their own (the dim1
     # band's lane by its store rows): then the primary alone stands, as the
     # realizer floored it, and the hard limit on the tile is the invariant's
-    out = [c for c in out if under_budget(c)] or out[:1]
+    out = [c for c in out if _under_budget(c, inp)] or out[:1]
     cap = 16 if inp.max_autotune else 8
     return out[:cap]
+
+
+def _under_budget(c: dict[str, int], inp: ConfigInputs) -> bool:
+    """Every nest's step under the per-thread budget at the config's own
+    warps: the contract every offered looped config meets
+    (invariants.tile_within_budget reads each the same way), so a warps-axis
+    alternate that would hold more a thread than the budget at its fewer
+    warps is not offered."""
+    g = math.prod(
+        v
+        for k, v in c.items()
+        if k.endswith("BLOCK") and k[:-5].lower() not in inp.hints
+    )
+    blocks = {k[:-5].lower(): v for k, v in c.items() if k.endswith("BLOCK")}
+    threads = 32 * int(c.get("num_warps", 4))
+    return all(
+        _nest_state(g, n, blocks, inp) <= LOOP_STATE_BUDGET_PER_THREAD * threads
+        for n in inp.nests
+    )
+
+
+# The default autotune list under config.triton.schedule_tree_config_ladder
+# (the flag names the ladder): the primary and its structural neighbours, cut
+# at the cap (entries with the primary). A rung is moves from the primary:
+# W+-n the warps by log2 and W=n the warps themselves, R the innermost block
+# of the looped nest with the widest step, RFIT that block halved until the
+# step is under the per-thread budget at the rung's warps, G the free grid
+# block; RESHAPE gives the grid dim the primary widened (the lane, or the
+# store's line floor) a quarter and the other grid dim four times, the
+# program's area kept. Hand-written baselines from the Dec 5 config probes
+# (st-astra/DESIGN_cfglist.md, BLOCKSIZE_STUDY.md), small on purpose. "2"
+# keeps the one- and two-warp neighbours in every list; "2w" is "2" with
+# room for the rungs "2" cuts. (persistent, looped), each (cap, rungs)
+_Rungs = tuple[int, tuple[str, ...]]
+_PERSISTENT_2 = ("W-1", "W=2", "W=1", "W+1", "RESHAPE", "G+1 W-2")
+_LOOPED_2 = ("R-1", "W-1", "R-2", "W-2", "R-3", "W=2 RFIT", "W=1 RFIT")
+LADDERS: dict[str, tuple[_Rungs, _Rungs]] = {
+    "1": (
+        (6, ("W-1", "W+1", "W-2", "RESHAPE", "G+1 W-2", "W-3")),
+        (8, ("R-1", "W-1", "R-2", "W-2", "R-3", "R-3 W-2", "R-4 W-1")),
+    ),
+    "2": ((6, _PERSISTENT_2), (8, _LOOPED_2)),
+    "2w": ((7, _PERSISTENT_2), (9, (*_LOOPED_2, "R-3 W-2"))),
+}
+
+
+def ladder(
+    inp: ConfigInputs, primary: dict[str, int], floors: Mapping[str, int], name: str
+) -> tuple[list[dict[str, int]], list[str], list[str]]:
+    """(the primary and the rungs of LADDERS[name] that apply, cut at the
+    cap; the rung each entry came from, "primary" first; the rungs dropped,
+    each with its reason). `primary` and `floors` (block kwarg -> the plan's
+    min_blocks and tile constants) are as the runtime runs them. A pinned
+    grid dim never moves. A rung is dropped whole when a move takes a block
+    under its floor or over its extent or the warps out of 1..16, when it
+    repeats an entry, and, for a looped kernel, when its step is over the
+    per-thread budget at its warps (invariants.tile_within_budget declines a
+    kernel that offers one). No rung is dropped on REGS_PER_THREAD."""
+
+    def key(prefix: str) -> str:
+        return f"{prefix.upper()}BLOCK"
+
+    looped = [n for n in inp.nests if n.loops]
+    lo = dict(floors)
+    for prefix, b in inp.floors.items():
+        lo[key(prefix)] = max(lo.get(key(prefix), 1), b)
+    for n in looped:
+        lo[key(n.loops[-1])] = max(lo.get(key(n.loops[-1]), 1), n.floor)
+    hi = {key(p): h for p, h, _ in inp.grid} | {key(p): h for p, h in inp.hints.items()}
+    free = [
+        key(p)
+        for p, h, pinned in inp.grid
+        if pinned is None and h > 1 and not inp.no_x_dim and key(p) in primary
+    ]
+    widened = inp.lane or inp.store_floor
+    var = key(widened[0]) if widened is not None else None
+
+    def step(n: Nest) -> int:
+        return n.tile * math.prod(primary.get(key(p), 1) for p in n.loops)
+
+    widest = max(looped, key=step, default=None)
+    lane = key(widest.loops[-1]) if widest is not None else None
+
+    def moved(rung: str) -> tuple[dict[str, int] | None, str]:
+        c = dict(primary)
+
+        def shift(k: str | None, n: int) -> bool:
+            if k is None or k not in c or (n < 0 and c[k] % (1 << -n)):
+                return False
+            c[k] = c[k] << n if n >= 0 else c[k] >> -n
+            if k == "num_warps":
+                return 1 <= c[k] <= 16
+            return max(1, lo.get(k, 1)) <= c[k] <= hi.get(k, c[k])
+
+        for move in rung.split():
+            if move == "RESHAPE":
+                two = len(free) == 2 and var in free
+                other = next((g for g in free if g != var), None)
+                ok = two and shift(other, 2) and shift(var, -2)
+            elif move == "RFIT":
+                ok = True
+                while ok and not _under_budget(c, inp):
+                    ok = shift(lane, -1)
+            elif move.startswith("W="):
+                c["num_warps"] = int(move[2:])
+                ok = True
+            elif move[0] == "W":
+                ok = shift("num_warps", int(move[1:]))
+            elif move[0] == "R":
+                ok = shift(lane, int(move[1:]))
+            else:
+                # the lane grid dim of a one-grid-dim kernel, else the other
+                grid = [g for g in free if g != var] or free
+                ok = shift(grid[0] if grid else None, int(move[1:]))
+            if not ok:
+                return None, f"{rung}: {move} leaves its range"
+        if not inp.persistent and not _under_budget(c, inp):
+            return None, f"{rung}: over the per-thread budget"
+        return c, ""
+
+    cap, rungs = LADDERS[name][0 if inp.persistent else 1]
+    out, kept, dropped = [dict(primary)], ["primary"], []
+    for rung in rungs:
+        c, why = moved(rung)
+        if c is None:
+            dropped.append(why)
+        elif c in out:
+            dropped.append(f"{rung}: repeats an entry")
+        elif len(out) == cap:
+            dropped.append(f"{rung}: past the cap of {cap}")
+        else:
+            out.append(c)
+            kept.append(rung)
+    return _powers_of_two(out), kept, dropped
 
 
 def _kw(blocks: dict[str, int]) -> dict[str, int]:
@@ -537,6 +654,8 @@ __all__ = [
     "REGS_PER_THREAD",
     "candidates",
     "grid_floor",
+    "ladder",
+    "LADDERS",
     "held_tile",
     "lane_floor",
     "live_estimate",

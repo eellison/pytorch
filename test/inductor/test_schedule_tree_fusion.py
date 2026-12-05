@@ -3552,6 +3552,56 @@ class TestScheduleTreeFusion(TestCase):
         for c in fp["inductor_configs"]:
             self.assertIn(c, listed)
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @parametrize("ladder", ["", "1", "2", "2w"])
+    def test_config_ladder_is_the_emitted_list(self, ladder):
+        # test_three_nest_looped's kernel: under the flag the decorator lists
+        # the primary and its ladder rungs (configs.ladder), every one under
+        # the invariants' per-thread budget; without it, default_list
+        N, C = 64, 640
+        x = torch.randn(N, C, 9, 9, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(C, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (C,), w, b, 1e-6).to(torch.bfloat16)
+
+        patch = {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_config_ladder": ladder,
+        }
+        with inductor_config.patch(patch):
+            cfn = self._check(fn, (x, w, b), 1, 1, dict(rtol=2e-2, atol=2e-2))
+            _, codes = run_and_get_code(cfn, x, w, b)
+        src = codes[0]
+        start = src.index("configs=[")
+        listed = ast.literal_eval(
+            src[start + len("configs=") : src.index("],", start) + 1]
+        )
+        fp = [r for r in fusion.shadow_log if r.status == "tree_fused"][-1].fingerprint
+        primary = fp["configs"][0]
+        self.assertEqual(listed, fp["emitted_configs"])
+        self.assertEqual(listed[0], primary)
+        if not ladder:
+            self.assertIsNone(fp["ladder_dropped"])
+            for c in fp["inductor_configs"]:
+                self.assertIn(c, listed)
+            return
+        rungs = configs.LADDERS[ladder][1][1]
+        self.assertEqual(len(listed) + len(fp["ladder_dropped"]), 1 + len(rungs))
+        self.assertGreater(len(listed), 1)
+        self.assertEqual(fp["ladder_rungs"][0], "primary")
+        self.assertEqual(len(fp["ladder_rungs"]), len(listed))
+        for rung in fp["ladder_rungs"][1:]:
+            self.assertIn(rung, rungs)
+        for c in listed[1:]:
+            self.assertEqual(c.keys(), primary.keys())
+            self.assertEqual(c["XBLOCK"], primary["XBLOCK"])
+            self.assertLessEqual(c["R1_BLOCK"], primary["R1_BLOCK"])
+            self.assertLessEqual(c["num_warps"], primary["num_warps"])
+            self.assertNotEqual(c, primary)
+
     @mock.patch.dict(
         os.environ,
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
@@ -10962,6 +11012,186 @@ class TestConfigLists(TestCase):
         theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
         self.assertEqual(self._list([p], theirs), [p, *theirs])
         self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
+
+
+class TestConfigLadder(TestCase):
+    """configs.ladder: the primary and its rungs in the order written, a rung
+    dropped whole when one of its moves leaves a floor, an extent or the warp
+    range, repeats an entry or (looped) is over the per-thread budget."""
+
+    def _inputs(self, **kw):
+        from torch._inductor.schedule_tree.configs import ConfigInputs, Nest
+
+        base = dict(
+            grid=[("x", 4096, None)],
+            nests=[Nest(tile=1024, loops=(), live=3)],
+            hints={},
+            lane=None,
+            persistent=True,
+            no_x_dim=False,
+            programs=4096,
+            sms=132,
+        )
+        return ConfigInputs(**{**base, **kw})
+
+    def _ladder(self, inp, primary, floors=None, name="1"):
+        from torch._inductor.schedule_tree.configs import ladder
+
+        out, _, dropped = ladder(inp, primary, floors or {}, name)
+        return out, dropped
+
+    def test_persistent_rungs_in_order(self):
+        p = {"XBLOCK": 2, "num_warps": 8, "num_stages": 1}
+        out, dropped = self._ladder(self._inputs(), p)
+        moves = [(c["XBLOCK"], c["num_warps"]) for c in out]
+        # W-1, W+1, W-2, G+1 W-2, W-3; one free grid dim has no RESHAPE
+        self.assertEqual(moves, [(2, 8), (2, 4), (2, 16), (2, 2), (4, 2), (2, 1)])
+        self.assertEqual(dropped, ["RESHAPE: RESHAPE leaves its range"])
+        self.assertTrue(all(c["num_stages"] == 1 for c in out))
+        # the warp range: W+1 from 16 and W-3 from 4 are dropped whole
+        out, dropped = self._ladder(self._inputs(), {**p, "num_warps": 16})
+        self.assertEqual([c["num_warps"] for c in out], [16, 8, 4, 4, 2])
+        self.assertIn("W+1: W+1 leaves its range", dropped)
+        out, dropped = self._ladder(self._inputs(), {**p, "num_warps": 4})
+        self.assertEqual([c["num_warps"] for c in out], [4, 2, 8, 1, 1])
+        self.assertIn("W-3: W-3 leaves its range", dropped)
+
+    def test_reshape_keeps_the_area_and_pins_hold(self):
+        from torch._inductor.schedule_tree.configs import Nest
+
+        nests = [Nest(tile=64, loops=(), live=2)]
+        p = {"YBLOCK": 2, "XBLOCK": 64, "num_warps": 8, "num_stages": 1}
+        grid = [("x", 512, None), ("y", 256, None)]
+        inp = self._inputs(grid=grid, nests=nests, lane=("x", 16))
+        out, dropped = self._ladder(inp, p)
+        moves = [(c["XBLOCK"], c["YBLOCK"], c["num_warps"]) for c in out]
+        # W-1, W+1, W-2, RESHAPE (the lane x at a quarter, y four times),
+        # G+1 W-2 (the grid dim that is not the lane); W-3 is past the cap
+        expect = [
+            (64, 2, 8),
+            (64, 2, 4),
+            (64, 2, 16),
+            (64, 2, 2),
+            (16, 8, 8),
+            (64, 4, 2),
+        ]
+        self.assertEqual(moves, expect)
+        self.assertEqual(dropped, ["W-3: past the cap of 6"])
+        # a floor on the lane (the plan's min_blocks) drops RESHAPE whole
+        out, dropped = self._ladder(inp, p, {"XBLOCK": 32})
+        self.assertNotIn((16, 8), [(c["XBLOCK"], c["YBLOCK"]) for c in out])
+        self.assertIn("RESHAPE: RESHAPE leaves its range", dropped)
+        # y's extent: nothing widens a block past its hint
+        out, dropped = self._ladder(inp, {**p, "YBLOCK": 256})
+        self.assertTrue(all(c["YBLOCK"] == 256 for c in out))
+        self.assertIn("G+1 W-2: G+1 leaves its range", dropped)
+        self.assertIn("RESHAPE: RESHAPE leaves its range", dropped)
+        # a pinned y never moves: no RESHAPE, and G moves the lane instead
+        pinned = self._inputs(
+            grid=[("x", 512, None), ("y", 256, 2)], nests=nests, lane=("x", 16)
+        )
+        out, dropped = self._ladder(pinned, p)
+        self.assertTrue(all(c["YBLOCK"] == 2 for c in out))
+        self.assertIn({**p, "XBLOCK": 128, "num_warps": 2}, out)
+        self.assertIn("RESHAPE: RESHAPE leaves its range", dropped)
+
+    def test_looped_rungs_floors_and_budget(self):
+        from torch._inductor.schedule_tree.configs import Nest
+
+        def inp(live, floor=1):
+            return self._inputs(
+                nests=[Nest(tile=1, loops=("r0_",), live=live, floor=floor)],
+                hints={"r0_": 16384},
+                persistent=False,
+            )
+
+        p = {"XBLOCK": 2, "R0_BLOCK": 2048, "num_warps": 16, "num_stages": 1}
+        out, dropped = self._ladder(inp(3), p)
+        moves = [(c["R0_BLOCK"], c["num_warps"]) for c in out]
+        # R-1, W-1, R-2, W-2, R-3, R-3 W-2, R-4 W-1: down only, the grid kept
+        expect = [(2048, 16), (1024, 16), (2048, 8), (512, 16), (2048, 4)]
+        expect += [(256, 16), (256, 4), (128, 8)]
+        self.assertEqual(moves, expect)
+        self.assertEqual(dropped, [])
+        self.assertTrue(all(c["XBLOCK"] == 2 for c in out))
+        # the nest's lane floor and the plan's floor: the larger holds
+        out, dropped = self._ladder(inp(3, floor=512), p, {"R0_BLOCK": 1024})
+        self.assertEqual({c["R0_BLOCK"] for c in out}, {2048, 1024})
+        self.assertEqual(len(dropped), 4)
+        out, _ = self._ladder(inp(3, floor=512), p, {"R0_BLOCK": 32})
+        self.assertEqual({c["R0_BLOCK"] for c in out}, {2048, 1024, 512})
+        # 2 x 2048 x 5 fp32 a step is 160 words a thread at 4 warps: W-2 is
+        # over the budget of 128 (invariants.tile_within_budget would decline
+        # the kernel for offering it); at 3 live it is 96 and stays
+        out, dropped = self._ladder(inp(5), p)
+        self.assertNotIn((2048, 4), [(c["R0_BLOCK"], c["num_warps"]) for c in out])
+        self.assertEqual(dropped, ["W-2: over the per-thread budget"])
+
+    def test_low_warp_rungs_are_kept(self):
+        from torch._inductor.schedule_tree.configs import ladder, Nest
+
+        # persistent: one and two warps come before the rungs the cap cuts,
+        # and no rung is dropped on the tile's words a thread (64 x 2 x 2 at
+        # one warp is 8 here; 4096 x 2 x 3 is 768 and stays too)
+        nests = [Nest(tile=64, loops=(), live=2)]
+        p = {"YBLOCK": 2, "XBLOCK": 64, "num_warps": 8, "num_stages": 1}
+        grid = [("x", 512, None), ("y", 256, None)]
+        inp = self._inputs(grid=grid, nests=nests, lane=("x", 16))
+        out, kept, dropped = ladder(inp, p, {}, "2")
+        self.assertEqual(kept, ["primary", "W-1", "W=2", "W=1", "W+1", "RESHAPE"])
+        self.assertEqual([c["num_warps"] for c in out], [8, 4, 2, 1, 16, 8])
+        self.assertEqual(dropped, ["G+1 W-2: past the cap of 6"])
+        out, kept, dropped = ladder(inp, p, {}, "2w")
+        self.assertEqual(kept[-1], "G+1 W-2")
+        self.assertEqual(dropped, [])
+        wide = self._inputs(nests=[Nest(tile=4096, loops=(), live=3)])
+        out, kept, _ = ladder(
+            wide, {"XBLOCK": 2, "num_warps": 8, "num_stages": 1}, {}, "2"
+        )
+        self.assertEqual([c["num_warps"] for c in out][:4], [8, 4, 2, 1])
+        # W=2 from a two-warp primary repeats it; from one warp it is W+1
+        out, kept, dropped = ladder(inp, {**p, "num_warps": 1}, {}, "2")
+        self.assertEqual(kept[:2], ["primary", "W=2"])
+        self.assertIn("W=1: repeats an entry", dropped)
+
+        # looped: the low-warp rungs narrow the loop block until the step is
+        # under the budget of 128 words a thread, where W-2 at the primary's
+        # block (2 x 2048 x 5 over 128 threads: 160) is dropped
+        def looped(live, floor=1):
+            return self._inputs(
+                nests=[Nest(tile=1, loops=("r0_",), live=live, floor=floor)],
+                hints={"r0_": 16384},
+                persistent=False,
+            )
+
+        p = {"XBLOCK": 2, "R0_BLOCK": 2048, "num_warps": 16, "num_stages": 1}
+        out, kept, dropped = ladder(looped(5), p, {}, "2")
+        moves = [(c["R0_BLOCK"], c["num_warps"]) for c in out]
+        expect = [(2048, 16), (1024, 16), (2048, 8), (512, 16), (256, 16)]
+        self.assertEqual(moves, expect + [(512, 2), (256, 1)])
+        self.assertEqual(kept[-2:], ["W=2 RFIT", "W=1 RFIT"])
+        self.assertEqual(dropped, ["W-2: over the per-thread budget"])
+        # a floor the fit cannot go under drops the rung whole
+        out, kept, dropped = ladder(looped(5, floor=512), p, {}, "2")
+        self.assertIn((512, 2), [(c["R0_BLOCK"], c["num_warps"]) for c in out])
+        self.assertIn("W=1 RFIT: RFIT leaves its range", dropped)
+
+    def test_flag_and_max_autotune_gate_the_list(self):
+        from torch._inductor.schedule_tree import triton_emit
+
+        def plan(**kw):
+            inp = self._inputs(**kw)
+            return types.SimpleNamespace(configs=inp, tile_blocks={}, min_blocks={})
+
+        self.assertIsNone(triton_emit.ladder_list(plan()))
+        with inductor_config.patch({"triton.schedule_tree_config_ladder": "1"}):
+            out, _, _ = triton_emit.ladder_list(plan())
+            own = triton_emit.floored_candidates(plan())
+            self.assertEqual(out[0], own[0])
+            self.assertEqual(len(out), 6)
+            self.assertIsNone(triton_emit.ladder_list(plan(max_autotune=True)))
+            none = types.SimpleNamespace(configs=None, tile_blocks={}, min_blocks={})
+            self.assertIsNone(triton_emit.ladder_list(none))
 
 
 class TestLevelRoles(TestCase):

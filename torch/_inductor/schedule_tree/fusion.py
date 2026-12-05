@@ -287,6 +287,9 @@ def _shadow_tree_record(
             tile_blocks=dict(ip.tile_blocks),
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
+            emitted_configs=plan.emitter.k.emitted_configs,
+            ladder_rungs=plan.emitter.k.ladder_rungs,
+            ladder_dropped=plan.emitter.k.ladder_dropped,
         )
     args: dict[str, str] = {}
     k = plan.emitter.k

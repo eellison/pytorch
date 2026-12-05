@@ -53,7 +53,7 @@ from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..shape_propagation import get_broadcasted_shape
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
-from .configs import candidates
+from .configs import candidates, ladder
 from .loopir import (
     active_dims,
     Barrier,
@@ -253,6 +253,24 @@ def floored_candidates(plan: Any) -> list[dict[str, int]]:
     return out
 
 
+def ladder_list(
+    plan: Any,
+) -> tuple[list[dict[str, int]], list[str], list[str]] | None:
+    """The plan's default autotune list as configs.ladder builds it from the
+    floored primary, with each entry's rung and the rungs it dropped; None
+    when the ladder does not apply (the flag is off, max_autotune, no config
+    inputs)."""
+    inp = plan.configs
+    name = config.triton.schedule_tree_config_ladder
+    if not name or inp is None or inp.max_autotune:
+        return None
+    own = floored_candidates(plan)
+    if not own:
+        return None
+    tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
+    return ladder(inp, own[0], {**plan.min_blocks, **tiles}, name)
+
+
 def inductor_union_configs(
     real: Realization, device: Any, n_load: int, n_red: int
 ) -> list[dict[str, int]]:
@@ -268,7 +286,8 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune and `default_list` otherwise;
+    list is the union under max_autotune, else the realization's ladder
+    (`ladder_list`, config.triton.schedule_tree_config_ladder) or `default_list`;
     `inductor_union_configs` returns it alone (the cost model's call).
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
@@ -282,6 +301,7 @@ def config_lists(
     tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
     floors = {**plan.min_blocks, **tiles}
     own = floored_candidates(plan)
+    rungs = ladder_list(plan)
     sv = V.graph.sizevars
     hints = {
         d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
@@ -295,7 +315,7 @@ def config_lists(
     if "z" in hints or any(
         prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
     ):
-        return own, [], own
+        return own, [], rungs[0] if rungs is not None else own
     meta = kernel_meta_for_configs(real, n_load, n_red)
     if meta.get("no_x_dim"):
         hints["x"] = 1
@@ -323,6 +343,8 @@ def config_lists(
     ]
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    if rungs is not None:
+        return own, theirs, rungs[0]
     if plan.configs is not None and not plan.configs.max_autotune:
         return own, theirs, default_list(own, theirs)
     return own, theirs, union
@@ -425,6 +447,11 @@ class Adapter(TritonKernel):
         # realization's and the ones Inductor's generator would have produced
         self.tree_configs: list[dict[str, int]] | None = None
         self.inductor_configs: list[dict[str, int]] | None = None
+        # the emitted list and, under the config ladder, each entry's rung
+        # and the rungs dropped
+        self.emitted_configs: list[dict[str, int]] | None = None
+        self.ladder_rungs: list[str] | None = None
+        self.ladder_dropped: list[str] | None = None
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -609,6 +636,10 @@ class Adapter(TritonKernel):
         # the fingerprint: the generator's list and Inductor's, whatever the
         # emitted list keeps of each (default_list cuts at Inductor's count)
         self.tree_configs, self.inductor_configs = own, theirs
+        self.emitted_configs = configs
+        rungs = ladder_list(plan)
+        if rungs is not None:
+            _, self.ladder_rungs, self.ladder_dropped = rungs
         return f"""
             @triton_heuristics.{self._get_heuristic()}(
                 size_hints={size_hints!r},
