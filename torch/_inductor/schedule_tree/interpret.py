@@ -303,23 +303,33 @@ def interpret(
     )
 
 
-def _live_words(prog: Program, exe: Execution) -> int:
+def _live_words(prog: Program, exe: Execution, hoisted: bool = False) -> int:
     """The most fp32 words a program holds across one statement: every value
     defined before it and used at or after it, at the lanes of its dims (a
     loop's carries live through the loop). An estimate of registers: the
-    backend's promotion, replication and spills are its own."""
+    backend's promotion, replication and spills are its own. `hoisted`:
+    every load of a straight-line region (the body, a loop's body) is
+    defined at the region's top, as the emitter places loads before compute
+    (the register prior's reading: the loads of a body are in flight together)."""
     order: list[Any] = []
+    region_start: list[int] = []
 
-    def flat(stmts: list[Any]) -> None:
+    def flat(stmts: list[Any], start: int | None = None) -> None:
         for s in stmts:
+            at = len(order)
             order.append(s)
+            region_start.append(at if start is None else start)
             if isinstance(s, Loop):
-                flat(s.body)
+                flat(s.body, at + 1)
             elif isinstance(s, Masked):
-                flat(s.body)
+                flat(s.body, region_start[at])
 
-    flat(prog.body)
+    flat(prog.body, 0)
     defined_at: dict[Value, int] = {}
+    if hoisted:
+        for i, s in enumerate(order):
+            if isinstance(s, Load):
+                defined_at[s.out] = region_start[i]
     last_use: dict[Value, int] = {}
     for i, s in enumerate(order):
         outs = getattr(s, "out", None)

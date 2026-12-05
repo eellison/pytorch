@@ -115,6 +115,9 @@ class Plan:
     # the members' partitions the plan was made with (structure.Partition),
     # re-applied by the codegen and autotune re-plans
     partition: dict[str, dict[Any, Any]] = dataclasses.field(default_factory=dict)
+    # the register prior's verdict-sensitivity record (regs.census) of the
+    # taken candidate, collection mode (ST_REGISTER_CENSUS); shadow only
+    register: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass
@@ -170,6 +173,10 @@ class ShadowRecord:
     # sectors, loops, live words, issue; shadow, no decision reads it
     interp: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # the register prior per autotune candidate, in `model`'s order (regs.prior);
+    # collection mode joins it with the compiled n_regs
+    priors: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    register: dict[str, Any] | None = None  # Plan.register, the census record
     # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
     # maps the compiled kernel's loads and stores back to the buffers
     args: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -203,6 +210,10 @@ def kind_of(why: Any) -> str:
 
 
 shadow_log: list[ShadowRecord] = []
+# the register census of each taken plan by its node set (regs.census,
+# collection mode): the codegen re-plan rebuilds the Plan, the shadow
+# record reads the census from here
+REGISTER_CENSUS: dict[tuple[str, ...], dict[str, Any]] = {}
 
 
 def record_shadow(make: Callable[[], ShadowRecord]) -> ShadowRecord | None:
@@ -323,6 +334,7 @@ def _shadow_tree_record(
                 "schedule_tree: no model facts for %s", kernel_name, exc_info=True
             )
     interp: list[dict[str, Any]] = []
+    priors: list[dict[str, Any]] = []
     if model and plan.emitter is not None:
         try:
             from . import interpret as _interpret
@@ -340,9 +352,20 @@ def _shadow_tree_record(
                 for arg, buf in args.items()
                 if arg.startswith(("out_ptr", "in_out_ptr"))
             )
+            from . import regs as _regs
+
             for entry in model:
                 exe = _interpret.execution_of(prog, real, entry["config"], emitted)
                 interp.append(_interpret.summary(prog, exe, numels))
+                try:
+                    priors.append(_regs.prior(prog, exe, entry["config"]).as_dict())
+                except Exception:
+                    log.debug(
+                        "schedule_tree: no register prior for %s",
+                        kernel_name,
+                        exc_info=True,
+                    )
+                    priors.append({})
         except Exception:
             log.debug(
                 "schedule_tree: no interpreter facts for %s", kernel_name, exc_info=True
@@ -358,6 +381,9 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         model=model,
         interp=interp,
+        priors=priors,
+        register=plan.register
+        or REGISTER_CENSUS.get(tuple(sorted(sn.get_name() for sn in snodes))),
         interp_sides=list(plan.interp_sides),
         args=args,
         tree=plan.kernel.show(),
@@ -1570,6 +1596,53 @@ def _issue_decision(
     if d.profitable or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1":
         return None
     return d
+
+
+def _register_census(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    base: list[KernelCost],
+    cand: Candidate,
+    rz: Realized,
+    plan: Plan,
+    device: torch.device,
+) -> None:
+    """Collection mode (ST_REGISTER_CENSUS=1): the register prior of the
+    taken plan at its priced config and the verdict's sensitivity to the
+    residency the prior implies (regs.census), kept on the plan for the
+    shadow record and the dataset; a shadow, the decision does not read it."""
+    if os.environ.get("ST_REGISTER_CENSUS") != "1" or plan.emitter is None:
+        return
+    try:
+        from . import interpret as _interpret, regs as _regs
+
+        dev = cost.device_constants(device)
+        kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
+        if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
+            kc = kc.with_chunk(cand.chunk)
+        exe = _interpret.execution_of(
+            plan.emitter.p, rz.real, kc.config, _emitted_stores(plan)
+        )
+        p = _regs.prior(plan.emitter.p, exe, kc.config)
+        rec = _regs.census(base, kc, p, dev, _regs.DeviceLimits.of(device))
+        rec["candidate"] = str(cand)
+        rec["config"] = dict(kc.config)
+        rec["prior"] = p.as_dict()
+        plan.register = rec
+        REGISTER_CENSUS[tuple(sorted(sn.get_name() for sn in snodes))] = rec
+        log.debug(
+            "schedule_tree: register census %s: prior %.0f regs at %d warps -> residency %s (band %s), assumed %d, verdict %s, probe %s",
+            cand,
+            p.regs,
+            p.warps,
+            rec["prior_residency"],
+            rec["band_residency"],
+            rec["assumed_residency"],
+            rec["verdict"],
+            rec["probe"] or "no",
+        )
+    except Exception:
+        log.debug("schedule_tree: register census failed for %s", cand, exc_info=True)
 
 
 def _take_node_form(
@@ -3275,6 +3348,7 @@ def fuse_candidates(
         if d is not None:
             whys.append(f"{cand} lowered: {d.text}")
             continue
+        _register_census(scheduler, snodes, base, cand, rz, plan, device)
         plan.estimate = text
         if whys:
             log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))

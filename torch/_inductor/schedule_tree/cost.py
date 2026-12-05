@@ -234,6 +234,9 @@ class KernelCost:
     # the in-flight terms read, the owned `tile` being the plan's lower bound
     realized_tile: int = 1
     realized_warps: int = 0  # the primary pick's num_warps (0: Inductor's rule)
+    # programs per SM pinned from outside (the register prior's band, a
+    # compiled n_regs): resident_per_sm takes it over the state estimate
+    residency_pin: int = 0
     trips: int = 1  # steps of a program's loops (the product over its looped dims)
     # the bytes one program's step (the realized tile) loads, 0 when no step
     # is recorded (hand-built costs keep the register-state estimate)
@@ -352,11 +355,10 @@ def resident_per_sm(k: KernelCost, dev: Device) -> int:
     primary pick names none: one element per thread, 1 to 8 warps), and the
     register file over the realized step's state."""
     warps = k.realized_warps or max(1, min(8, k.realized_tile // 256))
-    return min(
-        dev.blocks,
-        max(1, dev.warp_slots // warps),
-        max(1, dev.regfile_bytes // max(1, k.realized_state)),
-    )
+    slots = min(dev.blocks, max(1, dev.warp_slots // warps))
+    if k.residency_pin:
+        return max(1, min(slots, k.residency_pin))
+    return min(slots, max(1, dev.regfile_bytes // max(1, k.realized_state)))
 
 
 def resident_programs(k: KernelCost, dev: Device) -> int:
