@@ -42,8 +42,6 @@ import time
 import weakref
 from typing import Any
 
-from torch.utils._ordered_set import OrderedSet
-
 
 SCHEMA = 1
 ENV = "TORCHINDUCTOR_SCHEDULE_TREE_DATASET"
@@ -88,7 +86,7 @@ def _st() -> dict[str, Any]:
             "attempted": {},
             "written": {},
             "failed": {},
-            "sources": OrderedSet(),
+            "sources": {},
             "prov": False,
             "tuners": weakref.WeakKeyDictionary(),
             "n_tuners": 0,
@@ -200,7 +198,7 @@ def put_source(text: str) -> str | None:
     except OSError as e:
         _fail("src", e)
         return key
-    st["sources"].add(key)
+    st["sources"][key] = True
     st["written"]["src"] = st["written"].get("src", 0) + 1
     return key
 
