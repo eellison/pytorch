@@ -9,9 +9,11 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -345,6 +347,11 @@ class TestScheduleTreeFusion(TestCase):
         )
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
+        # the audit sample off: a test pins what the gate decides; the sample
+        # has its own test
+        audit = mock.patch.object(cost, "AUDIT_FRACTION", 0.0)
+        audit.__enter__()
+        self.addCleanup(audit.__exit__, None, None, None)
         self._shadow_start = len(fusion.shadow_log)
 
     def tearDown(self):
@@ -1498,7 +1505,7 @@ class TestScheduleTreeFusion(TestCase):
             return supplier
 
         def fake_arbitrate(
-            scheduler, alternatives, reason="", device=None, unsure=None
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
         ):
             seen.append(([a.name for a in alternatives], reason, list(unsure or [])))
             return fusion.Arbitration(
@@ -1613,7 +1620,7 @@ class TestScheduleTreeFusion(TestCase):
             return supplier
 
         def fake_arbitrate(
-            scheduler, alternatives, reason="", device=None, unsure=None
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
         ):
             calls.append(reason)
             return fusion.Arbitration(
@@ -1658,15 +1665,19 @@ class TestScheduleTreeFusion(TestCase):
                             None, [], [], {}, None, None, [], "t", [], device
                         )
                 self.assertEqual(calls, [])
-                # unsure: measured
+                # unsure: measured; the fake arbiter is inconclusive (chosen
+                # None), so Inductor's kernels stand (a routed take is not
+                # taken unmeasured), the reason the arbiter's
                 with mock.patch.object(
                     fusion,
                     "FUSION_ALTERNATIVES",
                     fake_alternatives(["bytes"], [("c1", "take")]),
                 ):
-                    fusion._arbitrated(
+                    plan, why = fusion._arbitrated(
                         None, [], [], {}, None, None, [], "t", [], device
                     )
+                self.assertIsNone(plan)
+                self.assertIn("arbiter: ...", why)
                 self.assertEqual(calls, ["fusion decision, unsure of bytes"])
                 # record-only: measured, the model's verdict applied
                 with (
@@ -1689,6 +1700,76 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(
             kinds[:2], [("disposition", "model"), ("disposition", "model")]
         )
+
+    def test_audit_sample_routes_a_sure_decision(self):
+        # the audit sample (BAND_PROPOSAL.md): with the gate "unsure" a decision
+        # the model is sure of is still measured for AUDIT_FRACTION of the
+        # default sequence's keys, as metadata beside the unsure terms (the
+        # reason says "audit sample", the arbiter gets audit=True, unsure stays
+        # empty); record mode and the gate "always" measure everything anyway
+        # and take no audit mark
+        calls = []
+
+        def fake_alternatives(*args):
+            alts = [fusion.Alternative("inductor", [fusion.Launch("i", [], [])], 0.0)]
+            alts.append(
+                fusion.Alternative(
+                    "c1",
+                    [fusion.Launch("c1", [], [])],
+                    -1.0,
+                    ("wrapper", "c1", None, "c1"),
+                    "decline",
+                )
+            )
+            return alts, [], [], "sum_one"
+
+        def fake_arbitrate(
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
+        ):
+            calls.append(
+                (reason, list(unsure or []), kw.get("family"), kw.get("audit"))
+            )
+            return fusion.Arbitration(None, {}, {}, "arbiter: ... -> inductor")
+
+        device = torch.device(GPU_TYPE, 0)
+        cfg = {"triton.schedule_tree_arbiter": True}
+        with (
+            V.set_graph_handler(_FakeGraph()),
+            inductor_config.patch(cfg),
+            mock.patch.object(fusion, "arbitrate", fake_arbitrate),
+            mock.patch.object(fusion, "FUSION_ALTERNATIVES", fake_alternatives),
+        ):
+            with mock.patch.object(cost, "AUDIT_FRACTION", 1.0):
+                plan, why = fusion._arbitrated(
+                    None, [], [], {}, None, None, [], "t", [], device
+                )
+                self.assertEqual(
+                    calls, [("fusion decision, audit sample", [], "sum_one", True)]
+                )
+                self.assertIsNone(plan)
+                self.assertIn(
+                    "arbiter: ...", why
+                )  # measured (the fake): Inductor stands
+                with inductor_config.patch(
+                    {"triton.schedule_tree_arbiter_mode": "record"}
+                ):
+                    fusion._arbitrated(
+                        None, [], [], {}, None, None, [], "t", [], device
+                    )
+                self.assertEqual(calls[-1], ("fusion decision", [], "sum_one", False))
+                with inductor_config.patch(
+                    {"triton.schedule_tree_arbiter_gate": "always"}
+                ):
+                    fusion._arbitrated(
+                        None, [], [], {}, None, None, [], "t", [], device
+                    )
+                self.assertEqual(calls[-1], ("fusion decision", [], "sum_one", False))
+            # the sample off (the suite's default): the sure decision is the model's
+            plan, why = fusion._arbitrated(
+                None, [], [], {}, None, None, [], "t", [], device
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertIn("model (sure): declined", why)
 
     def test_arbiter_records_every_decision(self):
         # the feedback record: the model's order and verdicts, the times, the
@@ -4543,6 +4624,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("[chain shadow: decline", rejected[0])
 
     def test_cost_unsure_band(self):
+        # the MARGIN rule (no calibration): the ledger's band is the next test's
+        ctx = mock.patch.object(cost, "_calibration", return_value=None)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
         # the arbiter's band (plan 4b', Elias): one quantity, the predicted
         # time ratio of the candidate to the sides, unsure inside the
         # model's error band either way; a clear win is sure, a close
@@ -4619,6 +4704,109 @@ class TestScheduleTreeFusion(TestCase):
             step_bytes=16384,
         )
         self.assertEqual(cost.unsure(base, amplified, dev), [])
+
+    def test_calibrated_band_gates_on_the_model_fingerprint(self):
+        # the ledger's band (BAND_PROPOSAL.md): cost.unsure routes a decision
+        # whose predicted ratio is inside the calibrated band, the family's
+        # own band when the ledger had min_family_n rows of it, else the
+        # global one; a calibration fitted under another model's constants
+        # (the fingerprint) is stale and the MARGIN rule stands
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb)
+
+        def kernel(programs, loads, stores, **kw):
+            fields = dict(
+                numel=16 * mb,
+                live=2,
+                realized_tile=4096,
+                realized_warps=16,
+                step_bytes=16384,
+            )
+            fields.update(kw)
+            return cost.KernelCost(
+                "k",
+                {b: (n * mb, 1.0) for b, n in loads.items()},
+                {b: (n * mb, 1.0) for b, n in stores.items()},
+                programs,
+                **fields,
+            )
+
+        base = [kernel(1056, {"x": 32}, {"y": 32}), kernel(1056, {"y": 32}, {"z": 32})]
+        clear = kernel(1056, {"x": 32}, {"z": 32})
+        ratio = cost.predicted_ratio(base, clear, dev)
+        self.assertLess(ratio, 1 / cost.MARGIN)  # sure under the MARGIN rule
+        # the ratio is logged in the decision's text (the ledger fits on it)
+        d = cost.fusion_decision(base, clear, dev)
+        self.assertEqual(d.ratio, ratio)
+        self.assertIn(f"ratio {ratio:.3f}", d.text)
+        wide = abs(math.log(ratio)) + 0.1
+        table = {
+            "fingerprint": cost.MODEL_FINGERPRINT,
+            "min_family_n": 20,
+            "global": wide,
+            "families": {
+                "sum_chain": {"band": 0.01, "n": 35},
+                "amax": {"band": 9.0, "n": 3},
+            },
+        }
+        with mock.patch.object(cost, "_calibration", return_value=table):
+            self.assertEqual(cost.calibrated_band("pointwise"), wide)  # global
+            self.assertEqual(cost.calibrated_band("sum_chain"), 0.01)  # its own
+            self.assertEqual(cost.calibrated_band("amax"), wide)  # too few rows
+            self.assertEqual(cost.calibrated_band(None), wide)
+            routed = cost.unsure(base, clear, dev, family="pointwise")
+            self.assertEqual(len(routed), 1, routed)
+            self.assertIn(f"ratio {ratio:.2f} (band x{math.exp(wide):.2f})", routed)
+            self.assertEqual(cost.unsure(base, clear, dev, family="sum_chain"), [])
+        stale = dict(table, fingerprint="000000000000")
+        cost._calibration.cache_clear()
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch._inductor.schedule_tree.calibration": types.SimpleNamespace(
+                    CALIBRATION=stale
+                )
+            },
+        ):
+            self.assertIsNone(cost.calibrated_band("pointwise"))
+            self.assertEqual(cost.unsure(base, clear, dev, family="pointwise"), [])
+        cost._calibration.cache_clear()
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch._inductor.schedule_tree.calibration": types.SimpleNamespace(
+                    CALIBRATION=table
+                )
+            },
+        ):
+            self.assertEqual(cost.calibrated_band("pointwise"), wide)
+        cost._calibration.cache_clear()
+        # the fingerprint follows the priced constants
+        with mock.patch.object(cost, "MARGIN", 1.5):
+            self.assertNotEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
+        self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
+
+    def test_audit_sample_is_deterministic_and_sparse(self):
+        # a sure decision is still measured for AUDIT_FRACTION of the sequence
+        # keys, the same keys every time (the ledger's labels where the model
+        # is confident)
+        keys = [("cuda:0", f"{i:08x}") for i in range(20000)]
+        self.assertFalse(any(cost.audit_sample(k) for k in keys[:500]))  # off in setUp
+        with mock.patch.object(cost, "AUDIT_FRACTION", 0.05):
+            hits = [cost.audit_sample(k) for k in keys]
+            self.assertEqual(hits, [cost.audit_sample(k) for k in keys])
+            share = sum(hits) / len(keys)
+            self.assertTrue(abs(share - 0.05) < 0.01, share)
+
+    def test_decision_family_names_the_ledgers_families(self):
+        # the band is per family: the ledger's families from the members'
+        # reduction types (pointwise, sum_one, sum_chain, var_mean, amax)
+        self.assertEqual(cost.decision_family([None, None]), "pointwise")
+        self.assertEqual(cost.decision_family(["sum"]), "sum_one")
+        self.assertEqual(cost.decision_family(["sum", None, "sum"]), "sum_chain")
+        self.assertEqual(cost.decision_family(["welford_reduce", "sum"]), "var_mean")
+        self.assertEqual(cost.decision_family(["sum", "amax"]), "amax")
+        self.assertEqual(cost.decision_family(["prod", "xor_sum"]), "prod_xor_sum")
 
     def test_cost_reread_footprint_not_volume(self):
         # Astra #8: three passes over a 32 MiB buffer are 64 MiB of re-read
