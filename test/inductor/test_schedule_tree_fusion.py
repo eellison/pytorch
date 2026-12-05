@@ -3049,12 +3049,13 @@ class TestScheduleTreeFusion(TestCase):
             [r.tree for r in fused],
         )
 
-    def _split_pinned(self, fn, args, configs=None, patch=None):
+    def _split_pinned(self, fn, args, configs=None, patch=None, code=None):
         """`fn` with only the split grid_reduce proposed and taken, every buffer
         the wrapper allocates NaN-filled (a partial slot no program writes shows
         in the result); `configs` replaces the kernel's emitted list. Returns the
         output and the list of the kernel that stores a partial per program
-        (None: the plan was declined)."""
+        (None: the plan was declined); the generated module is appended to
+        `code`."""
         from torch._inductor.schedule_tree import triton_emit
 
         guards = torch._C._dynamo.guards
@@ -3084,10 +3085,34 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
         ):
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        if code is not None:
+            code.append(codes[0])
         if "ws_ptr + (tl.program_id(0)" not in codes[0]:
             return out, None
         (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", codes[0], re.MULTILINE)
         return out, ast.literal_eval(emitted)
+
+    def test_split_member_store_follows_its_readers(self):
+        # the absorbed sum's per-row value is a buffer of one of the kernel's
+        # own ops: dropped when the partial is its one reader, stored when it
+        # is also a graph output (can_buffer_be_removed_through_fusion)
+        def dropped(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).sum()
+
+        def kept(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            s = (x * r * w).sum(-1)
+            return r, s, s.sum()
+
+        x = torch.rand(30000, 512, device=GPU_TYPE) + 0.5
+        args = (x, torch.rand(512, device=GPU_TYPE))
+        for fn, stores in ((dropped, 2), (kept, 3)):
+            code: list[str] = []
+            out, emitted = self._split_pinned(fn, args, code=code)
+            self.assertTrue(emitted)
+            self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+            self.assertEqual(code[0].count("tl.store("), stores, code[0])
 
     @parametrize("fixture", ["column_sum", "rms_sum"])
     def test_split_block_pin_every_config(self, fixture):
