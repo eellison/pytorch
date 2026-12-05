@@ -2487,6 +2487,14 @@ class triton:
     # every tree kernel, a failed one declines it by name. Off only for a
     # test that forces the shape a check refuses.
     schedule_tree_invariants: bool = True
+    # The register probe's unsure term (schedule_tree.regs): a taken
+    # candidate whose compiled registers put it at a lower residency than
+    # the model assumed is handed to the replay arbiter as unsure instead
+    # of taken on the model's word; a priced config that spills past
+    # Triton's threshold is declined. Off: the probe only records.
+    schedule_tree_register_unsure: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_REGISTER_UNSURE", "0") == "1"
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the

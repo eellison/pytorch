@@ -119,6 +119,11 @@ def allocated(prog: Program, exe: Execution, config: dict[str, Any]) -> Executio
 
 
 def prior(prog: Program, exe: Execution, config: dict[str, Any]) -> Prior:
+    """The structural register estimate of `prog` under `config` (the
+    module docstring's terms): hoisted peak live words per thread at the
+    allocated spans, one 64-bit offset per vector of each distinct index
+    expression of the innermost region, one register per vector of each
+    distinct mask value; the features the dataset keeps beside it."""
     alloc = allocated(prog, exe, config)
     warps = int(config.get("num_warps") or exe.warps or 4)
     threads = 32 * warps
@@ -426,3 +431,136 @@ def execution_from_record(rec: Any, config: dict[str, Any]) -> Execution:
         chunks,
         OrderedSet(removed),
     )
+
+
+_PROBES: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _resource_usage(kernel: Any) -> dict[str, Any]:
+    """REG / SHARED / LOCAL of a compiled kernel's cubin by cuobjdump
+    (Triton's own binary dir, else the toolkit's); n_spills as Triton
+    counts it, the local (spill) bytes over 4."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    cubin = getattr(kernel, "cubin_raw", None)
+    if cubin is None:
+        cubin = (getattr(kernel, "asm", None) or {}).get("cubin")
+    if not cubin:
+        return {}
+    tool = None
+    try:
+        from triton import knobs
+
+        tool = os.path.join(os.path.dirname(knobs.nvidia.ptxas.path), "cuobjdump")
+    except Exception:
+        tool = None
+    if not tool or not os.path.exists(tool):
+        tool = shutil.which("cuobjdump")
+    if not tool:
+        return {}
+    with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
+        f.write(cubin)
+        path = f.name
+    try:
+        text = subprocess.run(
+            [tool, "-res-usage", path], capture_output=True, text=True, timeout=60
+        ).stdout
+    finally:
+        os.unlink(path)
+    m = re.search(r"REG:(\d+).*?SHARED:(\d+).*?LOCAL:(\d+)", text, re.DOTALL)
+    if not m:
+        return {}
+    reg, shared, local = (int(x) for x in m.groups())
+    return {
+        "n_regs": reg,
+        "shared": shared,
+        "n_spills": local // 4,
+        "local_bytes": local,
+        "source": "cuobjdump",
+    }
+
+
+def pin_config(src: str, config: dict[str, Any]) -> str:
+    """The kernel text with the config frozen into its inductor_meta
+    (triton_heuristics reads `frozen_config`: one config, no lookup table,
+    no coordinate descent, no R-block scaling)."""
+    # every constexpr the priced config names (blocks, RSPLIT_SIZE, NUM_STAGES, ...)
+    frozen = {
+        k: int(v)
+        for k, v in config.items()
+        if isinstance(v, int) and not isinstance(v, bool)
+    }
+    frozen.setdefault("num_warps", 4)
+    frozen.setdefault("num_stages", 1)
+    marker = "inductor_meta={"
+    if marker not in src:
+        raise ValueError("no inductor_meta in the kernel text")
+    return src.replace(marker, f"inductor_meta={{'frozen_config': {frozen!r}, ", 1)
+
+
+def probe(
+    src: str, config: dict[str, Any], device: torch.device | None = None
+) -> dict[str, Any]:
+    """Compile one kernel at one config and read ptxas's registers, spills
+    and shared memory: the kernel text pinned to the config, loaded as its
+    own module, precompiled warm-cache-only (Triton's compile, no launcher,
+    no CUDA context), the static launcher's metadata read off the result.
+    Cached by (source hash, config) for the process. Never raises: an
+    error is the record."""
+    import hashlib
+    import time as _time
+
+    from ..codecache import PyCodeCache
+    from ..utils import Placeholder
+
+    key = (hashlib.sha256(src.encode()).hexdigest(), json.dumps(config, sort_keys=True))
+    if key in _PROBES:
+        return dict(_PROBES[key], cached=True)
+    t0 = _time.time()
+    rec: dict[str, Any] = {"config": dict(config), "src_hash": key[0][:16]}
+    try:
+        text = pin_config(src.replace(str(Placeholder.KERNEL_NAME), "triton_0"), config)
+        mod = PyCodeCache.load(text)
+        at = mod.triton_0
+        at.precompile(warm_cache_only=True)
+        results = list(getattr(at, "compile_results", []) or [])
+        if len(results) != 1:
+            raise RuntimeError(f"{len(results)} compile results for one frozen config")
+        res = results[0]
+        got = {
+            **{k: int(v) for k, v in res.config.kwargs.items()},
+            "num_warps": res.config.num_warps,
+            "num_stages": res.config.num_stages,
+        }
+        want = {
+            k: int(v)
+            for k, v in config.items()
+            if k.endswith("BLOCK") or k in ("num_warps", "num_stages")
+        }
+        mismatch = {k: (want[k], got.get(k)) for k in want if got.get(k) != want[k]}
+        if mismatch:
+            raise RuntimeError(
+                f"compiled config differs from the pinned one: {mismatch}"
+            )
+        k = res.kernel
+        rec.update(
+            n_regs=getattr(k, "n_regs", None),
+            n_spills=getattr(k, "n_spills", None),
+            shared=getattr(k, "shared", None),
+            kernel_hash=getattr(k, "hash", None),
+            compiled_config=got,
+        )
+        if rec["n_regs"] is None:
+            # a plain CompiledKernel reads its counts at launch (a CUDA
+            # context); cuobjdump reads the same numbers off the cubin
+            rec.update(_resource_usage(k))
+        if rec["n_regs"] is None:
+            raise RuntimeError("the compile result carries no register count")
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    rec["probe_s"] = round(_time.time() - t0, 3)
+    _PROBES[key] = rec
+    return dict(rec, cached=False)

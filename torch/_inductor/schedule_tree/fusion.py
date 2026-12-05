@@ -1628,6 +1628,23 @@ def _register_census(
         rec["candidate"] = str(cand)
         rec["config"] = dict(kc.config)
         rec["prior"] = p.as_dict()
+        if rec["probe"] and os.environ.get("ST_REGISTER_PROBE") == "1" and plan.src:
+            # the compile probe: ptxas's registers for the priced config, its
+            # wall charged to the arbiter's budget
+            st = _arbiter_state()
+            t0 = time.time()
+            rec["compiled"] = _regs.probe(plan.src, kc.config, device)
+            st["wall_s"] += time.time() - t0
+            comp = rec["compiled"]
+            if comp.get("n_regs") is not None:
+                limits = _regs.DeviceLimits.of(device)
+                r, limit = _regs.residency(
+                    comp["n_regs"], p.warps, comp.get("shared") or 0, limits
+                )
+                rec["residency_compiled"] = [r, limit]
+                at = rec["by_residency"].get(str(min(r, rec["slots"])))
+                rec["verdict_compiled"] = at[0] if at else None
+                rec["ratio_compiled"] = at[1] if at else None
         plan.register = rec
         REGISTER_CENSUS[tuple(sorted(sn.get_name() for sn in snodes))] = rec
         log.debug(
@@ -1643,6 +1660,50 @@ def _register_census(
         )
     except Exception:
         log.debug("schedule_tree: register census failed for %s", cand, exc_info=True)
+
+
+def _register_terms(
+    snodes: list[BaseSchedulerNode], kc: KernelCost, dev: Any
+) -> tuple[str, str]:
+    """(unsure term, spill decline) from the candidate's register census
+    (REGISTER_CENSUS by node set, the probe's compiled numbers in it): the
+    unsure term names a compiled residency below the model's assumed one
+    when the verdict or the predicted ratio moves across the band there
+    (ST_REGISTER_UNSURE_RULE=any: any integer drop); the decline names a
+    priced config spilling past Triton's threshold. ("", "") without a
+    probe."""
+    rec = REGISTER_CENSUS.get(tuple(sorted(sn.get_name() for sn in snodes)))
+    comp = (rec or {}).get("compiled") or {}
+    if not rec or comp.get("n_regs") is None or "residency_compiled" not in rec:
+        return "", ""
+    threshold = 32 if torch.version.hip else 16
+    if (comp.get("n_spills") or 0) > threshold:
+        return (
+            "",
+            f"priced config spills: {comp['n_spills']} spills at {comp['n_regs']} regs ({kc.config})",
+        )
+    r, limit = rec["residency_compiled"]
+    assumed = rec["assumed_residency"]
+    if r >= assumed:
+        return "", ""
+    matters = rec.get("verdict_compiled") is not None and (
+        rec["verdict_compiled"] != rec["verdict"]
+        or not (
+            1 / cost.MARGIN
+            <= rec["ratio_compiled"] / max(rec["ratio"], 1e-9)
+            <= cost.MARGIN
+        )
+    )
+    if (
+        os.environ.get("ST_REGISTER_UNSURE_RULE", "matters") == "matters"
+        and not matters
+    ):
+        return "", ""
+    return (
+        f"compiled {comp['n_regs']} regs, {rec['prior']['warps']} warps, {comp.get('shared') or 0} smem"
+        f" -> {r} CTAs/SM ({limit}); model assumed {assumed}",
+        "",
+    )
 
 
 def _take_node_form(
@@ -2961,6 +3022,14 @@ def fusion_alternatives(
             continue
         if unsure_fn is not None:
             unsure += [t for t in unsure_fn(base, kc, dev) if t not in unsure]
+        if config.triton.schedule_tree_register_unsure:
+            term, spills = _register_terms(snodes, kc, dev)
+            if spills:
+                whys.append(f"{cand}: {spills}")
+                record_disposition("spills", str(cand), spills, decision=d.text)
+                continue
+            if term and term not in unsure:
+                unsure.append(term)
         describe = _describe(cand, rz)
         if cand.kind == "grid_reduce" and pending and not wrapper:
             plan, why, undo = _take_node_form(

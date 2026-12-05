@@ -139,5 +139,59 @@ class TestScheduleTreeRegs(TestCase):
         self.assertGreaterEqual(p.live, p.live_plain)
 
 
+class TestScheduleTreeRegsProbe(TestCase):
+    def setUp(self):
+        super().setUp()
+        if not torch.cuda.is_available():
+            self.skipTest("the probe compiles for the current device")
+
+    def test_probe_reads_the_registers_of_a_frozen_config(self):
+        # a kernel's text as the codegen emits it, pinned to one config and
+        # compiled without a launcher: the static launcher's metadata gives
+        # ptxas's registers, spills and shared memory
+        import re
+
+        from torch._inductor.utils import Placeholder, run_and_get_code
+
+        def f(x):
+            return (x.float() * 2 + 1).sum(1)
+
+        # a looped reduction: XBLOCK and R0_BLOCK are config kwargs (a
+        # persistent one has R0_BLOCK as a body constant, not pinnable)
+        x = torch.randn(512, 65536, device="cuda", dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        _, (code,) = run_and_get_code(torch.compile(f), x)
+        quote = "'" * 3
+        m = re.search(
+            r"async_compile\.triton\('(\w+)', "
+            + quote
+            + r"(.*?)"
+            + quote
+            + r", device_str",
+            code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        name, src = m.group(1), m.group(2)
+        self.assertTrue(name.startswith("triton_red_"), name)
+        cfg = {"XBLOCK": 32, "R0_BLOCK": 64, "num_warps": 4, "num_stages": 1}
+        # the text as the planning emission keeps it: the kernel named by the placeholder
+        ph = str(Placeholder.KERNEL_NAME)
+        src = src.replace(f"def {name}(", f"def {ph}(").replace(
+            f"'kernel_name': '{name}'", f"'kernel_name': '{ph}'"
+        )
+        pinned = regs.pin_config(src, cfg)
+        self.assertIn(
+            "'frozen_config': {'XBLOCK': 32, 'R0_BLOCK': 64, 'num_warps': 4, 'num_stages': 1}",
+            pinned,
+        )
+        rec = regs.probe(src, cfg)
+        self.assertIsNone(rec.get("error"), rec)
+        self.assertEqual(rec["compiled_config"], cfg)
+        self.assertGreater(rec["n_regs"], 0)
+        self.assertGreaterEqual(rec["n_spills"], 0)
+        self.assertTrue(regs.probe(src, cfg)["cached"])
+
+
 if __name__ == "__main__":
     run_tests()
