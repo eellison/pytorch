@@ -74,6 +74,10 @@ def kernel_names(codes):
 # ---------------------------------------------------------------- the patterns
 
 
+def rms_sum(x, w):
+    return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w).sum()
+
+
 def t2_chunk(x, residual, weight):
     x = x + residual
     var = x.pow(2).mean(-1, keepdim=True)
@@ -1380,7 +1384,10 @@ class TestScheduleTreeFusion(TestCase):
         def timer(scheduler, launches, device, bound=None):
             return (0.5 if len(launches) >= len(off) else 1.0), 0, False
 
+        # the split's 16384 one-row programs are priced out by the programs'
+        # floor before any measurement; this is the arbiter's restore, so off
         with (
+            mock.patch.object(cost, "PROGRAM_FLOOR", False),
             mock.patch.object(fusion, "_time_sequence", timer),
             self._declines() as declines,
         ):
@@ -3041,6 +3048,94 @@ class TestScheduleTreeFusion(TestCase):
             any("'chunk': 'node'" in (r.tree or "") for r in fused),
             [r.tree for r in fused],
         )
+
+    def _split_pinned(self, fn, args, configs=None, patch=None):
+        """`fn` with only the split grid_reduce proposed and taken, every buffer
+        the wrapper allocates NaN-filled (a partial slot no program writes shows
+        in the result); `configs` replaces the kernel's emitted list. Returns the
+        output and the list of the kernel that stores a partial per program
+        (None: the plan was declined)."""
+        from torch._inductor.schedule_tree import triton_emit
+
+        guards = torch._C._dynamo.guards
+        alloc = getattr(guards, f"_empty_strided_{GPU_TYPE}")
+        lists, propose = triton_emit.config_lists, fusion.propose
+
+        def poisoned(*a):
+            t = alloc(*a)
+            return t.fill_(math.nan) if t.is_floating_point() else t
+
+        def split(members):
+            cands = propose(members)
+            return [c for c in cands if c.kind == "grid_reduce" and c.split is not None]
+
+        def listed(real, *a):
+            own, theirs, emitted = lists(real, *a)
+            pinned = triton_emit.block_pins(real.grid, real.looped)
+            return own, theirs, configs if configs and pinned else emitted
+
+        mode = {"triton.schedule_tree_mode": "take_all", **(patch or {})}
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(mode),
+            mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+            mock.patch.object(fusion, "propose", split),
+            mock.patch.object(triton_emit, "config_lists", listed),
+            mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        if "ws_ptr + (tl.program_id(0)" not in codes[0]:
+            return out, None
+        (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", codes[0], re.MULTILINE)
+        return out, ast.literal_eval(emitted)
+
+    @parametrize("fixture", ["column_sum", "rms_sum"])
+    def test_split_block_pin_every_config(self, fixture):
+        # the split's kernel stores one partial per program and the wrapper
+        # sums ceil(rows / chunk) slots: right at XBLOCK == chunk only. Every
+        # config of the emitted list is run alone (the autotuner's pick hides
+        # the others), then coordinate descent from the list
+        from torch._inductor.schedule_tree import triton_emit
+
+        if fixture == "column_sum":
+            fn = lambda x: (x.sum(dim=1), x.sum(dim=0))  # noqa: E731
+            args = (torch.randn(30001, 64, device=GPU_TYPE),)
+            patch = {"triton.mix_order_reduction": False, "split_reductions": False}
+        else:
+            # core row mean_sum_60b7c9e320b2: Inductor's generator on the rows'
+            # extent listed XBLOCK 64 over a chunk of 16
+            fn = rms_sum
+            args = (
+                torch.rand(30000, 512, device=GPU_TYPE) + 0.5,
+                torch.rand(512, device=GPU_TYPE),
+            )
+            patch = {}
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-3)
+        out, emitted = self._split_pinned(fn, args, patch=patch)
+        self.assertTrue(emitted)
+        self._close(out, ref, tol)
+        for c in emitted:
+            out, only = self._split_pinned(fn, args, [c], patch)
+            self.assertEqual(only, [c])
+            self._close(out, ref, tol)
+        cd = {**patch, "coordinate_descent_tuning": True}
+        out, tuned = self._split_pinned(fn, args, patch=cd)
+        self.assertEqual(tuned, emitted)
+        self._close(out, ref, tol)
+        # a block of two chunks: the emit-time check turns the plan into an
+        # internal decline (Inductor's kernels run) ...
+        wide = {**emitted[0], "XBLOCK": 2 * emitted[0]["XBLOCK"]}
+        with self._declines() as whys:
+            out, declined = self._split_pinned(fn, args, [wide], patch)
+        self.assertIsNone(declined)
+        self.assertTrue(any("pinned to its chunk" in w for w in whys), whys)
+        self._close(out, ref, tol)
+        # ... and the control: without the check every other slot is unwritten
+        with mock.patch.object(triton_emit, "check_block_pins", lambda *a: None):
+            out, ran = self._split_pinned(fn, args, [wide], patch)
+        self.assertEqual(ran, [wide])
+        outs = out if isinstance(out, tuple) else (out,)
+        self.assertTrue(any(o.isnan().any() for o in outs))
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
@@ -4727,8 +4822,11 @@ class TestScheduleTreeFusion(TestCase):
             live=2, realized_tile=512, realized_warps=4,
         )  # fmt: skip
         two_rows = dataclasses.replace(one_row, programs=262144, realized_tile=1024)
-        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
-        self.assertEqual(cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev))
+        with mock.patch.object(cost, "PROGRAM_FLOOR", False):
+            self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+            self.assertEqual(
+                cost.time_bytes(one_row, dev), cost.time_bytes(two_rows, dev)
+            )
         with cost.shadow_programs():
             floor_us = cost.program_floor_bytes(one_row, dev) / cost.BANDWIDTH * 1e6
             self.assertAlmostEqual(floor_us, 524288 * 80e-9 / 132 * 1e6, delta=0.5)
@@ -4758,12 +4856,17 @@ class TestScheduleTreeFusion(TestCase):
         side = dataclasses.replace(
             one_row, loads={"x": (700 * mb, 1.0)}, programs=4096, realized_tile=65536
         )
-        self.assertTrue(cost.fusion_decision([side], one_row, dev).profitable)
-        with cost.shadow_programs():
-            d = cost.fusion_decision([side], one_row, dev)
-            self.assertIn("programs' floor", d.text)
-            self.assertFalse(d.profitable, d.text)
-        self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+        with mock.patch.object(cost, "PROGRAM_FLOOR", False):
+            self.assertTrue(cost.fusion_decision([side], one_row, dev).profitable)
+            with cost.shadow_programs():
+                d = cost.fusion_decision([side], one_row, dev)
+                self.assertIn("programs' floor", d.text)
+                self.assertFalse(d.profitable, d.text)
+            self.assertEqual(cost.program_floor_bytes(one_row, dev), 0.0)
+        # live (PROGRAM_FLOOR): the same verdict without the shadow context
+        d = cost.fusion_decision([side], one_row, dev)
+        self.assertIn("programs' floor", d.text)
+        self.assertFalse(d.profitable, d.text)
 
     def test_programs_shadow_reprices_the_sides_at_their_own_config(self):
         # Astra's over-credit shape for the per-program floor (plan 3bc): many
@@ -10962,6 +11065,28 @@ class TestConfigLists(TestCase):
         theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
         self.assertEqual(self._list([p], theirs), [p, *theirs])
         self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
+
+    def test_block_pins_checked(self):
+        from torch._inductor.schedule_tree.triton_emit import check_block_pins
+
+        pins, hints = {"x": 16}, {"x": 16, "r0_": 512}
+        meta = {"min_blocks": {"XBLOCK": 16, "R0_BLOCK": 64}}
+        c = {"XBLOCK": 16, "R0_BLOCK": 64, "num_warps": 8, "num_stages": 1}
+        check_block_pins(pins, hints, meta, [c, {**c, "R0_BLOCK": 512}])
+        check_block_pins(pins, hints, meta, None)
+        check_block_pins(pins, hints, {**meta, "frozen_config": c}, [c])
+        check_block_pins({}, {"x": 4096, "r0_": 512}, {}, [{**c, "XBLOCK": 64}])
+        for bad in (
+            (pins, hints, meta, [c, {**c, "XBLOCK": 64}]),
+            (pins, hints, meta, [{"num_warps": 8, "num_stages": 1}]),
+            (pins, {**hints, "x": 32768}, meta, [c]),
+            (pins, hints, {"min_blocks": {"R0_BLOCK": 64}}, [c]),
+            (pins, hints, {}, None),
+            (pins, hints, meta, []),
+            (pins, hints, {**meta, "frozen_config": {**c, "XBLOCK": 64}}, [c]),
+        ):
+            with self.assertRaisesRegex(AssertionError, "pinned to its chunk 16"):
+                check_block_pins(*bad)
 
 
 class TestLevelRoles(TestCase):

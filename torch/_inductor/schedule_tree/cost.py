@@ -166,9 +166,10 @@ CRITICAL_PATH = False
 # at least programs x t_CTA / SMs; mean_sum_60b7's lane spelling (1,152,000
 # programs of 1 KB) is 707 us by it against 538 of bytes, and the split
 # spelling's 72,000 programs are not bound. Off (shadowed) until read against
-# the census; `shadow_programs` prices with it on
+# the census (plan 3as-3bg: shadowed one batch, then on); `shadow_programs`
+# prices with it on when it is off
 T_CTA_SECONDS = {4: 80e-9, 8: 105e-9, 16: 213e-9}
-PROGRAM_FLOOR = False
+PROGRAM_FLOOR = True
 # today's eager per-output finalize (the wrapper's view().sum(dim=0), aten's
 # reduce_kernel): a fixed cost whatever the partials' size, 6.1 us at 196 KB
 # and 7.5 us at 6 MB on an H100 (probe2, kineto); MO2 makes it a kernel of
