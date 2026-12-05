@@ -2825,6 +2825,75 @@ class TestScheduleTreeFusion(TestCase):
         self.assertNotIn("R1_BLOCK, R0_BLOCK]", src)
         self.assertNotIn("R0_BLOCK, R1_BLOCK]", src)
 
+    @parametrize("op", ["softmax", "log_softmax"])
+    @parametrize("width", [1024, 1000])
+    @parametrize("persistent", [True, False])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_online_softmax_all_ninf_piece(self, op, width, persistent):
+        # the peel reduces the scores piece on its own and folds the sink onto
+        # (max, sum). Query row 0 is fully masked: its scores piece is all
+        # -inf and the row is [0, ..., 0, 1] wherever the sink is finite. The
+        # persistent piece is TritonKernel's two-pass (max, then the sum of
+        # exp(x - max)), whose exp(-inf - -inf) made that piece's sum NaN and
+        # the whole row with it; the looped piece carries (-inf, 0) through
+        # online_softmax_combine. The other non-finite classes (a -inf, +inf
+        # or NaN sink, a +inf or NaN score) are NaN rows in eager too
+        H, Q = 6, 64
+
+        def fn(w, sinks, mask):
+            w = w.masked_fill(mask, float("-inf"))
+            x = torch.cat([w, sinks.reshape(1, -1, 1, 1).expand(1, -1, Q, 1)], -1)
+            return getattr(F, op)(x.float(), -1)
+
+        torch.manual_seed(0)
+        w = (torch.randn(1, H, Q, width, device=GPU_TYPE) * 4).to(torch.bfloat16)
+        w[..., 1, 5], w[..., 2, 7] = float("inf"), float("nan")
+        sinks = torch.randn(H, device=GPU_TYPE).to(torch.bfloat16)
+        sinks[0], sinks[1], sinks[2] = float("-inf"), float("inf"), float("nan")
+        mask = torch.rand(Q, width, device=GPU_TYPE) < 0.3
+        mask[0], mask[1, 5], mask[2, 7] = True, False, False
+        ref = fn(w, sinks, mask)
+        self.assertTrue(ref[0, 0, 0].isnan().all())
+        self.assertFalse(ref[0, 3:, 0].isnan().any())
+        self.assertTrue(ref[0, 3:, 1:3].isnan().all())
+        self.assertFalse(ref[0, 3:, 3:].isnan().any())
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.persistent_reductions": persistent}):
+            out, codes = run_and_get_code(torch.compile(fn), w, sinks, mask)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        kind = "persistent_reduction" if persistent else "reduction"
+        self.assertEqual(codes[0].count(f"@triton_heuristics.{kind}("), 1)
+        self.assertIn("online_softmax_combine(", codes[0])
+        self.assertEqual(out.isnan(), ref.isnan())
+        self.assertEqual(out, ref, rtol=1e-4, atol=1e-5)
+
+    @parametrize("persistent", [True, False])
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_online_softmax_all_ninf_piece_additive(self, persistent):
+        # the default mode takes the same peel when the consumer drops the
+        # sink column (the weird catalog's A_sink_softmax)
+        H, Q, S = 4, 64, 2048
+
+        def fn(scores, sinks):
+            x = torch.cat([scores, sinks.reshape(1, -1, 1, 1).expand(1, -1, Q, 1)], -1)
+            return torch.softmax(x.float(), -1)[..., :-1].to(scores.dtype)
+
+        torch.manual_seed(0)
+        scores = torch.randn(1, H, Q, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        scores[:, :, 0] = float("-inf")
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = fn(scores, sinks)
+        self.assertEqual(ref[:, :, 0].abs().max().item(), 0.0)
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.persistent_reductions": persistent}):
+            out, codes = run_and_get_code(torch.compile(fn), scores, sinks)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        self.assertIn("online_softmax_combine(", codes[0])
+        self.assertEqual(out.isnan(), ref.isnan())
+        self.assertEqual(out, ref, rtol=1e-2, atol=1e-4)
+
     def test_carry_across_a_nested_loop_declines(self):
         # visformer's channel statistics (MOD_TILING.md 5b): two reductions of
         # one channels-last tensor with different reduce sets fused into one
