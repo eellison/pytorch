@@ -435,6 +435,34 @@ def no_block1_loop(
     return out
 
 
+def chunk_is_structural(
+    kernel: Kernel,
+    real: Realization,
+    prog: Program,
+    src: str,
+    members: list[Member],
+    device: Any,
+) -> list[str]:
+    """A split move's chunked grid dim runs the chunk the structure split the
+    rows at. Over symbolic rows hinted below a chunk the realization pins the
+    grid's chunk to the hint, and fusion.select re-makes the candidate at
+    that chunk; a plan lowered without that step rebuilds a recomputed
+    producer's row from the structure's digits at the pinned chunk, which is
+    another row at every size but the hint."""
+    chunks = [int(g.chunk) for g in real.grid if g.chunk is not None]
+    out = []
+    for name, pos in kernel.split:
+        m = kernel.by_name[name]
+        atoms = m.atoms_of(m.vars[pos]) if m.vars[pos] in m.var_splits else []
+        if len(atoms) != 2 or atoms[0] not in kernel.finalize or not chunks:
+            continue
+        if int(kernel.sizes[atoms[1]]) not in chunks:
+            out.append(
+                f"{name} rows split at {kernel.sizes[atoms[1]]}, grid chunk {chunks}"
+            )
+    return out
+
+
 # the checks that read the realization alone, run before lowering and emission
 REALIZATION_CHECKS = (
     "blocks_pow2",
@@ -451,6 +479,7 @@ CHECKS: list[tuple[str, Any, bool]] = [
     ("aranges_pow2", aranges_pow2, True),
     ("symbols_bound", symbols_bound, True),
     ("storage_consistent", storage_consistent, True),
+    ("chunk_is_structural", chunk_is_structural, True),
     ("grid_not_collapsed", grid_not_collapsed, False),
     ("coalesced", coalesced, False),
     ("no_block1_loop", no_block1_loop, False),

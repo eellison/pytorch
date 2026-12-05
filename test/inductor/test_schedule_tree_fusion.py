@@ -27,6 +27,7 @@ from torch._inductor.schedule_tree import (
     configs,
     cost,
     fusion,
+    invariants,
     loopir,
     realization,
     structure,
@@ -3479,6 +3480,60 @@ class TestScheduleTreeFusion(TestCase):
             for n in (16000, 100):  # ragged, and fewer rows than one chunk
                 alt = (args[0][:n], args[1])
                 self._close(cfn(*alt), t6_rms_col(*alt), dict(rtol=1e-3, atol=1e-2))
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_PREFER": "split"})
+    @parametrize("remade", [True, False])
+    def test_split_chunk_under_a_small_row_hint(self, remade):
+        # dynamic rows compiled at 4, under the split move's chunk of 16: the
+        # realization pins the grid's chunk to the hint and select re-makes
+        # the candidate split at 4, so the recomputed producer's row is the
+        # grid index at every size. remade=False is the negative control:
+        # select keeps the candidate as realized (rows split at 16, grid
+        # chunk 4), where the recompute read row 16*((r//4) % n) + r % 4 for
+        # row r; the chunk_is_structural invariant declines that plan
+        def fn(x, w):
+            y = x * w
+            return y, (y[:, 0::2] + y[:, 1::2]).sum(0)
+
+        def args(rows):
+            return [torch.randn(*s, device=GPU_TYPE) for s in ((rows, 64), (64,))]
+
+        def only(members, orig=fusion.propose):
+            return [c for c in orig(members) if c.kind == "grid_reduce" and c.split]
+
+        def as_realized(*a, orig=fusion.select, **k):
+            scored, text = orig(*a, **k)
+            return [(real, real, rz, net) for _, real, rz, net in scored], text
+
+        x, w = args(4)
+        torch._dynamo.mark_dynamic(x, 0)
+        seen = len(invariants.records)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(fusion, "propose", only))
+            stack.enter_context(mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0))
+            if not remade:
+                stack.enter_context(mock.patch.object(fusion, "select", as_realized))
+            patch = {"triton.mix_order_reduction": False, "split_reductions": False}
+            patch["triton.schedule_tree_mode"] = "take_all"
+            stack.enter_context(inductor_config.patch(patch))
+            fusion.shadow_log.clear()
+            cfn = torch.compile(fn, fullgraph=True)
+            self._close(cfn(x, w), fn(x, w), dict(rtol=1e-4, atol=1e-4))
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            new = invariants.records[seen:]
+            declines = [r for r in new if r[1] == "chunk_is_structural"]
+            if remade:
+                moves = [m for r in fused for m in r.moves]
+                self.assertTrue(any(m.startswith("recompute:") for m in moves), moves)
+                self.assertTrue(any("(split 4)" in r.estimate for r in fused))
+                self.assertFalse(declines)
+            else:
+                self.assertFalse(fused)
+                self.assertTrue(declines and all(r[3] for r in declines), declines)
+            for rows in (5, 16, 17, 40, 100):
+                alt = args(rows)
+                self._close(cfn(*alt), fn(*alt), dict(rtol=1e-4, atol=1e-4))
 
     def test_node_form_refreshes_the_finalize_container(self):
         # ig_stories_tray 003 under the wave-time predicate: the node form
