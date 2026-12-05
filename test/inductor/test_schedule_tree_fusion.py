@@ -7712,7 +7712,8 @@ class TestScheduleTreeLegality(TestCase):
         # output; a second output is read back by a third pass. Rule: the
         # first load of a re-read address evict_last, its last load
         # evict_first, a never-re-read store above the L2 streams, the
-        # read-back one does not, a once-loaded address carries nothing
+        # read-back one does not; a buffer loaded once is a streamed input
+        # (evict_first) in a program with body dims, nothing in a pointwise one
         from torch._inductor.schedule_tree.loopir import (
             derive_cache_hints,
             Dim,
@@ -7781,6 +7782,19 @@ class TestScheduleTreeLegality(TestCase):
             ("evict_last", None, "evict_last"),
         )
         del prog.body[-2:]
+        # a buffer loaded once at an address that moves along the body's d:
+        # nothing returns to its lines (TritonKernel's rule for the only load
+        # of a buffer in a reduction); with d on the grid (a pointwise
+        # program) the same load carries nothing
+        lone = Load(y, addr, None, 0.0, Value(14))
+        prog.body.append(Loop(d, body=[lone]))
+        derive_cache_hints(prog, 50 * 2**20)
+        self.assertEqual(lone.eviction, "evict_first")
+        grid = [GridDim(r), GridDim(d)]
+        poi = Program("q", [r, d], [y], indices=[ixr, ixd], body=[lone], grid=grid)
+        derive_cache_hints(poi, 50 * 2**20)
+        self.assertIsNone(lone.eviction)
+        prog.body.pop()
         # a sibling nest's dim the address does not move along (the MLA
         # indexer's weight loads beside the row's second nest): read again
         # along it, evict_last, whether the load sits in a loop or not
