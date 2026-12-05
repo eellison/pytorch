@@ -327,10 +327,14 @@ def _mla_args(rot, dtype=torch.float32):
 class TestScheduleTreeFusion(TestCase):
     def setUp(self):
         super().setUp()
+        # caches off: a test recompiles one graph under a mocked timer, an env
+        # var or a GUARDS patch that is no part of the FX graph cache key; a
+        # cache hit skips the planner and the shadow log stays empty
         ctx = inductor_config.patch(
             {
                 "triton.schedule_tree_fusion": True,
                 "triton.schedule_tree_shadow_log": True,
+                "force_disable_caches": True,
             }
         )
         ctx.__enter__()
