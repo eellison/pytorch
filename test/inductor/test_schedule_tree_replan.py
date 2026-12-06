@@ -23,6 +23,7 @@ from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 
 ADDITIVE = {
     "triton.schedule_tree_fusion": True,
+    "triton.schedule_tree_strict": True,
     "triton.schedule_tree_mode": "additive",
     "force_disable_caches": True,
 }

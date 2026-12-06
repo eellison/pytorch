@@ -1,12 +1,16 @@
 # Owner(s): ["module: inductor"]
 
 import ast
+import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
 import gc
+import hashlib
 import importlib
 import inspect
 import itertools
+import json
 import logging
 import math
 import os
@@ -15,6 +19,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import traceback
 import types
 import unittest
 from unittest import mock
@@ -22,14 +27,22 @@ from unittest import mock
 import sympy
 
 import torch
+import torch._functorch.config
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+from torch._dynamo.exc import ShortenTraceback, SkipFrame
 from torch._dynamo.source import ConstantSource
-from torch._inductor import metrics
+from torch._dynamo.utils import counters
+from torch._inductor import compile_fx, metrics
+from torch._inductor.async_compile import AsyncCompile, CompiledTritonKernels
 from torch._inductor.codecache import _load_triton_kernel_from_source, code_hash
+from torch._inductor.graph import GraphLowering
+from torch._inductor.output_code import MockFXGraphCacheOutput
 from torch._inductor.schedule_tree import (
     configs,
     cost,
+    fallback,
     fusion,
     loopir,
     realization,
@@ -56,7 +69,12 @@ from torch._inductor.schedule_tree.structure import (
 from torch._inductor.scheduler import FusedSchedulerNode, Scheduler, SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import Placeholder, run_and_get_code as _run_and_get_code
+from torch._inductor.triton_bundler import TritonBundler
+from torch._inductor.utils import (
+    fresh_cache,
+    Placeholder,
+    run_and_get_code as _run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
@@ -415,6 +433,7 @@ class TestScheduleTreeFusion(TestCase):
         ctx = inductor_config.patch(
             {
                 "triton.schedule_tree_fusion": True,
+                "triton.schedule_tree_strict": True,
                 "triton.schedule_tree_shadow_log": True,
                 "force_disable_caches": True,
             }
@@ -15343,6 +15362,582 @@ class TestInvariants(TestCase):
             self.assertEqual(
                 [r[3] for r in invariants.records], [True, True, False, True, True]
             )
+
+
+def _leak_graph(x, acc, v):
+    # blocks of 16 scaled by their amax: the tree planner's kernel, between a
+    # pointwise kernel and two reductions that both lowerings emit with one
+    # text; an in-place update of an input
+    z = torch.sin(v) * 2
+    M, N = x.shape
+    b = x.float().view(M, N // 16, 16)
+    s = (b.abs().amax(-1, keepdim=True) / 6.0).to(E4)
+    q = (b / s.float().clamp(min=1e-12)).clamp(-6, 6)
+    code = (q.abs() * 2).round().clamp(max=7).to(torch.uint8)
+    code = code | ((q < 0).to(torch.uint8) << 3)
+    code = code.view(M, N // 2, 2)
+    acc.add_(s.view(M, N // 16).float().sum(0))
+    return z, code[..., 0] | (code[..., 1] << 4), s.view(M, N // 16)
+
+
+def _leak_args(rows):
+    torch.manual_seed(0)
+    x = torch.randn(rows, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x, 0)
+    return x, torch.zeros(64, device=GPU_TYPE), torch.randn(77, device=GPU_TYPE)
+
+
+class _TraceSink(logging.Handler):
+    """The (metadata, payload) of every trace_structured record while attached."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append((record.metadata, getattr(record, "payload", None)))
+
+    def artifacts(self, name):
+        named = [(m["artifact"], p) for m, p in self.records if "artifact" in m]
+        return [json.loads(p) for a, p in named if a["name"] == name]
+
+
+class TestScheduleTreeFallback(TestCase):
+    """config.triton.schedule_tree_strict off (suites and gates run it on): a
+    lowering that raises with the planner on is run again with it off."""
+
+    def setUp(self):
+        super().setUp()
+        flags = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_strict": False,
+        }
+        ctx = inductor_config.patch(flags)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.sink = _TraceSink()
+        trace_log = logging.getLogger("torch.__trace")
+        trace_log.addHandler(self.sink)
+        self.addCleanup(trace_log.removeHandler, self.sink)
+
+    def _fallbacks(self):
+        return counters["inductor"][fallback.FALLBACK_COUNTER]
+
+    def _lowering(self, raises):
+        """A lowering block that leaves behind what a real one does: kernel
+        counts, a counter, a bundler entry, and with the planner on a tree
+        kernel whose future failed. `raises`: planner flag -> the error of the
+        calls made under it. Returns the block and its list of calls (planner
+        flag, futures in the table at entry)."""
+        calls = []
+        CompiledTritonKernels.cache_clear()
+        failed = concurrent.futures.Future()
+        failed.set_exception(RuntimeError("ptxas"))
+
+        def lower():
+            tree = inductor_config.triton.schedule_tree_fusion
+            calls.append((tree, len(CompiledTritonKernels._cache)))
+            n = 3 if tree else 5
+            metrics.generated_kernel_count += n
+            metrics.nodes_num_elem.extend([(None, n)] * n)
+            counters["inductor"]["some_count"] += n
+            TritonBundler._entries.append(f"entry tree={tree}")
+            TritonBundler._static_autotuners.append(f"autotuner tree={tree}")
+            if tree:
+                CompiledTritonKernels._cache["tree kernel"] = failed
+                fallback.note_tree_kernel("triton_tree_0", "the text", ["op0", "op1"])
+            if tree in raises:
+                raise raises[tree]
+            return MockFXGraphCacheOutput()
+
+        return lower, calls
+
+    def _earlier_compiles(self):
+        """Counts of compiles before the one under test: a restore that zeroed
+        would lose them."""
+        self.addCleanup(metrics.reset)
+        self.addCleanup(CompiledTritonKernels.cache_clear)
+        for name in ("_entries", "_static_autotuners"):
+            patch = mock.patch.object(TritonBundler, name, ["earlier"])
+            patch.__enter__()
+            self.addCleanup(patch.__exit__, None, None, None)
+        metrics.generated_kernel_count = 7
+        metrics.nodes_num_elem.append((None, 7))
+        counters["inductor"]["some_count"] = 7
+
+    def test_fallback_retries_with_the_planner_off_from_the_state_before(self):
+        self._earlier_compiles()
+        lower, calls = self._lowering(
+            {True: RuntimeError("no config compiles\nline 2")}
+        )
+        fallback.note_tree_kernel("triton_stale_9", "of an earlier lowering", ["op9"])
+        out = fallback.lower_with_fallback(lower)
+        # the retry starts with no future of the failed attempt in the table
+        self.assertEqual(calls, [(True, 0), (False, 0)])
+        self.assertTrue(inductor_config.triton.schedule_tree_fusion)
+        self.assertTrue(out._schedule_tree_fallback)
+        # earlier compiles + the retry; nothing of the failed attempt
+        self.assertEqual(metrics.generated_kernel_count, 7 + 5)
+        self.assertEqual(metrics.nodes_num_elem, [(None, 7)] + [(None, 5)] * 5)
+        self.assertEqual(TritonBundler._entries, ["earlier", "entry tree=False"])
+        self.assertEqual(
+            TritonBundler._static_autotuners, ["earlier", "autotuner tree=False"]
+        )
+        want = {"some_count": 7 + 5, fallback.FALLBACK_COUNTER: 1}
+        self.assertEqual(dict(counters["inductor"]), want)
+        # the record: the first line of the error, and the tree kernels of
+        # the failed attempt only, text digest -> decision id
+        digest = hashlib.sha256(b"the text").hexdigest()[:16]
+        kernel = {"name": "triton_tree_0", "digest": digest, "region": ["op0", "op1"]}
+        want = {
+            "error": "RuntimeError: no config compiles",
+            "last_line": "line 2",
+            "tree_kernels": [kernel],
+        }
+        self.assertEqual(self.sink.artifacts("schedule_tree_fallback"), [want])
+
+    def test_fallback_counter_survives_a_restore(self):
+        # a fallback counted while the failed attempt ran (a compile inside
+        # the lowering) is not taken back with the attempt's other counts
+        self._earlier_compiles()
+        inner, _ = self._lowering({True: RuntimeError("inner")})
+        lower, _ = self._lowering({True: RuntimeError("outer")})
+
+        def outer():
+            if inductor_config.triton.schedule_tree_fusion:
+                fallback.lower_with_fallback(inner)
+            return lower()
+
+        fallback.lower_with_fallback(outer)
+        self.assertEqual(self._fallbacks(), 2)
+        self.assertEqual(counters["inductor"]["some_count"], 7 + 5)
+        errors = [r["error"] for r in self.sink.artifacts("schedule_tree_fallback")]
+        self.assertEqual(errors, ["RuntimeError: inner", "RuntimeError: outer"])
+
+    def test_fallback_strict_raises_the_first_error_untouched(self):
+        self._earlier_compiles()
+        error = RuntimeError("no config compiles")
+        lower, calls = self._lowering({True: error})
+        with (
+            inductor_config.patch({"triton.schedule_tree_strict": True}),
+            mock.patch.object(fallback._Snapshot, "take") as take,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            fallback.lower_with_fallback(lower)
+        self.assertIs(raised.exception, error)
+        self.assertIsNone(error.__cause__)
+        self.assertEqual(calls, [(True, 0)])
+        take.assert_not_called()
+        self.assertEqual(self._fallbacks(), 0)
+        self.assertEqual(self.sink.artifacts("schedule_tree_fallback"), [])
+
+    def test_fallback_retry_also_fails_raises_it_chained_and_counts_nothing(self):
+        self._earlier_compiles()
+        first, second = RuntimeError("no config compiles"), ValueError("off too")
+        lower, calls = self._lowering({True: first, False: second})
+        with (
+            self.assertLogs(fallback.log, level="ERROR") as logs,
+            self.assertRaises(ValueError) as raised,
+        ):
+            fallback.lower_with_fallback(lower)
+        self.assertIs(raised.exception, second)
+        self.assertIs(second.__cause__, first)
+        # the first error is logged with its traceback: InductorError keeps
+        # only the error it wraps
+        self.assertEqual([r.exc_info[1] for r in logs.records], [first])
+        self.assertEqual(calls, [(True, 0), (False, 0)])
+        self.assertEqual(self._fallbacks(), 0)
+        self.assertEqual(self.sink.artifacts("schedule_tree_fallback"), [])
+
+    def test_fallback_lets_compiler_control_flow_and_cancellation_through(self):
+        self._earlier_compiles()
+        passing = (
+            SkipFrame("skip"),
+            ShortenTraceback("shorten", first_useful_frame=None),
+            KeyboardInterrupt(),
+            # of a compile job (an Exception) and of a task (not one)
+            concurrent.futures.CancelledError(),
+            asyncio.CancelledError(),
+        )
+        for error in passing:
+            with self.subTest(error=type(error).__name__):
+                lower, calls = self._lowering({True: error})
+                with self.assertRaises(type(error)) as raised:
+                    fallback.lower_with_fallback(lower)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(calls, [(True, 0)])
+        # and out of the retry, unchained
+        skip = SkipFrame("skip")
+        lower, calls = self._lowering({True: RuntimeError("x"), False: skip})
+        with self.assertRaises(SkipFrame) as raised:
+            fallback.lower_with_fallback(lower)
+        self.assertIs(raised.exception, skip)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self._fallbacks(), 0)
+
+    def _assert_no_fallback(self, lower, error, mode):
+        # the error names the mode ahead of the first error's own text, and
+        # keeps its traceback
+        try:
+            fallback.lower_with_fallback(lower)
+        except RuntimeError as e:
+            raised, frames = e, traceback.extract_tb(e.__traceback__)
+        self.assertIs(raised.__cause__, error)
+        want = f"schedule_tree: no fallback: {mode}\nRuntimeError: no config compiles"
+        self.assertEqual(str(raised), want)
+        self.assertEqual(frames[-1].name, "lower")
+
+    def test_fallback_not_under_a_bundled_autograd_cache(self):
+        # that cache stores the result whatever it is marked as (it does not
+        # look at the FX graph cache key), so there the first error is raised
+        self._earlier_compiles()
+        modes = (
+            torch._functorch.config.patch(bundled_autograd_cache=True),
+            torch._dynamo.config.patch(caching_precompile=True),
+        )
+        for mode in modes:
+            error = RuntimeError("no config compiles")
+            lower, calls = self._lowering({True: error})
+            reason = "a bundled autograd cache would store the result"
+            with mode:
+                self._assert_no_fallback(lower, error, reason)
+            self.assertEqual(calls, [(True, 0)])
+        self.assertEqual(self._fallbacks(), 0)
+
+    def test_fallback_not_under_aot_runtime_constant_folding(self):
+        # there the lowering block splits the constant graph off the graph
+        # module in place: a second call would find the constants folded
+        self._earlier_compiles()
+        error = RuntimeError("no config compiles")
+        lower, calls = self._lowering({True: error})
+        folding = inductor_config.patch(
+            {"aot_inductor.use_runtime_constant_folding": True}
+        )
+        reason = "runtime constant folding splits the graph in place"
+        with V.set_aot_compilation(True), folding:
+            self._assert_no_fallback(lower, error, reason)
+        self.assertEqual(calls, [(True, 0)])
+        self.assertEqual(self._fallbacks(), 0)
+        # control flow is not wrapped
+        lower, _ = self._lowering({True: SkipFrame("skip")})
+        with V.set_aot_compilation(True), folding, self.assertRaises(SkipFrame):
+            fallback.lower_with_fallback(lower)
+        # either alone falls back
+        for ctx in (V.set_aot_compilation(True), folding):
+            lower, calls = self._lowering({True: error})
+            with ctx:
+                fallback.lower_with_fallback(lower)
+            self.assertEqual(len(calls), 2)
+
+    # ---- through the compiler, on a device
+
+    def _leg(self, tree, clear=True):
+        """_leak_graph compiled from a cold state with the caches on and more
+        than one compile worker, run at a second row count, then compiled
+        again from a cold Dynamo. tree: the planner on with the text of every
+        tree kernel broken where it is emitted, so its compile job fails in
+        the pool after the wrapper was generated. clear=False takes the
+        future-table clear out of the fallback."""
+        torch._dynamo.reset()
+        metrics.reset()
+        counters.clear()
+        leg = types.SimpleNamespace(shape_envs=[], table=[])
+        compile_graph = compile_fx.fx_codegen_and_compile
+
+        def compile_and_read_shape_env(*args, **kwargs):
+            out = compile_graph(*args, **kwargs)
+            env = torch._guards.TracingContext.get().fake_mode.shape_env
+            state = {
+                "guards": [f"{g.expr} {g.sloc}" for g in env.guards],
+                "replacements": {str(k): str(v) for k, v in env.replacements.items()},
+                "ranges": {str(k): str(v) for k, v in env.var_to_range.items()},
+                "deferred": {
+                    str(k): [str(r.expr) for r in v]
+                    for k, v in env.deferred_runtime_asserts.items()
+                },
+            }
+            leg.shape_envs.append(state)
+            return out
+
+        class Table:
+            @staticmethod
+            def cache_clear():
+                futures = [f.future for f in CompiledTritonKernels._cache.values()]
+                failed = sum(f.done() and f.exception() is not None for f in futures)
+                pending = sum(not f.done() for f in futures)
+                if clear:
+                    CompiledTritonKernels.cache_clear()
+                left = len(CompiledTritonKernels._cache)
+                leg.table.append((len(futures), failed, pending > 0, left))
+
+        emit = fusion._emit
+
+        def broken(snodes, plan, *args, **kwargs):
+            self.assertIn("tl.store(", plan.src)
+            plan.src = plan.src.replace("tl.store(", "tl.no_such_store(", 1)
+            return emit(snodes, plan, *args, **kwargs)
+
+        flags = {
+            "triton.schedule_tree_fusion": tree,
+            "force_disable_caches": False,
+            "fx_graph_cache": True,
+            # the kernels compile in the pool whatever the suite's thread cap is
+            "compile_threads": max(4, inductor_config.compile_threads),
+        }
+        moved = ("fxgraph_cache_hit", "fxgraph_cache_miss", fallback.FALLBACK_COUNTER)
+
+        def cache_counts():
+            hits = {k: counters["inductor"][k] for k in moved}
+            return {
+                **hits,
+                "autograd_cache_hit": counters["aot_autograd"]["autograd_cache_hit"],
+            }
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(fresh_cache())
+            stack.enter_context(inductor_config.patch(flags))
+            self.assertTrue(AsyncCompile.wait_process_pool_ready())
+            # TORCHINDUCTOR_FORCE_DISABLE_CACHES (the suite's env) wins over
+            # a patch: the leg's caches are its own, so it is taken off
+            forced = torch.compiler.config._config["force_disable_caches"]
+            stack.enter_context(mock.patch.object(forced, "env_value_force", False))
+            spy = mock.patch.object(
+                compile_fx, "fx_codegen_and_compile", compile_and_read_shape_env
+            )
+            stack.enter_context(spy)
+            stack.enter_context(
+                mock.patch.object(fallback, "CompiledTritonKernels", Table)
+            )
+            stack.enter_context(
+                mock.patch.object(fusion, "_emit", broken if tree else emit)
+            )
+            args, eager_args = _leak_args(512), _leak_args(512)
+            eager = _leak_graph(*eager_args)
+            compiled = torch.compile(_leak_graph)
+            out, codes = run_and_get_code(compiled, *args)
+            # against eager the pointwise output and the in-place update of
+            # the second input; a rounded output differs from eager at ties
+            # and is compared between the legs
+            self.assertEqual(out[0], eager[0], rtol=1e-5, atol=1e-5)
+            self.assertEqual(args[1], eager_args[1], rtol=0.05, atol=0)
+            leg.outs = [o.float() for o in out]
+            leg.acc = args[1]
+            # the AOT id counts the process's graphs
+            leg.codes = [re.sub(r"(?m)^# AOT ID: .*\n", "", c) for c in codes]
+            leg.kernels = metrics.generated_kernel_count
+            leg.inductor = dict(counters["inductor"])
+            leg.saved = counters["aot_autograd"]["autograd_cache_saved"]
+            leg.left = len(CompiledTritonKernels._cache)
+            entries = _debug_get_cache_entry_list(_leak_graph.__code__)
+            leg.guards = [l for e in entries for l in str(e.guard_manager).splitlines()]
+            # a second row count: served by the compiled code
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                leg.outs += [o.float() for o in compiled(*_leak_args(256))]
+            # the same graph from a cold Dynamo: what a cache holds, it serves
+            torch._dynamo.reset()
+            before = cache_counts()
+            again = torch.compile(_leak_graph)(*_leak_args(512))
+            leg.outs += [o.float() for o in again]
+            leg.again = {k: v - before[k] for k, v in cache_counts().items()}
+        return leg
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_leaves_what_a_planner_off_compile_leaves(self):
+        """The leak test of record: a dynamic-shape graph with an in-place
+        update, a failed and two unconsumed kernel futures in the table when
+        the planner-on attempt fails, the FX graph cache on; against a
+        planner-off compile of the same graph from the same cold state."""
+        off = self._leg(tree=False)
+        fell = self._leg(tree=True)
+        # the planner-on attempt generated its wrapper: one tree kernel, and
+        # three kernels whose names and texts the planner-off lowering has too
+        self.assertEqual((len(off.codes), len(fell.codes)), (1, 2))
+        tree_names = set(kernel_names(fell.codes[:1])) - set(kernel_names(off.codes))
+        self.assertEqual(len(tree_names), 1, tree_names)
+        self.assertEqual(
+            len(set(kernel_names(fell.codes[:1])) & set(kernel_names(off.codes))), 3
+        )
+        self.assertEqual(off.table, [])
+        # (b) when the attempt failed the table held three futures, the tree
+        # kernel's failed and others still pending; the retry starts with none.
+        # The second entry is the cold second invocation's fallback
+        self.assertEqual(fell.table[0], (3, 1, True, 0))
+        rest = [(n, bad, left) for n, bad, _, left in fell.table[1:]]
+        self.assertEqual(rest, [(3, 1, 0)])
+        self.assertEqual((off.left, fell.left), (0, 0))
+        # equal generated code, wrapper and kernels, and what it computes
+        # (the sum into the second input is in the order of the tuned config)
+        self.assertEqual(fell.codes[1], off.codes[0])
+        self.assertEqual(len(off.outs), 9)
+        self.assertEqual(fell.outs, off.outs, rtol=0, atol=0)
+        self.assertEqual(fell.acc, off.acc, rtol=1e-5, atol=0)
+        # (c) equal kernel counts and counters, bar the fallback counter: the
+        # compile-pool counts are those of a compile that reused no future
+        self.assertEqual(fell.kernels, off.kernels)
+        self.assertEqual(fell.inductor, {**off.inductor, fallback.FALLBACK_COUNTER: 1})
+        self.assertGreater(off.inductor["async_compile_cache_miss"], 0)
+        # (a) the ShapeEnv: equal replacements, ranges and deferred asserts.
+        # A guard is not taken back: the guards are the planner-off compile's
+        # plus index-width bounds of kernels the failed attempt lowered, so
+        # the code is valid on no size the planner-off compile's is not
+        env, off_env = fell.shape_envs[-1], off.shape_envs[-1]
+        for part in ("replacements", "ranges", "deferred"):
+            self.assertEqual(env[part], off_env[part], part)
+        self.assertTrue(off_env["guards"])
+        self.assertEqual([g for g in off_env["guards"] if g not in env["guards"]], [])
+        added = [g for g in env["guards"] if g not in off_env["guards"]]
+        self.assertGreater(len(added), 0)
+        for guard in added:
+            self.assertRegex(guard, r" <= 2147483647 .*in can_use_32bit_indexing\)$")
+        # the same in Dynamo's guards
+        self.assertEqual([l for l in off.guards if l not in fell.guards], [])
+        dynamo_added = [l for l in fell.guards if l not in off.guards]
+        self.assertEqual(len(dynamo_added), len(added), dynamo_added)
+        for guard in dynamo_added:
+            self.assertRegex(guard, r" <= 2147483647 .*in can_use_32bit_indexing\)")
+        # (d) the planner-off compile was saved and a cold second invocation
+        # is served by a cache; the fallback was not saved, compiles again
+        # and is counted again
+        self.assertEqual((off.saved, fell.saved), (1, 0))
+        self.assertEqual(
+            off.again["autograd_cache_hit"] + off.again["fxgraph_cache_hit"], 2
+        )
+        self.assertEqual(off.again[fallback.FALLBACK_COUNTER], 0)
+        want = {
+            "fxgraph_cache_hit": 0,
+            "fxgraph_cache_miss": 1,
+            "autograd_cache_hit": 0,
+            fallback.FALLBACK_COUNTER: 1,
+        }
+        self.assertEqual(fell.again, want)
+        self.assertEqual(len(self.sink.artifacts("schedule_tree_fallback")), 2)
+        # an unrelated later compile, the planner on: its tree kernels ship
+        # (take_all: the default mode takes no tree kernel for rms_sum)
+        args = (
+            torch.rand(30000, 512, device=GPU_TYPE) + 0.5,
+            torch.rand(512, device=GPU_TYPE),
+        )
+        later = {"force_disable_caches": True, "triton.schedule_tree_mode": "take_all"}
+        with inductor_config.patch(later):
+            out = torch.compile(rms_sum)(*args)
+        self.assertEqual(out, rms_sum(*args), rtol=1e-3, atol=1e-3)
+        self.assertGreater(len(fallback.tree_kernels), 0)
+        self.assertEqual(self._fallbacks(), 2)
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_without_the_clear_is_served_the_failed_attempts_futures(self):
+        """The fail-before leg of the leak test: with the clear of the future
+        table taken out of the fallback, the retry starts with the failed
+        future of the tree kernel in the table and is served the futures of
+        the failed attempt for the two texts it shares with it."""
+        off = self._leg(tree=False)
+        fell = self._leg(tree=True, clear=False)
+        self.assertEqual(fell.table[0], (3, 1, True, 3))
+        hits = "async_compile_cache_hit"
+        self.assertEqual(fell.inductor[hits], off.inductor[hits] + 2)
+        self.assertEqual(fell.codes[1], off.codes[0])
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_record_names_the_tree_kernel_without_the_shadow_log(self):
+        texts = []
+        emit = fusion._emit
+
+        def broken(snodes, plan, *a, **kw):
+            plan.src = plan.src.replace("tl.store(", "tl.no_such_store(", 1)
+            texts.append((plan.src, [s.get_name() for s in snodes]))
+            return emit(snodes, plan, *a, **kw)
+
+        flags = {"triton.schedule_tree_shadow_log": False, "force_disable_caches": True}
+        with inductor_config.patch(flags), mock.patch.object(fusion, "_emit", broken):
+            _, codes = run_and_get_code(torch.compile(_leak_graph), *_leak_args(512))
+        self.assertEqual(self._fallbacks(), 1)
+        [(text, region)] = texts
+        [record] = self.sink.artifacts("schedule_tree_fallback")
+        self.assertIn("no_such_store", record["last_line"])
+        [kernel] = record["tree_kernels"]
+        self.assertIn(kernel["name"], kernel_names(codes[:1]))
+        self.assertNotIn(kernel["name"], kernel_names(codes[1:]))
+        self.assertEqual(
+            kernel["digest"], hashlib.sha256(text.encode()).hexdigest()[:16]
+        )
+        self.assertEqual(kernel["region"], region)
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_strict_raises_through_the_compiler(self):
+        emit = fusion._emit
+
+        def broken(snodes, plan, *a, **kw):
+            plan.src = plan.src.replace("tl.store(", "tl.no_such_store(", 1)
+            return emit(snodes, plan, *a, **kw)
+
+        flags = {"triton.schedule_tree_strict": True, "force_disable_caches": True}
+        with inductor_config.patch(flags), mock.patch.object(fusion, "_emit", broken):
+            with self.assertRaisesRegex(Exception, "no_such_store"):
+                torch.compile(_leak_graph)(*_leak_args(512))
+        self.assertEqual(self._fallbacks(), 0)
+        self.assertEqual(self.sink.artifacts("schedule_tree_fallback"), [])
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_planner_off_never_enters_the_helper(self):
+        args = (
+            torch.rand(3000, 512, device=GPU_TYPE) + 0.5,
+            torch.rand(512, device=GPU_TYPE),
+        )
+        flags = {"triton.schedule_tree_fusion": False, "force_disable_caches": True}
+        entered = AssertionError("the planner is off")
+        with inductor_config.patch(flags):
+            with mock.patch.object(
+                fallback, "lower_with_fallback", side_effect=entered
+            ):
+                out = torch.compile(rms_sum)(*args)
+        self.assertEqual(out, rms_sum(*args), rtol=1e-3, atol=1e-3)
+        # and the control: with the planner on the compile goes through it
+        torch._dynamo.reset()
+        with inductor_config.patch({"force_disable_caches": True}):
+            with mock.patch.object(
+                fallback, "lower_with_fallback", side_effect=entered
+            ):
+                with self.assertRaisesRegex(Exception, "the planner is off"):
+                    torch.compile(rms_sum)(*args)
+
+    @unittest.skipUnless(HAS_GPU, "compiles Triton kernels")
+    def test_fallback_aot_compile(self):
+        """The AOT branch of the lowering block: the main graph's lowering
+        fails with the planner on and the retry builds the package."""
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.rand(512, device=GPU_TYPE))
+
+            def forward(self, x):
+                return rms_sum(x, self.w)
+
+        model, x = Model(), torch.rand(3000, 512, device=GPU_TYPE) + 0.5
+        lowered = []
+        codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def failing(graph):
+            lowered.append(inductor_config.triton.schedule_tree_fusion)
+            if lowered[-1]:
+                raise RuntimeError("no config compiles")
+            return codegen(graph)
+
+        patch = mock.patch.object(GraphLowering, "codegen_with_cpp_wrapper", failing)
+        with patch, tempfile.TemporaryDirectory() as d:
+            program = torch.export.export(model, (x,))
+            path = os.path.join(d, "model.pt2")
+            torch._inductor.aoti_compile_and_package(program, package_path=path)
+            self.assertEqual(lowered, [True, False])
+            self.assertEqual(self._fallbacks(), 1)
+            try:
+                loaded = torch._inductor.aoti_load_package(path)
+            except RuntimeError as e:
+                if "Error in dlopen" not in str(e):
+                    raise
+                self.skipTest(f"the built package does not load on this host: {e}")
+            out = loaded(x)
+        self.assertEqual(out, model(x), rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":

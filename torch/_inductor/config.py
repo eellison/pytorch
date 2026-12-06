@@ -2470,6 +2470,13 @@ class triton:
     schedule_tree_fusion: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_FUSION", "0") == "1"
     )
+    # A lowering that raises with the planner on is run again with it off
+    # (counted in counters["inductor"]["schedule_tree_fallbacks"] and never
+    # written to a cache). Strict raises the first error instead: suites and
+    # gates run strict.
+    schedule_tree_strict: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_STRICT", "0") == "1"
+    )
     # Shadow-evaluation modes. "additive": the post-pass only fuses pairs the
     # regular fuser kept apart. "replace": no post-pass; the regular fuser's
     # grouping is kept and every eligible Triton pointwise/reduction kernel is

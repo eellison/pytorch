@@ -474,6 +474,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         fusion.shadow_log.clear()
         patch = {
             "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_strict": True,
             "triton.schedule_tree_mode": "additive",
             "triton.schedule_tree_shadow_log": True,
         }

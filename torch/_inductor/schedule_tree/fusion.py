@@ -46,7 +46,7 @@ from ..scheduler import (
 )
 from ..utils import Placeholder, sympy_product
 from ..virtualized import V
-from . import cost, invariants
+from . import cost, fallback, invariants
 from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
@@ -5319,6 +5319,7 @@ def _emit(
     metrics.generated_kernel_count += 1
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
+    fallback.note_tree_kernel(kernel_name, plan.src, [s.get_name() for s in snodes])
     record_shadow(
         lambda: _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
     )

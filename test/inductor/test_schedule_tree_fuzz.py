@@ -643,7 +643,10 @@ def compile_run(src, inputs, mode):
     torch._dynamo.reset()
     fusion.shadow_log.clear()
     invariants.records.clear()
-    patch = {"triton.schedule_tree_fusion": mode != "off"}
+    patch = {
+        "triton.schedule_tree_fusion": mode != "off",
+        "triton.schedule_tree_strict": True,
+    }
     if mode != "off":
         patch["triton.schedule_tree_mode"] = mode
         patch["triton.schedule_tree_shadow_log"] = True  # the spellings taken

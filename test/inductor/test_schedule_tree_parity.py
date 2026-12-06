@@ -1189,6 +1189,7 @@ class TestScheduleTreeParity(TestCase):
             {
                 "triton.unique_kernel_names": True,
                 "triton.schedule_tree_fusion": on,
+                "triton.schedule_tree_strict": True,
                 "triton.schedule_tree_mode": "replace",
             }
         ):
@@ -2820,7 +2821,8 @@ torch._dynamo.mark_dynamic(pos_table, 0)
 def fn(tok, pos_table, w, b):
     pos = pos_table[torch.arange(128, device=tok.device)]
     return F.layer_norm((tok + pos).float(), (2560,), w, b)
-with cfg.patch({"triton.schedule_tree_fusion": %s, "triton.schedule_tree_mode": "replace"}):
+flags = {"triton.schedule_tree_fusion": %s, "triton.schedule_tree_mode": "replace"}
+with cfg.patch({**flags, "triton.schedule_tree_strict": True}):
     out = torch.compile(fn, fullgraph=True)(tok, pos_table, w, b)
     torch.cuda.synchronize()
 print("NO ASSERT")

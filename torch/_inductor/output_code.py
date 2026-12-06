@@ -107,6 +107,9 @@ class OutputCode:
     _fx_graph_cache_debug_lines: list[str] | None = dataclasses.field(
         default=None, init=False
     )
+    # compiled by the planner-off retry of a failed schedule-tree lowering:
+    # never written to a cache
+    _schedule_tree_fallback: bool = dataclasses.field(default=False, init=False)
 
     # How long it took to compile this OutputCode, end to end
     _time_taken_ns: int | None = dataclasses.field(default=None, init=False)
