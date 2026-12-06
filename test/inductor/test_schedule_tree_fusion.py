@@ -6181,7 +6181,19 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(names), n_kernels, names)
         moves = [m for r in fusion.shadow_log for m in r.moves]
         self.assertEqual(any(m.startswith("piece:") for m in moves), peeled, moves)
-        self._close(out, ref, tol or dict(rtol=1e-2, atol=1e-2))
+        if tol is not None:
+            self._close(out, ref, tol)
+            return codes, moves
+        # as near the fp64 result as eager is: a softmax output is ~1e-3, an
+        # absolute bound above that passes a row shifted by a column
+        ref64 = fn(*[a.double() if a.is_floating_point() else a for a in args])
+        outs = out if isinstance(out, (tuple, list)) else [out]
+        refs = ref if isinstance(ref, (tuple, list)) else [ref]
+        ref64s = ref64 if isinstance(ref64, (tuple, list)) else [ref64]
+        for o, r, r64 in zip(outs, refs, ref64s):
+            err = float((o.double() - r64).abs().max())
+            eager = float((r.double() - r64).abs().max())
+            self.assertLessEqual(err, 8 * eager + 1e-6)
         return codes, moves
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
@@ -6218,6 +6230,76 @@ class TestScheduleTreeFusion(TestCase):
         sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
         _, moves = self._peel_case(fn, (s, sinks))
         self.assertTrue(any("@[0:1, 1:1025]" in m for m in moves), moves)
+
+    @contextlib.contextmanager
+    def _canaries(self, pad=64):
+        """Every buffer the compiled code allocates gets `pad` sentinel
+        elements behind it, so a store past its end is seen by the test."""
+        bases = []
+
+        def alloc(size, stride, dtype):
+            n = 1 + sum((sz - 1) * st for sz, st in zip(size, stride))
+            base = torch.full((n + pad,), 77, dtype=dtype, device=GPU_TYPE)
+            bases.append((base, n))
+            return base[:n].as_strided(size, stride)
+
+        guards = torch._C._dynamo.guards
+        with mock.patch.object(guards, "_empty_strided_cuda", alloc):
+            yield bases
+
+    def _lead_peel_case(self, fn, mode):
+        """A leading side piece (main piece [1:1025)) beside a pointwise
+        member over 1024 whose var sits on the cut atom uncut. Compared at a
+        tolerance a one-column shift cannot pass, with canaries behind every
+        buffer; the inputs have room behind them so a shifted load is a wrong
+        value, not a fault."""
+        B, H, S = 2, 4, 1024
+        n = B * H * S * S
+        torch.manual_seed(0)
+        s = torch.randn(n + 64, device=GPU_TYPE)[:n].view(B, H, S, S)
+        sinks = torch.randn(H, device=GPU_TYPE)
+        ref = fn(s, sinks)
+        patch = inductor_config.patch({"triton.schedule_tree_mode": mode})
+        capture = self.assertLogs("torch._inductor.schedule_tree", "DEBUG")
+        with patch, self._canaries() as bases, capture as logs:
+            out = torch.compile(fn)(s, sinks)
+        self.assertTrue(bases)
+        for base, size in bases:
+            self.assertTrue(bool((base[size:] == 77).all()), "store past a buffer")
+        self.assertEqual(out, ref, rtol=1e-5, atol=1e-5)
+        return logs.output
+
+    @parametrize("mode", ("take_all", "additive"))
+    def test_peel_lead_piece_uncut_member_mean(self, mode):
+        def fn(s, sinks):
+            x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1), s], -1)
+            return (x - x.mean(-1, keepdim=True))[..., 1:] * 2.0
+
+        logs = self._lead_peel_case(fn, mode)
+        self.assertTrue(any("main piece starts at 1" in line for line in logs))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_lead_piece_uncut_member_lowering_raises(self):
+        # the plan-time refusal off: the lowering must raise (a decline of
+        # kind internal, Inductor's kernels run) and never emit the shift
+        def fn(s, sinks):
+            x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1), s], -1)
+            return (x - x.mean(-1, keepdim=True))[..., 1:] * 2.0
+
+        with mock.patch.object(structure, "_piece_offset_error", lambda *_: None):
+            logs = self._lead_peel_case(fn, "take_all")
+        self.assertTrue(any(line.startswith("WARNING") for line in logs))
+        whys = [line for line in logs if "internal error: AssertionError" in line]
+        self.assertTrue(any("carries offset 1" in line for line in whys), whys)
+
+    @parametrize("mode", ("take_all", "additive"))
+    def test_peel_lead_piece_uncut_member_amax(self, mode):
+        def fn(s, sinks):
+            x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1), s], -1)
+            return x[..., 1:] - x.amax(-1, keepdim=True)
+
+        logs = self._lead_peel_case(fn, mode)
+        self.assertTrue(any("main piece starts at 1" in line for line in logs))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_plain_row_pow2(self):
