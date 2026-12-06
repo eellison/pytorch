@@ -17,6 +17,7 @@ kernel-exit pass drops the stores of buffers no later kernel reads.
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -74,6 +75,23 @@ from .structure import (
     splittable,
     storage_of,
 )
+
+
+log = logging.getLogger(__name__)
+
+# a read-back is recomputed only from a producer whose arithmetic is these
+# ops, at most RECOMPUTE_MAX_OPS of them (CE backward's one-hot row is 14;
+# its loads, constants and casts are not counted, the byte gate prices the
+# loads): past that the recompute is not known to be cheaper than the store
+# and reload it replaces
+RECOMPUTE_FREE_OPS = frozenset(
+    ["load", "constant", "index_expr", "to_dtype", "store", "output"]
+)
+RECOMPUTE_CHEAP_OPS = frozenset(
+    ["add", "sub", "mul", "truediv", "neg", "abs", "where", "minimum", "maximum"]
+    + ["eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or", "logical_not"]
+)
+RECOMPUTE_MAX_OPS = 32
 
 
 if TYPE_CHECKING:
@@ -673,6 +691,11 @@ class _Recorder(DefaultHandler):
         defined = None
         reload = False
         if stores and not defined_here:
+            if lw.recompute_reloads:
+                why = self.recomputable(name)
+                if why is None:
+                    return self.forwarded(name, self.recompute(name, index))
+                log.debug("schedule_tree: %s read back, not recomputed: %s", name, why)
             # defined in a sibling region (an earlier loop): the buffer is
             # complete by now, so keep it and read it back, a barrier ahead
             # of every read (TritonKernel's invalidated_stores)
@@ -766,6 +789,70 @@ class _Recorder(DefaultHandler):
             raise NotImplementedError(
                 f"schedule_tree: {self.leaf.name} reads reduction {name} at other coordinates"
             )
+        value = self.replay(producer, exprs, coords)
+        lw.recomputed[key] = value
+        return self.forwarded(name, value)
+
+    def recomputable(self, name: str) -> str | None:
+        """Why a read of `name`, stored by an earlier loop of this kernel,
+        must be read back rather than recomputed from its producer; None
+        when the recompute is exact: a pointwise producer with a body, no
+        random op and no store mode; every buffer it reads a kernel input no
+        member writes (its inputs are the same at the read as at the store);
+        and a buffer of no lower precision than its value (a bf16 round trip
+        through memory rounds; a recompute would not, unless
+        emulate_precision_casts rounds the forwarded value as the store
+        did)."""
+        lw = self.lw
+        entry = lw.kernel.read_maps.get((self.leaf.member.name, name))
+        if entry is None:
+            return f"{self.leaf.name} reads {name} without a proven edge"
+        m = entry[0]
+        if m.is_reduction or m.body is None:
+            return f"{m.name} is not a pointwise member with a body"
+        if any(m.body.has_op(op) for op in RANDOM_OPS):
+            return f"{m.name} draws random numbers"
+        if any(mode is not None for mode in m.store_modes.values()):
+            return f"{m.name} stores with a mode"
+        if m.partition:
+            return f"{m.name} stores {name} in pieces"
+        ops = {k: n for k, n in m.body.op_counts.items() if k not in RECOMPUTE_FREE_OPS}
+        costly = sorted(OrderedSet(ops) - RECOMPUTE_CHEAP_OPS)
+        if costly or sum(ops.values()) > RECOMPUTE_MAX_OPS:
+            return f"{m.name} has {sum(ops.values())} ops ({', '.join(costly) or 'all cheap'}): a recompute per read is not cheap"
+        written = OrderedSet(
+            b
+            for other in lw.kernel.members
+            for b in (*other.write_bufs, *other.mutates.values(), *other.mutates)
+        )
+        shared = m.read_bufs & written
+        if shared:
+            return f"{m.name} reads {sorted(shared)}, written in this kernel"
+        try:
+            dtype = V.graph.get_dtype(name)
+        except KeyError:
+            return f"{name} has no dtype"
+        if (
+            dtype in (torch.bfloat16, torch.float16)
+            and not config.emulate_precision_casts
+        ):
+            return f"{name} is {dtype}: the read-back is rounded, a recompute is not"
+        return None
+
+    def recompute(self, name: str, index: sympy.Expr) -> Any:
+        """The producer of `name` replayed at the read's coordinates (the
+        stored value's region is closed: its SSA value is not visible here,
+        even at identical coordinates)."""
+        producer, exprs, _, coords = self.lw.recompute_exprs(self.leaf, name, index)
+        self.lw.prog.recompute_reads |= producer.member.read_bufs
+        return self.replay(producer, exprs, coords)
+
+    def replay(
+        self, producer: Leaf, exprs: list[sympy.Expr], coords: dict[str, sympy.Expr]
+    ) -> Any:
+        """Run a pointwise producer's body at other coordinates; its store
+        yields the value instead of storing."""
+        lw = self.lw
         body = producer.member.body
         if body is None:
             raise AssertionError(f"schedule_tree: {producer.name} has no body")
@@ -790,8 +877,7 @@ class _Recorder(DefaultHandler):
             raise NotImplementedError(
                 f"schedule_tree: recompute of {producer.name} produced no value"
             )
-        lw.recomputed[key] = value
-        return self.forwarded(name, value)
+        return value
 
     def store(
         self,
@@ -1559,10 +1645,15 @@ class Lowering:
         kernel: Kernel,
         real: Realization,
         renames: dict[str, str] | None = None,
+        recompute_reloads: bool = False,
     ) -> None:
         self.kernel = kernel
         self.real = real
         self.renames = dict(renames or {})
+        # a read of a buffer an earlier loop stored is recomputed from its
+        # pointwise producer instead of read back, where that is exact
+        # (_Recorder.recomputable); the store then has no reader in the kernel
+        self.recompute_reloads = recompute_reloads
         # buffer -> its stores, (value, store index, region stored in), in
         # order: a partitioned member stores one piece per replay, and a
         # read of the buffer resolves to the store at its own index, never
@@ -2102,8 +2193,9 @@ def lower(
     kernel: Kernel,
     real: Realization,
     renames: dict[str, str] | None = None,
+    recompute_reloads: bool = False,
 ) -> Program:
-    return Lowering(name, kernel, real, renames).run()
+    return Lowering(name, kernel, real, renames, recompute_reloads).run()
 
 
 __all__ = ["Leaf", "Lowering", "lower"]

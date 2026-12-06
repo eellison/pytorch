@@ -192,6 +192,10 @@ class KernelCost:
     # the realized step's in-bounds fraction (tile quantization): masked
     # lanes move no DRAM bytes but hold registers and issue slots
     fill: float = 1.0
+    # fill averaged over a program's steps, the loop tail included (sum_281f's
+    # 1152 rows over 3 x 512: 0.75 where `fill` reads the first step's 1.0);
+    # logged for the candidate dataset, not priced (Dec 5: features, not terms)
+    fill_steps: float = 1.0
     # the unique bytes of the buffers a looped kernel reads again (the cache
     # footprint `reread_cost` tests; `reread_bytes` is the volume it charges)
     reread_footprint: float = 0.0
@@ -1507,6 +1511,7 @@ def kernel_costs(
         tile = 1
         allocated = 1
         active = 1
+        busy = 1.0
         for m in members:
             m_numel = 1
             spans: dict[str, int] = {}  # dim -> the member's elements along it
@@ -1521,11 +1526,16 @@ def kernel_costs(
             m_tile = 1
             m_alloc = 1
             m_active = 1
+            m_busy = 1.0
             for dim, span in spans.items():
                 b = known_block(dim)
                 m_tile *= min(span, b) if b is not None else 1
                 sb = step_block(dim)
                 m_active *= min(span, sb)
+                # the lanes in bounds averaged over the dim's steps: a span
+                # of 1152 under a block of 512 is 3 steps, the last a quarter
+                # full (sum_281f's rows: 0.75, not the first step's 1.0)
+                m_busy *= span / max(1, -(-span // max(1, sb)))
                 if dim.startswith("r") and dim not in looped:
                     m_alloc *= next_power_of_2(extents[dim])
                 else:
@@ -1533,8 +1543,9 @@ def kernel_costs(
             numel = max(numel, m_numel)
             tile = max(tile, m_tile)
             if m_alloc > allocated:
-                allocated, active = m_alloc, m_active
+                allocated, active, busy = m_alloc, m_active, m_busy
         fill = active / max(allocated, 1)
+        fill_steps = busy / max(allocated, 1)
         # a step's bytes: each load at the lanes its own address spans in a
         # step (a per-row scalar is one lane), the widest member's active
         # lanes for a load whose address is not read
@@ -1581,6 +1592,7 @@ def kernel_costs(
             raw_amps=raw_amps,
             step_bytes=step_bytes,
             fill=fill,
+            fill_steps=fill_steps,
             reread_footprint=footprint,
             config=dict(cfg),
             alternatives=len(configs),

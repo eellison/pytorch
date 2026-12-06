@@ -35,6 +35,7 @@ from torch.utils._sympy.symbol import symbol_is_type, SymT
 from ..dependencies import StarDep
 from ..loop_body import LoopBody, MemoryUsageType
 from ..virtualized import V
+from .window import window_reduction
 
 
 # the comparator's memo across the Cmp instances of one post-pass: a
@@ -887,7 +888,9 @@ class Member:
 
     @staticmethod
     def from_scheduler_node(
-        snode: Any, partition: dict[sympy.Symbol, Partition] | None = None
+        snode: Any,
+        partition: dict[sympy.Symbol, Partition] | None = None,
+        window: bool = False,
     ) -> Member:
         """A Member from a SchedulerNode's LoopBody: its vars, reads and
         writes by index, reduction type, mutations, aliases and store modes;
@@ -895,7 +898,11 @@ class Member:
         Partition; the member's accesses are the main piece's (the var offset
         by the piece start) plus each side piece's live accesses at its
         constant."""
-        body = joined_body(snode._body)
+        # `window`: a pointwise body combining a window of loads of one buffer
+        # is a reduction over the window (window.py); for the members of a
+        # fusion candidate, not for a node priced or emitted as Inductor runs it
+        windowed = window_reduction(snode) if window else None
+        body = joined_body(windowed[0] if windowed else snode._body)
         # the body loads a mutated storage under the name it had when the
         # IR was built; the scheduler renames the dep to the mutating buffer
         # the node comes after (SchedulerNode.mutation_renames), i.e. the
@@ -955,6 +962,8 @@ class Member:
                         if (buf, idx) not in writes:
                             writes.append((buf, idx))
         rtype = snode.node.get_reduction_type() if snode.is_reduction() else None
+        if windowed:
+            rtype = windowed[1]
         real: dict[str, str] = getattr(snode.scheduler, "mutation_real_name", {})
         mutates = {
             b.get_name(): real.get(t, t)

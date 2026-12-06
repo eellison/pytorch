@@ -668,6 +668,10 @@ class Program:
     reads: dict[str, OrderedSet[tuple[str, sympy.Expr]]] = dataclasses.field(
         default_factory=dict
     )
+    # the buffers read by a producer recomputed in place of a read-back
+    # (Lowering.recompute_reloads): the emission refuses an in-place reuse
+    # that aliases one with a buffer the kernel writes
+    recompute_reads: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
     _n: int = 0
 
     def tick(self) -> int:

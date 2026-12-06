@@ -965,6 +965,97 @@ def _realize_generalized(
     return _realize_generalized_levels(kernel, snodes, lane_inputs)
 
 
+def _level_key(a: str, members: list[Member], extent: sympy.Expr) -> tuple[Any, ...]:
+    """What a reduce level is, for the order of sibling levels: the accesses
+    that touch it (per access: the member's reduction type and whether it
+    reduces the level, write or read, the element size, the stride hint at
+    the level, the access's constant offset hint (a slice's start), the
+    buffer's numel hint), sorted, then the extent hint, larger first. No
+    names: a buffer's name and an atom's name follow the graph's and the
+    members' order."""
+    touched: list[tuple[Any, ...]] = []
+    cmp = Cmp()
+    for m in members:
+        for acc in m.accesses:
+            if acc.opaque:
+                continue
+            for t in acc.terms:
+                hi = t.hi if t.hi is not None else m.ranges[t.var]
+                for p, _ in m.var_splits.get(t.var, []):
+                    if m.split_atom[(t.var, p)] != a:
+                        continue
+                    if not (cmp.leq(t.lo, p) and cmp.lt(p, hi)):  # hi exclusive
+                        continue
+                    try:
+                        size = V.graph.get_dtype(acc.buf).itemsize
+                        numel = _hint(V.graph.get_numel(acc.buf))
+                    except (KeyError, AttributeError):
+                        size, numel = 0, 0
+                    stride = _hint(
+                        t.stride * cmp.div(p, t.lo)
+                    )  # min_strides' stride at the level
+                    touched.append(
+                        (
+                            str(m.rtype),
+                            a in m.reduced,
+                            acc.is_write,
+                            size,
+                            stride,
+                            _hint(acc.const),
+                            numel,
+                        )
+                    )
+    return (tuple(sorted(touched)), -_hint(extent))
+
+
+def _canonical_levels(
+    levels: list[str],
+    paths: list[list[str]],
+    lo_atoms: Any,
+    lead: list[str],
+    members: list[Member],
+    sizes: dict[str, sympy.Expr],
+) -> list[str]:
+    """The non-lane reduce levels in a member-order-free order: a level
+    outside another in any nest comes before it (every path's precedence,
+    a level may sit under different levels in two nests); among the levels
+    whose outer levels are all placed, _level_key chooses, the first
+    appearance breaking its last ties."""
+    before: dict[str, OrderedSet[str]] = {a: OrderedSet() for a in levels}
+    after: dict[str, OrderedSet[str]] = {a: OrderedSet() for a in levels}
+    for path in paths:
+        chain = [a for a in path if a not in lo_atoms and a not in lead]
+        for i, a in enumerate(chain):
+            before[a].update(chain[:i])
+            after[a].update(chain[i + 1 :])
+    own = {a: _level_key(a, members, sizes[a]) for a in levels}
+    memo: dict[str, tuple[Any, ...]] = {}
+
+    def key(a: str, seen: tuple[str, ...] = ()) -> tuple[Any, ...]:
+        # a level's own descriptor, then its descendants' (two levels alike
+        # in themselves differ by what sits under them); a level met again
+        # on the way down (cyclic precedence) ends the descent
+        if a in memo:
+            return memo[a]
+        if a in seen:
+            return (own[a],)
+        below = tuple(sorted(key(b, seen + (a,)) for b in after[a]))
+        memo[a] = (own[a], below)
+        return memo[a]
+
+    out: list[str] = []
+    left = list(levels)
+    while left:
+        ready = [a for a in left if before[a] <= OrderedSet(out)]
+        # cyclic precedence (a level under different levels in two nests,
+        # the other way round in another): no level is ready; the key
+        # chooses among all of them, which no member order can change
+        a = min(ready or left, key=lambda a: (key(a), levels.index(a)))
+        out.append(a)
+        left.remove(a)
+    return out
+
+
 def _level_roles(
     levels: list[str],
     nests: list[tuple[list[str], int, int]],
@@ -1115,9 +1206,19 @@ def _realize_generalized_levels(
     levels: list[str] = []  # the reduce level atoms, outer to inner
     for path in paths:
         levels += [a for a in path if a not in lo_atoms and a not in levels]
-    if lane_atom in levels:
-        levels.remove(lane_atom)
-        levels.insert(0, lane_atom)
+    # the lane first, the others in every nest's precedence and, among the
+    # levels whose outer levels are placed, by what they are (_level_key):
+    # the roles below and the prefixes after them read this order, so it
+    # must not follow the members' arrival
+    lane_lead = [lane_atom] if lane_atom in levels else []
+    levels = lane_lead + _canonical_levels(
+        [a for a in levels if a != lane_atom],
+        paths,
+        lo_atoms,
+        lane_lead,
+        members,
+        kernel.sizes,
+    )
     nests: list[tuple[list[str], int, int]] = []  # (path, nest live, chunk)
     for path in paths:
         under = [m for m, p in placed if p == path[: len(p)]]
@@ -1149,6 +1250,16 @@ def _realize_generalized_levels(
                 tiles *= next_power_of_2(int(kernel.sizes[a]))
         seq = [a for a in rest if roles_atom[a] == "seq"]
         nest_specs.append((seq, tiles, step_live(rtypes), nest_live))
+    # the nests in the levels' order (the config generator enumerates and
+    # caps its per-nest alternatives in this order): by their whole path's
+    # positions (a shared first level does not tie two nests)
+    nest_specs = [
+        spec
+        for _, spec in sorted(
+            zip(paths, nest_specs),
+            key=lambda ps: tuple(levels.index(a) for a in ps[0] if a in levels),
+        )
+    ]
     n_r = len(levels)
     if n_r > 4:
         return None, f"{n_r} loop nests on distinct atoms"
@@ -1171,13 +1282,24 @@ def _realize_generalized_levels(
                         f" {b} must be a tile for it, and its tile does not fit"
                     )
     # the lane tree is r0_ (the block the runtime's features index as the
-    # reduction block); the others keep path order
-    # the lane's group leads the levels, innermost first: a reduce atom that
-    # continues a grid lane's run is the r0_ tree (its block fills the line
-    # the lane's extent could not)
-    for a in reversed([a for a in group if a in levels]):
-        levels.remove(a)
-        levels.insert(0, a)
+    # reduction block); the lane's group leads the levels, innermost first:
+    # a reduce atom that continues a grid lane's run is the r0_ tree (its
+    # block fills the line the lane's extent could not). The other levels
+    # follow in the nests' structure (a level outside another before it) and,
+    # among siblings, in the order of what they are (_level_key), not of the
+    # members' arrival: the prefixes name the tensor axes (_layout: the lane
+    # last, the others in prefix order before it), and the config generator
+    # and the emitter read the trees in that order, so two schedules of one
+    # kernel must agree on it
+    lead = [a for a in group if a in levels]
+    levels = lead + _canonical_levels(
+        [a for a in levels if a not in lead],
+        paths,
+        lo_atoms,
+        lead,
+        members,
+        kernel.sizes,
+    )
     r_prefix = {a: f"r{i}_" for i, a in enumerate(levels)}
     slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
     numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}

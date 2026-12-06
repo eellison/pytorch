@@ -195,6 +195,14 @@ class TestScheduleTreeRegsProbe(TestCase):
             "'frozen_config': {'XBLOCK': 32, 'R0_BLOCK': 64, 'num_warps': 4, 'num_stages': 1}",
             pinned,
         )
+        # unpinning restores the text wherever the key sits: leading
+        # inductor_meta (pin_config) or ending it (TritonKernel's spelling)
+        self.assertEqual(regs.unpin_config(pinned), src)
+        self.assertEqual(regs.unpin_config(regs.pin_config(pinned, cfg)), src)
+        tail = "inductor_meta={'a': 1, 'frozen_config': {'XBLOCK': 2}}"
+        self.assertEqual(regs.unpin_config(tail), "inductor_meta={'a': 1}")
+        mid = "inductor_meta={'a': 1, 'frozen_config': {'XBLOCK': 2}, 'b': 2}"
+        self.assertEqual(regs.unpin_config(mid), "inductor_meta={'a': 1, 'b': 2}")
         rec = regs.probe(src, cfg)
         self.assertIsNone(rec.get("error"), rec)
         self.assertEqual(rec["compiled_config"], cfg)

@@ -32,6 +32,7 @@ from torch._inductor.schedule_tree import (
     loopir,
     realization,
     structure,
+    window,
 )
 from torch._inductor.schedule_tree.legality import (
     check_edge,
@@ -435,8 +436,8 @@ class TestScheduleTreeFusion(TestCase):
         seen.joined = OrderedSet()
         orig = structure.Member.from_scheduler_node
 
-        def spy(snode, partition=None):
-            m = orig(snode, partition)
+        def spy(snode, partition=None, **kw):
+            m = orig(snode, partition, **kw)
             seen.append((m.name, [int(m.ranges[v]) for v in m.vars]))
             if m.body is not snode._body:
                 seen.joined.add(m.name)
@@ -563,6 +564,81 @@ class TestScheduleTreeFusion(TestCase):
         for _ in range(3):
             self.assertIs(structure.joined_body(body), body)
         self.assertEqual(len(calls), 1)
+
+    @parametrize("width, pieces", [(256, (96, 160)), (6144, (2048, 4096))])
+    def test_reduce_trees_do_not_follow_member_order(self, width, pieces):
+        # a layer-normed row split into two pieces, each reduced again: the
+        # kernel's two split trees came out as r1_ / r2_ in the order the
+        # scheduler handed the piece members over, and the tile order, the
+        # blocks and the autotune list followed. The trees are named by what
+        # they are: both member orders give the same named dims, the same
+        # fingerprint, the same emitted config list and the same bits (the
+        # wide pieces loop, so the generator's per-nest enumeration is
+        # exercised too). The names are this test's, not the decision: the
+        # take is forced. The bits are compared at one config: two compiles
+        # may autotune to different list entries, and another num_warps sums
+        # in another order. The members' statements keep the scheduler's order
+        rows = {256: 4096, 6144: 512}.get(width, 128)
+        x = torch.randn(rows, width, device=GPU_TYPE)
+        w, b = torch.randn(width, device=GPU_TYPE), torch.randn(width, device=GPU_TYPE)
+        cos, sin = (torch.randn(rows, 1, pieces[0], device=GPU_TYPE) for _ in range(2))
+
+        def normed(x):
+            mean = x.mean(-1, keepdim=True)
+            var = ((x - mean) ** 2).mean(-1, keepdim=True)
+            return ((x - mean) / torch.sqrt(var + 1e-5) * w + b).unsqueeze(1)
+
+        def outputs(x):
+            rot, *keep = torch.split(normed(x), list(pieces), dim=-1)
+            return [rot * cos + rot * sin] + [k * (i + 2) for i, k in enumerate(keep)]
+
+        def f1(x):
+            return tuple(outputs(x))
+
+        def f2(x):  # the piece members in the other order
+            return tuple(reversed(outputs(x)))
+
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        def first_listed(self, launcher, *args, **kwargs):
+            return 1.0 + self.launchers.index(launcher)
+
+        seen = []
+        patch = {"triton.schedule_tree_mode": "take_all"}
+        if len(pieces) > 2:  # the wide row's stats as one reduction, not a split
+            patch["split_reductions"] = False
+        for f in (f1, f2):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with (
+                inductor_config.patch(patch),
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                mock.patch.object(CachingAutotuner, "bench", first_listed),
+            ):
+                out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
+            recs = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            self.assertEqual(
+                len(recs), 1, [(r.status, r.why) for r in fusion.shadow_log]
+            )
+            rec = recs[0]
+            src = codes[0][codes[0].index(f"def {rec.kernel_name}") - 4000 :]
+            start = src.index("configs=[")
+            listed = src[start : src.index("],", start) + 1]
+            dims = [(d["name"], int(d["extent"]), d["kind"]) for d in rec.dims]
+            fp = {k: v for k, v in rec.fingerprint.items() if k != "kwargs"}
+            seen.append((dims, fp, listed, out))
+        (dims1, fp1, listed1, out1), (dims2, fp2, listed2, out2) = seen
+        self.assertEqual(dims1, dims2)
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(listed1, listed2)
+        self.assertIn(
+            pieces[0], [e for _, e, _ in dims1], dims1
+        )  # the rotary piece's tree
+        for a, b in zip(out1, reversed(out2)):
+            self.assertTrue(
+                torch.equal(a.view(torch.int32), b.view(torch.int32)),
+                (a - b).abs().max(),
+            )
 
     def test_sort_along_a_second_reduce_tree_declines(self):
         # TritonKernel.sort sorts along the kernel's first reduction axis;
@@ -1567,6 +1643,81 @@ class TestScheduleTreeFusion(TestCase):
                 with self.assertRaises(RuntimeError):
                     fusion._time_sequence(self._FakeSched(), launches, device)
 
+    def test_arbiter_screen_does_not_leave_the_primary_config_cached(self):
+        # The screen narrows each autotuner to its primary config and runs
+        # it, which caches that launcher as run()'s fast path; left cached,
+        # the autotune of the survivors never ran and the timing and the pin
+        # were the primary config's (gpt-oss sinks: 2805 us frozen against
+        # 2179 us autotuned). A real two-config autotuner whose primary is
+        # the slow config must end on the fast one: in the timing, in its
+        # launcher, and in the lookup-table pin.
+        src = textwrap.dedent(
+            """
+            import torch
+            import triton
+            import triton.language as tl
+            from torch._inductor.runtime import triton_heuristics
+            from torch._inductor.runtime.hints import DeviceProperties, HeuristicType
+            from torch._inductor.runtime.triton_compat import Config
+
+            N = 1 << 24
+
+            @triton_heuristics.cached_autotune(
+                size_hints={"x": N},
+                configs=[Config({"XBLOCK": 32}, num_warps=1, num_stages=1), Config({"XBLOCK": 1024}, num_warps=4, num_stages=1)],
+                triton_meta={"signature": {"in_ptr0": "*fp32", "out_ptr0": "*fp32", "xnumel": "i32", "XBLOCK": "constexpr"},
+                             "device": DeviceProperties.create(torch.device("GPU", torch.get_device_module("GPU").current_device())),
+                             "constants": {}, "configs": [{}]},
+                heuristic_type=HeuristicType.POINTWISE,
+                filename=__file__,
+                inductor_meta={"grid_type": "Grid1D", "kernel_name": "triton_0", "mutated_arg_names": [], "autotune_pointwise": True},
+            )
+            @triton.jit
+            def triton_0(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+                xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+                xmask = xindex < xnumel
+                tl.store(out_ptr0 + xindex, tl.load(in_ptr0 + xindex, xmask) * 2.0, xmask)
+
+            def get_args():
+                x = torch.randn(N, device="GPU")
+                return [x, torch.empty_like(x)]
+
+            def call(args):
+                triton_0.run(args[0], args[1], N, stream=torch.get_device_module("GPU").current_stream().cuda_stream)
+            """
+        ).replace("GPU", GPU_TYPE)
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime.triton_heuristics import (
+            generate_lookup_hash_from_source_code,
+        )
+
+        class _Graph(_FakeGraph):
+            def set_current_device(self, device):
+                return contextlib.nullcontext()
+
+        mod = PyCodeCache.load(src)
+        with (
+            V.set_graph_handler(_Graph()),
+            mock.patch.object(fusion, "_sequence_source", lambda l, d: src),
+            inductor_config.patch(autotune_lookup_table={}),
+        ):
+            t = fusion._time_sequence(
+                self._FakeSched(),
+                [fusion.Launch("k", [], [])],
+                torch.device(GPU_TYPE, 0),
+                bound=1000.0,
+            )
+            at = mod.triton_0
+            pin = inductor_config.autotune_lookup_table.get(
+                generate_lookup_hash_from_source_code(str(at.size_hints), at.fn.src)
+            )
+        self.assertFalse(t.aborted)
+        self.assertEqual(t.kernels[0]["config_dict"]["XBLOCK"], 1024, t.kernels)
+        self.assertEqual(len(at.launchers), 1)
+        self.assertEqual(at.launchers[0].config.kwargs["XBLOCK"], 1024)
+        self.assertIs(at._cached_launcher.config, at.launchers[0].config)
+        self.assertEqual(pin["XBLOCK"], 1024, pin)
+
     def test_arbiter_prefilter_prunes_what_the_model_prices_out(self):
         # DistilBert infer's 80x candidate (the held-out dry run): the model
         # priced it at 1.9x the sides in bytes and failed the latency guard;
@@ -2424,9 +2575,10 @@ class TestScheduleTreeFusion(TestCase):
     def test_arbiter_freezes_inductor_sides_when_they_win(self):
         # Inductor's kernels winning by measurement run the configs they
         # were measured at: frozen by node set in V.graph.frozen_node_configs
-        # (one launch per side node), which Inductor's codegen_node_schedule
-        # writes into the kernel's text as inductor_meta["frozen_config"],
-        # one config, no autotune
+        # (one launch per side node), bound to the measured kernel's text,
+        # which Inductor's codegen_node_schedule writes into the kernel's
+        # text as inductor_meta["frozen_config"] (one config, no autotune)
+        # only when its kernel is the measured one
         import types
 
         class _Graph(_FakeGraph):
@@ -2442,6 +2594,10 @@ class TestScheduleTreeFusion(TestCase):
             )
 
         sides = fusion.Sides(None, [node("op1", "op2"), node("op3")])
+        sides._launches = [
+            fusion.Launch("@triton.jit\ndef k1(): pass", [], []),
+            fusion.Launch("@triton.jit\ndef k3(): pass", [], []),
+        ]
         timing = fusion.Timing(
             1.0,
             0,
@@ -2462,46 +2618,120 @@ class TestScheduleTreeFusion(TestCase):
             fusion._freeze_sides(sides, timing)
             self.assertEqual(
                 g.frozen_node_configs[frozenset({"op1", "op2"})],
-                {"XBLOCK": 64, "num_warps": 4, "num_stages": 1},
+                fusion.FrozenConfig(
+                    {"XBLOCK": 64, "num_warps": 4, "num_stages": 1},
+                    "@triton.jit\ndef k1(): pass",
+                ),
             )
             self.assertEqual(
                 fusion.frozen_for_nodes(
                     [types.SimpleNamespace(get_name=lambda: "op3")]
-                ),
+                ).config,
                 {"XBLOCK": 1, "R0_BLOCK": 512, "num_warps": 8, "num_stages": 1},
             )
             fusion._freeze_sides(
                 sides, fusion.Timing(1.0, 0, kernels=[{}])
             )  # misaligned: nothing added
             self.assertEqual(len(g.frozen_node_configs), 2)
-        # Inductor's own codegen honors the map: a pointwise kernel over op0
-        # frozen at XBLOCK 128 carries the key and runs that one config
-        from torch._inductor.graph import GraphLowering
 
-        orig = GraphLowering.__init__
+        # Inductor's own codegen honors the map when the kernel is the
+        # measured one (a pointwise kernel over op0 frozen at XBLOCK 128
+        # carries the key and runs that one config), and ignores an entry
+        # bound to another kernel's text (a frozen YBLOCK handed to a kernel
+        # without one failed at compile)
+        def compiled(frozen):
+            from torch._inductor.graph import GraphLowering
 
-        def init(self, *a, **k):
-            orig(self, *a, **k)
-            self.frozen_node_configs[frozenset({"op0"})] = {
-                "XBLOCK": 128,
-                "num_warps": 4,
-                "num_stages": 1,
-            }
+            orig = GraphLowering.__init__
 
-        x = torch.randn(1 << 16, device=GPU_TYPE)
-        torch._dynamo.reset()
-        with (
-            inductor_config.patch({"triton.schedule_tree_fusion": False}),
-            mock.patch.object(GraphLowering, "__init__", init),
-        ):
-            out, codes = run_and_get_code(
-                torch.compile(lambda x: x * 2 + 1, fullgraph=True), x
-            )
-        self.assertEqual(out, x * 2 + 1)
+            def init(self, *a, **k):
+                orig(self, *a, **k)
+                if frozen is not None:
+                    self.frozen_node_configs[frozenset({"op0"})] = frozen
+
+            x = torch.randn(1 << 16, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({"triton.schedule_tree_fusion": False}),
+                mock.patch.object(GraphLowering, "__init__", init),
+            ):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x: x * 2 + 1, fullgraph=True), x
+                )
+            self.assertEqual(out, x * 2 + 1)
+            return codes[0]
+
+        code = compiled(None)
+        name = re.search(r"def (triton_\w+)\(", code).group(1)
+        src = re.search(r"\'\'\'(.*?)\'\'\'", code, re.DOTALL).group(1)
+        measured = fusion.kernel_text(src.replace(name, str(Placeholder.KERNEL_NAME)))
+        cfg = {"XBLOCK": 128, "num_warps": 4, "num_stages": 1}
         self.assertIn(
             "'frozen_config': {'XBLOCK': 128, 'num_warps': 4, 'num_stages': 1}",
-            codes[0],
+            compiled(fusion.FrozenConfig(cfg, measured)),
         )
+        other = {"XBLOCK": 64, "YBLOCK": 16, "num_warps": 4, "num_stages": 1}
+        self.assertNotIn(
+            "frozen_config",
+            compiled(fusion.FrozenConfig(other, measured + "\n    pass")),
+        )
+
+    def test_frozen_config_binds_to_the_measured_tree_kernel(self):
+        # the tree's emission takes a frozen config only when it is the
+        # measured kernel's text (FrozenConfig.matches); another text (a
+        # codegen in-place decision, another realization) keeps its own
+        # autotune list, the drop recorded. Each compile must emit op0
+        # through the tree (Inductor's own codegen binds the same way, so a
+        # fallback would pass the text checks unseen)
+        from torch._inductor.graph import GraphLowering
+
+        def compiled(make):
+            orig = GraphLowering.__init__
+            emitted = []
+            emit = fusion._emit
+
+            def init(self, *a, **k):
+                orig(self, *a, **k)
+                if make is not None:
+                    self.frozen_node_configs[frozenset({"op0"})] = make()
+
+            def record(snodes, plan, *a, **k):
+                emitted.append(([s.get_name() for s in snodes], plan))
+                return emit(snodes, plan, *a, **k)
+
+            x = torch.randn(512, 1024, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.schedule_tree_fusion": True,
+                        "triton.schedule_tree_mode": "replace",
+                    }
+                ),
+                mock.patch.object(GraphLowering, "__init__", init),
+                mock.patch.object(fusion, "_emit", record),
+            ):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x: x.sum(1), fullgraph=True), x
+                )
+            self.assertEqual(out, x.sum(1), atol=1e-3, rtol=1e-4)
+            plans = [p for names, p in emitted if names == ["op0"]]
+            self.assertEqual(len(plans), 1, [n for n, _ in emitted])
+            return codes[0], plans[0]
+
+        code, _ = compiled(None)
+        name = re.search(r"def (triton_\w+)\(", code).group(1)
+        src = re.search(r"\'\'\'(.*?)\'\'\'", code, re.DOTALL).group(1)
+        measured = fusion.kernel_text(src.replace(name, str(Placeholder.KERNEL_NAME)))
+        cfg = {"XBLOCK": 2, "num_warps": 2, "num_stages": 1}
+        code, plan = compiled(lambda: fusion.FrozenConfig(cfg, measured))
+        self.assertIn(f"'frozen_config': {cfg!r}", code)
+        self.assertEqual(plan.frozen, fusion.FrozenConfig(cfg, measured))
+        self.assertIn("frozen_config", plan.src)
+        code, plan = compiled(lambda: fusion.FrozenConfig(cfg, measured + "\n    pass"))
+        self.assertNotIn("frozen_config", code)
+        self.assertIsNone(plan.frozen)
+        self.assertNotIn("frozen_config", plan.src)
 
     def test_arbiter_budget_is_shared_across_decisions(self):
         # one graph, two decisions drawing on one per-graph budget (the same
@@ -5054,6 +5284,42 @@ class TestScheduleTreeFusion(TestCase):
                 return real_costs(*args, **kwargs)
 
         self.assertNotEqual(differing(*cases[0], unfloored), {})
+
+    def test_cost_fill_steps_logs_the_loop_tail(self):
+        # sum_281f's pair (a pointwise producer under a column sum over 1152
+        # rows, st-integ/agent_space/sumfam/EVIDENCE.md): the fused kernel
+        # loops its rows in steps of R0_BLOCK and the last step is a tail,
+        # but fill reads the first step (1.0 for 1152 rows over 3 x 512).
+        # fill_steps, logged for the dataset and not priced, is the mean
+        # over the dim's steps; 1100 rows leave a tail under every
+        # power-of-two block from 8 up
+        rows = 1100
+        x = torch.randn(16, rows, 1024, device=GPU_TYPE)
+
+        def fn(x):
+            return (x * 2.0 + 1.0).sum(1)
+
+        self._decision(fn, (x,), "take_all")
+        # Inductor fuses the producer into the reduction itself; the tree's
+        # codegen record of that kernel carries the model entries
+        recs = [r for r in fusion.shadow_log if r.status == "tree" and r.model]
+        self.assertEqual(len(recs), 1, [(r.status, r.nodes) for r in fusion.shadow_log])
+        entries = [e for e in recs[0].model if "R0_BLOCK" in e["config"]]
+        self.assertTrue(entries, [e["config"] for e in recs[0].model])
+        expected = {}
+        for e in entries:
+            r0 = int(e["config"]["R0_BLOCK"])
+            expected[r0] = rows / (math.ceil(rows / r0) * r0)
+            self.assertAlmostEqual(
+                e["fill_steps"], expected[r0], places=6, msg=e["config"]
+            )
+            # fill, as priced, reads the first step: full under a block shorter
+            # than the rows; the one step of a longer block is rows / block
+            first = 1.0 if r0 < rows else rows / min(r0, 2048)
+            self.assertAlmostEqual(e["fill"], first, places=6, msg=e["config"])
+        # a tail somewhere in the list (R0_BLOCK 4 divides 1100: that entry
+        # is rightly 1.0; from 8 up the last step is short)
+        self.assertTrue(any(f < 0.995 for f in expected.values()), expected)
 
     def test_program_tile_is_the_product_of_the_trees_after_floors(self):
         # plan 3aa (a): the emitter allocates a program's tile as the product
@@ -7632,6 +7898,201 @@ class TestScheduleTreeFusion(TestCase):
             _, codes = run_and_get_code(torch.compile(q2a_block128x128), x)
             self.assertEqual(len(kernel_names(codes)), 2)
 
+    # ------------------------------------------------------------ windows as reductions
+
+    def _window_loads(self, fn, args, n_total=1, tol=None):
+        """Compile fn through the tree; the one fused kernel's program's loads
+        and reduces (window.py: a pool fused with its producer reads the plane
+        once and reduces it in registers, no stored plane re-read per tap)."""
+        self._check(fn, args, n_total, n_total, tol=tol)
+        recs = [
+            r for r in fusion.shadow_log if r.program is not None and len(r.nodes) > 1
+        ]
+        self.assertEqual(len(recs), 1, [(r.nodes, r.status) for r in fusion.shadow_log])
+        stmts = list(loopir.walk(recs[0].program.body))
+        loads = [st for st in stmts if isinstance(st, loopir.Load)]
+        reds = [st for st in stmts if isinstance(st, loopir.Reduce)]
+        self.assertTrue(
+            all(ld.buf.name.startswith("arg") for ld in loads),
+            [(ld.buf.name, str(ld.index)) for ld in loads],
+        )
+        return loads, reds
+
+    @staticmethod
+    def _bn_pool(pool, dims=(0, 2, 3)):
+        def fn(x, w, b):
+            var, mean = torch.var_mean(x.float(), dims, correction=0, keepdim=True)
+            y = (x.float() - mean) * torch.rsqrt(var + 1e-5) * w.view(1, -1, 1, 1)
+            return pool((y + b.view(1, -1, 1, 1)).clamp(0, 6)), var.flatten()
+
+        return fn
+
+    @staticmethod
+    def _bn_args(n=96, c=512, hw=4):
+        return (
+            torch.randn(n, c, hw, hw, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(c, device=GPU_TYPE),
+            torch.randn(c, device=GPU_TYPE),
+        )
+
+    def test_window_avg_pool_is_a_reduction(self):
+        # BB var_mean_84dec355d0a4: BatchNorm-training stats, the normalize
+        # and a 4x4 avg_pool of the normalized plane. The pool's body is 16
+        # loads of the plane at constant offsets summed and scaled; as a
+        # member it is a sum over the window, placed under the stats' tile
+        # (one kernel, decided by the estimate at this shape), where the
+        # recompute move re-ran the normalize per tap through 32 scalar
+        # column loads (the kernel's time: 1.25x Inductor, now 0.65x)
+        loads, reds = self._window_loads(
+            self._bn_pool(lambda y: F.avg_pool2d(y, 4)), self._bn_args()
+        )
+        self.assertEqual(len(loads), 3, loads)  # x, w, b: the plane once
+        self.assertEqual(sorted(r.rtype for r in reds), ["sum", "sum", "sum"], reds)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_max_pool_is_a_reduction(self):
+        # a bf16 output: the cast after the combine is peeled off the store
+        pool = lambda y: F.max_pool2d(y, 4).to(torch.bfloat16)  # noqa: E731
+        loads, reds = self._window_loads(self._bn_pool(pool), self._bn_args(8))
+        self.assertEqual(len(loads), 3, loads)
+        self.assertIn("max", [r.rtype for r in reds], reds)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_2x2_pool_four_outputs(self):
+        # four outputs per plane: the window {0, 1, 4, 5} is the lattice
+        # (4, 2) x (1, 2), two reduce vars, and the outputs' index is strided.
+        # Per-plane statistics: the plane splits into (oh, kh, ow, kw), four
+        # levels under the lane; with the batch as a fifth level the
+        # realization declines the window form and the plain form alike
+        # ("5 loop nests on distinct atoms")
+        fn = self._bn_pool(lambda y: F.avg_pool2d(y, 2), dims=(2, 3))
+        loads, reds = self._window_loads(fn, self._bn_args(8))
+        self.assertEqual(len(loads), 3, loads)
+        self.assertIn("sum", [r.rtype for r in reds], reds)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_3x3_pool_inexact_weight(self):
+        # a 3x3 window: the scale 1/9 is not a power of two, the weight is
+        # applied per element inside the sum (numerics against eager)
+        fn = self._bn_pool(lambda y: F.avg_pool2d(y, 3), dims=(2, 3))
+        loads, reds = self._window_loads(fn, self._bn_args(8, 512, 6))
+        self.assertEqual(len(loads), 3, loads)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def _window_forms(self, fn, args, tol=None, fused=True):
+        """Compile fn with the candidates' members through window_reduction
+        spied: the window forms taken, by node, and numerics against eager;
+        `fused`: a tree kernel of several nodes was emitted (the window form
+        ran, not Inductor's body on the lone path)."""
+        seen = {}
+        orig = window.window_reduction
+
+        def spy(snode):
+            res = orig(snode)
+            seen[snode.get_name()] = None if res is None else res[1]
+            return res
+
+        ref = fn(*args)
+        with mock.patch.object(structure, "window_reduction", spy):
+            fusion.shadow_log.clear()
+            out, _ = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self._close(out, ref, tol or dict(rtol=1e-3, atol=1e-2))
+        if fused:  # a windowed reader is in an emitted tree kernel of several nodes
+            windowed = OrderedSet(n for n, f in seen.items() if f)
+            fused_nodes = [
+                r.nodes
+                for r in fusion.shadow_log
+                if r.status == "tree_fused" and len(r.nodes) > 1
+            ]
+            self.assertTrue(
+                any(windowed & OrderedSet(ns) for ns in fused_nodes),
+                (windowed, [(r.nodes, r.status, r.why) for r in fusion.shadow_log]),
+            )
+        return sorted(OrderedSet(seen.values()), key=str)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_product_of_taps_is_not_a_reduction(self):
+        # two taps combined by mul (not a combine window.py spells; prod is a
+        # TODO) and the pool beside it: window_reduction rebuilds the pool's
+        # body only; the product reader keeps its own body (the recompute
+        # path as before)
+        def fn(x, w, b):
+            var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0, keepdim=True)
+            y = (
+                (x.float() - mean) * torch.rsqrt(var + 1e-5) * w.view(1, -1, 1, 1)
+                + b.view(1, -1, 1, 1)
+            ).clamp(0, 6)
+            return F.avg_pool2d(y, 4), y[:, :, 0, 0] * y[:, :, 3, 3], var.flatten()
+
+        self.assertEqual(self._window_forms(fn, self._bn_args(8)), [None, "sum"])
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_duplicate_taps_declined(self):
+        # a 2x2 pool of an expanded plane: the four taps are two addresses
+        # twice ({0, 1, 0, 1}); a window over the distinct addresses would
+        # halve the mean (a_window.txt), so the body is not a window
+        def fn(x, w, b):
+            var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0, keepdim=True)
+            y = (
+                (x.float() - mean) * torch.rsqrt(var + 1e-5) * w.view(1, -1, 1, 1)
+                + b.view(1, -1, 1, 1)
+            ).clamp(0, 6)
+            return F.avg_pool2d(y.expand(-1, -1, 2, -1), 2), var.flatten()
+
+        x, w, b = self._bn_args(8)
+        self.assertEqual(
+            self._window_forms(fn, (x[:, :, :1], w, b), fused=False), [None]
+        )
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_epilogue_casts_replayed(self):
+        # the casts after the combine (int then float: a truncation) are
+        # replayed on the reduction's result, not peeled off (a_window.txt);
+        # the pool is integer-valued, the tolerance is the stats' summation order
+        pool = lambda y: F.max_pool2d(y, 4).int().float()  # noqa: E731
+        forms = self._window_forms(
+            self._bn_pool(pool), self._bn_args(8), tol=dict(rtol=0, atol=1e-5)
+        )
+        self.assertIn("max", forms, forms)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_int_source_scale_after_cast(self):
+        # an int32 plane (an output, so a buffer): the max of four taps
+        # (int32), the cast to float and the scale by 2 in that order; a scale
+        # constant in the plane's dtype would be the integer 0 (a_window.txt)
+        def fn(x):
+            y = x - x.amin((0, 2), keepdim=True)
+            return y.view(8, 512, 4, 4).amax(-1).float() / 2, y
+
+        x = torch.randint(-1000, 1000, (8, 512, 16), device=GPU_TYPE, dtype=torch.int32)
+        forms = self._window_forms(fn, (x,), tol=dict(rtol=0, atol=0))
+        self.assertIn("max", forms, forms)
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_small_float_plane_needs_the_upcast(self):
+        # a bf16 plane: the pool's taps combine in fp32 under Inductor's
+        # upcast and the window sums into fp32 (the form is taken); with the
+        # upcast off the taps combine in bf16 while the emitter reduces in
+        # fp32 (a_window2.txt), so the body is not a window
+        fn = self._bn_pool(lambda y: F.avg_pool2d(y.to(torch.bfloat16), 4))
+        tol = dict(rtol=2e-2, atol=2e-2)
+        self.assertEqual(
+            self._window_forms(fn, self._bn_args(8), tol=tol), [None, "sum"]
+        )
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.codegen_upcast_to_fp32": False}):
+            forms = self._window_forms(fn, self._bn_args(8), tol=tol, fused=False)
+        self.assertEqual(forms, [None])
+
 
 # ---------------------------------------------------------------- legality (no compile)
 
@@ -10138,6 +10599,32 @@ split node var op1.d1 -> (l1[469], l0[64])
         self.assertIn("writes P 2 times", err)
 
 
+class TestWindow(TestCase):
+    def test_combine_dtype(self):
+        self.assertEqual(window._combine_dtype("sum", torch.bfloat16), torch.float32)
+        self.assertEqual(window._combine_dtype("sum", torch.float32), torch.float32)
+        self.assertEqual(window._combine_dtype("sum", torch.int32), torch.int32)
+        self.assertEqual(window._combine_dtype("max", torch.float16), torch.float16)
+        self.assertEqual(window._combine_dtype("max", torch.bool), torch.bool)
+        self.assertIsNone(
+            window._combine_dtype("sum", torch.bool)
+        )  # tl.sum widens the bit
+        with inductor_config.patch({"triton.codegen_upcast_to_fp32": False}):
+            self.assertIsNone(window._combine_dtype("sum", torch.float16))
+            self.assertIsNone(window._combine_dtype("max", torch.bfloat16))
+            self.assertEqual(window._combine_dtype("sum", torch.float32), torch.float32)
+
+    def test_lattice(self):
+        self.assertEqual(window._lattice([0, 1, 4, 5]), [(4, 2), (1, 2)])
+        self.assertEqual(window._lattice(list(range(16))), [(1, 16)])
+        self.assertEqual(window._lattice([0, 2, 4]), [(2, 3)])
+        self.assertEqual(window._lattice([0, 1, 2, 16, 17, 18]), [(16, 2), (1, 3)])
+        self.assertEqual(window._lattice([0, 16, 32, 1, 17, 33]), [(16, 3), (1, 2)])
+        self.assertIsNone(window._lattice([0, 1, 3]))  # a gap
+        self.assertIsNone(window._lattice([1, 2]))  # not anchored at the base
+        self.assertIsNone(window._lattice([0, 1, 4]))  # a partial row
+
+
 class TestLoopIR(TestCase):
     def test_rtypes_match_inductor(self):
         from torch._inductor import ir
@@ -11304,6 +11791,33 @@ class TestLevelRoles(TestCase):
             nests2 = [(["l1", "l0"], 2, 1)]
             roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
             self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
+
+    def test_levels_order_under_different_ancestors(self):
+        # B sits under A in one nest and under C in another ([A, B], [C, B]):
+        # the canonical order places A and C before B whichever nest comes
+        # first, and B's role is decided after both (first appearance put B
+        # before C when [A, B] was walked first)
+        sizes = {a: sympy.Integer(n) for a, n in (("l0", 1), ("l1", 256), ("l2", 128))}
+        paths = [["l0", "l1"], ["l2", "l1"]]
+        members: list = []
+        with unittest.mock.patch.object(
+            realization, "_level_key", lambda a, m, e: (str(e),)
+        ):
+            for order in (paths, paths[::-1]):
+                levels = realization._canonical_levels(
+                    ["l0", "l1", "l2"], order, OrderedSet(), [], members, sizes
+                )
+                self.assertEqual(levels.index("l1"), 2, (order, levels))
+            # cyclic precedence ([A, B] and [B, A]): the key (here the extent)
+            # decides, whichever nest and level come first
+            cyc = [["l1", "l2"], ["l2", "l1"]]
+            one = realization._canonical_levels(
+                ["l1", "l2"], cyc, OrderedSet(), [], members, sizes
+            )
+            two = realization._canonical_levels(
+                ["l2", "l1"], cyc[::-1], OrderedSet(), [], members, sizes
+            )
+            self.assertEqual(one, two)
 
 
 class TestInvariants(TestCase):

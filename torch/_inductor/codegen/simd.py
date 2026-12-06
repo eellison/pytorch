@@ -4424,14 +4424,13 @@ class SIMDScheduling(BaseScheduling):
         # coordinate_descent_tuning) and apply during kernel codegen
         config_patches = self._collect_config_patches(node_schedule)
 
-        frozen = V.graph.frozen_node_configs.get(
-            frozenset(n.get_name() for n in node_schedule if hasattr(n, "get_name"))
-        )
+        names = frozenset(n.get_name() for n in node_schedule if hasattr(n, "get_name"))
+        frozen = V.graph.frozen_node_configs.get(names)
         for kernel in kernels:
-            if frozen is not None and len(kernels) == 1:
-                kernel.frozen_config = frozen
             with V.set_kernel_handler(kernel), config.patch(**config_patches):
                 src_code = kernel.codegen_kernel()
+            if frozen is not None and len(kernels) == 1:
+                src_code = frozen.pin(src_code, min(names))
             kernel_name = self.define_kernel(src_code, node_schedule, kernel)
             log.debug("Generating kernel code with kernel_name: %s", kernel_name)
             kernel.kernel_name = kernel_name
