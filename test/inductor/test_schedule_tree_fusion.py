@@ -11353,7 +11353,8 @@ class TestLoopIR(TestCase):
         # x = 16384 columns (the lane, 64 bf16 per line), a persistent tile
         # of 32 rows; the transposed fp8 store runs 32 B per row group, so
         # the output lane floors YBLOCK at 4. Both floors hold in one
-        # program: the [128 x 64] band, with 4 and 16 warps beside the 8
+        # program: the [128 x 64] band, with 4 warps beside the 8 (8192
+        # elements a program: no one-warp entry; no 16-warp double of 8)
         band = ConfigInputs(
             grid=[("y", 512, None), ("x", 16384, None)],
             nests=[Nest(tile=32, loops=(), live=2, floor=1)],
@@ -11369,7 +11370,7 @@ class TestLoopIR(TestCase):
         cfgs = candidates(band)
         self.assertEqual((cfgs[0]["YBLOCK"], cfgs[0]["XBLOCK"]), (4, 64), cfgs)
         self.assertTrue(all(c["YBLOCK"] == 4 and c["XBLOCK"] >= 64 for c in cfgs), cfgs)
-        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8, 16], cfgs)
+        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8], cfgs)
         # the flat-grid MX dual cast (AO_dim0_dim1_mxfp8_floor): x indexes
         # 32 x 32 tiles, the e8m0 scale store runs one byte per tile along x,
         # so the store floor asks for 128 tiles (128 K elements) per program;
@@ -11441,7 +11442,7 @@ class TestLoopIR(TestCase):
         # a persistent kernel varies the grid block while the program fits
         # REGS_PER_THREAD at the tile's warps (1024 x 3 live: 4 rows of
         # 16 elements per thread at 8 warps are 48, 8 rows 96 are not), then
-        # the one-warp variant of a program of at most 1024 elements
+        # the primary at one warp
         per = ConfigInputs(
             grid=[("x", 4096, None)],
             nests=[Nest(tile=1024, loops=(), live=3)],
@@ -11454,9 +11455,8 @@ class TestLoopIR(TestCase):
         )
         cfgs = candidates(per)
         self.assertTrue(all("R0_BLOCK" not in c for c in cfgs))
-        # (no one-warp variant: 1024 x 3 live is 96 values per thread on one warp)
-        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 4])
-        self.assertTrue(all(c["num_warps"] == 8 for c in cfgs), cfgs)
+        self.assertEqual([c["XBLOCK"] for c in cfgs], [1, 2, 4, 1])
+        self.assertEqual([c["num_warps"] for c in cfgs], [8, 8, 8, 1])
         # three grid trees: every candidate names ZBLOCK (Inductor's reduction
         # generator never does, which left it None in a 3-D split-move kernel)
         three = dataclasses.replace(
@@ -11568,6 +11568,78 @@ class TestLoopIR(TestCase):
         self.assertIn("x", launch_exceeds([("x", 262775289991200)], {}) or "")
         self.assertIsNone(launch_exceeds([("y", 1 << 17)], {}))
         self.assertIn("y", launch_exceeds([("y", 1 << 17)], {"y": 1}) or "")
+
+    def test_persistent_candidates_offer_one_warp(self):
+        # a persistent kernel's primary above one warp is also offered at one
+        # warp up to 32 x REGS_PER_THREAD elements a program, whatever
+        # elems / 32 x live says against REGS_PER_THREAD: that
+        # estimate does not order kernels by ptxas' register count (of 14 dev
+        # kernels it excluded, 9 at 80 to 448 compile to 44 to 255 registers
+        # without a spill, and the spilling ones start at 320).
+        # mean_sum_60b7's kernel: 512 x 5 live is 80 a thread on one warp, its
+        # list was the 4-warp primary alone, and one warp is 1.37x faster on
+        # H100 (708 vs 974 us) and 1.46x on B200
+        from torch._inductor.schedule_tree import configs
+        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs, Nest
+
+        b60 = ConfigInputs(
+            grid=[("x", 2097152, None)],
+            nests=[Nest(tile=512, loops=(), live=5, floor=1)],
+            hints={},
+            lane=None,
+            persistent=True,
+            no_x_dim=True,
+            programs=1152000,
+            sms=132,
+            elem_bytes=2,
+            store_floor=("x", 32),
+        )
+        self.assertGreater(-(-512 // 32) * 5, configs.REGS_PER_THREAD)
+        cfgs = candidates(b60)
+        self.assertEqual([c["num_warps"] for c in cfgs], [4, 1], cfgs)
+        self.assertEqual({**cfgs[1], "num_warps": 4}, cfgs[0])
+        # amax_sum_1b3d's kernel (2048 x 5 live, 320 a thread): offered too;
+        # it spills at one warp and the autotuner drops it there
+        nests = [Nest(tile=2048, loops=(), live=4), Nest(tile=2048, loops=(), live=5)]
+        b1b = dataclasses.replace(
+            b60,
+            grid=[("x", 2048, None)],
+            nests=nests,
+            programs=2048,
+            elem_bytes=4,
+            store_floor=None,
+            no_x_dim=False,
+        )
+        self.assertEqual([c["num_warps"] for c in candidates(b1b)], [8, 1, 4])
+        # above 32 x REGS_PER_THREAD elements a program there is no one-warp
+        # entry: every dev kernel there loses at one warp (4096 elements:
+        # 1978 spills and 8.5 s of compile on the worst)
+        big = dataclasses.replace(b60, nests=[Nest(tile=4096, loops=(), live=2)])
+        self.assertEqual([c["num_warps"] for c in candidates(big)], [8, 4])
+        # the program the runtime compiles counts: sum_sum_sum_81f's 512-row
+        # tile is 8192 elements once XBLOCK is raised to its floor of 16
+        floored = dataclasses.replace(
+            b60,
+            grid=[("x", 4096, None)],
+            nests=[Nest(tile=512, loops=(), live=8)],
+            programs=4096,
+            no_x_dim=False,
+            store_floor=None,
+            floors={"x": 16},
+        )
+        self.assertNotIn(1, [c["num_warps"] for c in candidates(floored)])
+        self.assertIn(
+            1,
+            [
+                c["num_warps"]
+                for c in candidates(dataclasses.replace(floored, floors={}))
+            ],
+        )
+        # a one-warp primary is not repeated
+        small = dataclasses.replace(b60, nests=[Nest(tile=64, loops=(), live=2)])
+        cfgs = candidates(small)
+        self.assertEqual(cfgs[0]["num_warps"], 1)
+        self.assertEqual(sum(c == cfgs[0] for c in cfgs), 1)
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator

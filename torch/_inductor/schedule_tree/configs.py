@@ -348,19 +348,26 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
         elems = math.prod(grids[0].values()) * tile
-        live = max((n.live for n in inp.nests), default=2)
-        if -(-elems // 32) * live <= REGS_PER_THREAD:
-            # the whole program fits one warp's registers: it reduces its
-            # tile there (no shared memory), as Inductor's persistent INNER pick
+        floored = tile * math.prod(
+            max(b, inp.floors.get(p, 1)) for p, b in grids[0].items()
+        )
+        if floored <= 32 * REGS_PER_THREAD:
+            # one warp reduces its tile without shared memory (Inductor's
+            # persistent INNER pick). Offered whatever the register estimate
+            # says: ptxas' counts do not follow it (elems / 32 x live of 80
+            # to 448 compiled to 44 to 255 registers without a spill), and
+            # the autotuner drops an entry that does spill. Past one element
+            # per register of the thread budget (at the block the runtime
+            # raises to its floor) one warp lost on every dev kernel and its
+            # compile is the list's longest
             out.append({**out[0], "num_warps": 1})
         if elems // (32 * out[0]["num_warps"]) >= 8:
-            # eight or more elements per thread at the primary's warps: the
-            # per-element work (the held move's stochastic-rounding cast, the
-            # dim1 band best at 4 warps where the count says 8) may want half
-            # or double the warps
-            for w in (out[0]["num_warps"] // 2, out[0]["num_warps"] * 2):
-                if 1 <= w <= 16:
-                    out.append({**out[0], "num_warps": w})
+            # eight or more elements per thread at the primary's warps (an
+            # 8-warp primary of 2048 elements or more): the per-element work
+            # (the held move's stochastic-rounding cast, the dim1 band best
+            # at 4 warps where the count says 8) may want half the warps. The
+            # 16-warp double was never the best config of a dev kernel
+            out.append({**out[0], "num_warps": out[0]["num_warps"] // 2})
         cap = 8 if inp.max_autotune else 6
         return _powers_of_two(_unique(out)[:cap])
     looped = [n for n in inp.nests if n.loops]
