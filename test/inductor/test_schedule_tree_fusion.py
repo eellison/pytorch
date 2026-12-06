@@ -5205,14 +5205,40 @@ class TestScheduleTreeFusion(TestCase):
         out, names, fused, _ = self._decision(t6_softmax_col, (x,))
         self.assertEqual((len(names), len(fused)), (2, 1), [r.estimate for r in fused])
         split = fused[0].estimate.split("(split 16): ", 1)[1].split("|")[0]
-        # the looped split construction's re-read is priced at the realized
-        # pick (the generator's primary: XBLOCK 16 x R0_BLOCK 32 at 16 warps,
-        # 4 programs per SM, 528 resident, a 24.75 MB footprint on chip): ok;
-        # the chunked node form (no re-read) is the take either way
+        chunked = fused[0].estimate.split("(chunked 16): ", 1)[1].split("|")[0]
+        # the split spelling's node form is priced on what it builds, the
+        # chunked persistent kernel: the same kernel at the same price (the
+        # looped construction's re-read: test_looped_split_reread_wrapper_form)
         self.assertIn("ok saved", split)
-        self.assertIn("re-reads 8.8 MB on chip", split)
+        self.assertEqual(split.strip(), chunked.strip())
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
+
+    @parametrize("softmax", [False, True])
+    def test_looped_split_reread_wrapper_form(self, softmax):
+        # the wrapper form of the split spelling builds the looped split
+        # construction, whose second pass re-reads x: on chip (the generator's
+        # primary pick: XBLOCK 16 x R0_BLOCK 32 at 16 warps, 4 programs per SM,
+        # 528 resident) it is priced at the L2 rate, no round trip (section
+        # 3f). Without that charge the clause goes and the price moves.
+        dtype = torch.float32 if softmax else torch.bfloat16
+        x = torch.randn(32768, 768, device=GPU_TYPE, dtype=dtype)
+        fn = t6_softmax_col if softmax else t6_rms_col
+        args = (x,) if softmax else (x, torch.randn(768, device=GPU_TYPE, dtype=dtype))
+        lines = []
+        for attrs in (None, {"REREAD_CHARGE": False}):
+            with mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "1"}):
+                _, _, fused, _ = self._decision(fn, args, attrs=attrs)
+            self.assertEqual(len(fused), 1, [r.estimate for r in fused])
+            found = re.search(r"\(split \d+\): ([^|]*)", fused[0].estimate)
+            self.assertIsNotNone(found, fused[0].estimate)
+            lines.append(found.group(1))
+        charged, free = lines
+        self.assertIn("ok saved", charged)
+        self.assertIn(f"re-reads {'8.8' if softmax else '4.4'} MB on chip", charged)
+        self.assertNotIn("node form", charged)
+        self.assertNotIn("re-reads", free)
+        self.assertNotEqual(charged.split(" [")[0], free.split(" [")[0])
 
     def test_t6_rownorm_col(self):
         x = (
@@ -8093,12 +8119,12 @@ class TestScheduleTreeFusion(TestCase):
         )
         _, names, fused, _ = self._decision(t6_rms_col, args)
         self.assertEqual((len(names), len(fused)), (2, 1), [r.estimate for r in fused])
-        # the looped construction's second pass re-reads x: on chip (16 rows
-        # per program) it is priced at the L2 rate, no round trip, and the
-        # construction is under the margin on those bytes (section 3f)
+        # the split spelling's node form is the chunked persistent kernel:
+        # the same kernel at the same price
         split = fused[0].estimate.split("(split 16): ", 1)[1].split("|")[0]
+        chunked = fused[0].estimate.split("(chunked 16): ", 1)[1].split("|")[0]
         self.assertIn("ok saved", split)
-        self.assertIn("re-reads 4.4 MB on chip", split)
+        self.assertEqual(split.strip(), chunked.strip())
         self.assertIn("node form: saved", fused[0].estimate)
 
     @unittest.skipUnless(IS_H100, "the sink backward's timings are H100's")
