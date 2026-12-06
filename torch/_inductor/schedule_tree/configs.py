@@ -362,13 +362,12 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             # compile is the list's longest
             out.append({**out[0], "num_warps": 1})
         if elems // (32 * out[0]["num_warps"]) >= 8:
-            # eight or more elements per thread at the primary's warps: the
-            # per-element work (the held move's stochastic-rounding cast, the
-            # dim1 band best at 4 warps where the count says 8) may want half
-            # or double the warps
-            for w in (out[0]["num_warps"] // 2, out[0]["num_warps"] * 2):
-                if 1 <= w <= 16:
-                    out.append({**out[0], "num_warps": w})
+            # eight or more elements per thread at the primary's warps (an
+            # 8-warp primary of 2048 elements or more): the per-element work
+            # (the held move's stochastic-rounding cast, the dim1 band best
+            # at 4 warps where the count says 8) may want half the warps. The
+            # 16-warp double was never the best config of a dev kernel
+            out.append({**out[0], "num_warps": out[0]["num_warps"] // 2})
         cap = 8 if inp.max_autotune else 6
         return _powers_of_two(_unique(out)[:cap])
     looped = [n for n in inp.nests if n.loops]
