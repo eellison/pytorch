@@ -2840,6 +2840,10 @@ class TestScheduleTreeFusion(TestCase):
         k = key(**based, views={"buf3": g3, "buf7": g7})
         self.assertEqual(k, key(**based, views={"buf7": g7, "buf3": g3}))
         self.assertNotEqual(k, key(**based, views={"buf3": g7, "buf7": g3}))
+        # a view is of an argument (_launch_of makes no other, the harness
+        # reads no other): one of anything else is not dropped from the key
+        with self.assertRaisesRegex(AssertionError, "a view of .'buf1'., no argument"):
+            key(**based, views={"buf3": g3, "buf1": g7})
 
         self.assertEqual(key(), code_hash(f"{src}|a0,a1,a2|8|hints:a2=64"))
         self.assertNotEqual(key(), key(values[:2] + ["128"]))

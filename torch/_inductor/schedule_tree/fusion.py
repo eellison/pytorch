@@ -2229,6 +2229,10 @@ def row_key(launches: list[Launch]) -> str:
             for a, s in zip(l.args, l.storage or l.args)
         ]
         shared = [f"{a}={rep}" for a, rep in on if a != rep]
+        if stray := [a for a in l.views if a not in l.args]:
+            raise AssertionError(
+                f"row_key: a view of {stray}, no argument of its launch"
+            )
         views = [f"{pos(a)}:{l.views[a]}" for a in l.args if a in l.views]
         hints = [
             f"{pos(a)}={v}"
