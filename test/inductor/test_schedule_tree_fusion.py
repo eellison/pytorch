@@ -8421,6 +8421,29 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("@[0:1, 1:1025]", fused[0])
         self.assertIn("@[0:1, 1:1025, 1025:1026]", fused[0])
 
+    @parametrize("mode", ("take_all", "additive"))
+    def test_peel_two_main_pieces_on_one_atom_refused(self, mode):
+        # cat([sink, s]) keeps [1:1025) and cat([s, tail, tail]) keeps
+        # [0:1024): two main pieces on the one row atom. Refused where the
+        # atom's piece is recorded, with the offset check off
+        def fn(s, sinks, tail):
+            lead = sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1)
+            last = tail.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1)
+            return (
+                torch.cat([lead, s], -1).amax(-1),
+                torch.cat([s, last, last], -1).sum(-1),
+            )
+
+        sinks = torch.tensor([5.0, -5.0, 6.0, -6.0], device=GPU_TYPE)
+        tail = torch.tensor([40.0, -30.0, 20.0, 10.0], device=GPU_TYPE)
+        with mock.patch.object(structure, "_piece_offset_error", lambda *_: None):
+            logs = self._lead_peel_case(fn, mode, sinks, tail)
+        refused = [line for line in logs if "has main piece" in line]
+        self.assertTrue(refused, logs)
+        self.assertIn("[0:1, 1:1025]", refused[0])
+        self.assertIn("[0:1024, 1024:1025, 1025:1026]", refused[0])
+        self.assertFalse(any("fused op0 + op1" in line for line in logs), logs)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_plain_row_pow2(self):
         # no cat, no predicate: a 1025-wide row peels at the power of two
