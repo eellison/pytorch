@@ -2159,7 +2159,8 @@ class Emitter:
         kernel), as TritonKernel.reduction does before masking and reducing: a
         constant or a sub-tile value would otherwise reduce to a single lane."""
         k = self.k
-        if v in self.entered and (shape is None or getattr(v, "shape", None) != ()):
+        vshape = getattr(v, "shape", None)
+        if v in self.entered and (shape is None or (vshape != () and len(shape))):
             return v
         if shape is None:
             if not k.parity:
@@ -2167,14 +2168,19 @@ class Emitter:
                 return v
             shape = k.dense_size_list()
         shape = tuple(shape)
-        expr = f"tl.broadcast_to({v}, [{', '.join(map(str, shape))}])"
-        if not shape and getattr(v, "shape", None):
-            # a 0-d accumulator (a whole tree's reduce result, _scalarize) a
-            # partition folds a side piece onto: Triton broadcasts a 0-d value
-            # to [], not a load's [1, ..., 1] tile
-            if any(str(x) != "1" for x in v.shape):
-                raise NotImplementedError(f"schedule_tree: {v.shape} fold onto a 0-d")
-            expr = f"{v}.item()"
+        if all(str(x) == "1" for x in shape):
+            # a rank-1 kernel's reduce result (0-d through the scalar bridge,
+            # [1] without it) has no tile to broadcast to
+            if any(str(x) != "1" for x in vshape or ()):
+                raise NotImplementedError(
+                    f"schedule_tree: a {list(vshape)} value into a {list(shape)} accumulator"
+                )
+            if not shape and not vshape:
+                return v
+        # a 0-d accumulator stays 0-d across the combine: Triton broadcasts a
+        # 0-d value to [], not a [1, ..., 1] tile (a peeled side load)
+        dims = ", ".join(map(str, shape))
+        expr = f"tl.broadcast_to({v}, [{dims}])" if shape else f"{v}.item()"
         out = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
         self.entered.add(out)
         return out

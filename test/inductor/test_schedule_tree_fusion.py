@@ -9229,7 +9229,7 @@ class TestScheduleTreeFusion(TestCase):
         args = [torch.randn(s, device=GPU_TYPE) for s in [(768, 9), (768, 9, 128)]]
         with mock.patch.object(triton_emit.Emitter, "entering", entering):
             self._peel_case(fn, args, peeled=False)
-        self.assertIn("fold onto a 0-d", raised[0])
+        self.assertIn("a ['1', '8', '1'] value into a [] accumulator", raised[0])
 
     @parametrize("op", ["sum", "amax", "var"])
     @parametrize("rows", [9, 17])
