@@ -49,6 +49,7 @@ from ..utils import prefix_is_reduction
 from ..virtualized import V
 from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
 from .device import B200, DeviceConstants, H100
+from .lower import partial_dtype
 from .realization import tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
 
@@ -164,7 +165,7 @@ class KernelCost:
     loads: dict[str, tuple[int, float]]  # buf -> (bytes, amp)
     stores: dict[str, tuple[int, float]]
     programs: int
-    cols: int = 0  # elements of one program's partial row
+    cols: int = 0  # elements of one partial row, over the partial buffers
     rows: int = 0  # extent of the blocked grid dim (0: none)
     chunk: int = 0
     finalize_out_bytes: int = 0
@@ -216,6 +217,9 @@ class KernelCost:
     # grid-reduced atoms, times the column member's output): fixed by the
     # structure, not by the blocks a config puts in a program
     partial_elems: int = 0
+    # bytes of a partial element: the workspace's dtype (the member's own
+    # buffer's in the node form), the mean over the partials' elements
+    partial_width: float = 4.0
     # buf -> sectors per sector's worth before the completed-store discount
     # (the check reads these against the compiled layout)
     raw_amps: dict[str, float] = dataclasses.field(default_factory=dict)
@@ -238,9 +242,15 @@ class KernelCost:
 
     @property
     def partial_bytes(self) -> int:
+        """The partials as the lowering allocates them (partial_target): a
+        row per chunk of the blocked dim, not per launched program (a chunk's
+        row is shared by the programs along the other grid dims)."""
         if self.partial_elems:
-            return self.partial_elems * 4
-        return self.programs * self.cols * 4 if self.rows else 0
+            return round(self.partial_elems * self.partial_width)
+        if not self.rows:
+            return 0
+        parts = -(-self.rows // self.chunk) if self.chunk else self.programs
+        return round(parts * self.cols * self.partial_width)
 
     @property
     def state_bytes(self) -> int:
@@ -1002,13 +1012,39 @@ def kernel_costs(
     chunked = next((g for g in real.grid if g.chunk is not None), None)
     chunk = hint(chunked.chunk) if chunked is not None else 0
     members = kernel.members
-    # a program's partial row: the member's parallel atoms less the node
-    # form's chunk index (a grid atom)
-    cols = 0
+    node = kernel.finalize.get("chunk") == "node"
+
+    def _dim_of(atom: str) -> str | None:
+        ix = real.indices.get(atom)
+        return ix.dim.name if ix is not None else None
+
+    # the partials as the lowering emits them (partial_target): per buffer
+    # of a grid-reduced member a row of the member's parallel atoms (a kept
+    # grid atom is one), less the node form's chunk index, whose slot is the
+    # chunk; the lane spelling has a row per lane along the grid-reduced
+    # atoms, fixed by the structure and not by a config's blocks
+    cols = partial_elems = partial_nbytes = 0
     for m in members:
-        if m.grid_reduced:
-            own = [a for a in m.parallel if a not in kernel.grid]
-            cols += math.prod(hint(kernel.sizes[a]) for a in own) if own else 1
+        if not m.grid_reduced:
+            continue
+        own = [
+            a
+            for a in m.parallel
+            if not (node and chunked is not None and _dim_of(a) == chunked.dim.name)
+        ]
+        row = math.prod(hint(kernel.sizes[a]) for a in own)
+        slots = (
+            math.prod(hint(kernel.sizes[a]) for a in m.grid_reduced)
+            if kernel.lane_reduced
+            else 0
+        )
+        for b in m.write_bufs:
+            dtype = V.graph.get_dtype(b)
+            cols += row
+            partial_elems += slots * row
+            itemsize = (dtype if node else partial_dtype(dtype)).itemsize
+            partial_nbytes += max(slots, 1) * row * itemsize
+    partial_width = partial_nbytes / (partial_elems or cols) if cols else 4.0
 
     # the primary the terms read: the generator's first candidate, the head
     # of the autotune list the kernel is emitted with (_emitted_configs). The
@@ -1061,10 +1097,6 @@ def kernel_costs(
     # Loop over a persistent tile atom is no region); a writer's value is
     # defined where it is stored, inside its parallel loops and after its
     # own reduction loops
-    def _dim_of(atom: str) -> str | None:
-        ix = real.indices.get(atom)
-        return ix.dim.name if ix is not None else None
-
     region_of = _nests(kernel, lambda lp: _dim_of(lp.atom) in looped)
 
     def defined_in(m: Member) -> tuple[int, ...]:
@@ -1148,14 +1180,6 @@ def kernel_costs(
         rows = extents[chunked.dim.name]
     else:
         rows = math.prod(extents[d] for d in lane_dims) if lane_dims else 0
-    partial_elems = 0
-    if kernel.lane_reduced:
-        for m in members:
-            if m.grid_reduced:
-                slots = math.prod(hint(kernel.sizes[a]) for a in m.grid_reduced)
-                partial_elems += slots * math.prod(
-                    hint(kernel.sizes[a]) for a in m.parallel
-                )
 
     def cost_under(cfg: dict[str, int]) -> KernelCost:
         def block(prefix: str) -> int:
@@ -1446,7 +1470,6 @@ def kernel_costs(
             if store and covered and numel * itemsize <= dev.k.store_completed_bytes:
                 amp = 1 + (amp - 1) * dev.k.store_sector_completed
             (stores if store else loads)[buf] = (int(nbytes), amp)
-        node = kernel.finalize.get("chunk") == "node"
         out_bytes = sum(
             hint(V.graph.get_numel(b)) * V.graph.get_dtype(b).itemsize
             for b in partial_bufs
@@ -1601,6 +1624,7 @@ def kernel_costs(
             finalize_launches=len(partial_bufs) if node else 0,
             reread_bytes=reread,
             partial_elems=partial_elems,
+            partial_width=partial_width,
             unlisted=unlisted,
         )
         if os.environ.get("ST_COST_DEBUG"):
