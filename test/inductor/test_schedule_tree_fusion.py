@@ -3427,7 +3427,7 @@ class TestScheduleTreeFusion(TestCase):
         for _, inputs in handed:
             self.assertIs(inputs, handed[0][1])
         spans = {k: v for k, (_, v) in handed[0][1].items()}
-        self.assertEqual(spans, dict.fromkeys("pxy", [fusion._WHOLE]))
+        self.assertEqual(spans, {k: [fusion._WHOLE] for k in "pxy"})
 
     def test_arbiter_timer_releases_the_sequence_tensors(self):
         # PyCodeCache keeps a sequence's module, so the tensors its globals
