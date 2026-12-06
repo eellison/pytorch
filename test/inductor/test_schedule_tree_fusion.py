@@ -400,6 +400,23 @@ class TestScheduleTreeFusion(TestCase):
         return cfn
 
     @contextlib.contextmanager
+    def _cheap_eager_finalize(self):
+        """The device table with an eager finalize at the stream's rate and a
+        6 us fixed time (the table before the in-situ constants): the wrapper
+        form of a small region passes the decision."""
+        real = cost.device_constants
+
+        def cheap(device):
+            dev = real(device)
+            k = dataclasses.replace(
+                dev.k, finalize_seconds=6.0e-6, finalize_bandwidth=dev.k.bandwidth
+            )
+            return dataclasses.replace(dev, k=k)
+
+        with mock.patch.object(cost, "device_constants", cheap):
+            yield
+
+    @contextlib.contextmanager
     def _declines(self):
         """The post-pass's decline reasons logged while the block runs."""
         records: list[str] = []
@@ -4947,35 +4964,33 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_profitability_ln_bwd_below_the_planners_threshold(self):
         # LN bwd 4096x1024 fp32 (4.2M elements): the planner declines on its
-        # 5M-element rule; the terms fuse, and the fused kernel measured
-        # 56.4 us against Inductor's 62.5 (agent_space/mo/floor_sweep.log).
-        # The planner's threshold is not a rule of the fusion decision.
+        # 5M-element rule; the terms fuse. The planner's threshold is not a
+        # rule of the fusion decision: the candidate ships in node form and
+        # is taken at that form's price (replayed 62 us -> 46 us on an H100)
         fn = layer_norm_fwd_bwd(4096, 1024, torch.float32)
         patch = {"triton.mix_order_reduction": False}
-        _, names, fused, declined = self._decision(
+        _, names, fused, _ = self._decision(
             fn, (), "additive", patch=patch, fullgraph=False
         )
-        # the measured 0.9x is inside the model's margin: priced at the
-        # measured launch gap the candidates are offered and under the
-        # margin, no hard guard names them (the arbiter's row, plan 3m);
-        # the take is forced through the seam for the mechanics
-        self.assertEqual(fused, [], [r.estimate for r in fused])
-        self.assertTrue(declined and "grid_reduce" in declined[0], declined)
-        self.assertNotIn("fails amplification", declined[0])
-        self.assertNotIn("fails state", declined[0])
-        seam = {
-            "ST_FUSION_DECISION_BYPASS": "1",
-            "ST_FUSION_DECISION_PREFER": "grid_reduce",
-        }
-        with mock.patch.dict(os.environ, seam):
-            _, names, fused, _ = self._decision(
-                fn, (), "additive", patch=patch, fullgraph=False
-            )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("finalize {'chunk': 'node'}", fused[0].tree)
+        self.assertIn("(chunked 16): ok", fused[0].estimate)
+        self.assertIn("2 finalize kernels", fused[0].estimate)
         self.assertTrue(
             any(m.startswith(("blocked:", "grid_reduce:")) for m in fused[0].moves),
             fused[0].moves,
         )
+        # screened at the wrapper form's price (two eager finalizes) it is
+        # inside the margin and declined, no hard guard names it
+        with mock.patch.object(cost.KernelCost, "node_form", lambda self: self):
+            _, _, fused, declined = self._decision(
+                fn, (), "additive", patch=patch, fullgraph=False
+            )
+        self.assertEqual(fused, [], [r.estimate for r in fused])
+        self.assertTrue(declined and "grid_reduce" in declined[0], declined)
+        self.assertRegex(declined[0], r"\(chunked 16\): [^|]*2 finalizes")
+        self.assertNotIn("fails amplification", declined[0])
+        self.assertNotIn("fails state", declined[0])
 
     def test_profitability_l2_credit(self):
         # the sides' credit on hand-built kernels: a buffer the previous
@@ -5497,7 +5512,11 @@ class TestScheduleTreeFusion(TestCase):
                     priced = cost.kernel_costs(
                         "k", plan.kernel, plan.real, V.graph.scheduler
                     )
-                    seen.append((form, shapes, nbytes, priced))
+                    member_bytes = sum(
+                        hint(V.graph.get_numel(b)) * V.graph.get_dtype(b).itemsize
+                        for b in bufs
+                    )
+                    seen.append((form, shapes, nbytes, priced, member_bytes))
                 return record(snodes, plan, *a, **kw)
 
             torch._dynamo.reset()
@@ -5543,20 +5562,108 @@ class TestScheduleTreeFusion(TestCase):
         ]
         old_rule = []
         for fn, args, env, want_form, want in cases:
-            for form, shapes, nbytes, priced in partials(fn, args, env):
+            for form, shapes, nbytes, priced, member in partials(fn, args, env):
                 self.assertEqual(form, want_form, fn.__name__)
                 self.assertEqual(shapes, want, fn.__name__)
                 if args is ragged:
                     self.assertEqual(nbytes, 513 * 768 * 4)
                 elems = sum(n for n, _ in shapes)
                 width = sum(n * size for n, size in shapes) / elems
+                # an eager finalize writes one row per partial; the member's
+                # buffer (the absorbed split's [parts, row]) is not it
+                row_bytes = 0 if form == "node" else round(elems * width)
+                self.assertNotEqual(member, row_bytes)
                 for k in priced:
+                    self.assertEqual(k.finalize_out_bytes, row_bytes, fn.__name__)
                     self.assertEqual(k.cols, elems, (fn.__name__, k.config))
                     self.assertEqual(k.partial_width, width, (fn.__name__, k.config))
                     self.assertEqual(k.partial_bytes, nbytes, (fn.__name__, k.config))
                     if fn is sum_84a4:
                         old_rule.append(k.programs * len(shapes) * 4 == nbytes)
         self.assertEqual(old_rule, [False] * 18)
+
+    def test_eager_finalize_is_priced_with_the_device_table(self):
+        # a wrapper candidate's partials are written at the stream's rate and
+        # read back by the eager finalize at the device's measured rate, with
+        # its fixed time per output; the node form's second stages read them
+        # at the stream's rate and pay launches. The B200 prices the same
+        # candidate with its own two constants
+        mb = 2**20
+        side = cost.KernelCost("side", {"x": (64 * mb, 1.0)}, {}, 1024)
+        wrapper = dataclasses.replace(
+            side,
+            partial_elems=mb,
+            partial_width=4.0,
+            finalizes=2,
+            finalize_out_bytes=4096,
+        )
+        node = dataclasses.replace(
+            wrapper, finalizes=0, finalize_out_bytes=0, finalize_launches=2
+        )
+        added = []
+        for k in (cost.H100, cost.B200):
+            dev = cost.Device(132, 60 * mb, k=k)
+            d = cost.fusion_decision([side], wrapper, dev)
+            read_back = dev.bytes_of(4 * mb / k.finalize_bandwidth)
+            fixed = dev.bytes_of(2 * k.finalize_seconds)
+            self.assertAlmostEqual(d.added, 4 * mb + read_back + 4096 + fixed, delta=1)
+            self.assertGreater(read_back, 4 * mb)
+            added.append(d.added)
+            d = cost.fusion_decision([side], node, dev)
+            self.assertAlmostEqual(
+                d.added, 8 * mb + 2 * cost.launch_bytes(dev), delta=1
+            )
+        self.assertLess(added[0], added[1])
+
+    def test_screen_prices_the_node_form(self):
+        # the screen's mo2 branch (finalize_form: rows a static multiple of
+        # the rung, the column member a pending lowering-split pair): select()
+        # prices the rung as the node form that ships, the finalize a kernel
+        # over the partials and no eager finalize, and the realized node form
+        # gets the same price
+        args = (
+            torch.randn(16384, 256, device=GPU_TYPE),
+            torch.randn(256, device=GPU_TYPE),
+        )
+        price = r"saved [\d.]+ MB, added [\d.]+ MB, ratio [\d.]+"
+        _, _, fused, _ = self._decision(t6_rms_col, args, "additive")
+        self.assertEqual(len(fused), 1)
+        self.assertIn("finalize {'chunk': 'node'}", fused[0].tree)
+        screen, node = fused[0].estimate.split("; node form: ")
+        chunked = screen.split(" | ")[0]
+        self.assertIn("(chunked 16): ok", chunked)
+        self.assertIn("1 finalize kernels", chunked)
+        self.assertNotIn("1 finalizes", chunked)
+        self.assertEqual(re.search(price, chunked)[0], re.search(price, node)[0])
+        # priced as the wrapper (the routing patched out), the same rung is
+        # under the margin at the measured eager finalize and the region is
+        # declined: the constants do not land without the routing
+        with mock.patch.object(cost.KernelCost, "node_form", lambda self: self):
+            _, _, fused, declined = self._decision(t6_rms_col, args, "additive")
+        self.assertEqual(fused, [], [r.estimate for r in fused])
+        priced = [m for m in declined if "(chunked 16)" in m]
+        self.assertTrue(priced, declined)
+        self.assertRegex(priced[0], r"\(chunked 16\): saved [^|]*under the margin")
+        self.assertRegex(priced[0], r"\(chunked 16\): [^|]*1 finalizes")
+
+    def test_screen_prices_the_wrapper_form(self):
+        # the screen's wrapper branch: 30001 rows are not a multiple of any
+        # rung, so the candidate is priced with its eager finalize, and that
+        # is the form and the price that ship (no second decision)
+        args = (
+            torch.randn(30001, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        _, _, fused, _ = self._decision(t6_rms_col, args, "additive")
+        self.assertEqual(len(fused), 1)
+        self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
+        estimate = fused[0].estimate
+        self.assertRegex(
+            estimate.split(" | ")[0], r"\(chunked 16\): ok [^|]*1 finalizes"
+        )
+        self.assertNotIn("finalize kernels", estimate)
+        self.assertNotIn("node form:", estimate)
+        self.assertNotIn("wrapper form:", estimate)
 
     def test_cost_fill_steps_logs_the_loop_tail(self):
         # sum_281f's pair (a pointwise producer under a column sum over 1152
@@ -5917,8 +6024,15 @@ class TestScheduleTreeFusion(TestCase):
             self.assertNotEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
         self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
         # and the device's table, its name included: a band fitted on an
-        # H100's ledger is not a B200's while the B200 table copies H100's
-        self.assertEqual(dataclasses.replace(cost.B200, name="H100"), cost.H100)
+        # H100's ledger is not a B200's where the B200 table copies H100's
+        # (all but the eager finalize, measured on both)
+        finalize = dict(
+            finalize_seconds=cost.H100.finalize_seconds,
+            finalize_bandwidth=cost.H100.finalize_bandwidth,
+        )
+        copied = dataclasses.replace(cost.B200, name="H100", **finalize)
+        self.assertEqual(copied, cost.H100)
+        self.assertNotEqual(dataclasses.replace(cost.B200, name="H100"), cost.H100)
         self.assertNotEqual(cost.model_fingerprint(cost.B200), cost.MODEL_FINGERPRINT)
         b200 = dataclasses.replace(dev, k=cost.B200)
         self.assertEqual(cost.predicted_ratio(base, clear, b200), ratio)
@@ -6082,7 +6196,11 @@ class TestScheduleTreeFusion(TestCase):
         # g.chunk is not None) on a grid_reduce realized without a chunked
         # grid dim. The node form declines by name there and the wrapper
         # form stands. The shape is forced: the realization handed to the
-        # take loses its chunk slots (a copy; the wrapper form keeps its own)
+        # take loses its chunk slots (a copy; the wrapper form keeps its own).
+        # The screen priced the candidate as the node form (finalize_form on
+        # the real realization), so the wrapper form that stands in is priced
+        # again at its own price: declined with the measured eager finalize,
+        # taken, the recorded price the wrapper's, when that finalize is cheap
         fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
         real_take = fusion._take_node_form
 
@@ -6091,22 +6209,37 @@ class TestScheduleTreeFusion(TestCase):
             rz2 = dataclasses.replace(rz, real=dataclasses.replace(rz.real, grid=grid))
             return real_take(scheduler, snodes, cand, rz2, *rest)
 
-        torch._dynamo.reset()
-        fusion.shadow_log.clear()
-        with (
-            unittest.mock.patch.object(fusion, "_take_node_form", unchunked),
-            inductor_config.patch({"triton.mix_order_reduction": False}),
-            mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "0"}),
-            self._declines(),
-        ):
-            out, _ = run_and_get_code(torch.compile(fn))
-        self._close(out, fn(), dict(rtol=1e-3, atol=1e-2))
-        # the node form declined by name (no exception), the wrapper form
-        # taken in its place
-        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        def run():
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with (
+                unittest.mock.patch.object(fusion, "_take_node_form", unchunked),
+                inductor_config.patch({"triton.mix_order_reduction": False}),
+                mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "0"}),
+                self._declines() as declines,
+            ):
+                out, _ = run_and_get_code(torch.compile(fn))
+            self._close(out, fn(), dict(rtol=1e-3, atol=1e-2))
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            return fused, declines
+
+        # the node form declined by name (no exception) and the wrapper form
+        # in its place does not carry its own finalizes
+        fused, declines = run()
+        self.assertEqual(fused, [], [r.estimate for r in fused])
+        priced = [m for m in declines if "no chunked grid dim" in m]
+        self.assertTrue(priced, declines)
+        self.assertRegex(priced[0], r"wrapper form: [^;|]*2 finalizes")
+        with self._cheap_eager_finalize():
+            fused, _ = run()
         self.assertTrue(fused, [r.why for r in fusion.shadow_log])
         self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
-        self.assertNotIn("finalize kernels", fused[0].estimate)
+        # the screen's text prices finalize kernels; what is recorded for the
+        # emitted wrapper is the wrapper's own decision
+        screen, wrapper = fused[0].estimate.split("; wrapper form: ")
+        self.assertIn("finalize kernels", screen)
+        self.assertIn("2 finalizes", wrapper)
+        self.assertNotIn("finalize kernels", wrapper)
 
     def test_coalescing_keeps_the_constant_offset(self):
         # Astra's audit #3: the sector simulation started every address at
@@ -6349,10 +6482,16 @@ class TestScheduleTreeFusion(TestCase):
         cand = fusion.Candidate(
             "grid_reduce", ("op1",), ("l0",), None, {("op1", 0): 16}, {"op1": None}
         )
-        plan, why, undo = fusion._take_node_form(None, [], cand, rz, [], {}, {})
+        pending = {object(): None}
+        form, form_why = fusion.finalize_form(cand, rz, pending)
+        self.assertEqual(form, "wrapper")
+        self.assertIn("no chunked grid dim", form_why)
+        plan, why, undo = fusion._take_node_form(None, [], cand, rz, [], {}, pending)
         self.assertIsNone(plan)
-        self.assertIn("no chunked grid dim", why)
+        self.assertEqual(why, f"node form: {form_why}")
         undo()
+        # no lowering-split pair: the wrapper form, nothing to say
+        self.assertEqual(fusion.finalize_form(cand, rz, {}), ("wrapper", ""))
 
     def test_mo2_split_reduction_in_scheduler(self):
         # MO2 step 1: a column sum split in the scheduler into a [16, 768]
@@ -6433,11 +6572,12 @@ class TestScheduleTreeFusion(TestCase):
         # finalizes are Inductor's own reduction kernels (no eager reduce in
         # the wrapper). Measured 61.5 us of GPU time against the wrapper
         # finalize's 78.2 and Inductor's 100.3 (remote H100, Dec 2).
-        # Control: ST_WRAPPER_FINALIZE=1 keeps the wrapper form.
+        # Control: ST_WRAPPER_FINALIZE=1 keeps the wrapper form, which the
+        # measured eager finalize declines and a cheap one takes.
         fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
         ref = fn()
 
-        def run(env):
+        def run(env, takes=1):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             with (
@@ -6448,7 +6588,10 @@ class TestScheduleTreeFusion(TestCase):
                     torch.compile(fn),
                 )
             fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
-            self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+            self.assertEqual(len(fused), takes, [r.why for r in fusion.shadow_log])
+            if not takes:
+                self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+                return kernel_names(codes), None, "\n".join(codes)
             self.assertTrue(any(m.startswith("blocked:") for m in fused[0].moves))
             self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
             return kernel_names(codes), fused[0], "\n".join(codes)
@@ -6474,7 +6617,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertNotIn("ws_ptr", code)
         self.assertNotIn(".sum(dim=0)", code)
         with unittest.mock.patch.object(cost, "GUARDS", soft):
-            names, rec, code = run({"ST_WRAPPER_FINALIZE": "1"})
+            names, _, code = run({"ST_WRAPPER_FINALIZE": "1"}, takes=0)
+        self.assertNotIn("ws_ptr", code)
+        with unittest.mock.patch.object(cost, "GUARDS", soft):
+            with self._cheap_eager_finalize():
+                names, rec, code = run({"ST_WRAPPER_FINALIZE": "1"})
         self.assertEqual(len(names), 2, names)
         self.assertIn("finalize {'chunk': 'wrapper'}", rec.tree)
         self.assertIn("2 finalizes", rec.estimate)
