@@ -1757,6 +1757,49 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIn(f"arbiter (lone kernel): {want}", recs[0].estimate)
 
     @inductor_config.patch(ARBITER_ON)
+    def test_arbiter_ships_the_measured_cut_kernel(self):
+        # GPT-OSS sink row, 1000 + 1 wide: fusing the scaled cat into the softmax
+        # takes a cut, and that candidate (one kernel against Inductor's two)
+        # wins the measurement. The plan re-made for the frozen config must
+        # keep the candidate's partition, which the codegen re-realization
+        # reads: the kernel that ships is the measured text at the measured
+        # config, not the uncut kernel autotuning at its first call
+        B, H, S = 2, 4, 1000
+
+        def fn(s, sinks):
+            sink = sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)
+            x = torch.cat([s * 0.125, sink], -1)
+            x = x - x.max(-1, True)[0]
+            return torch.softmax(x.float(), -1).to(s.dtype)[..., :-1].clone()
+
+        s = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = fn(s, sinks)
+        cfg = {"XBLOCK": 1, "num_warps": 8, "num_stages": 1}
+        measured = []
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            if len(launches) != 1:
+                return fusion.Timing(1.0, instrument="graph_replay")
+            measured.append(fusion.kernel_text(launches[0].src))
+            kernels = [{"config_dict": cfg}]
+            return fusion.Timing(0.5, kernels=kernels, instrument="graph_replay")
+
+        fusion.shadow_log.clear()
+        with mock.patch.object(fusion, "_time_sequence", timer):
+            out, codes = run_and_get_code(torch.compile(fn), s, sinks)
+        self._close(out, ref, dict(rtol=1e-2, atol=1e-2))
+        recs = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(len(recs), 1, [(r.status, r.why) for r in fusion.shadow_log])
+        self.assertIn("-> fuse cut", recs[0].estimate)
+        self.assertEqual(len(set(measured)), 1, len(measured))
+        names = kernel_names(codes)
+        texts = [measured[0].replace(str(Placeholder.KERNEL_NAME), n) for n in names]
+        self.assertEqual([t in codes[0] for t in texts], [True], names)
+        self.assertIn(f"'frozen_config': {cfg!r}", codes[0])
+        self.assertTrue(any("@[0:1000, 1000:1001]" in m for m in recs[0].moves))
+
+    @inductor_config.patch(ARBITER_ON)
     def test_arbiter_keeping_inductor_restores_the_split(self):
         # try_fuse cancels a lowering split to plan the pair unsplit and
         # restores it when the pair is not taken; a rejection after the plan
