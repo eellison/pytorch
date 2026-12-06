@@ -39,6 +39,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unittest.mock
 
 
 # Triton's artifacts of every compiled kernel land here: the Triton audit
@@ -48,7 +49,7 @@ os.environ.setdefault("TRITON_CACHE_DIR", tempfile.mkdtemp(prefix="st_fuzz_trito
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor.codecache import PyCodeCache
-from torch._inductor.schedule_tree import fusion, invariants, triton_audit
+from torch._inductor.schedule_tree import fusion, invariants, triton_audit, triton_emit
 from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.inductor_utils import HAS_GPU
@@ -86,12 +87,45 @@ FAMILIES = [
 EXTRA_FAMILIES = [
     "sink_softmax",  # softmax / log_softmax over cat([scores, sink]), the sink column kept or dropped
     "peel_slice",  # a reduction over cat([side, row]) / cat([row, side]) beside a leading / trailing slice of the cat
+    "reduce_reentry",  # a row's keepdim reduction expanded over the row and reduced over it again
 ]
 # the peel_slice seeds of the smoke. 5 and 14: a leading side whose slice drops
 # it, in both spellings (the sliced member is not cut; its accesses took the
 # main piece's start: wrong values at 512 rows, a store past the buffer at
 # 2048). 6: the same with a trailing side.
 PEEL_SEEDS = [5, 6, 14]
+# reduce_reentry: the reduction the row's value comes from ({c}: the row, {w}:
+# 1 / its width), and the one that reduces its expansion ({m}: the value). The
+# second counts lanes: an amax of the expanded value is the same over one lane
+# as over the row, so a reduce that saw a single lane passes it (so does the
+# var, 0 either way: it is here for the multi-accumulator combine)
+REENTRY_INNER = {
+    "sum": "{c}.sum(dim=-1, keepdim=True)",
+    "mean": "{c}.mean(dim=-1, keepdim=True)",
+    "amax": "{c}.amax(dim=-1, keepdim=True)",
+    "amin": "{c}.amin(dim=-1, keepdim=True)",
+    "prod": "({c} * {w} + 1.0).prod(dim=-1, keepdim=True)",
+    "var": "{c}.var(dim=-1, keepdim=True)",
+    "argmax": "{c}.argmax(dim=-1, keepdim=True).float()",
+    "softmax": "torch.softmax({c}, dim=-1).amax(dim=-1, keepdim=True)",
+    "logsumexp": "torch.logsumexp({c}, dim=-1, keepdim=True)",
+}
+REENTRY_OUTER = {
+    "sum": "{m}.expand_as({c}).sum(dim=-1)",
+    "mean": "{m}.expand_as({c}).mean(dim=-1)",
+    "prod": "(torch.tanh({m}) * {w} + 1.0).expand_as({c}).prod(dim=-1)",
+    "var": "{m}.expand_as({c}).var(dim=-1)",
+}
+# the plans a reduce_reentry seed is compiled in: (schedule_tree_mode, the
+# decision seam's environment). The lanes plan is the row kernel with no x
+# dimension, where a reduce result is one element
+REENTRY_PLANS = {
+    "take_all": ("take_all", {}),
+    "lanes": (
+        "additive",
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "lanes"},
+    ),
+}
 # (family, seed), the family asked for by name -> the wrong-rows ledger row
 # of a known failure
 FUZZ_KNOWN: dict[tuple[str, int], str] = {}
@@ -108,6 +142,7 @@ class Gen:
 
     def __init__(self, seed, max_ops=6, max_elems=1 << 18, family=None):
         self.r = random.Random(seed)
+        self.seed = seed
         self.max_ops = max_ops
         self.max_elems = max_elems
         self.inputs = []  # (name, shape, dtype, layout)
@@ -495,6 +530,39 @@ class Gen:
                 self.emit(f"({x} - {m}){sl} * 2.0", shape, torch.float32)
             else:
                 self.emit(f"{x}{sl} - {m}", shape, torch.float32)
+        elif fam == "reduce_reentry":
+            # a row's own keepdim reduction, expanded back over the row and
+            # reduced over it a second time in the same kernel: the value
+            # has no extent along the row, and the second reduce has to
+            # count every lane of it. The seed walks the outer ops, then
+            # power-of-two rows (no mask) and ragged ones (a masked tile,
+            # and 1025: a peeled row)
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            outers = list(REENTRY_OUTER)
+            outer = outers[self.seed % len(outers)]
+            ragged = (self.seed // len(outers)) % 2 == 1
+            rows = r.choice([16, 64, 256])
+            width = r.choice([300, 1000, 1025] if ragged else [256, 512, 1024])
+            a = self.new_input((rows, width), torch.float32, "c")
+            scale = self.new_input((width,), torch.float32, "c")
+            c = self.emit(f"{a} * {scale}", (rows, width), torch.float32)
+            inner = r.choice(list(REENTRY_INNER))
+            m = REENTRY_INNER[inner].format(c=c, w=1.0 / width)
+            m = self.emit(m, (rows, 1), torch.float32)
+            if r.random() < 0.5:
+                # computed from the result: placed outside the reduction
+                m = self.emit(f"{m} * 0.5 + 1.0", (rows, 1), torch.float32)
+            t = REENTRY_OUTER[outer].format(m=m, c=c, w=1.0 / width)
+            if r.random() < 0.7:
+                # beside a reduction that does read the row (a mean: a sum
+                # of the row would swamp a wrong prod)
+                t = f"({c} - {m}).abs().mean(dim=-1) + {t}"
+            t = self.emit(t, (rows,), torch.float32)
+            if r.random() < 0.75:
+                # a consumer of every row: what the lanes plan fuses into
+                self.emit(f"{t}.sum()", (), torch.float32)
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
@@ -636,7 +704,7 @@ def close(a, b):
     return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale)
 
 
-def evaluate(src, gen, seed, special=None):
+def evaluate(src, gen, seed, special=None, mode="take_all"):
     """-> (classes: list[str], detail: dict)."""
     inputs = make_inputs(gen, seed, special)
     classes, detail = [], {"family": gen.family}
@@ -652,16 +720,14 @@ def evaluate(src, gen, seed, special=None):
     except Exception as e:
         return ["off-compile-error"], {"error": repr(e)[:300], "family": gen.family}
     try:
-        out, internal, declines, observed, taken, audit = compile_run(
-            src, inputs, "take_all"
-        )
+        out, internal, declines, observed, taken, audit = compile_run(src, inputs, mode)
     except Exception as e:
         text = "".join(traceback.format_exception_only(type(e), e))
         # the Triton error sits at the end of a subprocess traceback: keep both ends
         detail["error"] = (
             text if len(text) <= 2000 else text[:600] + " ... " + text[-1400:]
         )
-        return [f"take_all-exception:{type(e).__name__}"], detail
+        return [f"{mode}-exception:{type(e).__name__}"], detail
     detail["taken"] = [f"{st} {rz} {mv} programs={pg}" for st, rz, mv, pg in taken][:8]
     bad_eager = [i for i, (a, b) in enumerate(zip(out, eager)) if not close(a, b)]
     if bad_eager and all(close(a, b) for a, b in zip(ref, eager)):
@@ -828,6 +894,52 @@ class TestScheduleTreeFuzz(TestCase):
             "\n".join(
                 f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
                 for (fam, sd), (c, d, src) in new.items()
+            ),
+        )
+
+    def test_fuzz_reduce_reentry(self):
+        """A keepdim reduction's value expanded over its row and reduced over
+        it again, by each outer op on power-of-two and on ragged rows, in
+        take_all (the kernel keeps x) and with the lanes plan forced through
+        the decision seam (no x: the value is one element), each with the
+        `.item()` bridge and without it (ROCm, an older Triton)."""
+        if not HAS_GPU:
+            self.skipTest("needs a GPU")
+        seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
+        n = int(os.environ.get("SCHEDULE_TREE_FUZZ_REENTRY", 2 * len(REENTRY_OUTER)))
+        bridges = [True, False] if triton_emit._triton_has_item() else [False]
+        failures, took = {}, dict.fromkeys(REENTRY_PLANS, 0)
+        for seed in range(seed0, seed0 + n):
+            gen = Gen(seed, family="reduce_reentry")
+            src = gen.build()
+            for plan, (mode, env) in REENTRY_PLANS.items():
+                for bridge in bridges:
+                    has_item = unittest.mock.patch.object(
+                        triton_emit, "_triton_has_item", return_value=bridge
+                    )
+                    with unittest.mock.patch.dict(os.environ, env), has_item:
+                        classes, detail = evaluate(src, gen, seed, mode=mode)
+                    took[plan] += any(
+                        (plan == "lanes") <= ("grid_reduce:" in t)
+                        for t in detail.get("taken", [])
+                    )
+                    if env:
+                        # the seam forces a plan past the decision's guards:
+                        # what the invariants or the Triton audit say of a
+                        # forced plan is not this family's subject
+                        skip = ("invariant:", "triton:")
+                        classes = [c for c in classes if not c.startswith(skip)]
+                    if classes:
+                        failures[(seed, plan, bridge)] = (classes, detail, src)
+        # the tree took the row kernel: take_all on most seeds, the lanes
+        # plan where the graph has a consumer of every row
+        self.assertGreaterEqual(took["take_all"], n * len(bridges) // 2, took)
+        self.assertGreaterEqual(took["lanes"], len(bridges), took)
+        self.assertFalse(
+            failures,
+            "\n".join(
+                f"seed {sd} {plan} bridge={br}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (sd, plan, br), (c, d, src) in failures.items()
             ),
         )
 
