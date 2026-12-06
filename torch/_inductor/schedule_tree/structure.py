@@ -1614,6 +1614,7 @@ class Kernel:
         refined: OrderedSet[tuple[str, int]] | None = None,
         chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
         held: dict[tuple[str, int], int] | None = None,
+        x_kept: bool = False,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -1637,8 +1638,12 @@ class Kernel:
         kernel; the row atoms stay real atoms (and Loops), a column member
         keeps them in `reduced` and lists them in `grid_reduced`, and they
         are not grid atoms. Every member is parallel along all of them or
-        grid-reduces all of them, and holds them in flat order."""
+        grid-reduces all of them, and holds them in flat order. `x_kept`:
+        the realization keeps x on a single grid atom a member is reduced
+        across (a program holds XBLOCK lanes of partials), where its rule
+        makes the grid scalar; it declines where that rule keeps x itself."""
         self.cmp = Cmp()
+        self.x_kept = x_kept
         self.error: str | None = None
         # the held move: a split whose inner atoms stay inside the program as
         # loops; the outer atom joins the grid and members that do not

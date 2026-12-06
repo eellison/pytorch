@@ -839,6 +839,7 @@ def realize_candidate(
     candidate: bool = False,
     window: bool = False,
     baseline_programs: int | None = None,
+    x_kept: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -866,7 +867,7 @@ def realize_candidate(
             return None, Decline(f"{m.name}: {m.bad}")
     split = dict(split or {})
     refined = OrderedSet(refined or ())
-    kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
+    kernel = Kernel(members, split, grid_reduced, refined, chunked, held, x_kept)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -874,7 +875,7 @@ def realize_candidate(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
+        kernel = Kernel(members, split, grid_reduced, refined, chunked, held, x_kept)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     if backend is None:
@@ -912,7 +913,9 @@ def realize_candidate(
                     real = res
                     break
                 split.update(res)
-                kernel = Kernel(members, split, grid_reduced, refined, chunked, held)
+                kernel = Kernel(
+                    members, split, grid_reduced, refined, chunked, held, x_kept
+                )
                 if kernel.error:
                     return None, _why(kernel.error, members, "illegal")
             else:
@@ -973,6 +976,7 @@ def plan_kernel(
     frozen: FrozenConfig | None = None,
     baseline_programs: int | None = None,
     recompute_reloads: bool = False,
+    x_kept: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -999,6 +1003,7 @@ def plan_kernel(
             generalized,
             window=window,
             baseline_programs=baseline_programs,
+            x_kept=x_kept,
         )
         if realized is None:
             return None, why
@@ -1260,6 +1265,10 @@ class Candidate:
     # the members' partitions the candidate is made on (a move's cut,
     # PARTITION_PROPOSER): None, the members whole
     partition: dict[str, dict[Any, Partition]] | None = None
+    # the realization keeps x on the single grid atom the group is reduced
+    # across (Kernel.x_kept); proposed beside the default form for the
+    # arbiter's measurement only
+    x_kept: bool = False
 
     @property
     def chunk(self) -> int:
@@ -1279,9 +1288,10 @@ class Candidate:
         if self.kind == "held":
             return f"held {self.held}{cut}"
         if self.chunked is None and self.split is None:
-            form = "lanes"
+            form = "lanes, x kept" if self.x_kept else "lanes"
         else:
             form = f"{'chunked' if self.chunked is not None else 'split'} {self.chunk}"
+            form += ", x kept" if self.x_kept else ""
         return f"grid_reduce {list(self.group)} across {list(self.rows)} ({form}){cut}"
 
 
@@ -1597,6 +1607,7 @@ def realize_or_decline(
             candidate=True,
             window=True,
             partition=cand.partition,
+            x_kept=cand.x_kept,
         )
     except Exception as e:
         names = [s.get_name() for s in snodes]
@@ -4123,11 +4134,23 @@ def fuse_candidates(
         else:
             proposals.append((proposed, cut))
     proposals.append((None, members))
+    arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
     for part, ms in proposals:
-        for cand in propose(ms):
+        cands = propose(ms)
+        if arbiter_on:
+            # the x-kept form beside each chunkless grid_reduce candidate: a
+            # form the measurement picks; the estimate alone never ships it
+            cands += [
+                dataclasses.replace(c, x_kept=True)
+                for c in cands
+                if c.kind == "grid_reduce" and c.chunked is None and not c.x_kept
+            ]
+        for cand in cands:
             cand = dataclasses.replace(cand, partition=part)
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
+                if cand.x_kept and kind_of(why) != "internal":
+                    continue  # the default form keeps x itself: no second form
                 whys.append(f"{cand}: {why}")
                 if kind_of(why) == "internal":
                     return None, Decline("; ".join(whys), "internal")
@@ -4135,7 +4158,6 @@ def fuse_candidates(
             realized.append((cand, rz))
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
-    arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
     scored, text = select(
         scheduler,
         base,
@@ -4739,6 +4761,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         held=node.plan.kernel.held,
         frozen=node.plan.frozen,
         partition=node.plan.partition,
+        x_kept=node.plan.kernel.x_kept,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")

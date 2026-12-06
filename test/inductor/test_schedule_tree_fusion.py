@@ -87,6 +87,22 @@ def kernel_names(codes):
     return [m for c in codes for m in re.findall(r"(triton_\w+)\.run\(", c)]
 
 
+def widened_layout_conversions(ttgir):
+    """(elements in, elements out) of every tt.broadcast in Triton's GPU IR
+    that widens its operand and whose result is the operand of a
+    ttg.convert_layout."""
+    shape = r"tensor<([0-9x]+)x[a-z]\w*, [^>]*>+"
+    wide = {}
+    for m in re.finditer(
+        rf"(%[\w.]+) = tt\.broadcast %[\w.]+ : {shape} -> {shape}", ttgir
+    ):
+        a, b = (math.prod(int(d) for d in g.split("x")) for g in m.groups()[1:])
+        if b > a:
+            wide[m.group(1)] = (a, b)
+    moved = re.findall(r"= ttg\.convert_layout (%[\w.]+) :", ttgir)
+    return [wide[v] for v in moved if v in wide]
+
+
 # ---------------------------------------------------------------- the patterns
 
 
@@ -4569,6 +4585,284 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(ran, [wide])
         outs = out if isinstance(out, tuple) else (out,)
         self.assertTrue(any(o.isnan().any() for o in outs))
+
+    def _lanes_row(self, row):
+        """Core rows mean_sum_60b7c9e320b2 ("rms") and
+        var_mean_sum_53c829d32b0c ("var", bf16 in) at test size: a per-row
+        reduction, a pointwise on its result and a sum over everything."""
+        if row == "rms":
+
+            def fn(x, w):
+                r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+                return r, (x * r * w).sum()
+
+            x = torch.rand(30000, 512, device=GPU_TYPE) + 0.5
+        else:
+
+            def fn(x, w):
+                xf = x.float()
+                var, mean = torch.var_mean(xf, dim=-1, keepdim=True, correction=0)
+                r = torch.rsqrt(var + 1e-6)
+                return mean, r, ((xf - mean) * r * w).sum()
+
+            x = (torch.rand(60000, 512, device=GPU_TYPE) + 0.5).to(torch.bfloat16)
+        return fn, (x, torch.rand(512, device=GPU_TYPE) + 0.5)
+
+    @contextlib.contextmanager
+    def _lanes_only(self, configs=None, patch=None, seen=None, x_kept=True):
+        """Only grid_reduce's lanes form is proposed and taken (one partial
+        per grid element, summed by the wrapper), in its x-kept form unless
+        `x_kept` is False, every buffer the wrapper
+        allocates NaN-filled; `configs` replaces the kernel's emitted list.
+        `seen` gets what the autotuner timed, as (config, time, GPU IR), and
+        the config it launched."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import triton_emit
+
+        guards = torch._C._dynamo.guards
+        alloc = getattr(guards, f"_empty_strided_{GPU_TYPE}")
+        lists, propose = triton_emit.config_lists, fusion.propose
+        bench, launch = CachingAutotuner.benchmark_all_configs, CachingAutotuner.run
+        seen = {} if seen is None else seen
+
+        def poisoned(*a):
+            t = alloc(*a)
+            return t.fill_(math.nan) if t.is_floating_point() else t
+
+        def lanes(members):
+            cands = [c for c in propose(members) if c.kind == "grid_reduce"]
+            cands = [c for c in cands if c.split is None and c.chunked is None]
+            return [dataclasses.replace(c, x_kept=x_kept) for c in cands]
+
+        def listed(real, *a):
+            own, theirs, emitted = lists(real, *a)
+            return own, theirs, configs or emitted
+
+        def flat(c):
+            return {**c.kwargs, "num_warps": c.num_warps, "num_stages": c.num_stages}
+
+        def timed(tuner, *a, **kw):
+            res = bench(tuner, *a, **kw)
+            ir = {str(r.config): r.kernel.asm["ttgir"] for r in tuner.compile_results}
+            seen["timed"] = [
+                (flat(k.config), t, ir[str(k.config)]) for k, t in res.items()
+            ]
+            return res
+
+        def launched(tuner, *a, **kw):
+            res = launch(tuner, *a, **kw)
+            seen["launched"] = flat(tuner.launchers[0].config)
+            return res
+
+        # Triton's own compile result, in this process, keeps the GPU IR
+        mode = {
+            "triton.schedule_tree_mode": "take_all",
+            "use_static_cuda_launcher": False,
+            "compile_threads": 1,
+            **(patch or {}),
+        }
+        with (
+            inductor_config.patch(mode),
+            mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+            mock.patch.object(fusion, "propose", lanes),
+            mock.patch.object(triton_emit, "config_lists", listed),
+            mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
+            mock.patch.object(CachingAutotuner, "benchmark_all_configs", timed),
+            mock.patch.object(CachingAutotuner, "run", launched),
+        ):
+            yield
+
+    def _lanes_list(self, code):
+        """The emitted list of the one kernel of `code`, which stores a
+        partial per x lane."""
+        self.assertEqual(code.count("def triton_"), 1)
+        self.assertIn("tl.store(ws_ptr + (", code)
+        self.assertIn("'no_x_dim': False", code)
+        (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", code, re.MULTILINE)
+        return ast.literal_eval(emitted)
+
+    @parametrize("row", ["rms", "var"])
+    def test_grid_reduced_member_keeps_x(self, row):
+        # the x-kept form of the lanes candidate: x stays a tensor axis under
+        # a member reduced across the programs, so XBLOCK is the config
+        # list's and coordinate descent can move it (the default form's
+        # program is one row and its list is two warp counts at XBLOCK 1).
+        # Every listed config alone, a block the list does not name, then
+        # coordinate descent
+        fn, args = self._lanes_row(row)
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-3)
+
+        def run(configs=None, cd=False):
+            torch._dynamo.reset()
+            with self._lanes_only(configs, {"coordinate_descent_tuning": cd}):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, ref, tol)
+            return codes[0], self._lanes_list(codes[0])
+
+        code, emitted = run()
+        self.assertIn("@triton_heuristics.persistent_reduction", code)
+        self.assertGreater(len(OrderedSet(c["XBLOCK"] for c in emitted)), 1)
+        self.assertLessEqual(
+            max(c["XBLOCK"] for c in emitted) * 512, configs.MAX_PROGRAM_ELEMS
+        )
+        for c in [*emitted, {"XBLOCK": 64, "num_warps": 8, "num_stages": 1}]:
+            self.assertEqual(run([c])[1], [c])
+        run(cd=True)
+
+    @parametrize("row", ["rms", "var"])
+    def test_grid_reduced_default_entry(self, row):
+        # LOAD-BEARING DEFAULT ENTRY: {XBLOCK 2, 1 warp} is the fastest listed
+        # config of the x-kept lanes kernel on B200 (the two wider entries
+        # are 1.5x to 2.2x slower on mean_sum_60b7c9e320b2 there). It is not
+        # the generator's: default_list appends Inductor's persistent-reduction
+        # pick for these hints after the primary and its warps variant, so it
+        # is last. It has to survive the floors, the pin filter and the
+        # dedup, nothing may freeze the kernel to another entry, the default
+        # autotune has to time it, and what launches is the fastest timed
+        fn, args = self._lanes_row(row)
+        seen: dict = {}
+        torch._dynamo.reset()
+        with self._lanes_only(seen=seen):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+        emitted = self._lanes_list(codes[0])
+        self.assertEqual(emitted[-1], {"XBLOCK": 2, "num_warps": 1, "num_stages": 1})
+        self.assertNotIn("frozen_config", codes[0])
+        self.assertEqual([c for c, _, _ in seen["timed"]], emitted)
+        self.assertEqual(seen["launched"], min(seen["timed"], key=lambda e: e[1])[0])
+        # the kept form's known failure (census MBL_ce: a value widened along
+        # the row and then moved between layouts goes through shared memory,
+        # 2048 stores per program) is in none of the listed configs
+        for c, _, ttgir in seen["timed"]:
+            self.assertEqual(widened_layout_conversions(ttgir), [], c)
+        mbl_ce = """
+%tmp49_53 = tt.broadcast %tmp49 : tensor<1x1x1x1xf32, #blocked1> -> tensor<1x1x1x2048xf32, #blocked1> loc(#loc119)
+%tmp49_54 = ttg.convert_layout %tmp49_53 : tensor<1x1x1x2048xf32, #blocked1> -> tensor<1x1x1x2048xf32, #blocked> loc(#loc119)
+"""
+        self.assertEqual(widened_layout_conversions(mbl_ce), [(1, 2048)])
+
+    @parametrize("row", ["rms", "var"])
+    def test_grid_reduced_x_kept_is_a_measured_form(self, row):
+        # x kept is a second form of a chunkless grid_reduce candidate, not
+        # the realization's rule: proposed only for the arbiter's measurement,
+        # beside the default form (no x: a program is one row), and declined
+        # where the default form keeps x itself
+        fn, args = self._lanes_row(row)
+        realize, propose = fusion.realize_or_decline, fusion.propose
+        seen, scored = [], []
+
+        def realized(scheduler, snodes, cand=None):
+            rz, why = realize(scheduler, snodes, cand)
+            if cand is not None:
+                seen.append((str(cand), cand.x_kept, rz is not None, str(why)))
+            return rz, why
+
+        def measured(scheduler, snodes, base, renames, pending, sides, ranked, *a):
+            scored.append([str(s[0]) for s in ranked])
+            return None, fusion.Decline("not measured here", "policy")
+
+        def chunked(members):
+            cands = [c for c in propose(members) if c.chunked is not None]
+            return [dataclasses.replace(c, x_kept=True) for c in cands]
+
+        def run(arbiter, **patches):
+            del seen[:], scored[:]
+            torch._dynamo.reset()
+            mode = {
+                "triton.schedule_tree_mode": "take_all",
+                "triton.schedule_tree_arbiter": arbiter,
+            }
+            patches = dict(realize_or_decline=realized, _arbitrated=measured, **patches)
+            with inductor_config.patch(mode), mock.patch.multiple(fusion, **patches):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+            return codes[0]
+
+        run(False)
+        self.assertTrue(seen)
+        self.assertEqual([n for n, kept, _, _ in seen if kept], [])
+        run(True)
+        (ranked,) = scored
+        kept = [n for n, x, ok, _ in seen if x and ok]
+        self.assertTrue(kept)
+        for n in kept:
+            self.assertIn("(lanes, x kept)", n)
+            self.assertIn(n, ranked)
+            self.assertIn(n.replace(", x kept", ""), ranked)
+        code = run(False, propose=chunked)
+        self.assertTrue(seen)
+        for _, _, ok, why in seen:
+            self.assertFalse(ok)
+            # the chunked-rows rule may decline before the x-kept rule is asked
+            self.assertRegex(
+                why, "chunked rows: not the mix-order|x kept: not a scalar grid"
+            )
+        self.assertNotIn("ws_ptr", code)
+        torch._dynamo.reset()
+        with self._lanes_only(x_kept=False):
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assertIn("'no_x_dim': True", codes[0])
+        self.assertIn("tl.store(ws_ptr + (", codes[0])
+
+    def test_grid_reduced_keeps_x_dynamic_rows(self):
+        # symbolic rows through one compiled graph at every listed config and
+        # a block the list does not name: fewer rows than XBLOCK and a prime
+        # count (the x lanes past the grid are masked before the partial is
+        # stored; an unmasked one is a NaN in the sum), then one row, which
+        # dynamo compiles again with or without the tree. Same guard set as
+        # with the tree off; control: a guard planted in the list hook shows
+        from torch._dynamo.utils import counters
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.schedule_tree import triton_emit
+
+        fn, (x, w) = self._lanes_row("rms")
+        tol = dict(rtol=1e-3, atol=1e-3)
+        captured = []
+        orig = GraphLowering.codegen
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            captured.append(
+                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
+            )
+            return res
+
+        def run(configs=None, patch=None, sizes=(7, 3, 2, 29989)):
+            full = x.clone()
+            torch._dynamo.mark_dynamic(full, 0)
+            torch._dynamo.reset()
+            with self._lanes_only(configs, patch):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, full, w)
+                self._close(out, fn(x, w), tol)
+                graphs = counters["stats"]["unique_graphs"]
+                for rows in sizes:
+                    part = x[:rows].contiguous()
+                    self._close(cfn(part, w), fn(part, w), tol)
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+                if sizes:
+                    self._close(cfn(x[:1].contiguous(), w), fn(x[:1], w), tol)
+            return codes[0]
+
+        with mock.patch.object(GraphLowering, "codegen", codegen):
+            run(patch={"triton.schedule_tree_fusion": False}, sizes=())
+            emitted = self._lanes_list(run(sizes=()))
+            self.assertEqual(captured[0], captured[1])
+            real = triton_emit.config_lists
+
+            def guarded(*a):
+                sv = V.graph.sizevars
+                syms = [s for s in sv.shape_env.var_to_val if str(s).startswith("s")]
+                sv.evaluate_expr(sympy.Ge(syms[0], 12345))
+                return real(*a)
+
+            with mock.patch.object(triton_emit, "config_lists", guarded):
+                run(sizes=())
+            self.assertNotEqual(captured[1], captured[2])
+        self.assertGreater(len(OrderedSet(c["XBLOCK"] for c in emitted)), 1)
+        for c in [*emitted, {"XBLOCK": 64, "num_warps": 8, "num_stages": 1}]:
+            self.assertEqual(self._lanes_list(run([c])), [c])
+        self._lanes_list(run(patch={"coordinate_descent_tuning": True}))
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
