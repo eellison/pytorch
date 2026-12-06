@@ -1210,7 +1210,7 @@ class TestScheduleTreeFusion(TestCase):
             for n, (_, _, pred) in specs.items()
         ]
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             if timed is not None:
                 timed.append(launches[0].src)
             ms, spills, _ = specs[launches[0].src]
@@ -1311,7 +1311,7 @@ class TestScheduleTreeFusion(TestCase):
             for n, pred in (("inductor", 1.0), ("fuse", 0.5))
         ]
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             if launches[0].src == "fuse":
                 return fusion.Timing(
                     0.5, 0, fallback_reason="RuntimeError: capture refused"
@@ -1444,7 +1444,7 @@ class TestScheduleTreeFusion(TestCase):
         # moved names interference and stands
         seen = []
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             seen.append(launches[0].src)
             if launches[0].src == "a":
                 return (1.0 if seen.count("a") == 1 else 1.3), 0, False
@@ -1501,15 +1501,15 @@ class TestScheduleTreeFusion(TestCase):
         lengths = []
         real = fusion._sequence_source
 
-        def checked(launches, device):
-            src = real(launches, device)
+        def checked(launches, device, inputs=None):
+            src = real(launches, device, inputs)
             for i, l in enumerate(launches):
                 kernel = l.src[l.src.index("@triton.jit") :]
                 self.assertIn(
                     kernel.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"), src
                 )
                 self.assertIn(f"triton_{i}.run(", src)
-            self.assertIn("def rewrite(args, srcs):", src)
+            self.assertIn("def produce():", src)
             self.assertIn("INPUTS = [", src)
             lengths.append(len(launches))
             return src
@@ -1616,8 +1616,8 @@ class TestScheduleTreeFusion(TestCase):
             from torch._inductor.runtime.triton_heuristics import CachingAutotuner, generate_lookup_hash_from_source_code
             from torch._inductor.utils import run_and_get_code
             measure, arbitrate, defaults, timed = fusion._time_sequence, fusion.arbitrate, [], []
-            def fixed_times(scheduler, launches, device, bound=None):
-                t = fusion._as_timing(measure(scheduler, launches, device, None))
+            def fixed_times(scheduler, launches, device, bound=None, inputs=None):
+                t = fusion._as_timing(measure(scheduler, launches, device, None, inputs))
                 timed.append(t.ms)
                 ms = 1.0 if any(launches is d for d in defaults) else 0.5
                 return t if t.ms == float("inf") else dataclasses.replace(t, ms=ms)
@@ -1714,7 +1714,7 @@ class TestScheduleTreeFusion(TestCase):
         """A mocked sequence timer: 0.5 ms when `fast(src)` holds for the
         sequence's first kernel, 1 ms otherwise (no kernel is compiled)."""
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             return (0.5 if fast(launches[0].src) else 1.0), 0, False
 
         return timer
@@ -1774,7 +1774,7 @@ class TestScheduleTreeFusion(TestCase):
         torch._dynamo.reset()
         fusion.shadow_log.clear()
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             return (0.5 if len(launches) >= len(off) else 1.0), 0, False
 
         # the split's 16384 one-row programs are priced out by the programs'
@@ -1916,7 +1916,7 @@ class TestScheduleTreeFusion(TestCase):
         with (
             V.set_graph_handler(_Graph()),
             mock.patch.object(
-                fusion, "_sequence_source", lambda launches, device: "src"
+                fusion, "_sequence_source", lambda launches, device, inputs: "src"
             ),
         ):
             with mock.patch(
@@ -2015,7 +2015,7 @@ class TestScheduleTreeFusion(TestCase):
         mod = PyCodeCache.load(src)
         with (
             V.set_graph_handler(_Graph()),
-            mock.patch.object(fusion, "_sequence_source", lambda l, d: src),
+            mock.patch.object(fusion, "_sequence_source", lambda l, d, i: src),
             inductor_config.patch(autotune_lookup_table={}),
         ):
             t = fusion._time_sequence(
@@ -2409,11 +2409,11 @@ class TestScheduleTreeFusion(TestCase):
         real: list[fusion.Timing] = []
         measure = fusion._time_sequence
 
-        def timer(scheduler, launches, device, bound=None):
+        def timer(scheduler, launches, device, bound=None, inputs=None):
             seen.append(list(launches))
             if any(l.after for l in launches) and not real:
                 # one real capture of a sequence with a finalize: it runs
-                real.append(measure(scheduler, launches, device))
+                real.append(measure(scheduler, launches, device, None, inputs))
             return fusion.Timing(1.0, 0, instrument="graph_replay")
 
         with tempfile.TemporaryDirectory() as d:
@@ -2562,7 +2562,7 @@ class TestScheduleTreeFusion(TestCase):
                 for n, (_, _, pred) in specs.items()
             ]
 
-            def timer(scheduler, launches, device, bound=None):
+            def timer(scheduler, launches, device, bound=None, inputs=None):
                 ms, spills, _ = specs[launches[0].src]
                 return ms, spills, bound is not None and ms > bound
 
@@ -2671,7 +2671,7 @@ class TestScheduleTreeFusion(TestCase):
                 ),
             ]
 
-            def timer(scheduler, launches, device, bound=None):
+            def timer(scheduler, launches, device, bound=None, inputs=None):
                 ms, spills = specs[launches[0].src.split("(")[0].replace("def ", "")]
                 return fusion.Timing(
                     ms,
@@ -2782,9 +2782,15 @@ class TestScheduleTreeFusion(TestCase):
 
         alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
         launches = [
-            fusion.Launch("k0", ["buf0", "s0"], [alloc, "8"], ["8"], ["buf0", "s0"]),
             fusion.Launch(
-                "k1",
+                "def k0(out_ptr0, ks0): pass",
+                ["buf0", "s0"],
+                [alloc, "8"],
+                ["8"],
+                ["buf0", "s0"],
+            ),
+            fusion.Launch(
+                "def k1(in_ptr0, out_ptr1): pass",
                 ["buf1", "buf2"],
                 [alloc, alloc],
                 [],
@@ -2838,7 +2844,7 @@ class TestScheduleTreeFusion(TestCase):
         alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
         launches = [
             fusion.Launch(
-                "k0",
+                "def k0(in_out_ptr0, ws_ptr, out_ptr1): pass",
                 ["buf0", "ws", "buf1"],
                 [alloc, "torch.zeros(8, device='cuda:0', dtype=torch.float32)", alloc],
                 [],
@@ -2878,7 +2884,7 @@ class TestScheduleTreeFusion(TestCase):
         with (
             V.set_graph_handler(_Graph()),
             mock.patch.object(
-                fusion, "_sequence_source", lambda launches, device: "src"
+                fusion, "_sequence_source", lambda launches, device, inputs: "src"
             ),
             mock.patch(
                 "torch._inductor.codecache.PyCodeCache.load", lambda src: fake_module()
@@ -2888,6 +2894,336 @@ class TestScheduleTreeFusion(TestCase):
         self.assertFalse(timing.aborted)
         self.assertGreaterEqual(calls.count("reset"), calls.count("call"))
         self.assertGreater(calls.count("call"), 1)
+
+    @staticmethod
+    def _harness_graph():
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        graph = _FakeGraph()
+        graph.device_ops = get_device_op_overrides("cuda")
+        graph.try_get_buffer = lambda name: None
+        return graph
+
+    @staticmethod
+    def _fake_launch(
+        sig, args, storage=None, views=None, mutated=(), after=(), body="pass"
+    ):
+        alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
+        src = f"def k({sig}): {body}"
+        values = [alloc] * len(args)
+        return fusion.Launch(
+            src,
+            list(args),
+            values,
+            [],
+            storage,
+            views or {},
+            list(mutated),
+            [],
+            list(after),
+        )
+
+    def test_arbiter_region_inputs(self):
+        # a region's inputs are what its kernels read before any of them
+        # wrote it, by storage span, and one set for every alternative: the
+        # default's intermediate is not one, an alternative that does not
+        # name an input allocates it, so each is timed behind the same write
+        L, device = self._fake_launch, torch.device("cuda", 0)
+        default = [
+            L("in_ptr0, out_ptr0", ["x", "t"]),
+            L("in_ptr0, in_out_ptr1", ["t", "e"], mutated=["e"]),
+        ]
+        fused = [L("in_ptr0, in_ptr1, out_ptr0", ["x", "e", "y"])]
+        lone = [L("in_ptr0, out_ptr0", ["x", "y"])]
+        alts = [
+            fusion.Alternative(n, l, 0.0)
+            for n, l in (("default", default), ("fused", fused), ("lone", lone))
+        ]
+        with V.set_graph_handler(self._harness_graph()):
+            inputs = fusion._region_inputs(alts, device)
+            srcs = [fusion._sequence_source(a.launches, device, inputs) for a in alts]
+            own = fusion._sequence_source(default, device)
+        self.assertEqual(
+            {k: spans for k, (_, spans) in inputs.items()},
+            {"e": [fusion._WHOLE], "x": [fusion._WHOLE]},
+        )
+
+        def produced(src):
+            line = next(ln for ln in src.splitlines() if ln.startswith("INPUTS = "))
+            return ast.literal_eval(line.split(" = ", 1)[1])
+
+        self.assertEqual([len(produced(src)) for src in srcs], [2, 2, 2])
+        self.assertEqual(len(produced(own)), 2)
+        # default: x, t, e; lone: x, y and the input it does not name
+        self.assertEqual([src.count(" = rand_strided(") for src in srcs], [3, 3, 3])
+        # only the mutated input is restored, not the outputs
+        self.assertEqual([src.count(".clone()") for src in srcs], [1, 0, 0])
+
+        def inputs_of(*launches):
+            launches = list(launches)
+            slots = fusion._sequence_slots(launches, device)
+            return fusion._sequence_inputs(launches, slots)
+
+        def view(lo, n, step=1):
+            return ([n], [step], lo)
+
+        def reads(name, v):
+            if v is None:
+                return L("in_ptr0, out_ptr1", ["base", "y"])
+            return L("in_ptr0, out_ptr1", [name, "y"], ["base", "y"], {name: v})
+
+        head = L("out_ptr0", ["v0"], ["base"], {"v0": view(0, 4)}, mutated=["v0"])
+        with V.set_graph_handler(self._harness_graph()):
+            # the same view kernel 0 wrote: the sequence's own
+            self.assertEqual(inputs_of(head, reads("v0", view(0, 4))), {})
+            # what kernel 0 did not write, in the storage it wrote
+            self.assertEqual(
+                inputs_of(head, reads("v1", view(4, 4))), {"base": [(4, 8)]}
+            )
+            self.assertEqual(
+                inputs_of(head, reads("v2", view(2, 4))), {"base": [(4, 6)]}
+            )
+            # the whole storage read: all of it but what kernel 0 wrote
+            self.assertEqual(
+                inputs_of(head, reads("base", None)), {"base": [(4, fusion._WHOLE[1])]}
+            )
+            # two writes that cover the read
+            tail = L("out_ptr0", ["v1"], ["base"], {"v1": view(4, 4)}, mutated=["v1"])
+            self.assertEqual(inputs_of(head, tail, reads("v2", view(2, 4))), {})
+            # a strided write leaves gaps: a contiguous read over it is an input
+            gaps = L("out_ptr0", ["g"], ["base"], {"g": view(0, 2, 2)}, mutated=["g"])
+            self.assertEqual(
+                inputs_of(gaps, reads("v3", view(0, 3))), {"base": [(0, 3)]}
+            )
+            # a workspace is its kernel's: the after-statement that reads it
+            # reads what the kernel wrote
+            fin = ["_fin0 = {ws}.sum()"]
+            split = L("in_ptr0, ws_ptr, xnumel", ["x", "ws"], after=fin)
+            self.assertEqual(inputs_of(split), {"x": [fusion._WHOLE]})
+            # an after-statement's operand no kernel wrote is an input
+            late = L("in_ptr0, out_ptr0", ["x", "y"], after=["_fin0 = {x} + {y}"])
+            self.assertEqual(inputs_of(late), {"x": [fusion._WHOLE]})
+
+            # an in-place pair whose first buffer the kernel computed itself:
+            # the pointer is only stored through, the kernel's output
+            def pair(body):
+                sig = "in_out_ptr0, in_ptr0"
+                return L(sig, ["e", "x"], ["t", "x"], mutated=["e"], body=body)
+
+            store = "tl.store(in_out_ptr0 + (x0), tmp1, xmask)"
+            self.assertEqual(inputs_of(pair(store)), {"x": [fusion._WHOLE]})
+            for use in ("tl.load(in_out_ptr0 + (x0))", "p = in_out_ptr0"):
+                self.assertEqual(
+                    sorted(inputs_of(pair(f"{use}; {store}"))), ["t", "x"], use
+                )
+            # a kernel whose signature does not parse: its inputs are unknown
+            with self.assertRaises(NotImplementedError):
+                inputs_of(fusion.Launch("k", ["x"], ["8"]))
+
+    def test_arbiter_declines_inputs_it_cannot_tell(self):
+        timed = []
+        alts = [
+            fusion.Alternative(n, [fusion.Launch(n, ["buf0"], ["8"])], 0.0)
+            for n in ("a", "b")
+        ]
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            timed.append(launches[0].src)
+            return 1.0, 0, False
+
+        with (
+            V.set_graph_handler(_FakeGraph()),
+            inductor_config.patch({"triton.schedule_tree_arbiter": True}),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            arb = fusion.arbitrate(self._FakeSched(), alts)
+        self.assertIsNone(arb.chosen)
+        self.assertIn("signature did not parse", arb.why)
+        self.assertEqual(timed, [])
+
+    def test_arbiter_times_every_alternative_behind_one_input_set(self):
+        # every sequence the arbiter times (the default's bracket too) is
+        # handed the region's inputs, not its own: the default's intermediate
+        # `t` is in no set, `y` (read by the default only) and the storage `p`
+        # an in-place kernel loads from before storing are in every one
+        L, A, rw = self._fake_launch, fusion.Alternative, "in_ptr0, in_out_ptr1"
+        body = "tl.store(in_out_ptr1 + (x0), tl.load(in_out_ptr1 + (x0)), None)"
+        kw = dict(mutated=["e"], body=body)
+        default = [
+            L("in_ptr0, in_ptr1, out_ptr0", ["x", "y", "t"]),
+            L(rw, ["t", "e"], ["t", "p"], **kw),
+        ]
+        fused = [L(rw, ["x", "e"], ["x", "p"], **kw)]
+        alts = [A("default", default, 0.0), A("fused", fused, 0.0)]
+        handed = []
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            handed.append((len(launches), inputs))
+            return float(len(launches)), 0, False
+
+        with (
+            V.set_graph_handler(self._harness_graph()),
+            inductor_config.patch({"triton.schedule_tree_arbiter": True}),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            arb = fusion.arbitrate(self._FakeSched(), alts)
+        self.assertEqual(arb.chosen.name, "fused")
+        self.assertEqual([n for n, _ in handed], [2, 1, 2])
+        for _, inputs in handed:
+            self.assertIs(inputs, handed[0][1])
+        spans = {k: v for k, (_, v) in handed[0][1].items()}
+        self.assertEqual(spans, dict.fromkeys("pxy", [fusion._WHOLE]))
+
+    def test_arbiter_timer_releases_the_sequence_tensors(self):
+        # PyCodeCache keeps a sequence's module, so the tensors its globals
+        # hold (the views `produce` writes through, the snapshots `reset`
+        # copies from) are dropped when the timing ends: timed, aborted or
+        # failed, and for the generated module under the names it uses
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime.benchmarking import benchmarker
+
+        def fake_module(fail):
+            at = types.SimpleNamespace(launchers=[])
+            mod = types.SimpleNamespace(SPANS=[], SNAP={}, triton_0=at)
+
+            def get_args():
+                mod.SPANS[:] = [torch.zeros(4)]
+                mod.SNAP[0] = torch.zeros(4)
+                return []
+
+            def call(args):
+                if fail:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate")
+
+            mod.get_args, mod.call = get_args, call
+            return mod
+
+        graph = self._harness_graph()
+        graph.set_current_device = lambda device: contextlib.nullcontext()
+        device, sched = torch.device("cpu"), self._FakeSched()
+        alloc = "rand_strided([8], [1], device='cpu', dtype=torch.float32)"
+        body = "tl.store(in_out_ptr1 + (x0), tl.load(in_out_ptr1 + (x0)), None)"
+        src = f"def k(in_ptr0, in_out_ptr1): {body}"
+        launches = [fusion.Launch(src, ["x", "e"], [alloc] * 2, [], mutated=["e"])]
+        bench = lambda fn, **kw: (fn(), 50.0)[1]  # noqa: E731
+        interface = "torch._dynamo.device_interface.get_interface_for_device"
+        with (
+            V.set_graph_handler(graph),
+            mock.patch(interface, mock.MagicMock()),
+            mock.patch.object(benchmarker, "benchmark_gpu", bench),
+            mock.patch.object(benchmarker, "benchmark", bench),
+        ):
+            for bound, fail in ((None, False), (1.0, False), (None, True)):
+                mod = fake_module(fail)
+                with mock.patch.object(PyCodeCache, "load", lambda src: mod):
+                    t = fusion._time_sequence(sched, launches, device, bound)
+                self.assertEqual((t.aborted, bool(t.failed)), (bound == 1.0, fail))
+                self.assertEqual((mod.SPANS, mod.SNAP), ([], {}))
+            mod = PyCodeCache.load(fusion._sequence_source(launches, device))
+            mod.get_args()
+            self.assertEqual((len(mod.SPANS), len(mod.SNAP)), (2, 1))
+            # no kernel behind the text: the timing fails after get_args
+            t = fusion._time_sequence(sched, launches, device)
+            self.assertIn("triton_0", t.failed)
+            self.assertEqual((mod.SPANS, mod.SNAP), ([], {}))
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
+    def test_arbiter_produce_keeps_every_bit(self):
+        # `produce` writes the region's inputs in place through a byte view of
+        # their storage, exact for every dtype (a float8 has no mul, a uint16
+        # no bitwise_or of its own) and layout (an expanded input rejects an
+        # in-place op), NaN payloads included; an input a kernel mutates is at
+        # its first value again after reset + produce, eager or replayed
+        from torch._inductor.codecache import PyCodeCache
+
+        def raw(a):
+            storage = a.untyped_storage()
+            span = torch.empty(0, dtype=torch.uint8, device=a.device)
+            return span.set_(storage, 0, (storage.nbytes(),))
+
+        device = torch.device("cuda", 0)
+        dtypes = [
+            "bool",
+            "uint8",
+            "int8",
+            "int16",
+            "uint16",
+            "int32",
+            "uint32",
+            "int64",
+            "uint64",
+            "float16",
+            "bfloat16",
+            "float32",
+            "float64",
+            "complex64",
+            "complex128",
+            "float8_e4m3fn",
+            "float8_e5m2",
+            "float4_e2m1fn_x2",
+        ]
+        for dtype in dtypes:
+            values = [
+                f"rand_strided([4, 8], [{step}, 1], device='cuda:0', dtype=torch.{dtype})"
+                for step in (8, 0)
+            ]
+            launch = fusion.Launch(
+                "def k(in_out_ptr0, in_ptr1): pass",
+                ["buf0", "buf1"],
+                values,
+                mutated=["buf0"],
+            )
+            with V.set_graph_handler(self._harness_graph()):
+                mod = PyCodeCache.load(fusion._sequence_source([launch], device))
+            args = mod.get_args()
+            for a in args:
+                raw(a).random_(0, 256)
+                raw(a)[: a.element_size()] = 0xFF
+            mod.SNAP[0] = args[0].clone()
+            want = [raw(a).clone() for a in args]
+            self.assertEqual(
+                sum(span.numel() for span in mod.SPANS), sum(w.numel() for w in want)
+            )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                mod.produce()
+            for write in (mod.produce, graph.replay):
+                raw(args[0]).zero_()  # the kernel's in-place write
+                self.assertFalse(torch.equal(raw(args[0]), want[0]), dtype)
+                mod.reset(args)
+                write()
+                for a, w in zip(args, want):
+                    self.assertTrue(torch.equal(raw(a), w), dtype)
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
+    def test_arbiter_replay_reads_the_first_value_of_a_mutated_input(self):
+        # every replay reads the input's first value: the old harness copied a
+        # snapshot taken after the tuning run (the post-mutation value) over
+        # the value reset had just restored
+        from torch._inductor.codecache import PyCodeCache
+
+        device = torch.device("cuda", 0)
+        alloc = "rand_strided([64], [1], device='cuda:0', dtype=torch.float32)"
+        launch = fusion.Launch(
+            "def k(in_out_ptr0, out_ptr1): pass",
+            ["buf0", "buf1"],
+            [alloc, alloc],
+            mutated=["buf0"],
+        )
+        with V.set_graph_handler(self._harness_graph()):
+            mod = PyCodeCache.load(fusion._sequence_source([launch], device))
+
+        def call(args):
+            args[0].add_(1)
+            args[1].copy_(args[0])
+
+        mod.call = call
+        args = mod.get_args()
+        first = args[0].clone()
+        call(args)  # the tuning run
+        ms = fusion._replay_ms(mod, args, mod.reset, device, 5)
+        self.assertGreater(ms, 0)
+        self.assertEqual(args[1], first + 1)
 
     def test_arbiter_freezes_inductor_sides_when_they_win(self):
         # Inductor's kernels winning by measurement run the configs they
