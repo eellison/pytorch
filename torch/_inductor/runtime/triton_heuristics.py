@@ -2764,6 +2764,59 @@ class CachingAutotuner(KernelInterface):
         return args, grid
 
 
+class DivisibleTwin:
+    """config.triton.divisible_twin: two builds of one kernel. `fast` was
+    compiled with tt.divisibility on the size arguments named by `tests`,
+    (position, divisor) pairs; `generic` without. Every call tests the sizes
+    and runs one of them, so no guard is added and nothing recompiles."""
+
+    def __init__(
+        self,
+        fast: Callable[[], CachingAutotuner],
+        generic: Callable[[], CachingAutotuner],
+        tests: tuple[tuple[int, int], ...],
+    ) -> None:
+        # thunks: the wrapper module's globals are compile futures until
+        # async_compile.wait has run
+        self.thunks = (fast, generic)
+        self.tests = tests
+        self.fast: CachingAutotuner | None = None
+        self.generic: CachingAutotuner | None = None
+
+    def run(self, *args, stream, **kwargs):
+        is_fast = all(args[i] % d == 0 for i, d in self.tests)
+        if self.fast is None or self.generic is None:
+            return self._first_run(is_fast, args, stream, kwargs)
+        kernel = self.fast if is_fast else self.generic
+        return kernel.run(*args, stream=stream, **kwargs)
+
+    def _first_run(self, is_fast: bool, args, stream, kwargs):
+        """Both twins pick their config on the first call, so that neither
+        compiles or tunes later (for example inside a CUDA graph capture)."""
+        fast, generic = self.fast, self.generic = self.thunks[0](), self.thunks[1]()
+        for kernel in (fast, generic):
+            if len(kernel.launchers) == 0:
+                kernel.precompile()
+        if is_fast:
+            # generic is exact at any size: tune it on this call's arguments
+            # (tuning clones what the kernel writes) without launching it
+            if len(generic.launchers) > 1:
+                generic.autotune_to_one_config(*args, **kwargs)
+            return fast.run(*args, stream=stream, **kwargs)
+        result = generic.run(*args, stream=stream, **kwargs)
+        # fast must never run at sizes that break its fact, so it cannot be
+        # tuned on this call: it takes the config generic chose
+        if len(generic.launchers) == 1 and len(fast.launchers) > 1:
+            won = triton_config_to_hashable(generic.launchers[0].config)
+            cfgs = [triton_config_to_hashable(x.config) for x in fast.launchers]
+            same = [x for x, cfg in zip(fast.launchers, cfgs) if cfg == won]
+            if same:
+                fast._release_static_launchers_except(same[0])
+                fast.launchers = same[:1]
+                fast._prune_compile_results_to_launcher(same[0])
+        return result
+
+
 class _ConstRepr:
     def __init__(self, value: str):
         self.value = value

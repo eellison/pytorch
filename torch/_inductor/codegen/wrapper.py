@@ -1693,6 +1693,7 @@ class PythonWrapperCodegen(CodeGen):
         # If the generated source code is exactly the same, reuse the
         # pre-existing kernel for it
         self.src_to_kernel: dict[str, str] = {}
+        self.divisible_twin_count = 0
         self.kernel_numel_expr: OrderedSet[tuple[str, GraphLowering]] = OrderedSet()
         # Nesting depth of the kernel-profiling {} scope blocks currently open.
         # A symbolic numel emitted inside one is block-scoped, so it has to be

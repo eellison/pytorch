@@ -2310,6 +2310,13 @@ class triton:
     # hint to Triton when arguments are divisible by 16
     divisible_by_16 = os.environ.get("TORCHINDUCTOR_DIVISIBLE_BY_16", "1") == "1"
 
+    # A kernel with symbolic size arguments whose hints are multiples of 16 is
+    # compiled twice, with and without tt.divisibility on those arguments, and
+    # each call picks one by testing the sizes (no guard, no recompile). At
+    # most `divisible_twin_budget` kernels per graph get a twin.
+    divisible_twin = os.environ.get("TORCHINDUCTOR_DIVISIBLE_TWIN", "0") == "1"
+    divisible_twin_budget = 4
+
     # On AMD/HIP, annotate pointer args with tt.pointer_range=32 when the
     # tensor storage provably fits in 2 GB. This lets Triton emit efficient
     # buffer load/store ops. Disable if a Triton compiler bug is triggered.

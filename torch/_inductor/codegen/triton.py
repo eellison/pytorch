@@ -16,7 +16,7 @@ import textwrap
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache
-from typing import Any, cast, TYPE_CHECKING, TypeVar
+from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeVar
 
 import sympy
 from sympy.printing.precedence import PRECEDENCE
@@ -3541,6 +3541,16 @@ def update_constant_dtype(
         return constant
 
 
+class DivisibleTwinSpec(NamedTuple):
+    """config.triton.divisible_twin: the kernel's source with `generic`
+    replaced by `fast` is the build with tt.divisibility on the size
+    arguments of `tests`, (position in the run call, divisor) pairs."""
+
+    tests: tuple[tuple[int, int], ...]
+    generic: str
+    fast: str
+
+
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     """A class to represent a triton kernel and helpers to generate
     triton kernel programmatically
@@ -3605,6 +3615,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._host_tma_non_materializable_buffers: OrderedSet[str] | None = None
         self._emitted_device_tma = False
         self.hint_override = hint_override
+        self.divisible_twin: DivisibleTwinSpec | None = None
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0
         self._pdl_has_wait = False
@@ -8050,6 +8061,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         code.splice(
             self.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
         )
+        self.divisible_twin = self._divisible_twin_spec(signature, triton_meta)
         kernel_name = name or str(Placeholder.KERNEL_NAME)
         code.writeline(
             f"def {kernel_name}({', '.join(x.full_name() for x in argdefs)}):"
@@ -8073,6 +8085,49 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
 
         return code.getvalue()
+
+    def _divisible_twin_spec(
+        self, signature: list[Any], triton_meta: TritonMeta
+    ) -> DivisibleTwinSpec | None:
+        """Symbolic size args whose hint is a multiple of 16 but which nothing
+        proves to be one. Read after heuristics_decorator: a subclass may have
+        replaced triton_meta["configs"] there."""
+        if (
+            not config.triton.divisible_twin
+            or not config.triton.divisible_by_16
+            or config.triton.multi_kernel
+            or config.triton.autotune_at_compile_time
+            or V.graph.cpp_wrapper
+            or V.graph.fx_wrapper
+            or V.graph.aot_mode
+            or self.is_combo_kernel
+            or self.hint_override is not None
+        ):
+            return None
+        generic = triton_meta["configs"][0]
+        if not isinstance(generic, dict):
+            return None
+        fact = ["tt.divisibility", 16]
+        hint = V.graph.sizevars.optimization_hint
+        idxs = [
+            i
+            for i, a in enumerate(signature)
+            if isinstance(a, SizeArg)
+            and isinstance(a.expr, sympy.Expr)
+            and a.expr.free_symbols
+            and not a.name.startswith("load_seed_offset")
+            and fact not in generic.get((i,), [])
+            and hint(a.expr) % 16 == 0
+        ]
+        if not idxs:
+            return None
+        fast = {**generic, **{(i,): [fact, *generic.get((i,), [])] for i in idxs}}
+        # constexpr args are in the signature but not in the run call
+        consts = [isinstance(a, ConstexprArg) for a in signature]
+        tests = tuple((i - sum(consts[:i]), 16) for i in idxs)
+        return DivisibleTwinSpec(
+            tests, f"'configs': {[generic]!r}", f"'configs': {[fast]!r}"
+        )
 
     @staticmethod
     def _get_persistent_RBLOCK(rnumel):
@@ -8838,7 +8893,29 @@ class TritonScheduling(SIMDScheduling):
         metadata_comment = f"# kernel path: {kernel_path}"
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
-        wrapper.define_kernel(kernel_name, compile_wrapper.getvalue(), metadata_comment)
+        body = compile_wrapper.getvalue()
+        twin = kernel.divisible_twin if isinstance(kernel, TritonKernel) else None
+        budget = config.triton.divisible_twin_budget
+        if (
+            twin is not None
+            and wrapper.divisible_twin_count < budget
+            and src_code.count(twin.generic) == 1
+        ):
+            # NAME_f has the divisibility fact, NAME_g is the kernel as it is
+            # without the switch; NAME tests the sizes on every call. The test
+            # is here and not in one autotuner's launcher choice because
+            # CachingAutotuner.run caches its launcher after the first launch.
+            wrapper.divisible_twin_count += 1
+            if async_compile.use_process_pool():
+                fast_src = src_code.replace(twin.generic, twin.fast)
+                async_compile.triton(subs_name, fast_src)
+            fast_body = body.replace(twin.generic, twin.fast)
+            wrapper.define_kernel(f"{kernel_name}_f", fast_body, metadata_comment)
+            wrapper.define_kernel(f"{kernel_name}_g", body, metadata_comment)
+            cls = f"{triton_heuristics.__name__}.DivisibleTwin"
+            thunks = f"lambda: {kernel_name}_f, lambda: {kernel_name}_g"
+            body = f"{cls}({thunks}, {twin.tests!r})\n"
+        wrapper.define_kernel(kernel_name, body, metadata_comment)
 
     def define_kernel(self, src_code, node_schedule, kernel):
         wrapper = V.graph.wrapper_code
