@@ -7849,6 +7849,84 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
         self.assertIn("@triton_heuristics.persistent_reduction(", codes[0])
 
+    @parametrize("op", sorted(_PIECE_REDUCTIONS))
+    @parametrize("width", [9, 17])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_side_load_folds_onto_scalar_result(self, op, width):
+        # 9 = 8 + 1 and 17 = 16 + 1 reduced once per program of a kernel with
+        # no x dim: the main piece's result is 0-d, and a side piece that is a
+        # bare load (every kind but var / prod / any / all, whose side value
+        # is computed and 0-d) is a [1, 1, 1] tile Triton cannot broadcast to []
+        def fn(p, y):
+            r = _PIECE_REDUCTIONS[op](p)
+            r = r[0] + r[1] if isinstance(r, tuple) else r
+            return y * r[:, None, None]
+
+        shapes = [(768, width), (768, width, 128)]
+        args = [torch.randn(s, device=GPU_TYPE) for s in shapes]
+        codes, moves = self._peel_case(fn, args)
+        peel = f"@[0:{width - 1}, {width - 1}:{width}]"
+        self.assertTrue(any(peel in m for m in moves), moves)
+        self.assertIn("XBLOCK: tl.constexpr = 1", codes[0])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_peel_side_value_with_extent_declines_the_peel(self):
+        # a side value with a real extent onto a 0-d result: the emitter's
+        # backstop behind the planner's decline of the one shape that builds
+        # it (the next test), so the side tile is widened here. The peel is
+        # declined at planning and the unpeeled candidate compiles
+        from torch._inductor.schedule_tree import triton_emit
+
+        orig, raised = triton_emit.Emitter.entering, []
+
+        def entering(emitter, code, v, shape=None):
+            if shape is not None and not tuple(shape) and getattr(v, "shape", None):
+                v = type(v)(v.name, v.bounds, dtype=v.dtype, shape=("1", "8", "1"))
+            try:
+                return orig(emitter, code, v, shape)
+            except NotImplementedError as e:
+                raised.append(str(e))
+                raise
+
+        def fn(p, y):
+            return y * p.sum(-1)[:, None, None]
+
+        args = [torch.randn(s, device=GPU_TYPE) for s in [(768, 9), (768, 9, 128)]]
+        with mock.patch.object(triton_emit.Emitter, "entering", entering):
+            self._peel_case(fn, args, peeled=False)
+        self.assertIn("fold onto a 0-d", raised[0])
+
+    @parametrize("op", ["sum", "amax", "var"])
+    @parametrize("rows", [9, 17])
+    @parametrize("mode", ["take_all", "additive"])
+    @parametrize("bridge", [True, False])
+    def test_peel_declined_on_one_of_two_reduction_vars(self, op, rows, mode, bridge):
+        # a (rows, 16) view of a (rows, 32) tensor reduced whole: strides
+        # (32, 1) keep two reduction vars, and the row peeled off the first
+        # still spans the second (16 lanes), which the side lowering folds
+        # onto the main result unreduced. `bridge` off is the kernel without
+        # the 0-d result (a ROCm build, a Triton with no .item())
+        from torch._inductor.schedule_tree import structure, triton_emit
+
+        orig, bad = structure.Member.from_scheduler_node, []
+
+        @staticmethod
+        def member(*args, **kwargs):
+            m = orig(*args, **kwargs)
+            bad.append(m.bad or "")
+            return m
+
+        p = torch.randn(rows, 32, device=GPU_TYPE)[:, :16]
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": mode}),
+            mock.patch.object(triton_emit, "_triton_has_item", lambda: bridge),
+            mock.patch.object(structure.Member, "from_scheduler_node", member),
+        ):
+            self._peel_case(getattr(torch, op), (p,), peeled=False)
+        # additive leaves a lone kernel to Inductor: no peel is proposed
+        if mode == "take_all":
+            self.assertTrue(any("spans reduction vars" in b for b in bad), bad)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_argmax_and_var(self):
         # argmax over the cat: exact through the global lane index (ties at
