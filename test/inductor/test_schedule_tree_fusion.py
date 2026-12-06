@@ -6561,20 +6561,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertNotIn("tl.num_programs", src)
         self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
 
-    def _peel_case(self, fn, args, n_kernels=1, peeled=True, tol=None):
-        """take_all: the peel move on a looped piecewise row; numerics vs eager."""
+    def _close_as_eager(self, out, fn, args):
+        """As near the fp64 result as eager is, per output: a softmax output
+        is ~1e-3, so a fixed absolute bound above that passes a row shifted
+        by a column."""
         ref = fn(*args)
-        fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), *args)
-        names = kernel_names(codes)
-        self.assertEqual(len(names), n_kernels, names)
-        moves = [m for r in fusion.shadow_log for m in r.moves]
-        self.assertEqual(any(m.startswith("piece:") for m in moves), peeled, moves)
-        if tol is not None:
-            self._close(out, ref, tol)
-            return codes, moves
-        # as near the fp64 result as eager is: a softmax output is ~1e-3, an
-        # absolute bound above that passes a row shifted by a column
         ref64 = fn(*[a.double() if a.is_floating_point() else a for a in args])
         outs = out if isinstance(out, (tuple, list)) else [out]
         refs = ref if isinstance(ref, (tuple, list)) else [ref]
@@ -6583,6 +6574,16 @@ class TestScheduleTreeFusion(TestCase):
             err = float((o.double() - r64).abs().max())
             eager = float((r.double() - r64).abs().max())
             self.assertLessEqual(err, 8 * eager + 1e-6)
+
+    def _peel_case(self, fn, args, n_kernels=1, peeled=True):
+        """take_all: the peel move on a looped piecewise row; numerics vs eager."""
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        names = kernel_names(codes)
+        self.assertEqual(len(names), n_kernels, names)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertEqual(any(m.startswith("piece:") for m in moves), peeled, moves)
+        self._close_as_eager(out, fn, args)
         return codes, moves
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
@@ -6636,26 +6637,24 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(guards, "_empty_strided_cuda", alloc):
             yield bases
 
-    def _lead_peel_case(self, fn, mode):
-        """A leading side piece (main piece [1:1025)) beside a pointwise
-        member over 1024 whose var sits on the cut atom uncut. Compared at a
-        tolerance a one-column shift cannot pass, with canaries behind every
-        buffer; the inputs have room behind them so a shifted load is a wrong
-        value, not a fault."""
+    def _lead_peel_case(self, fn, mode, *more):
+        """A leading side piece (main piece [1:1025)) on a row of 1024 beside
+        other members on the cut atom. Compared at a tolerance a one-column
+        shift cannot pass, with canaries behind every buffer; the inputs have
+        room behind them so a shifted load is a wrong value, not a fault."""
         B, H, S = 2, 4, 1024
         n = B * H * S * S
         torch.manual_seed(0)
         s = torch.randn(n + 64, device=GPU_TYPE)[:n].view(B, H, S, S)
-        sinks = torch.randn(H, device=GPU_TYPE)
-        ref = fn(s, sinks)
+        args = (s, *(more or (torch.randn(H, device=GPU_TYPE),)))
         patch = inductor_config.patch({"triton.schedule_tree_mode": mode})
         capture = self.assertLogs("torch._inductor.schedule_tree", "DEBUG")
         with patch, self._canaries() as bases, capture as logs:
-            out = torch.compile(fn)(s, sinks)
+            out = torch.compile(fn)(*args)
         self.assertTrue(bases)
         for base, size in bases:
             self.assertTrue(bool((base[size:] == 77).all()), "store past a buffer")
-        self.assertEqual(out, ref, rtol=1e-5, atol=1e-5)
+        self._close_as_eager(out, fn, args)
         return logs.output
 
     @parametrize("mode", ("take_all", "additive"))
@@ -6690,6 +6689,28 @@ class TestScheduleTreeFusion(TestCase):
         logs = self._lead_peel_case(fn, mode)
         self.assertTrue(any("main piece starts at 1" in line for line in logs))
 
+    @parametrize("mode", ("take_all", "additive"))
+    def test_peel_lead_pieces_differ_in_sides(self, mode):
+        # cat([sink, s]) is cut [0:1, 1:1025] and cat([sink, s, tail])
+        # [0:1, 1:1025, 1025:1026]: one main piece, so one slot offset serves
+        # both; the side pieces are each member's own replays
+        def fn(s, sinks, tail):
+            lead = sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1)
+            last = tail.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1)
+            return (
+                torch.cat([lead, s], -1).amax(-1),
+                torch.cat([lead, s, last], -1).sum(-1),
+            )
+
+        # the sink is the amax of the rows of two heads; the tail moves every sum
+        sinks = torch.tensor([5.0, -5.0, 6.0, -6.0], device=GPU_TYPE)
+        tail = torch.tensor([40.0, -30.0, 20.0, 10.0], device=GPU_TYPE)
+        logs = self._lead_peel_case(fn, mode, sinks, tail)
+        fused = [line for line in logs if "fused op0 + op1" in line]
+        self.assertTrue(fused, logs)
+        self.assertIn("@[0:1, 1:1025]", fused[0])
+        self.assertIn("@[0:1, 1:1025, 1025:1026]", fused[0])
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_plain_row_pow2(self):
         # no cat, no predicate: a 1025-wide row peels at the power of two
@@ -6715,13 +6736,12 @@ class TestScheduleTreeFusion(TestCase):
         s = torch.randn(B, H, S, S, device=GPU_TYPE)
         sinks = torch.full((H,), 100.0, device=GPU_TYPE)  # the sink wins every row
         s[0, 0, 0, 7] = 100.0  # a tie with the sink in one row: the lower index
-        ref = fn(s, sinks)
         fusion.shadow_log.clear()
         out, _ = run_and_get_code(torch.compile(fn), s, sinks)
         moves = [m for r in fusion.shadow_log for m in r.moves]
         self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
-        self.assertEqual(out[0], ref[0])
-        self._close(out[1:], ref[1:], dict(rtol=1e-4, atol=1e-4))
+        self.assertEqual(out[0], fn(s, sinks)[0])
+        self._close_as_eager(out[1:], lambda *a: fn(*a)[1:], (s, sinks))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_side_pieces(self):
@@ -6736,13 +6756,10 @@ class TestScheduleTreeFusion(TestCase):
             return torch.softmax(torch.cat([a, sink.expand(a.shape[0], 1)], -1), -1)
 
         a = torch.randn(512, 1024, device=GPU_TYPE)
-        tol = dict(rtol=1e-4, atol=1e-4)
-        self._peel_case(halves, (a, a.clone()), peeled=False, tol=tol)
+        self._peel_case(halves, (a, a.clone()), peeled=False)
         sink = torch.randn(1, device=GPU_TYPE)
         for cols in (512, 1536, 4096):
-            self._peel_case(
-                small, (torch.randn(64, cols, device=GPU_TYPE), sink), tol=tol
-            )
+            self._peel_case(small, (torch.randn(64, cols, device=GPU_TYPE), sink))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_piece_store_read_in_kernel_resolves_by_index(self):
@@ -6827,7 +6844,7 @@ class TestScheduleTreeFusion(TestCase):
         wrapper = next(c for c in codes if "softmax_backward" in c and "def call" in c)
         self.assertEqual(wrapper.count("# reuse"), 1, wrapper)
         self.assertIn("in_out_ptr0", src)
-        self._close(out, fn(*args), dict(rtol=2e-2, atol=2e-2))
+        self._close_as_eager(out, fn, args)
 
     def _padded_row_backward(self, sink_reads_live_column):
         # the sink backward's shape without the attention: dp_pad is
@@ -6853,7 +6870,7 @@ class TestScheduleTreeFusion(TestCase):
         )
         with mock.patch.dict(os.environ, SINK_ROW_SEAM):
             out, codes = run_and_get_code(torch.compile(fn), *args)
-        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+        self._close_as_eager(out, fn, args)
         wrapper = next(c for c in codes if "def call" in c)
         # the kernel the in-place decision is made in: the cut row sum, the
         # ds epilogue and the sink grad's lane partial (the dead read sits
