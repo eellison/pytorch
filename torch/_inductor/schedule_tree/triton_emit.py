@@ -321,7 +321,8 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune and `default_list` otherwise.
+    list is the union under max_autotune and `default_list` otherwise, then
+    on a persistent kernel each of the generator's entries again at one warp.
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
@@ -385,9 +386,16 @@ def config_lists(
     theirs = pinned(theirs)
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
+    out = union
     if plan.configs is not None and not plan.configs.max_autotune:
-        return own, theirs, default_list(own, theirs)
-    return own, theirs, union
+        out = default_list(own, theirs)
+    if plan.persistent:
+        # warps are an axis of their own on a persistent kernel: every
+        # block setting the planner lists is offered again at one warp
+        for c in own:
+            if (one := {**c, "num_warps": 1}) not in out:
+                out = [*out, one]
+    return own, theirs, out
 
 
 def default_list(

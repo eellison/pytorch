@@ -5318,7 +5318,8 @@ class TestScheduleTreeFusion(TestCase):
         # are 1.5x to 2.2x slower on mean_sum_60b7c9e320b2 there). It is not
         # the generator's: default_list appends Inductor's persistent-reduction
         # pick for these hints after the primary and its warps variant, so it
-        # is last. It has to survive the floors, the pin filter and the
+        # is third; the generator's entries at one warp follow it
+        # (config_lists). It has to survive the floors, the pin filter and the
         # dedup, nothing may freeze the kernel to another entry, the default
         # autotune has to time it, and what launches is the fastest timed
         fn, args = self._lanes_row(row)
@@ -5328,7 +5329,8 @@ class TestScheduleTreeFusion(TestCase):
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
         self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
         emitted = self._lanes_list(codes[0])
-        self.assertEqual(emitted[-1], {"XBLOCK": 2, "num_warps": 1, "num_stages": 1})
+        self.assertEqual(emitted[2], {"XBLOCK": 2, "num_warps": 1, "num_stages": 1})
+        self.assertEqual(emitted[3:], [{**emitted[0], "num_warps": 1}])
         self.assertNotIn("frozen_config", codes[0])
         self.assertEqual([c for c, _, _ in seen["timed"]], emitted)
         self.assertEqual(seen["launched"], min(seen["timed"], key=lambda e: e[1])[0])
@@ -7976,6 +7978,49 @@ class TestScheduleTreeFusion(TestCase):
         launched(softmax, row, {}, recorded, **looped)
         cfgs, meta = timed[-1]
         self.assertFalse(kept({**meta, "deterministic": True}, cfgs), cfgs)
+
+    def test_persistent_list_holds_each_planner_entry_at_one_warp(self):
+        # warps are an axis of their own on a persistent kernel: the list
+        # `config_lists` emits is `default_list` plus each of the generator's
+        # entries again at one warp, and that list is what launches. Control:
+        # the looped kernels of the same compile gain nothing
+        from torch._inductor.schedule_tree import triton_emit
+
+        lists, made = triton_emit.launch_configs, triton_emit.config_lists
+        owns, seen = [], []
+
+        def recorded(*args):
+            owns.append(made(*args))
+            return owns[-1]
+
+        def listed(*args, **kwargs):
+            n = len(owns)
+            out = lists(*args, **kwargs)
+            if len(owns) > n:
+                seen.append((out[0], *owns[-1], out[1]))
+            return out
+
+        x = torch.randn(4096, 512, device=GPU_TYPE)
+        patch = {"triton.schedule_tree_mode": "take_all", "force_disable_caches": True}
+        with (
+            inductor_config.patch(patch),
+            mock.patch.object(triton_emit, "config_lists", recorded),
+            mock.patch.object(triton_emit, "launch_configs", listed),
+        ):
+            torch.compile(lambda x: (x.sum(0), x.sum(1)))(x)
+        added = looped = 0
+        for kind, own, theirs, emitted, out in seen:
+            want = triton_emit.default_list(own, theirs)
+            n = len(want)
+            if kind == "persistent_reduction":
+                want += [{**c, "num_warps": 1} for c in own]
+                want = [c for i, c in enumerate(want) if c not in want[:i]]
+            self.assertEqual(emitted, want)
+            self.assertEqual(out, emitted)
+            added += len(out) - n
+            looped += kind == "reduction"
+        self.assertGreater(added, 0)
+        self.assertGreater(looped, 0)
 
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and
