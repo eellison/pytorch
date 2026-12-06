@@ -3754,7 +3754,7 @@ class TestScheduleTreeFusion(TestCase):
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
     )
     def test_forwarded_value_rounds_under_emulate_precision_casts(self):
-        # BB's pytorch_unet row (sum_sum_sum_be6b9442c621): a pointwise writes
+        # BB's pytorch_unet row: a pointwise writes
         # a bf16 output that channel sums read; Inductor keeps them apart and
         # rounds through memory, the tree fuses them and forwards the fp32
         # value, so the sums see the unrounded one (nearer exact arithmetic,
@@ -4581,7 +4581,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_masked_load_invariant_along_a_loop_axis(self):
-        # GQA rope on rmsnormed q / k (mean_mean_37961b6339c1): the k path is
+        # GQA rope on rmsnormed q / k: the k path is
         # repeated over 2 query heads, a loop axis the fused kernel keeps
         # beside the 128-wide tile. The rotary half's predicated weight load
         # spans the tile alone, so TritonKernel keeps it [1, R0_BLOCK, 1] with
