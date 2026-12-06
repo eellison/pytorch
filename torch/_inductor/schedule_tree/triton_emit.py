@@ -891,9 +891,12 @@ class Emitter:
             # a partial is its member's store (CSEProxy.store_reduction names
             # the buffer in Inductor's mix-order kernel): the member is one of
             # the kernel's ops, so a buffer only it reads is kernel-local; the
-            # partial's own buffer is the wrapper finalize's to write
-            k.store_buffer_names.update(p.partials)
-            k.must_keep_buffers.update(p.partials)
+            # partial's own buffer is the wrapper finalize's to write. With an
+            # absorbed split finalize the partial is keyed by the finalize's
+            # output, whose op is not the member: name the member too
+            ops = [n for q in p.partials.values() for n in (q.buf, q.renamed or q.buf)]
+            k.store_buffer_names.update(ops)
+            k.must_keep_buffers.update(ops)
             # inputs first: a read of a storage the kernel also overwrites
             # (mutation) must get its own in_ptr, as it does in Inductor where
             # the reader node is codegen'd before the writer; KernelArgs.input
