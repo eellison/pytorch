@@ -17,6 +17,8 @@ import logging
 import math
 import os
 import re
+import string
+import sys
 import time
 import traceback
 from collections.abc import Callable, Iterator
@@ -1984,8 +1986,8 @@ class Timing:
     instrument: str = "do_bench"
     # why the replay was unavailable when the instrument is do_bench
     fallback_reason: str = ""
-    # the input slots re-written before each replay (0: no rewrite, the
-    # signatures did not parse or the sequence reads nothing)
+    # the region's input storages written before each replay (0: the
+    # region reads nothing it did not write)
     rewrite_inputs: int = 0
 
 
@@ -2105,14 +2107,18 @@ def arbiter_prefilter(d: Decision) -> str | None:
     return None
 
 
-def _sequence_key(launches: list[Launch], device: torch.device) -> tuple[str, str]:
+def _sequence_key(
+    launches: list[Launch], device: torch.device, inputs: Inputs | None = None
+) -> tuple[str, str]:
     from ..codecache import code_hash
 
     text = "\n".join(
         f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}|{';'.join(l.after)}"
         for l in launches
     )
-    return (str(device), code_hash(text))
+    # a time is of a sequence behind its region's inputs: the same sequence
+    # in a region with other inputs is another measurement
+    return (str(device), code_hash(f"{text}\n{sorted((inputs or {}).items())}"))
 
 
 def row_key(launches: list[Launch]) -> str:
@@ -2209,7 +2215,174 @@ def _storage_of(
     return key, None
 
 
-def _sequence_source(launches: list[Launch], device: torch.device) -> str:
+# a storage's elements as [lo, hi); _WHOLE: every one of them
+Interval = tuple[int, int]
+_WHOLE: Interval = (0, sys.maxsize)
+# a region's inputs: per storage, its allocation (for an alternative that does
+# not name it) and the elements read before any kernel of the region wrote them
+Inputs = dict[str, tuple[str, list[Interval]]]
+
+
+@dataclasses.dataclass
+class _Slots:
+    """A sequence's tensors, one per storage: an argument that shares a
+    producer's storage (an in-place pair, a mutation's real buffer, a
+    view's base) reads what the producer wrote; a view is as_strided over
+    its base."""
+
+    of: dict[Any, int]  # argument -> its tensor
+    defs: list[str]  # tensor -> the expression that makes it
+    base_of: dict[str, int]  # storage -> the tensor that owns it
+    # argument -> its storage and, for a view, its (size, stride, offset)
+    where: dict[Any, tuple[str, tuple[list[int], list[int], int] | None]]
+
+
+def _sequence_slots(launches: list[Launch], device: torch.device) -> _Slots:
+    slots = _Slots({}, [], {}, {})
+    for l in launches:
+        for name, value, key in zip(l.args, l.values, l.storage or l.args):
+            if name in slots.of:
+                continue
+            view = l.views.get(name)
+            slots.where[name] = (key, view)
+            if key not in slots.base_of:
+                slots.base_of[key] = len(slots.defs)
+                base = value if view is None else _base_value(key, device) or value
+                slots.defs.append(base)
+            if view is None:
+                slots.of[name] = slots.base_of[key]
+            else:
+                size, stride, offset = view
+                slots.of[name] = len(slots.defs)
+                slots.defs.append(
+                    f"a{slots.base_of[key]}.as_strided({size}, {stride}, {offset})"
+                )
+    return slots
+
+
+def _arg_roles(launch: Launch) -> list[str]:
+    """Per call argument, its name in the kernel's signature (in_ptr0,
+    out_ptr1, in_out_ptr2, a workspace, a size): what the kernel does with
+    it."""
+    m = re.search(r"def [\w.]+\((.*?)\):", launch.src, re.DOTALL)
+    if m is None:
+        if launch.args:
+            raise NotImplementedError(
+                "arbiter: a kernel's signature did not parse, its inputs are unknown"
+            )
+        return []
+    return [
+        x.strip().split(":")[0].split("=")[0].strip() for x in m.group(1).split(",")
+    ]
+
+
+def _stores_only(launch: Launch, role: str) -> bool:
+    """Whether a kernel's every use of a pointer is a store through it. An
+    in_out_ptr is an in-place pair, and the kernel may have computed the
+    pair's first buffer itself without storing it: then it reads nothing
+    through the pointer, which is an output. Any other use (a load, an
+    atomic, an alias) counts as a read."""
+    m = re.search(r"def [\w.]+\(.*?\):", launch.src, re.DOTALL)
+    uses = re.findall(rf"(tl\.store\()?\b{role}\b", launch.src[m.end() :] if m else "")
+    return bool(uses) and all(uses)
+
+
+def _view_extent(view: tuple[list[int], list[int], int]) -> tuple[int, int, bool]:
+    """A view's elements of its storage as [lo, hi), and whether it names
+    every one of them (it is contiguous in some order of its dims)."""
+    # optimization hints: ints, or sympy Integers
+    size, stride, offset = (
+        [int(s) for s in view[0]],
+        [int(s) for s in view[1]],
+        int(view[2]),
+    )
+    if not all(size):
+        return offset, offset, True
+    hi = offset + 1 + sum((s - 1) * st for s, st in zip(size, stride))
+    step, dense = 1, True
+    for st, s in sorted((st, s) for s, st in zip(size, stride) if s != 1):
+        dense, step = dense and st == step, st * s
+    return offset, hi, dense
+
+
+def _merged(intervals: list[Interval]) -> list[Interval]:
+    out: list[Interval] = []
+    for lo, hi in sorted(intervals):
+        if out and lo <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _sequence_inputs(
+    launches: list[Launch], slots: _Slots
+) -> dict[str, list[Interval]]:
+    """Per storage, the elements the sequence reads before any of its
+    kernels wrote them: what a producer outside the sequence wrote. A
+    kernel reads from outside through an in_ptr, or an in_out_ptr it does
+    more than store through, only; any other argument (an out_ptr, a
+    workspace, a semaphore) is state it writes. A read (also an after-statement's operand) is the sequence's
+    own only when an earlier kernel wrote the whole storage, the same view,
+    or contiguous views that cover it; a read that only shares its storage
+    with an earlier write (kernel 0 writes base[0:4], kernel 1 reads
+    base[4:8]) is an input."""
+    written: dict[str, list[Interval]] = {}
+    written_views: list[tuple[str, Any]] = []
+    inputs: dict[str, list[Interval]] = {}
+
+    def read(name: Any) -> None:
+        key, view = slots.where[name]
+        lo, hi, _ = _view_extent(view) if view is not None else (*_WHOLE, True)
+        if lo == hi or (key, view) in written_views:
+            return
+        for a, b in _merged(written.get(key, [])):
+            if a <= lo < b:
+                lo = b
+        if lo < hi:
+            inputs.setdefault(key, []).append((lo, hi))
+
+    for l in launches:
+        roles = list(zip(_arg_roles(l), l.args))
+        for role, name in roles:
+            in_out = role.startswith("in_out_ptr") and not _stores_only(l, role)
+            if role.startswith("in_ptr") or in_out:
+                read(name)
+        for role, name in roles:
+            if not role.startswith("in_ptr") or name in l.mutated:
+                key, view = slots.where[name]
+                lo, hi, dense = (
+                    _view_extent(view) if view is not None else (*_WHOLE, True)
+                )
+                written_views.append((key, view))
+                if dense:
+                    written.setdefault(key, []).append((lo, hi))
+        for stmt in l.after:
+            for _, field, _, _ in string.Formatter().parse(stmt):
+                if field in slots.where:
+                    read(field)
+    return {key: _merged(spans) for key, spans in inputs.items()}
+
+
+def _region_inputs(alternatives: list[Alternative], device: torch.device) -> Inputs:
+    """The inputs of a region, the same for every way to run it: the union
+    of what each alternative's sequence reads before writing. Every
+    alternative is timed behind the same write of them (`produce`), so an
+    alternative with more kernels gets no more of its state made resident
+    than one that fused them."""
+    spans: dict[str, list[Interval]] = {}
+    alloc: dict[str, str] = {}
+    for a in alternatives:
+        slots = _sequence_slots(a.launches, device)
+        for key, own in _sequence_inputs(a.launches, slots).items():
+            spans.setdefault(key, []).extend(own)
+            alloc.setdefault(key, slots.defs[slots.base_of[key]])
+    return {key: (alloc[key], _merged(spans[key])) for key in sorted(spans)}
+
+
+def _sequence_source(
+    launches: list[Launch], device: torch.device, inputs: Inputs | None = None
+) -> str:
     """One benchmark module for a sequence of kernels: each kernel's own
     text (renamed triton_<i>; the function's text is the codegen's, so
     Triton's compile cache serves the final compile of a winner),
@@ -2217,7 +2390,10 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     at hint sizes), and `call` launching the kernels in order on one
     stream, each with its own arguments. The sequence runs as the region
     will: a finalize reads the partial its producer wrote, an epilogue its
-    input, from the L2 state the previous kernel left."""
+    input, from the L2 state the previous kernel left. `produce` stands
+    for the region's producers in the graph: it writes `inputs` (the
+    region's, see _region_inputs; by default the sequence's own) in place,
+    every bit unchanged."""
     ops = V.graph.device_ops
     head = [
         "from torch._dynamo.testing import rand_strided",
@@ -2226,75 +2402,62 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     ]
     for i, l in enumerate(launches):
         head.append(l.src.replace(str(Placeholder.KERNEL_NAME), f"triton_{i}"))
-    # one tensor per storage: an argument that shares a producer's storage
-    # (an in-place pair, a mutation's real buffer, a view's base) reads
-    # what the producer wrote; a view is as_strided over its base
-    slots: dict[str, int] = {}
-    defs: list[str] = []
-    base_of: dict[str, int] = {}
-    for l in launches:
-        storage = l.storage or l.args
-        for name, value, key in zip(l.args, l.values, storage):
-            if name in slots:
-                continue
-            view = l.views.get(name)
-            if key == name or (key not in base_of and view is None):
-                slots[name] = base_of[key] = len(defs)
-                defs.append(value)
-            elif view is None:
-                slots[name] = base_of[key]
-            else:
-                if key not in base_of:
-                    base_of[key] = len(defs)
-                    defs.append(_base_value(key, device) or value)
-                size, stride, offset = view
-                slots[name] = len(defs)
-                defs.append(f"a{base_of[key]}.as_strided({size}, {stride}, {offset})")
+    alloc = _sequence_slots(launches, device)
+    slots, defs = alloc.of, alloc.defs
+    own = _sequence_inputs(launches, alloc)
+    if inputs is None:
+        inputs = {k: (defs[alloc.base_of[k]], v) for k, v in own.items()}
     # the state a rep changes is put back before the next: a mutated
-    # argument from a snapshot taken once, a workspace zeroed again
+    # argument the sequence reads before writing from a snapshot taken once
+    # (an output it only writes needs none), a workspace zeroed again
     restored = sorted(
-        OrderedSet([slots[n] for l in launches for n in l.mutated if n in slots])
+        OrderedSet(
+            [
+                slots[n]
+                for l in launches
+                for n in l.mutated
+                if n in slots and alloc.where[n][0] in own
+            ]
+        )
     )
     zeroed = sorted(
         OrderedSet([slots[n] for l in launches for n in l.zeroed if n in slots])
         - OrderedSet(restored)
     )
-    # the region's inputs (the in_ptr / in_out_ptr positions of each kernel's
-    # signature): the state a producer in the graph writes just before the
-    # region runs, re-written before every timed replay
-    inputs: list[int] = []
-    for l in launches:
-        m = re.search(r"def [\w.]+\((.*?)\):", l.src, re.DOTALL)
-        if m is None:
-            # no signature, no input slots from this kernel: its inputs are not
-            # re-written before the replays (Timing.rewrite_inputs says how many were)
-            log.debug(
-                "schedule_tree: arbiter: a launch's signature did not parse: %s",
-                l.src[:120].replace("\n", " "),
-            )
-        names = (
-            [
-                x.strip().split(":")[0].split("=")[0].strip()
-                for x in m.group(1).split(",")
-            ]
-            if m
-            else []
-        )
-        for sig, name in zip(names, l.args):
-            if sig.startswith(("in_ptr", "in_out_ptr")) and slots[name] not in inputs:
-                inputs.append(slots[name])
+    # (tensor, lo, hi) per interval of the region's inputs; a storage this
+    # sequence does not name is allocated, so `produce` is the same write
+    # whichever alternative runs behind it
+    produced: list[tuple[int, int, int]] = []
+    for key, (value, spans) in inputs.items():
+        if key not in alloc.base_of:
+            alloc.base_of[key] = len(defs)
+            defs.append(value)
+        produced += [(alloc.base_of[key], lo, hi) for lo, hi in spans]
     body = [
         "",
         "",
         "SNAP = {}",
+        "SPANS = []",
         f"RESET = {bool(restored or zeroed)}",
-        f"INPUTS = {inputs}",
+        f"INPUTS = {produced}",
+        "",
+        "",
+        "def storage_bytes(a, lo, hi):",
+        "    # elements [lo, hi) of a's storage as bytes: an in-place write of",
+        "    # them is exact for every dtype and layout (an expanded view too)",
+        "    size, storage = a.element_size(), a.untyped_storage()",
+        "    hi = min(hi * size, storage.nbytes())",
+        "    span = torch.empty(0, dtype=torch.uint8, device=a.device)",
+        "    return span.set_(storage, lo * size, (hi - lo * size,))",
         "",
         "",
         "def get_args():",
     ]
     body += [f"    a{i} = {d}" for i, d in enumerate(defs)]
     body += [f"    SNAP[{i}] = a{i}.clone()" for i in restored]
+    body.append(
+        f"    SPANS[:] = [{', '.join(f'storage_bytes(a{i}, {lo}, {hi})' for i, lo, hi in produced)}]"
+    )
     body.append(f"    return [{', '.join(f'a{i}' for i in range(len(defs)))}]")
     body += ["", "", "def reset(args):"]
     body += [f"    args[{i}].copy_(SNAP[{i}])" for i in restored]
@@ -2303,13 +2466,9 @@ def _sequence_source(launches: list[Launch], device: torch.device) -> str:
     body += [
         "",
         "",
-        "def snapshot(args):",
-        "    return [args[i].clone() for i in INPUTS]",
-        "",
-        "",
-        "def rewrite(args, srcs):",
-        "    for i, s in zip(INPUTS, srcs):",
-        "        args[i].copy_(s)",
+        "def produce():",
+        "    for span in SPANS:",
+        "        span.bitwise_or_(span)",
     ]
     body += ["", "", "def call(args):", f"    with {ops.device_guard(device.index)}:"]
     body += [
@@ -2438,8 +2597,8 @@ def _replay_ms(
     """The sequence's GPU time: `call` captured once in a CUDA graph after a
     warmup and replayed under events, the median of `reps`. Before every
     replay, outside the events, the mutated state is put back (`reset`) and
-    the region's inputs are re-written from a snapshot (`rewrite`: the
-    producer's write the graph runs behind). Events around the Python
+    the region's inputs are written in place (`produce`, a captured graph
+    too: the producer's write the region runs behind). Events around the Python
     launches (do_bench) time the host's enqueue for a sequence of
     microsecond kernels, so fewer launches looked faster whatever the GPU
     did (BB arbiter rows: a 2 -> 1 kernel "win" of 0.72-0.86x by do_bench,
@@ -2448,42 +2607,47 @@ def _replay_ms(
     caller falls back to do_bench."""
     import statistics
 
-    srcs = mod.snapshot(args) if hasattr(mod, "snapshot") else []
-
-    def pre() -> None:
-        if reset is not None:
-            reset(args)
-        if srcs:
-            mod.rewrite(args, srcs)
-
+    produce = mod.produce if getattr(mod, "INPUTS", None) else None
     side = torch.cuda.Stream(device=device)
     side.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(side):
         for _ in range(3):
-            pre()
+            if reset is not None:
+                reset(args)
+            if produce is not None:
+                produce()
             mod.call(args)
     torch.cuda.current_stream(device).wait_stream(side)
     torch.cuda.synchronize(device)
-    graph = torch.cuda.CUDAGraph()
-    # A collection inside the capture finalizes the kernels the tuning sweeps
-    # dropped; unloading their modules (Triton's CompiledKernel.__del__,
-    # StaticallyLaunchedTritonKernel.__del__) is refused on a capturing stream
-    # and invalidates the capture. With the collector off they stay pending
-    # until after it; collecting them here first costs 0.25-0.33 s per replay.
-    gc_was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        with torch.cuda.graph(graph, stream=side):
-            mod.call(args)
-    finally:
-        if gc_was_enabled:
-            gc.enable()
-    torch.cuda.synchronize(device)
+
+    def captured(fn: Callable[[], Any]) -> torch.cuda.CUDAGraph:
+        graph = torch.cuda.CUDAGraph()
+        # A collection inside the capture finalizes the kernels the tuning sweeps
+        # dropped; unloading their modules (Triton's CompiledKernel.__del__,
+        # StaticallyLaunchedTritonKernel.__del__) is refused on a capturing stream
+        # and invalidates the capture. With the collector off they stay pending
+        # until after it; collecting them here first costs 0.25-0.33 s per replay.
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(graph, stream=side):
+                fn()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+        torch.cuda.synchronize(device)
+        return graph
+
+    graph = captured(lambda: mod.call(args))
+    produced = captured(produce) if produce is not None else None
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     samples = []
     for _ in range(reps):
-        pre()
+        if reset is not None:
+            reset(args)
+        if produced is not None:
+            produced.replay()
         start.record()
         graph.replay()
         end.record()
@@ -2497,6 +2661,7 @@ def _time_sequence(
     launches: list[Launch],
     device: torch.device,
     bound: float | None = None,
+    inputs: Inputs | None = None,
 ) -> Timing:
     """GPU time of a sequence (its module's `call`, do_bench over the whole
     sequence), the whole attempt (module load, allocation, compile, warmup,
@@ -2522,7 +2687,7 @@ def _time_sequence(
     index = device.index if device.index is not None else iface.current_device()
     try:
         with iface.device(index), V.graph.set_current_device(device):
-            mod = PyCodeCache.load(_sequence_source(launches, device))
+            mod = PyCodeCache.load(_sequence_source(launches, device, inputs))
             args = mod.get_args()
             n_inputs = len(getattr(mod, "INPUTS", []))
             autotuners = [getattr(mod, f"triton_{i}") for i in range(len(launches))]
@@ -2552,11 +2717,11 @@ def _time_sequence(
                 unsupported op), the restore's own cost taken out there."""
                 nonlocal instrument, fallback_reason
                 # the replay is for the sequence modules this file generates
-                # (they carry INPUTS / snapshot / rewrite); any other callable
+                # (they carry INPUTS / produce); any other callable
                 # (a test's host-side fake) is timed as before
                 if device.type != "cuda":
                     fallback_reason = f"no CUDA graphs on {device.type}"
-                elif not hasattr(mod, "snapshot"):
+                elif not hasattr(mod, "produce"):
                     fallback_reason = "not a generated sequence module"
                 else:
                     try:
@@ -2698,7 +2863,6 @@ def arbitrate(
     t_start = time.time()
     device = device or scheduler.current_device or V.graph.get_current_device_or_throw()
     default = alternatives[0]
-    keys = {a.name: _sequence_key(a.launches, device) for a in alternatives}
     hashes = {
         a.name: row_key(a.launches) for a in alternatives
     }  # the record's row keys
@@ -2725,6 +2889,11 @@ def arbitrate(
         st["wall_s"] += time.time() - t_start
         return Arbitration(None, {}, {}, why)
 
+    try:
+        inputs = _region_inputs(alternatives, device)
+    except NotImplementedError as e:
+        return declined(f"{e}: {default.name} stands", "unmeasurable")
+    keys = {a.name: _sequence_key(a.launches, device, inputs) for a in alternatives}
     budget = config.triton.schedule_tree_arbiter_budget
     cap_s = _wall_cap_s(st)
     if st["wall_s"] > cap_s:
@@ -2761,7 +2930,7 @@ def arbitrate(
     def measure(a: Alternative, bound: float | None) -> Timing:
         if keys[a.name] not in st["cache"]:
             st["cache"][keys[a.name]] = _as_timing(
-                _time_sequence(scheduler, a.launches, device, bound)
+                _time_sequence(scheduler, a.launches, device, bound, inputs)
             )
             st["spent"] += len(a.launches)
             st["timed"] += 1
@@ -2846,7 +3015,9 @@ def arbitrate(
     if chosen is not default:
         # bracket: the default once more after the candidates; a baseline
         # that moved beyond the noise names interference, and stands
-        again_t = _as_timing(_time_sequence(scheduler, default.launches, device, None))
+        again_t = _as_timing(
+            _time_sequence(scheduler, default.launches, device, None, inputs)
+        )
         again = again_t.ms
         if again_t.instrument != "graph_replay" and again != float("inf"):
             unstable = f"{default.name} re-timed without the replay ({again_t.fallback_reason or 'do_bench'}): unmeasurable, it stands"
