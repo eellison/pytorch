@@ -1636,9 +1636,9 @@ def _repriced(
 class Scored(NamedTuple):
     """A candidate `select` takes: at its chosen chunk, with the candidate it
     was realized as and that realization, its net saving negated, and the
-    form its finalizes were priced in with why (`finalize_form`'s result:
-    the take path builds that form, or decides it again on the realization
-    of a chunk that was not the realized one)."""
+    form its finalizes were priced in with why (`finalize_form`'s result on
+    the chosen chunk's own realization: the take path builds that form, and
+    prices the wrapper again when the node form declines)."""
 
     cand: Candidate
     realized_as: Candidate
@@ -1655,16 +1655,18 @@ def select(
     prune: bool = True,
     base_sources: list[tuple[str, Any, Any]] | None = None,
     pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
+    realize: Callable[[Candidate], Realized | None] | None = None,
 ) -> tuple[list[Scored], str]:
     """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
     them and the split finalizes it absorbs) through `cost.fusion_decision`; a
     grid-reduce candidate takes the smallest chunk (the most programs) whose
     partials the saving carries, each chunk priced in the form it ships in
-    (`finalize_form`; the chunks share the candidate's one realization, of
-    which the form reads only what no chunk changes). The taken candidates,
-    largest net saving first, each with the candidate it was realized as and
-    the form it was priced in, and the decision text."""
+    (`finalize_form` on the chunk's own realization: the chunked spelling's
+    chunks share the candidate's grid; a split chunk is a boundary of the
+    rows var, so its grid is its own and `realize` makes it). The taken
+    candidates, largest net saving first, each with the candidate it was
+    realized as and the form it was priced in, and the decision text."""
     dev = cost.device_constants(device)
     bytes_base, base_lines = cost.base_bytes(base, dev)
     scored: list[Scored] = []
@@ -1680,10 +1682,20 @@ def select(
         base_chain = _repriced(scheduler, base, base_sources)
     with cost.shadow_programs():
         base_programs = _repriced(scheduler, base, base_sources)
+    pairs = OrderedSet(s.get_name() for s in pending or ())
     for cand, rz in realized:
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
             continue
+        # the split chunks' realizations, made only where the form reads
+        # them (every column member a pair: `finalize_form`'s last limit)
+        rungs: dict[int, Realized | None] = {cand.chunk: rz}
+        own_rungs = (
+            realize is not None
+            and cand.split is not None
+            and bool(pairs)
+            and all(n in pairs for n in cand.group)
+        )
 
         def decide(
             base: list[KernelCost] = base,
@@ -1696,14 +1708,20 @@ def select(
                     (kc.with_chunk(k), cand.with_chunk(k)) for k in ladder
                 ] or options
             # chunks ascending: the first whose partials the saving carries
-            decisions = []
+            first = None
             for o, c in options:
-                form = finalize_form(c, rz, pending)
+                if own_rungs and c.chunk not in rungs:
+                    rungs[c.chunk] = realize(c)  # type: ignore[misc]
+                r = rungs.get(c.chunk, rz)
+                form = ("wrapper", f"{c} does not realize")
+                if r is not None:
+                    form = finalize_form(c, r, pending)
                 o = o.node_form() if form[0] == "mo2" else o
-                decisions.append((o, cost.fusion_decision(base, o, dev), form))
-            return next(
-                (t for t in decisions if t[1].profitable or bypass), decisions[0]
-            )
+                t = (o, cost.fusion_decision(base, o, dev), form)
+                if t[1].profitable or bypass:
+                    return t
+                first = first or t
+            return first  # type: ignore[return-value]
 
         option, decision, form = decide()
         # the per-program chain's verdict, recorded beside the decision's
@@ -3401,7 +3419,6 @@ def fusion_alternatives(
             if rz is None:
                 whys.append(f"{cand}: {why}")
                 continue
-            form, form_why = finalize_form(cand, rz, pending)
         kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
         if cand.kind == "grid_reduce" and cand.chunk and kc.rows:
             kc = kc.with_chunk(cand.chunk)
@@ -3471,6 +3488,10 @@ def fusion_alternatives(
         if plan is None:
             whys.append(f"{cand}: {why}")
             continue
+        if form == "mo2":
+            # the screen priced the node form: the wrapper alternative's own
+            # decision is what its plan records if the arbiter takes it
+            plan.estimate = f"wrapper form: {d.text}"
         try:
             launch = _plan_launch(plan, device)
         except NotImplementedError as e:
@@ -3701,24 +3722,25 @@ def _arbitrated(
         if plan is None:
             raise AssertionError(f"arbiter: {cand} node form does not re-plan: {why}")
         plan.estimate = f"{arb_why}; {text}; {plan.estimate}"
-    elif frozen is not None:
-        # the wrapper form re-made as a codegen emission with its frozen config
-        remade, why = plan_or_decline(
-            scheduler,
-            snodes,
-            cand.split,
-            cand.grid_reduced,
-            renames=renames,
-            chunked=cand.chunked,
-            realized=rz,
-            frozen=frozen,
-            window=True,
-        )
-        if remade is not None:
-            plan = remade
-        plan.estimate = f"{arb_why}; {text}"
     else:
-        plan.estimate = f"{arb_why}; {text}"
+        # the alternative's own decision, where the screen priced another form
+        own = f"; {plan.estimate}" if plan.estimate else ""
+        if frozen is not None:
+            # the wrapper form re-made as a codegen emission with its frozen config
+            remade, why = plan_or_decline(
+                scheduler,
+                snodes,
+                cand.split,
+                cand.grid_reduced,
+                renames=renames,
+                chunked=cand.chunked,
+                realized=rz,
+                frozen=frozen,
+                window=True,
+            )
+            if remade is not None:
+                plan = remade
+        plan.estimate = f"{arb_why}; {text}{own}"
     _pin_check(chosen, plan, frozen)
     return plan, ""
 
@@ -3840,6 +3862,7 @@ def fuse_candidates(
         prune=not arbiter_on,
         base_sources=base_sources,
         pending=pending,
+        realize=lambda c: realize_or_decline(scheduler, snodes, c)[0],
     )
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
@@ -3859,11 +3882,10 @@ def fuse_candidates(
     for cand, realized_as, rz, _, (form, why) in scored:
         rechunked = cand.chunk != realized_as.chunk
         if rechunked:
-            rz, why = realize_or_decline(scheduler, snodes, cand)
+            rz, miss = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
-                whys.append(f"{cand}: {why}")
+                whys.append(f"{cand}: {miss}")
                 continue
-            form, why = finalize_form(cand, rz, pending)
         estimate = text
         if form == "mo2":
             plan, why, _ = _take_node_form(
@@ -3875,9 +3897,10 @@ def fuse_candidates(
         if why:
             whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
         if rechunked or form == "mo2":
-            # the chunk was decided on another chunk's realization, or at the
-            # node form's price: the wrapper form realized at the chunk must
-            # itself pass (its blocks, tile and amplification, its finalizes)
+            # the chunk was priced on another chunk's kernel, or at the node
+            # form's price: the wrapper form realized at the chunk must
+            # itself pass (its blocks, tile and amplification, its finalizes),
+            # and that decision is the one recorded
             kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
             d = cost.fusion_decision(base, kc, cost.device_constants(device))
             if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
@@ -3885,8 +3908,7 @@ def fuse_candidates(
                     f"{cand} {'wrapper form' if form == 'mo2' else 'realized'}: {d.text}"
                 )
                 continue
-            if form == "mo2":
-                estimate = f"{text}; wrapper form: {d.text}"
+            estimate = f"{text}; wrapper form: {d.text}"
         plan, why = plan_or_decline(
             scheduler,
             snodes,
