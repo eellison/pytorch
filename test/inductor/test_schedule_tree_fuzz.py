@@ -85,7 +85,16 @@ FAMILIES = [
 # nightly's seeds keep their graphs
 EXTRA_FAMILIES = [
     "sink_softmax",  # softmax / log_softmax over cat([scores, sink]), the sink column kept or dropped
+    "peel_slice",  # a reduction over cat([side, row]) / cat([row, side]) beside a leading / trailing slice of the cat
 ]
+# the peel_slice seeds of the smoke. 5 and 14: a leading side whose slice drops
+# it, in both spellings (the sliced member is not cut; its accesses took the
+# main piece's start: wrong values at 512 rows, a store past the buffer at
+# 2048). 6: the same with a trailing side.
+PEEL_SEEDS = [5, 6, 14]
+# (family, seed), the family asked for by name -> the wrong-rows ledger row
+# of a known failure
+FUZZ_KNOWN: dict[tuple[str, int], str] = {}
 # input classes of special values (poison)
 SPECIAL = ["ninf_lines", "pinf", "nan"]
 # (family, seed, special) -> the wrong-rows ledger row of a known failure
@@ -116,15 +125,16 @@ class Gen:
                 return s
         return (8,) * ndim
 
-    def new_input(self, shape=None, dtype=None):
+    def new_input(self, shape=None, dtype=None, layout=None):
         name = f"a{len(self.inputs)}"
         shape = shape or self.pick_shape(self.r.choice([2, 2, 3, 3, 4]))
         dtype = dtype or self.r.choice(DTYPES)
-        layout = (
+        drawn = (
             "cl"
             if len(shape) == 4 and self.r.random() < 0.4
             else ("perm" if self.r.random() < 0.2 else "c")
         )
+        layout = layout or drawn
         self.inputs.append((name, shape, dtype, layout))
         self.shapes[name] = shape
         self.dtypes[name] = dtype
@@ -453,6 +463,38 @@ class Gen:
             )
             if r.random() < 0.5:
                 self.emit(f"{p}[..., :-1].to({dtype})", (B, H, Q, S), dtype)
+        elif fam == "peel_slice":
+            # a row reduction over cat([side, row]) or cat([row, side])
+            # beside a pointwise over a leading or trailing slice of the
+            # cat: the reduction is cut at the seam (its main piece starts
+            # above 0 when the side leads) and the sliced member, whose own
+            # range is the slice, is not cut
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            # enough rows of a long row for the tree to fuse the two
+            B, H, Q = 2, r.choice([4, 8]), r.choice([64, 256])
+            S, k = r.choice([256, 1024, 1024]), r.choice([1, 1, 2])
+            dtype = r.choice([torch.float32, torch.bfloat16])
+            # rows contiguous on the last dim: the cat's seam is on the
+            # kernel's innermost atom
+            a = self.new_input((B, H, Q, S), dtype, "c")
+            side = self.new_input((H,), dtype)
+            col = f"{side}.reshape(1, -1, 1, 1).expand({B}, -1, {Q}, {k})"
+            lead = r.random() < 0.6
+            parts = [col, a] if lead else [a, col]
+            x = f"torch.cat([{parts[0]}, {parts[1]}], dim=-1).float()"
+            m = f"{x}.{r.choice(['mean', 'amax', 'sum'])}(dim=-1, keepdim=True)"
+            # mostly the slice that drops the side: no seam inside the
+            # member's range, so nothing cuts it
+            drop = (k, 0) if lead else (0, k)
+            lo, hi = r.choice([drop, drop, drop, (k, 0), (0, k), (0, 1), (k, k)])
+            sl = f"[..., {lo or ''}:{-hi or ''}]"
+            shape = (B, H, Q, S + k - lo - hi)
+            if r.random() < 0.5:
+                self.emit(f"({x} - {m}){sl} * 2.0", shape, torch.float32)
+            else:
+                self.emit(f"{x}{sl} - {m}", shape, torch.float32)
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
@@ -707,6 +749,10 @@ def main():
         }
         if classes and not a.no_minimize:
             rec["min_src"] = minimize(gen, seed, classes, a.special)
+        known = FUZZ_KNOWN.get((a.family, seed)) if a.special is None else None
+        if known is not None:
+            rec["known"] = known
+            summary.setdefault("known:" + known, []).append(seed)
         log.write(json.dumps(rec) + "\n")
         log.flush()
         for c in classes or ["ok"]:
@@ -755,6 +801,33 @@ class TestScheduleTreeFuzz(TestCase):
             "\n".join(
                 f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
                 for (fam, sd), (c, d, src) in failures.items()
+            ),
+        )
+
+    def test_fuzz_extra_families(self):
+        """The families a seed does not pick: one seed each, and the peel
+        beside a slice at PEEL_SEEDS. A case in FUZZ_KNOWN is an open row of
+        the wrong-rows ledger: it must still fail."""
+        if not HAS_GPU:
+            self.skipTest("needs a GPU")
+        seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
+        cases = [(fam, seed0) for fam in EXTRA_FAMILIES]
+        cases += [("peel_slice", seed0 + k) for k in PEEL_SEEDS]
+        failures = {}
+        for fam, seed in cases:
+            gen = Gen(seed, family=fam)
+            src = gen.build()
+            classes, detail = evaluate(src, gen, seed)
+            if classes:
+                failures[(fam, seed)] = (classes, detail, src)
+        fixed = [k for k in cases if k in FUZZ_KNOWN and k not in failures]
+        self.assertFalse(fixed, f"pass now, drop from FUZZ_KNOWN: {fixed}")
+        new = {k: v for k, v in failures.items() if k not in FUZZ_KNOWN}
+        self.assertFalse(
+            new,
+            "\n".join(
+                f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (fam, sd), (c, d, src) in new.items()
             ),
         )
 
