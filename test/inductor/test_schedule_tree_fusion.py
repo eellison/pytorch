@@ -3524,6 +3524,71 @@ class TestScheduleTreeFusion(TestCase):
         outs = out if isinstance(out, tuple) else (out,)
         self.assertTrue(any(o.isnan().any() for o in outs))
 
+    def test_lanes_x_free_every_config(self):
+        # core row mean_sum_60b7c9e320b2 as grid_reduce's lanes form: one
+        # partial per row, summed by the wrapper. Under LANES_X_FREE x stays a
+        # tensor axis and no block is pinned: every config of the emitted
+        # list is run alone with the allocations NaN-filled, then a block the
+        # list does not name, then coordinate descent
+        from torch._inductor.schedule_tree import realization, triton_emit
+
+        def fn(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).sum()
+
+        args = (
+            torch.rand(30000, 512, device=GPU_TYPE) + 0.5,
+            torch.rand(512, device=GPU_TYPE),
+        )
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-3)
+        guards = torch._C._dynamo.guards
+        alloc = getattr(guards, f"_empty_strided_{GPU_TYPE}")
+        lists, propose = triton_emit.config_lists, fusion.propose
+
+        def poisoned(*a):
+            t = alloc(*a)
+            return t.fill_(math.nan) if t.is_floating_point() else t
+
+        def lanes(members):
+            cands = [c for c in propose(members) if c.kind == "grid_reduce"]
+            return [c for c in cands if c.split is None and c.chunked is None]
+
+        def run(x_free, configs=None, cd=False):
+            def listed(real, *a):
+                own, theirs, emitted = lists(real, *a)
+                return own, theirs, configs or emitted
+
+            mode = {"triton.schedule_tree_mode": "take_all"}
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({**mode, "coordinate_descent_tuning": cd}),
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                mock.patch.object(fusion, "propose", lanes),
+                mock.patch.object(triton_emit, "config_lists", listed),
+                mock.patch.object(realization, "LANES_X_FREE", x_free),
+                mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self.assertEqual(codes[0].count("def triton_"), 1)
+            self.assertIn("tl.store(ws_ptr + (", codes[0])
+            (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", codes[0], re.MULTILINE)
+            self._close(out, ref, tol)
+            return codes[0], ast.literal_eval(emitted)
+
+        code, scalar = run(None)
+        self.assertIn("'no_x_dim': True", code)
+        self.assertEqual(OrderedSet(c["XBLOCK"] for c in scalar), OrderedSet([1]))
+        code, emitted = run("1")
+        self.assertIn("'no_x_dim': False", code)
+        self.assertIn("@triton_heuristics.persistent_reduction", code)
+        self.assertGreater(len(OrderedSet(c["XBLOCK"] for c in emitted)), 1)
+        # the program's tile, XBLOCK rows of 512, within MAX_PROGRAM_ELEMS
+        self.assertLessEqual(max(c["XBLOCK"] for c in emitted) * 512, 8192)
+        for c in [*emitted, {"XBLOCK": 64, "num_warps": 8, "num_stages": 1}]:
+            _, only = run("1", [c])
+            self.assertEqual(only, [c])
+        run("1", cd=True)
+
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
         def fn(x):
