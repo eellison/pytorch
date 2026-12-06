@@ -256,14 +256,30 @@ def collapsed(
     return None
 
 
-def padded_lane(members: list[Member], real: Realization) -> str | None:
+def padded_lane(
+    members: list[Member],
+    real: Realization,
+    read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]],
+) -> str | None:
     """The padded-lane cut: a tile whose block is past its extent, which no
     member reduces and some member is not parallel along. The dim is a tile
     only because that member lacks it (Kernel's grid rule), so every value
     along it pays the block's dead lanes for no reduction. Declining the
     candidate leaves that member Inductor's own kernel and the dim in the
-    grid of the rest. Policy, like `collapsed`: the caller's forced mode
-    skips it."""
+    grid of the rest. Not cut: a tile along which a member reads a fused
+    producer's value on an atom some member reduces (Kernel.read_maps; a
+    layer norm's split piece): that is a second pass over the reduced row,
+    not an axis the producers lack. Policy, like `collapsed`: the caller's
+    forced mode skips it."""
+    reduced = OrderedSet(a for m in members for a in m.reduced)
+    rereads = OrderedSet(
+        a
+        for _, maps in read_maps.values()
+        for read_map in maps.values()
+        for atom, (_, parts, _, _) in read_map.items()
+        if atom in reduced
+        for a, _ in parts
+    )
     atoms: dict[str, list[str]] = {}
     for m in members:
         for a in m.loop_atoms:
@@ -277,7 +293,9 @@ def padded_lane(members: list[Member], real: Realization) -> str | None:
         if not tile or not d.extent.is_Integer:
             continue
         block = next_power_of_2(int(d.extent))
-        if block == d.extent or any(a in m.reduced for m in members for a in tile):
+        if block == d.extent or any(a in reduced for a in tile):
+            continue
+        if all(a in rereads for a in tile):
             continue
         for m in members:
             if any(a not in m.loop_atoms for a in tile):
