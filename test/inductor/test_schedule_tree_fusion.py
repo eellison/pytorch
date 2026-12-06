@@ -1298,7 +1298,11 @@ class TestScheduleTreeFusion(TestCase):
         # pin. With caches ON and one cache dir, the first fresh process
         # arbitrates and compiles, the second restores the graph from the
         # FX cache without arbitrating: both run the frozen configs, and
-        # agree on the plan and on every kernel's config.
+        # agree on the plan and on every kernel's config. The measurement is
+        # real (compile, autotune, the config that ran); the times compared
+        # are fixed, a candidate at half its default and the default the same
+        # when re-timed, so the arbitration is conclusive on a busy GPU too
+        # (a default that moved between its two timings stands unfrozen).
         import json
         import subprocess
         import sys
@@ -1306,12 +1310,23 @@ class TestScheduleTreeFusion(TestCase):
 
         script = textwrap.dedent(
             """
-            import gc, json, re
+            import dataclasses, gc, json, re
             import torch, torch.nn.functional as F
             import torch._inductor.config as cfg
+            import torch._inductor.schedule_tree.fusion as fusion
             from torch._dynamo.utils import counters
             from torch._inductor.runtime.triton_heuristics import CachingAutotuner, generate_lookup_hash_from_source_code
             from torch._inductor.utils import run_and_get_code
+            measure, arbitrate, defaults, timed = fusion._time_sequence, fusion.arbitrate, [], []
+            def fixed_times(scheduler, launches, device, bound=None):
+                t = fusion._as_timing(measure(scheduler, launches, device, None))
+                timed.append(t.ms)
+                ms = 1.0 if any(launches is d for d in defaults) else 0.5
+                return t if t.ms == float("inf") else dataclasses.replace(t, ms=ms)
+            def note_default(scheduler, alternatives, *args, **kwargs):
+                defaults.append(alternatives[0].launches)
+                return arbitrate(scheduler, alternatives, *args, **kwargs)
+            fusion._time_sequence, fusion.arbitrate = fixed_times, note_default
             x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             w = torch.randn(4096, device="cuda", requires_grad=True)
             b = torch.randn(4096, device="cuda", requires_grad=True)
@@ -1347,7 +1362,7 @@ class TestScheduleTreeFusion(TestCase):
                     pinned += 1
                     want = [{k: v for k, v in pin.items() if k not in ("num_warps", "num_stages")}, pin["num_warps"], pin["num_stages"]]
                     assert want == final[name], (name, final[name], pin)
-            print("RESULT " + json.dumps({"names": names, "final": final, "pinned": pinned, "frozen": frozen, "pins": len(cfg.autotune_lookup_table), "cache_hit": counters["inductor"]["fxgraph_cache_hit"]}))
+            print("RESULT " + json.dumps({"names": names, "final": final, "pinned": pinned, "frozen": frozen, "pins": len(cfg.autotune_lookup_table), "timed": len(timed), "cache_hit": counters["inductor"]["fxgraph_cache_hit"]}))
             """
         )
         runs = []
@@ -1372,6 +1387,8 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertTrue(lines, proc.stderr[-3000:])
                 runs.append(json.loads(lines[0][len("RESULT ") :]))
         first, second = runs
+        # the default, the candidate, the default again: the fixed times decided
+        self.assertGreaterEqual(first["timed"], 3, first)
         self.assertGreaterEqual(first["pins"], 2, first)
         self.assertGreaterEqual(
             first["frozen"], 1, first
@@ -1382,7 +1399,9 @@ class TestScheduleTreeFusion(TestCase):
         # arbitration (no pins), the frozen configs from the artifact's text
         self.assertGreaterEqual(second["cache_hit"], 1, second)
         self.assertEqual(
-            (second["pins"], second["frozen"]), (0, first["frozen"]), second
+            (second["timed"], second["pins"], second["frozen"]),
+            (0, 0, first["frozen"]),
+            second,
         )
 
     ARBITER_ON = {
