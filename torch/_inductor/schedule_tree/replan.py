@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -111,6 +112,75 @@ def _unpairable(plans: list[Plan]) -> str | None:
     if any(c != calls[0] for c in calls[1:]):
         return "the forms' call arguments or in-place updates differ"
     return None
+
+
+def _unflaggable(host: Plan, twin: Plan) -> str | None:
+    """Why `twin` (persistent) cannot be a second body of `host` (looped)
+    under a config flag, or None: one signature, one call, one set of
+    buffers the kernel keeps."""
+    if host.emitter is None or twin.emitter is None:
+        raise AssertionError("schedule_tree: plan was not emitted")
+    k, t = host.emitter.k, twin.emitter.k
+    if k.persistent_reduction or not t.persistent_reduction:
+        return "not a looped and a persistent form"
+    for plan in (host, twin):
+        if (
+            plan.renames
+            or plan.emitter.p.partials
+            or plan.emitter.k.args.workspace_args
+        ):
+            return "a split partial or a workspace"
+    sides = []
+    for a in (k, t):
+        numels = [
+            (tr.prefix, tr.numel)
+            for tr in a.range_trees
+            if not tr.is_reduction or a.inside_reduction
+        ]
+        if not all(isinstance(n, sympy.Integer) for _, n in numels):
+            return "a symbolic numel"
+        defs, args, _, types = a.args.python_argdefs()
+        sides.append(
+            (
+                [d.name for d in defs],
+                args,
+                types,
+                numels,
+                list(a.args.aliases()),
+                a.inplace_update_buffers,
+                a.removed_buffers,
+                a.inplaced_to_remove,
+            )
+        )
+    if sides[0] != sides[1]:
+        return "the forms' arguments, removed buffers or in-place updates differ"
+    if list(t.helper_functions) or t._named_constant_defs.getvalue():
+        return "the persistent form defines helpers"
+    ours = OrderedSet(a.name for a in k.kernel_signature()[0] if a.is_constexpr)
+    theirs = OrderedSet(a.name for a in t.kernel_signature()[0] if a.is_constexpr)
+    if not theirs <= ours:
+        return f"the persistent form's blocks {sorted(theirs - ours)}"
+    return None
+
+
+def _emit_flagged(
+    snodes: list[BaseSchedulerNode], host: Plan, twin: Plan, backend: Any
+) -> bool:
+    """`_emit` for a looped form with its persistent form as a second body
+    of the same kernel, the form a constexpr of the config list
+    (Adapter.flag_forms): the autotuner times both forms' configs on the
+    first call and keeps one. False: the forms do not share a kernel."""
+    if host.emitter is None or twin.emitter is None:
+        raise AssertionError("schedule_tree: plan was not emitted")
+    k = host.emitter.k
+    try:
+        with V.set_kernel_handler(k):
+            host.src = k.flag_forms(twin.emitter.k)
+    except NotImplementedError as e:
+        log.debug("schedule_tree: forms not flagged: %s", e)
+        return False
+    _emit(snodes, host, backend)
+    return True
 
 
 def _emit_pair(
@@ -255,9 +325,12 @@ def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> 
             )
             return False
         plans.append(plan)
-    if len(plans) > 1 and (why := _unpairable(plans)) is not None:
-        log.debug("schedule_tree: lone %s: forms not paired: %s", name, why)
-        return False
+    flag = os.environ.get("ST_FORM_MECH", "flag") == "flag"
+    if len(plans) > 1:
+        why = _unflaggable(plans[1], plans[0]) if flag else _unpairable(plans)
+        if why is not None:
+            log.debug("schedule_tree: lone %s: forms not joined: %s", name, why)
+            return False
     log.debug(
         "schedule_tree: lone %s (%s): %s taken, %d -> %d bytes",
         name,
@@ -271,7 +344,11 @@ def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> 
 
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
-    if len(plans) > 1:
+    if len(plans) > 1 and flag:
+        # a failed flag_forms leaves the looped form's text as it was
+        if not _emit_flagged(snodes, plans[1], plans[0], backend):
+            _emit(snodes, plans[1], backend)
+    elif len(plans) > 1:
         _emit_pair(snodes, plans, backend)
     else:
         _emit(snodes, plans[0], backend)

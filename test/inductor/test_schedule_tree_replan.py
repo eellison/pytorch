@@ -3,6 +3,7 @@
 kernel the fuser left alone when its Inductor-shaped program makes repeated
 passes or reads back a buffer it stored in an earlier loop."""
 
+import copy
 import os
 from unittest.mock import patch
 
@@ -12,10 +13,12 @@ import torch.nn.functional as F
 from torch._dynamo.utils import counters
 from torch._inductor import metrics, virtualized
 from torch._inductor.codegen.multi_kernel import MultiKernelCall
+from torch._inductor.runtime.triton_heuristics import CachingAutotuner, PTXASError
 from torch._inductor.schedule_tree import replan
+from torch._inductor.schedule_tree.triton_emit import FORM_FLAG
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -28,6 +31,9 @@ ADDITIVE = {
     "triton.schedule_tree_mode": "additive",
     "force_disable_caches": True,
 }
+
+
+TRITON_LAUNCHER = {"use_static_cuda_launcher": False}
 
 
 def _ce(x, t):
@@ -262,7 +268,11 @@ class TestLoneReplan(TestCase):
         mx, idx = logits.max(-1, keepdim=True)
         return F.softmax(logits - mx, -1, dtype=logits.dtype)[..., :-1], idx
 
-    def _compile_sink(self, S, pick=None, patches=None):
+    def _compile_sink(self, S, pick=None, patches=None, mech="flag", choose=None):
+        """The sink at row width S, checked against eager; the wrapper code.
+        pick: the form made to win, 0 persistent, 1 looped (None: timed).
+        choose(tuner): the launcher made to win a flagged kernel's tuning.
+        self.tuned collects the config each flagged kernel's tuning kept."""
         H, Q = 4, 64
         torch.manual_seed(0)
         w = (torch.randn(1, H, Q, S, device=GPU_TYPE) * 4).to(torch.bfloat16)
@@ -281,32 +291,170 @@ class TestLoneReplan(TestCase):
         bench = MultiKernelCall.benchmark_sub_kernels
         if pick is not None:
             bench = lambda *args, **kwargs: [float(i != pick) for i in range(2)]  # noqa: E731
+        time_configs = CachingAutotuner.benchmark_all_configs
+        self.tuned = []
+
+        def bench_configs(tuner, *args, **kwargs):
+            forms = [ln.config.kwargs.get(FORM_FLAG) for ln in tuner.launchers]
+            if None in forms:
+                return time_configs(tuner, *args, **kwargs)
+            if choose is not None:
+                best = choose(tuner)
+            elif pick is not None:
+                best = tuner.launchers[forms.index(1 - pick)]
+            else:
+                timings = time_configs(tuner, *args, **kwargs)
+                self.tuned.append(dict(min(timings, key=timings.get).config.kwargs))
+                return timings
+            self.tuned.append(dict(best.config.kwargs))
+            return {ln: float(ln is not best) for ln in tuner.launchers}
+
+        env = {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "1", "ST_FORM_MECH": mech}
         with (
             inductor_config.patch(cfg),
-            patch.dict(os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "1"}),
+            patch.dict(os.environ, env),
             patch.object(MultiKernelCall, "benchmark_sub_kernels", bench),
+            patch.object(CachingAutotuner, "benchmark_all_configs", bench_configs),
         ):
             out, codes = run_and_get_code(torch.compile(self._sink), w, sinks, mask)
         self.assertEqual(out[0], ref[0], atol=4e-3, rtol=0, equal_nan=True)
         self.assertEqual(out[1], ref[1])
         return codes[0]
 
+    @parametrize("mech", ["flag", "pair"])
     @parametrize("pick", [0, 1, None])
-    def test_borderline_tile_emits_both_forms(self, pick):
+    def test_borderline_tile_emits_both_forms(self, mech, pick):
         # the peeled 2048-wide piece held in registers estimates 80 words a
         # thread over a budget of 64, within BORDERLINE_SLACK: the persistent
-        # and the looped kernel are both emitted behind one call, and each
-        # is right when it is the one picked
-        code = self._compile_sink(2048, pick)
+        # and the looped form are both emitted, as two bodies of one kernel
+        # under a config flag or as two kernels behind one call, and each is
+        # right when it is the one picked
+        code = self._compile_sink(2048, pick, mech=mech)
         self.assertEqual(counters["inductor"]["schedule_tree_lone_both"], 1)
-        self.assertIn("multi_kernel_0.run(", code)
         kernels = code.split("async_compile.triton(")[1:]
-        per = [k for k in kernels if "@triton_heuristics.persistent_reduction" in k]
-        self.assertEqual(len(per), 1)
         self.assertEqual(sum("@triton_heuristics.reduction" in k for k in kernels), 1)
+        if mech == "pair":
+            self.assertIn("multi_kernel_0.run(", code)
+            per = [k for k in kernels if "@triton_heuristics.persistent_reduction" in k]
+            self.assertEqual(len(per), 1)
+            per = per[0]
+        else:
+            self.assertNotIn("multi_kernel", code)
+            self.assertNotIn("@triton_heuristics.persistent_reduction", code)
+            flagged = [k for k in kernels if f"{FORM_FLAG} : tl.constexpr" in k]
+            self.assertEqual(len(flagged), 1)
+            self.assertIn(f"'{FORM_FLAG}': 0", flagged[0])
+            self.assertIn(f"'{FORM_FLAG}': 1", flagged[0])
+            per, looped = flagged[0].split("\n    else:\n")
+            self.assertIn(f"    if {FORM_FLAG}:\n", per)
+            self.assertIn("for r0_offset in ", looped)
+            self.assertNotIn("for r0_offset in ", per)
+            self.assertEqual(len(self.tuned), 1)
+            if pick is not None:
+                self.assertEqual(self.tuned[0][FORM_FLAG], 1 - pick)
         # one pass over the scores, the row max and its index reduced once
-        self.assertEqual(per[0].count("max_with_index("), 1)
-        self.assertEqual(per[0].count("tl.load(in_ptr1"), 1)
+        self.assertEqual(per.count("max_with_index("), 1)
+        self.assertEqual(per.count("tl.load(in_ptr1"), 1)
+
+    def test_flagged_persistent_form_ignores_r_block(self):
+        # every config names R0_BLOCK and the runtime may halve it under any
+        # of them (dynamic_scale_rblock, coordinate descent): the persistent
+        # body bakes its row block and does not read the config's
+        ttir = []
+
+        def halved(tuner):
+            per = next(ln for ln in tuner.launchers if ln.config.kwargs[FORM_FLAG])
+            cfg = copy.deepcopy(per.config)
+            cfg.kwargs["R0_BLOCK"] //= 2
+            tuner._ensure_kernel_loaded()
+            result = tuner._precompile_config(cfg)
+            ttir.append(tuner._precompile_config(per.config).kernel.asm["ttir"])
+            ttir.append(result.kernel.asm["ttir"])
+            tuner.compile_results.append(result)
+            return result.make_launcher()
+
+        # Triton's own launcher keeps the IR of what it compiled
+        self._compile_sink(2048, choose=halved, patches=TRITON_LAUNCHER)
+        self.assertEqual(self.tuned, [{"XBLOCK": 1, "R0_BLOCK": 1024, FORM_FLAG: 1}])
+        self.assertIn("2048", ttir[0])
+        self.assertEqual(ttir[0], ttir[1])
+
+    def test_flagged_looped_form_reads_r_block(self):
+        # the control for the test above: the looped body's text follows it
+        ttir = []
+
+        def halved(tuner):
+            loop = next(ln for ln in tuner.launchers if not ln.config.kwargs[FORM_FLAG])
+            cfg = copy.deepcopy(loop.config)
+            cfg.kwargs["R0_BLOCK"] //= 2
+            tuner._ensure_kernel_loaded()
+            result = tuner._precompile_config(cfg)
+            ttir.append(tuner._precompile_config(loop.config).kernel.asm["ttir"])
+            ttir.append(result.kernel.asm["ttir"])
+            tuner.compile_results.append(result)
+            return result.make_launcher()
+
+        # Triton's own launcher keeps the IR of what it compiled
+        self._compile_sink(2048, choose=halved, patches=TRITON_LAUNCHER)
+        self.assertEqual(self.tuned[0][FORM_FLAG], 0)
+        self.assertNotEqual(ttir[0], ttir[1])
+
+    @parametrize("form", [0, 1])
+    def test_flagged_form_fails_to_compile(self, form):
+        # ptxas rejecting every config of one form leaves the other's
+        compile_config = CachingAutotuner._precompile_config
+
+        def failing(tuner, cfg, **kwargs):
+            if cfg.kwargs.get(FORM_FLAG) == form:
+                raise PTXASError("forced")
+            return compile_config(tuner, cfg, **kwargs)
+
+        with (
+            inductor_config.patch({"compile_threads": 1}),
+            patch.object(CachingAutotuner, "_precompile_config", failing),
+        ):
+            code = self._compile_sink(2048)
+        self.assertIn(f"{FORM_FLAG} : tl.constexpr", code)
+        self.assertEqual([t[FORM_FLAG] for t in self.tuned], [1 - form])
+
+    @parametrize("pick", [0, 1])
+    def test_flagged_cpp_wrapper(self, pick):
+        self._compile_sink(2048, pick, patches={"cpp_wrapper": True})
+        self.assertEqual(counters["inductor"]["schedule_tree_lone_both"], 1)
+        self.assertEqual([t[FORM_FLAG] for t in self.tuned], [1 - pick])
+
+    @parametrize("pick", [0, 1])
+    def test_flagged_cache_reload(self, pick):
+        # a warm start loads the config the cold tuning kept and times nothing
+        loaded = []
+        run = CachingAutotuner.run
+
+        def recording(tuner, *args, **kwargs):
+            out = run(tuner, *args, **kwargs)
+            loaded.extend(dict(ln.config.kwargs) for ln in tuner.launchers)
+            return out
+
+        caches = {"force_disable_caches": False}
+        with inductor_config.patch(caches):
+            if inductor_config.force_disable_caches:
+                self.skipTest("TORCHINDUCTOR_FORCE_DISABLE_CACHES is set")
+        with fresh_cache():
+            self._compile_sink(2048, pick, patches=caches)
+            cold = self.tuned
+            self.assertEqual([t[FORM_FLAG] for t in cold], [1 - pick])
+            with patch.object(CachingAutotuner, "run", recording):
+                self._compile_sink(2048, 1 - pick, patches=caches)
+        self.assertEqual(self.tuned, [])
+        self.assertEqual([c for c in loaded if FORM_FLAG in c], cold)
+
+    def test_single_form_text_is_unflagged(self):
+        # a tile with one eligible form: the same text under either mechanism
+        codes = [self._compile_sink(1024, mech=mech) for mech in ("flag", "pair")]
+        self.assertNotIn(FORM_FLAG, codes[0])
+        texts = [
+            [ln for ln in c.split("\n")[1:] if "# kernel path" not in ln] for c in codes
+        ]
+        self.assertEqual(*texts)
 
     def test_peeled_tile_within_budget(self):
         # a 1024-wide piece fits the budget: one persistent kernel, no pair,

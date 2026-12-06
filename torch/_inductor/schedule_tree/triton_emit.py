@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import re
 from typing import Any, cast, TYPE_CHECKING
 
 import sympy
@@ -118,6 +119,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
     from .realization import Realization
+
+# the config constexpr that picks a flagged kernel's form (Adapter.flag_forms);
+# not a *BLOCK name: the runtime's floors and scalings leave it alone
+FORM_FLAG = "IS_PERSISTENT"
 
 
 @dataclasses.dataclass(eq=False)
@@ -439,6 +444,9 @@ class Adapter(TritonKernel):
             self.rsplit_size = int(chunk)
         # the Emitter's root buffer, until codegen_body splices it
         self.tree_body: IndentedBuffer | None = None
+        # the persistent form of this looped kernel's members, emitted in
+        # this kernel under `if IS_PERSISTENT:` (flag_forms)
+        self.twin: Adapter | None = None
         # a combo sub-kernel's op trace names a buffer by the argument its
         # line spelled; the Emitter declares every param up front, so
         # KernelArgs.input would hand back the out_ptr of a storage the kernel
@@ -551,6 +559,9 @@ class Adapter(TritonKernel):
                 for a in signature
                 if not (isinstance(a, ConstexprArg) and a.name in consts)
             ]
+        if self.twin is not None:
+            argdefs = [*argdefs, ArgName(FORM_FLAG, is_constexpr=True)]
+            signature = [*signature, ConstexprArg(FORM_FLAG)]
         return argdefs, signature, mutated
 
     def _implied_divisible(self, signature: list[Any]) -> tuple[int, ...]:
@@ -573,9 +584,79 @@ class Adapter(TritonKernel):
         )
 
     def codegen_static_numels(self, code: IndentedBuffer) -> None:
+        if self.twin is not None:
+            return  # each form's are in its branch (flag_forms)
         super().codegen_static_numels(code)
         for name, block in self._tile_constants().items():
             code.writeline(f"{name}: tl.constexpr = {block}")
+
+    def _config_lists(self, device: Any) -> tuple[list[dict[str, int]], ...]:
+        loads = OrderedSet(
+            s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
+        )
+        return config_lists(self.real, device, len(loads), self.prog.n_reductions)
+
+    def flag_forms(self, twin: Adapter) -> str:
+        """This looped kernel's text with `twin`, the persistent form of the
+        same members, as a second body: `if IS_PERSISTENT:` around each
+        form's static numels and body, the flag a constexpr of the config
+        (Triton compiles the taken branch only), so the autotuner's first
+        call picks the form with the config. Both kernels are emitted; the
+        arguments are this kernel's, which the caller checked the twin's
+        against. A block the twin defines in its body under the name of one
+        of this kernel's constexpr arguments (the persistent row block) is
+        renamed there: its value stays the baked one whatever the config
+        says (the dynamic rblock scaling and coordinate descent halve the
+        config's)."""
+        if self.twin is not None or self.tree_body is not None:
+            raise AssertionError("flag_forms: after source(), once")
+        own = IndentedBuffer()
+        self.codegen_static_numels(own)
+        own.splice(self.body)
+        theirs = IndentedBuffer()
+        twin.codegen_static_numels(theirs)
+        theirs.splice(twin.body)
+        text = theirs.getvalue()
+        args = OrderedSet(a.name for a in self.kernel_signature()[0] if a.is_constexpr)
+        for name in re.findall(r"^(\w+): tl\.constexpr = ", text, re.MULTILINE):
+            if name in args:
+                text = re.sub(rf"\b{name}\b", f"{name}_P", text)
+        looped = self.body
+        self.twin, self.body = twin, IndentedBuffer()
+        self.body.writeline(f"if {FORM_FLAG}:")
+        with self.body.indent():
+            self.body.splice(text)
+        self.body.writeline("else:")
+        with self.body.indent():
+            self.body.splice(own)
+        try:
+            return self.codegen_kernel()
+        except NotImplementedError:
+            self.twin, self.body = None, looped
+            raise
+
+    def _flagged_configs(
+        self, configs: list[dict[str, int]], signature: list[Any], device: Any
+    ) -> list[dict[str, int]]:
+        """This kernel's list with the flag off, then the twin's with it on.
+        Every entry names every block argument of the kernel: the twin's take
+        its baked row blocks' values for the ones its body does not read."""
+        twin = self.twin
+        if twin is None:
+            raise AssertionError("_flagged_configs: no twin")
+        baked = {
+            f"{t.prefix.upper()}BLOCK": twin._get_persistent_reduction_block(t.numel)
+            for t in twin.range_trees
+            if t.is_reduction
+        }
+        out = [{**c, FORM_FLAG: 0} for c in configs]
+        out += [{**baked, **c, FORM_FLAG: 1} for c in twin._config_lists(device)[2]]
+        blocks = [a.name for a in signature if isinstance(a, ConstexprArg)]
+        if not all(b in c for c in out for b in blocks):
+            raise NotImplementedError(
+                f"schedule_tree: a form's configs do not name {blocks}"
+            )
+        return out
 
     def heuristics_decorator(
         self,
@@ -603,16 +684,18 @@ class Adapter(TritonKernel):
             ]
         plan = self.real.inductor
         if plan.configs is None or not self.inside_reduction or self.fixed_config:
+            if self.twin is not None:
+                raise NotImplementedError("schedule_tree: a form flag without a list")
             return super().heuristics_decorator(
                 size_hints, signature, triton_meta, inductor_meta
             )
         reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
-        loads = OrderedSet(
-            s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
-        )
-        own, theirs, configs = config_lists(
-            self.real, triton_meta["device"], len(loads), self.prog.n_reductions
-        )
+        own, theirs, configs = self._config_lists(triton_meta["device"])
+        if self.twin is not None:
+            configs = self._flagged_configs(configs, signature, triton_meta["device"])
+            # the cpp wrappers pass every signature name that is neither a
+            # *BLOCK config field nor listed here
+            inductor_meta["declared_constexpr_names"] = [FORM_FLAG]
         # the fingerprint: the generator's list and Inductor's, whatever the
         # emitted list keeps of each (default_list cuts at Inductor's count)
         self.tree_configs, self.inductor_configs = own, theirs
