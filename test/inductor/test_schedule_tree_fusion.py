@@ -12397,6 +12397,12 @@ class TestSplitTile(TestCase):
                 "tmp0 = tl.full([XBLOCK, R0_BLOCK], R0_BLOCK, tl.float32)",
                 "tmp1 = tl.sum(tmp0, 1)",
             ],
+            # the block as a value inside a list that is not a shape
+            self.BODY[:2]
+            + [
+                "tmp0 = tl.full([XBLOCK, R0_BLOCK], [R0_BLOCK][0], tl.float32)",
+                "tmp1 = tl.sum(tmp0, 1)",
+            ],
             # a statement that rebinds its own lane-reduce operand: half 1
             # would read half 0's new value
             self.BODY[:3] + ["_acc = _acc + tl.sum(_acc, 1)[:, None]"],

@@ -27,6 +27,12 @@ def _is_call(n: ast.AST, mod: str, fn: str) -> bool:
     return n.func.attr == fn and isinstance(base, ast.Name) and base.id == mod
 
 
+def _shape_arg(n: ast.Call) -> list[int]:
+    """Position of the shape list among a tl call's arguments, if it has one."""
+    at = {"full": 0, "zeros": 0, "broadcast_to": 1, "reshape": 1}
+    return [i for fn, i in at.items() if _is_call(n, "tl", fn)]
+
+
 def _draws_a_block(n: ast.AST) -> bool:
     """A triton_helpers rand* call: its draws are placed by the flat block
     (rand4x: four a Philox round over contiguous offsets), not lane by lane."""
@@ -190,7 +196,9 @@ def split_lanes(
         is_index = isinstance(node, ast.Assign) and s.binds == OrderedSet([index])
         arange = [n for n in ast.walk(node) if _is_call(n, "tl", "arange")]
         # the block is a count only as a shape entry (and the header's bound)
-        counts = [e for n in ast.walk(node) if isinstance(n, ast.List) for e in n.elts]
+        calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
+        shapes = [a for c in calls for i in _shape_arg(c) for a in c.args[i : i + 1]]
+        counts = [e for a in shapes if isinstance(a, ast.List) for e in a.elts]
         counts += [a for c in arange if isinstance(c, ast.Call) for a in c.args[1:2]]
         if any(n.id == token and all(n is not c for c in counts) for n in s.names):
             return None
