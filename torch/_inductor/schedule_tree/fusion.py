@@ -2131,14 +2131,35 @@ def row_key(launches: list[Launch]) -> str:
     renumbered buffers give one key and a different block size (in the source)
     a different one; the extras (numels) are part of it. Not the arbiter's
     in-compile cache key (_sequence_key keeps the buffer names: it must tell
-    two sequences over different buffers apart within one compile)."""
+    two sequences over different buffers apart within one compile). What else
+    decides what a launch runs is part of it where the launch has any (so a
+    launch with none keeps its key): an argument that shares another's
+    storage, an argument's view of its base, the eager statements after the
+    kernel (a sum and a max finalize of one kernel are two rows)."""
     from ..codecache import code_hash
 
     names: dict[str, str] = {}
+
+    def pos(a: Any) -> str:
+        return names.setdefault(str(a), f"a{len(names)}")
+
     parts = []
     for l in launches:
-        pos = [names.setdefault(str(a), f"a{len(names)}") for a in l.args]
-        parts.append(f"{l.src}|{','.join(pos)}|{','.join(l.extra)}")
+        part = f"{l.src}|{','.join(map(pos, l.args))}|{','.join(l.extra)}"
+        shared = [
+            f"{pos(a)}={pos(s)}"
+            for a, s in zip(l.args, l.storage or l.args)
+            if str(s) != str(a)
+        ]
+        views = [f"{pos(a)}:{view}" for a, view in l.views.items()]
+        after = [
+            re.sub(r"\{(\w+)\}", lambda m: "{" + pos(m[1]) + "}", stmt)
+            for stmt in l.after
+        ]
+        for tag, more in (("storage", shared), ("views", views), ("after", after)):
+            if more:
+                part += f"|{tag}:{';'.join(more)}"
+        parts.append(part)
     return code_hash("\n".join(parts))
 
 

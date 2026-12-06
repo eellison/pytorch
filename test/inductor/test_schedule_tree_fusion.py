@@ -2493,6 +2493,50 @@ class TestScheduleTreeFusion(TestCase):
             fusion.row_key([fusion.Launch(src, ["buf3", "buf4"], [], [])]),
         )
 
+    def test_row_key_tells_finalize_storage_and_views_apart(self):
+        # what the source and the argument list do not say: the eager statements
+        # after the kernel (a sum and a max finalize of the same partials), an
+        # argument that shares another's storage, a view's geometry. Each moves
+        # the key, by position (a renumbered compile keeps it), and a launch
+        # with none of them has the key it had
+        src = "def triton_(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr = 64): pass"
+
+        def key(args=("buf3", "buf7"), **more):
+            return fusion.row_key([fusion.Launch(src, list(args), [], ["8"], **more)])
+
+        def fin(buf, op):
+            return [f"_fin0 = {{{buf}}}[0:64].view(4, 16).{op}(dim=0)"]
+
+        self.assertEqual(key(), key(storage=["buf3", "buf7"], views={}, after=[]))
+        self.assertNotEqual(
+            key(after=fin("buf7", "sum")), key(after=fin("buf7", "max"))
+        )
+        self.assertNotEqual(
+            key(after=fin("buf7", "sum")), key(after=fin("buf3", "sum"))
+        )
+        self.assertNotEqual(key(after=fin("buf7", "sum")), key())
+        self.assertEqual(
+            key(after=fin("buf7", "sum")),
+            key(("buf12", "buf40"), after=fin("buf40", "sum")),
+        )
+        self.assertNotEqual(key(storage=["buf3", "buf3"]), key())
+        self.assertEqual(
+            key(storage=["buf3", "buf3"]),
+            key(("buf12", "buf40"), storage=["buf12", "buf12"]),
+        )
+        views = [{"buf7": ([4, 16], [stride, 1], 0)} for stride in (16, 32)]
+        based = dict(storage=["buf3", "buf1"])
+        self.assertNotEqual(key(**based, views=views[0]), key(**based, views=views[1]))
+        self.assertNotEqual(key(**based, views=views[0]), key(**based))
+        self.assertEqual(
+            key(**based, views=views[0]),
+            key(
+                ("buf12", "buf40"),
+                storage=["buf12", "buf9"],
+                views={"buf40": views[0]["buf7"]},
+            ),
+        )
+
     def test_record_all_times_every_alternative(self):
         # the candidate dataset's collection: record mode with
         # schedule_tree_arbiter_record_all skips the finalist shortlist (and
