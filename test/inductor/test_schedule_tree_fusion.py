@@ -9738,8 +9738,8 @@ class TestLoopIR(TestCase):
         # x = 16384 columns (the lane, 64 bf16 per line), a persistent tile
         # of 32 rows; the transposed fp8 store runs 32 B per row group, so
         # the output lane floors YBLOCK at 4. Both floors hold in one
-        # program: the [128 x 64] band, with 4 and 16 warps beside the 8
-        # (8192 elements a program: no one-warp entry)
+        # program: the [128 x 64] band, with 4 warps beside the 8 (8192
+        # elements a program: no one-warp entry; no 16-warp double of 8)
         band = ConfigInputs(
             grid=[("y", 512, None), ("x", 16384, None)],
             nests=[Nest(tile=32, loops=(), live=2, floor=1)],
@@ -9755,7 +9755,7 @@ class TestLoopIR(TestCase):
         cfgs = candidates(band)
         self.assertEqual((cfgs[0]["YBLOCK"], cfgs[0]["XBLOCK"]), (4, 64), cfgs)
         self.assertTrue(all(c["YBLOCK"] == 4 and c["XBLOCK"] >= 64 for c in cfgs), cfgs)
-        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8, 16], cfgs)
+        self.assertEqual(sorted({c["num_warps"] for c in cfgs}), [4, 8], cfgs)
         # the flat-grid MX dual cast (AO_dim0_dim1_mxfp8_floor): x indexes
         # 32 x 32 tiles, the e8m0 scale store runs one byte per tile along x,
         # so the store floor asks for 128 tiles (128 K elements) per program;
@@ -9995,12 +9995,12 @@ class TestLoopIR(TestCase):
             store_floor=None,
             no_x_dim=False,
         )
-        self.assertEqual([c["num_warps"] for c in candidates(b1b)], [8, 1, 4, 16])
+        self.assertEqual([c["num_warps"] for c in candidates(b1b)], [8, 1, 4])
         # above 32 x REGS_PER_THREAD elements a program there is no one-warp
         # entry: every dev kernel there loses at one warp (4096 elements:
         # 1978 spills and 8.5 s of compile on the worst)
         big = dataclasses.replace(b60, nests=[Nest(tile=4096, loops=(), live=2)])
-        self.assertEqual([c["num_warps"] for c in candidates(big)], [8, 4, 16])
+        self.assertEqual([c["num_warps"] for c in candidates(big)], [8, 4])
         # the program the runtime compiles counts: sum_sum_sum_81f's 512-row
         # tile is 8192 elements once XBLOCK is raised to its floor of 16
         floored = dataclasses.replace(
