@@ -6476,8 +6476,12 @@ class TestScheduleTreeFusion(TestCase):
         # GQA rope on rmsnormed q / k: the k path is
         # repeated over 2 query heads, a loop axis the fused kernel keeps
         # beside the 128-wide tile. The rotary half's predicated weight load
-        # spans the tile alone, so TritonKernel keeps it [1, R0_BLOCK, 1] with
-        # no x mask (invariant along the loop axis); the program's lanes agree
+        # spans the tile alone, so TritonKernel keeps it [1, 1, R0_BLOCK] with
+        # no x mask (invariant along the loop axis); the program's lanes agree.
+        # bf16 results move with the launched config, so both compiles are
+        # pinned to one listed config
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
         S = 1000
 
         def rope(x, w, cos, sin, heads):
@@ -6502,14 +6506,39 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(S, 1024, **bf),
             torch.randn(128, **bf),
         )
-        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
-            ref = torch.compile(fn)(*args)
-        torch._dynamo.reset()
-        fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(fn), *args)
+        pinned = {}
+
+        def bench(self, launcher, *args, **kwargs):
+            cfg = launcher.config
+            hit = (cfg.kwargs.get("XBLOCK"), cfg.num_warps) == (1, 2)
+            pinned[self.fn.__name__] = pinned.get(self.fn.__name__, False) or hit
+            return 2.0 - hit
+
+        def reductions_pinned():
+            got = [v for k, v in pinned.items() if k.startswith("triton_per_")]
+            pinned.clear()
+            return len(got) == 2 and all(got)
+
+        with mock.patch.object(CachingAutotuner, "bench", bench):
+            with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+                ref = torch.compile(fn)(*args)
+            self.assertTrue(reductions_pinned())
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn), *args)
+            self.assertTrue(reductions_pinned())
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
         self.assertTrue(fused, [(r.nodes, str(r.why)) for r in fusion.shadow_log])
-        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+        src = "\n".join(codes)
+        masks = re.findall(r"\[1, 1, R0_BLOCK\]\)\), (\w+), eviction_policy", src)
+        self.assertEqual(len(masks), 2)
+        for m in masks:  # the cat predicate alone
+            self.assertRegex(src, rf"\b{m} = \w+ (<|>=) \w+\n")
+        ulp = torch.finfo(torch.bfloat16).eps
+        for o, r in zip(out, ref):
+            top = max(o.abs().max().item(), r.abs().max().item())
+            atol = 2 * ulp * 2.0 ** math.floor(math.log2(top))
+            self.assertEqual(o.float(), r.float(), rtol=0, atol=atol)
         self._close(out, fn(*args), dict(rtol=2e-2, atol=0.1))  # eager: bf16 ops
 
     # ---- the hook: named terms per candidate (MIXORDER_FP_PLAN.md section 3);
