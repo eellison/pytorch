@@ -1351,6 +1351,27 @@ class TestScheduleTreeParity(TestCase):
             eviction_by_ir=name in _EVICTION_BY_IR,
         )
 
+    @parametrize("name", list(_fixtures()))
+    @parametrize("special", ["ninf_lines", "pinf", "nan"])
+    def test_parity_special_values(self, name, special):
+        # the fixtures' outputs on inputs random normal values never produce:
+        # index 0 along every dim -inf (a reduction over any one dim sees a
+        # line that is all -inf, a fully masked row), one +inf, one NaN
+        fn, args = _fixtures()[name]
+        for a in args:
+            if not a.is_floating_point():
+                continue
+            if special == "ninf_lines":
+                for d in range(a.ndim):
+                    a.select(d, 0).fill_(float("-inf"))
+            else:
+                a[tuple(e // 2 for e in a.shape)] = float(
+                    special.replace("pinf", "inf")
+                )
+        off = self._run(fn, args, False)[0]
+        on = self._run(fn, args, True)[0]
+        self._close(on, off)
+
     def test_basis_reuse_merges_the_flat_spelling(self):
         # the body's split load and the epilogue's flat one of the same
         # address are one Load (the lowering's canonical address: what

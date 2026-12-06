@@ -340,6 +340,26 @@ def _mla_args(rot, dtype=torch.float32):
 SINK_ROW_SEAM = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "lanes"}
 
 
+# reductions over the last dim, for test_piece_reduction_special_values
+_PIECE_REDUCTIONS = {
+    "amax": lambda x: x.amax(-1),
+    "amin": lambda x: x.amin(-1),
+    "argmax": lambda x: x.argmax(-1),
+    "argmin": lambda x: x.argmin(-1),
+    "max": lambda x: tuple(x.max(-1)),
+    "min": lambda x: tuple(x.min(-1)),
+    "sum": lambda x: x.sum(-1),
+    "prod": lambda x: (x * 0.01 + 1).prod(-1),
+    "mean": lambda x: x.mean(-1),
+    "var": lambda x: x.var(-1),
+    "any": lambda x: (x > 0).any(-1),
+    "all": lambda x: (x < 0).all(-1),
+    "logsumexp": lambda x: torch.logsumexp(x, -1),
+}
+# the row width past which the scores piece is looped (default 1024)
+_PIECE_LOOPED_WIDTH = {"logsumexp": 4096, "max": 8192, "min": 8192}
+
+
 @instantiate_parametrized_tests
 class TestScheduleTreeFusion(TestCase):
     def setUp(self):
@@ -2981,6 +3001,49 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("online_softmax_combine(", codes[0])
         self.assertEqual(out.isnan(), ref.isnan())
         self.assertEqual(out, ref, rtol=1e-2, atol=1e-4)
+
+    @parametrize("op", sorted(_PIECE_REDUCTIONS))
+    @parametrize("looped", [False, True])
+    @parametrize("empty_piece", [False, True])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_piece_reduction_special_values(self, op, looped, empty_piece):
+        # every reduction kind over cat([masked scores, sink]) with the sink
+        # peeled, the scores piece in registers and looped: the fold of the
+        # sink onto the scores piece's partial sees that reduction's identity
+        # (query row 0 is fully masked, head 0's sink is -inf too), a +inf
+        # and a NaN on either side, and an argmax tie across the pieces.
+        # empty_piece adds a zero-length piece to the cat
+        H, Q = 6, 64
+        width = _PIECE_LOOPED_WIDTH.get(op, 1024) if looped else 64
+
+        def fn(w, sinks, mask):
+            w = w.masked_fill(mask, float("-inf"))
+            parts = [w, sinks.reshape(1, -1, 1, 1).expand(1, -1, Q, 1)]
+            if empty_piece:
+                parts.insert(1, w[..., :0])
+            return _PIECE_REDUCTIONS[op](torch.cat(parts, -1).float())
+
+        torch.manual_seed(0)
+        w = (torch.randn(1, H, Q, width, device=GPU_TYPE) * 4).to(torch.bfloat16)
+        w[..., 1, 5], w[..., 2, 7] = float("inf"), float("nan")
+        sinks = torch.randn(H, device=GPU_TYPE).to(torch.bfloat16)
+        sinks[0], sinks[1], sinks[2] = float("-inf"), float("inf"), float("nan")
+        # row 3: the sink ties the scores' maximum
+        w[0, 3:, 3] = w[0, 3:, 3].clamp(max=2.0)
+        w[0, 3:, 3, 9] = 2.0
+        sinks[3] = 2.0
+        mask = torch.rand(Q, width, device=GPU_TYPE) < 0.3
+        mask[0], mask[1, 5], mask[2, 7], mask[3, 9] = True, False, False, False
+        ref = fn(w, sinks, mask)
+        fusion.shadow_log.clear()
+        # the width loops the piece on an H100; the config on any device
+        with inductor_config.patch({"triton.persistent_reductions": not looped}):
+            out, codes = run_and_get_code(torch.compile(fn), w, sinks, mask)
+        moves = [m for r in fusion.shadow_log for m in r.moves]
+        self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
+        kind = "reduction" if looped else "persistent_reduction"
+        self.assertEqual(codes[0].count(f"@triton_heuristics.{kind}("), 1)
+        self.assertEqual(out, ref, rtol=1e-4, atol=1e-5)
 
     def test_carry_across_a_nested_loop_declines(self):
         # visformer's channel statistics (MOD_TILING.md 5b): two reductions of

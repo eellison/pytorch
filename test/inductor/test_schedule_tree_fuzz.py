@@ -23,6 +23,12 @@ case also compares the tree's outputs with eager (numerics-vs-eager) and
 records the spellings taken (detail["taken"]: status, realizer, moves,
 programs per tree record). Nightly: on the remote runner,
 submit.sh WORKTREE BUNDLE "python $TORCH_ROOT/test/inductor/test_schedule_tree_fuzz.py --cases 600 --seed 0 --out $OUT".
+
+Special values (SPECIAL, `--special CLASS`): the same graphs on inputs with a
+line that is all -inf along every dim (a fully masked row), one +inf or one
+NaN. Random normal inputs never reach a reduction's identity or a combine of
+two non-finite partials (an all -inf piece of a partitioned online softmax
+was NaN while every seed passed).
 """
 
 import argparse
@@ -75,6 +81,24 @@ FAMILIES = [
     "piece_readback",  # a partitioned (cat + sink) pointwise store read by a slice in the same kernel
     "dynamic",  # a dim marked dynamic on the input
 ]
+# asked for by name only: a seed's own pick stays over FAMILIES, so the
+# nightly's seeds keep their graphs
+EXTRA_FAMILIES = [
+    "sink_softmax",  # softmax / log_softmax over cat([scores, sink]), the sink column kept or dropped
+    "peel_slice",  # a reduction over cat([side, row]) / cat([row, side]) beside a leading / trailing slice of the cat
+]
+# the peel_slice seeds of the smoke. 5 and 14: a leading side whose slice drops
+# it, in both spellings (the sliced member is not cut; its accesses took the
+# main piece's start: wrong values at 512 rows, a store past the buffer at
+# 2048). 6: the same with a trailing side.
+PEEL_SEEDS = [5, 6, 14]
+# (family, seed), the family asked for by name -> the wrong-rows ledger row
+# of a known failure
+FUZZ_KNOWN: dict[tuple[str, int], str] = {}
+# input classes of special values (poison)
+SPECIAL = ["ninf_lines", "pinf", "nan"]
+# (family, seed, special) -> the wrong-rows ledger row of a known failure
+SPECIAL_KNOWN: dict[tuple[str, int, str], str] = {}
 
 
 class Gen:
@@ -101,15 +125,16 @@ class Gen:
                 return s
         return (8,) * ndim
 
-    def new_input(self, shape=None, dtype=None):
+    def new_input(self, shape=None, dtype=None, layout=None):
         name = f"a{len(self.inputs)}"
         shape = shape or self.pick_shape(self.r.choice([2, 2, 3, 3, 4]))
         dtype = dtype or self.r.choice(DTYPES)
-        layout = (
+        drawn = (
             "cl"
             if len(shape) == 4 and self.r.random() < 0.4
             else ("perm" if self.r.random() < 0.2 else "c")
         )
+        layout = layout or drawn
         self.inputs.append((name, shape, dtype, layout))
         self.shapes[name] = shape
         self.dtypes[name] = dtype
@@ -415,6 +440,61 @@ class Gen:
                 torch.float32,
             )
             self.emit(f"{y}[..., :-1] * {a}.float()", (B, H, S, S), torch.float32)
+        elif fam == "sink_softmax":
+            # the sink row through softmax / log_softmax: the peel reduces
+            # the scores piece on its own and folds the sink onto (max, sum).
+            # Rows of 256 / 1024 keep the scores piece in registers (the
+            # two-pass form), 2048 loops; the default mode takes the peel
+            # when the consumer drops the sink column
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            B, H, Q = r.choice([1, 2]), r.choice([2, 4]), r.choice([16, 64])
+            S = r.choice([256, 1024, 2048])
+            dtype = r.choice([torch.float32, torch.bfloat16])
+            a = self.new_input((B, H, Q, S), dtype)
+            sink = self.new_input((H,), dtype)
+            # the cat stays unnamed: as an output it is stored whole and
+            # nothing is peeled
+            c = f"torch.cat([{a}, {sink}.reshape(1, -1, 1, 1).expand({B}, -1, {Q}, 1)], dim=-1)"
+            op = r.choice(["softmax", "log_softmax"])
+            p = self.emit(
+                f"torch.{op}({c}.float(), dim=-1)", (B, H, Q, S + 1), torch.float32
+            )
+            if r.random() < 0.5:
+                self.emit(f"{p}[..., :-1].to({dtype})", (B, H, Q, S), dtype)
+        elif fam == "peel_slice":
+            # a row reduction over cat([side, row]) or cat([row, side])
+            # beside a pointwise over a leading or trailing slice of the
+            # cat: the reduction is cut at the seam (its main piece starts
+            # above 0 when the side leads) and the sliced member, whose own
+            # range is the slice, is not cut
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            # enough rows of a long row for the tree to fuse the two
+            B, H, Q = 2, r.choice([4, 8]), r.choice([64, 256])
+            S, k = r.choice([256, 1024, 1024]), r.choice([1, 1, 2])
+            dtype = r.choice([torch.float32, torch.bfloat16])
+            # rows contiguous on the last dim: the cat's seam is on the
+            # kernel's innermost atom
+            a = self.new_input((B, H, Q, S), dtype, "c")
+            side = self.new_input((H,), dtype)
+            col = f"{side}.reshape(1, -1, 1, 1).expand({B}, -1, {Q}, {k})"
+            lead = r.random() < 0.6
+            parts = [col, a] if lead else [a, col]
+            x = f"torch.cat([{parts[0]}, {parts[1]}], dim=-1).float()"
+            m = f"{x}.{r.choice(['mean', 'amax', 'sum'])}(dim=-1, keepdim=True)"
+            # mostly the slice that drops the side: no seam inside the
+            # member's range, so nothing cuts it
+            drop = (k, 0) if lead else (0, k)
+            lo, hi = r.choice([drop, drop, drop, (k, 0), (0, k), (0, 1), (k, k)])
+            sl = f"[..., {lo or ''}:{-hi or ''}]"
+            shape = (B, H, Q, S + k - lo - hi)
+            if r.random() < 0.5:
+                self.emit(f"({x} - {m}){sl} * 2.0", shape, torch.float32)
+            else:
+                self.emit(f"{x}{sl} - {m}", shape, torch.float32)
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
@@ -450,7 +530,19 @@ class Gen:
         return f"def fn({args}):\n{body}\n    return ({', '.join(outs)},)\n"
 
 
-def make_inputs(gen, seed):
+def poison(t, special):
+    """One class of special values written into a float input: `ninf_lines`
+    makes index 0 along every dim -inf, so a reduction over any one dim sees a
+    line that is all -inf (a fully masked row) beside finite ones; `pinf` and
+    `nan` are one element."""
+    if special == "ninf_lines":
+        for d in range(t.ndim):
+            t.select(d, 0).fill_(float("-inf"))
+    else:
+        t[tuple(e // 2 for e in t.shape)] = float(special.replace("pinf", "inf"))
+
+
+def make_inputs(gen, seed, special=None):
     g = torch.Generator(device=DEV).manual_seed(seed)
     out = []
     for name, shape, dtype, layout in gen.inputs:
@@ -460,6 +552,8 @@ def make_inputs(gen, seed):
             out.append(torch.randint(0, bound, shape, device=DEV, generator=g))
             continue
         t = torch.randn(shape, device=DEV, dtype=torch.float32, generator=g).to(dtype)
+        if special is not None:
+            poison(t, special)
         if layout == "cl" and len(shape) == 4:
             t = t.to(memory_format=torch.channels_last)
         elif layout == "perm" and len(shape) >= 2:
@@ -530,13 +624,21 @@ def close(a, b):
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
     a, b = a.float(), b.float()
+    # a NaN or an infinity is where the other has the same one; an infinite
+    # scale would pass every finite element
+    fin = a.isfinite()
+    if not torch.equal(fin, b.isfinite()):
+        return False
+    if not ((a[~fin] == b[~fin]) | (a[~fin].isnan() & b[~fin].isnan())).all():
+        return False
+    a, b = a[fin], b[fin]
     scale = max(1.0, float(b.abs().max())) if b.numel() else 1.0
-    return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale, equal_nan=True)
+    return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale)
 
 
-def evaluate(src, gen, seed):
+def evaluate(src, gen, seed, special=None):
     """-> (classes: list[str], detail: dict)."""
-    inputs = make_inputs(gen, seed)
+    inputs = make_inputs(gen, seed, special)
     classes, detail = [], {"family": gen.family}
     ns = {"torch": torch}
     exec(src, ns)
@@ -585,14 +687,14 @@ def evaluate(src, gen, seed):
     return classes, detail
 
 
-def minimize(gen, seed, classes):
+def minimize(gen, seed, classes, special=None):
     """Drop statements while one of `classes` still shows."""
     lines = list(gen.lines)
     target = set(classes)
 
     def still(ls):
         try:
-            cl, _ = evaluate(gen.source(ls), gen, seed)
+            cl, _ = evaluate(gen.source(ls), gen, seed, special)
         except Exception:
             return False
         return bool(target & set(cl))
@@ -619,8 +721,11 @@ def main():
     )
     ap.add_argument("--no-minimize", action="store_true")
     ap.add_argument(
-        "--family", default=None, help="one of FAMILIES (default: the seed picks)"
+        "--family",
+        default=None,
+        help="one of FAMILIES or EXTRA_FAMILIES (default: the seed picks from FAMILIES)",
     )
+    ap.add_argument("--special", default=None, choices=SPECIAL)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     seeds = [a.repro] if a.repro is not None else range(a.seed, a.seed + a.cases)
@@ -633,16 +738,21 @@ def main():
         if a.repro is not None:
             print(src)
         t1 = time.time()
-        classes, detail = evaluate(src, gen, seed)
+        classes, detail = evaluate(src, gen, seed, a.special)
         rec = {
             "seed": seed,
+            "special": a.special,
             "classes": classes,
             "detail": detail,
             "secs": round(time.time() - t1, 1),
             "src": src,
         }
         if classes and not a.no_minimize:
-            rec["min_src"] = minimize(gen, seed, classes)
+            rec["min_src"] = minimize(gen, seed, classes, a.special)
+        known = FUZZ_KNOWN.get((a.family, seed)) if a.special is None else None
+        if known is not None:
+            rec["known"] = known
+            summary.setdefault("known:" + known, []).append(seed)
         log.write(json.dumps(rec) + "\n")
         log.flush()
         for c in classes or ["ok"]:
@@ -691,6 +801,82 @@ class TestScheduleTreeFuzz(TestCase):
             "\n".join(
                 f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
                 for (fam, sd), (c, d, src) in failures.items()
+            ),
+        )
+
+    def test_fuzz_extra_families(self):
+        """The families a seed does not pick: one seed each, and the peel
+        beside a slice at PEEL_SEEDS. A case in FUZZ_KNOWN is an open row of
+        the wrong-rows ledger: it must still fail."""
+        if not HAS_GPU:
+            self.skipTest("needs a GPU")
+        seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
+        cases = [(fam, seed0) for fam in EXTRA_FAMILIES]
+        cases += [("peel_slice", seed0 + k) for k in PEEL_SEEDS]
+        failures = {}
+        for fam, seed in cases:
+            gen = Gen(seed, family=fam)
+            src = gen.build()
+            classes, detail = evaluate(src, gen, seed)
+            if classes:
+                failures[(fam, seed)] = (classes, detail, src)
+        fixed = [k for k in cases if k in FUZZ_KNOWN and k not in failures]
+        self.assertFalse(fixed, f"pass now, drop from FUZZ_KNOWN: {fixed}")
+        new = {k: v for k, v in failures.items() if k not in FUZZ_KNOWN}
+        self.assertFalse(
+            new,
+            "\n".join(
+                f"{fam} seed {sd}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (fam, sd), (c, d, src) in new.items()
+            ),
+        )
+
+    def test_close_special_values(self):
+        """An inf in the reference used to scale atol to inf: every finite
+        mismatch in that tensor compared close."""
+        for special in (float("inf"), float("-inf"), float("nan")):
+            ref = torch.tensor([1.0, special, -2.0, 0.5])
+            self.assertTrue(close(ref.clone(), ref))
+            self.assertTrue(close(ref + 0.01, ref))
+            planted = [(0, 5.0), (1, 3.0), (2, special)]
+            if ref[1].isinf():
+                planted.append((1, -special))
+            for i, v in planted:
+                out = ref.clone()
+                out[i] = v
+                self.assertFalse(close(out, ref), f"{special}: [{i}] = {v}")
+
+    def test_fuzz_special_values(self):
+        """Every family (and the sink softmax) on one class of special values
+        each, the sink softmax on all three: SCHEDULE_TREE_FUZZ_SPECIAL=all
+        runs every family on every class. A case in SPECIAL_KNOWN is an open
+        row of the wrong-rows ledger: it must still fail with its classes."""
+        if not HAS_GPU:
+            self.skipTest("needs a GPU")
+        seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
+        fams = FAMILIES + EXTRA_FAMILIES
+        if os.environ.get("SCHEDULE_TREE_FUZZ_SPECIAL") == "all":
+            cases = [(fam, sp) for fam in fams for sp in SPECIAL]
+        else:
+            cases = [(fam, SPECIAL[i % len(SPECIAL)]) for i, fam in enumerate(fams)]
+            cases += [("sink_softmax", sp) for sp in SPECIAL]
+            cases += [("piece_readback", "ninf_lines")]
+        failures = {}
+        for fam, special in dict.fromkeys(cases):
+            gen = Gen(seed0, family=fam)
+            src = gen.build()
+            classes, detail = evaluate(src, gen, seed0, special)
+            if classes:
+                failures[(fam, seed0, special)] = (classes, detail, src)
+        known = {k: v for k, v in SPECIAL_KNOWN.items() if k[1] == seed0}
+        fixed = [k for k in known if k[::2] in cases and k not in failures]
+        self.assertFalse(fixed, f"pass now, drop from SPECIAL_KNOWN: {fixed}")
+        new = {k: v for k, v in failures.items() if k not in known}
+        self.assertFalse(
+            new,
+            "\n".join(
+                f"{fam} seed {sd} {sp}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (fam, sd, sp), (c, d, src) in new.items()
             ),
         )
 
