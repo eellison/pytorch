@@ -77,6 +77,11 @@ def replan_lone(scheduler: Scheduler, node: BaseSchedulerNode, backend: Any) -> 
     snodes = _members(node)
     if _ineligible(scheduler, node) is not None:
         return False
+    # the finalize of a split reduction that Inductor's mix-order codegen
+    # folded into its kernel: it emits nothing and the partial it reads is a
+    # removed buffer
+    if any(s.get_name() in scheduler.removed_ops for s in snodes):
+        return False
     if not any(s.is_reduction() for s in snodes):
         return False
     base, _ = plan_or_decline(scheduler, snodes, inductor_only=True)
