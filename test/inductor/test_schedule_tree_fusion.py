@@ -501,6 +501,7 @@ class TestScheduleTreeFusion(TestCase):
             (32, 7, "mean", True),
             (128, 7, "mean", True),
             (32, 5, "mean", False),
+            (32, 9, "mean", False),
             (32, 7, "amax", False),
         ],
     )
@@ -509,7 +510,9 @@ class TestScheduleTreeFusion(TestCase):
         # 49-lane tile is padded to 64, two warps along the last axis, and is
         # written as two 32-lane halves combined before one lane reduce, at
         # the rank of the unsplit text. Controls: a 25-lane tile fits one
-        # warp, and amax halves have no combine; both keep one r0_index
+        # warp, 81 lanes (padded to 128) would be four halves, past
+        # split_tile.MAX_HALVES, and amax halves have no combine; all three
+        # keep one r0_index
         x = torch.randn(n, 960, hw, hw, device=GPU_TYPE, dtype=torch.bfloat16)
         w, b = torch.randn(960, device=GPU_TYPE), torch.randn(960, device=GPU_TYPE)
 
@@ -531,7 +534,8 @@ class TestScheduleTreeFusion(TestCase):
         found = re.search(kernel, "\n".join(codes), re.DOTALL)
         self.assertIsNotNone(found, fused)
         src = found.group(0)
-        self.assertIn(f"R0_BLOCK: tl.constexpr = {64 if hw == 7 else 32}\n", src)
+        block = {5: 32, 7: 64, 9: 128}[hw]
+        self.assertIn(f"R0_BLOCK: tl.constexpr = {block}\n", src)
         shapes = re.findall(r"tl\.(?:full|broadcast_to)\(.*?\[([^\]]*)\]", src)
         shapes += re.findall(r"\)\[((?:None|:)[^\]]*)\]", src)
         self.assertEqual(max(len(dims.split(",")) for dims in shapes), 2, shapes)
@@ -542,7 +546,7 @@ class TestScheduleTreeFusion(TestCase):
         if not halved:
             self.assertEqual(index, [("", "tl.arange(0, R0_BLOCK)[None, :]")])
             self.assertTrue(all(re.fullmatch(r"\w+", v) for v in lane_sums), lane_sums)
-            self.assertIn("r0_mask & xmask", src)
+            self.assertRegex(src, r"r0_mask( & r1_mask)? & xmask")
             return
         want = [
             ("_0", "tl.arange(0, 32)[None, :]"),
@@ -12294,7 +12298,13 @@ class TestSplitTile(TestCase):
                 "tl.store(out_ptr0 + (x0), tmp1, xmask)",
             ],
         )
-        four = self._split(self.BODY, block=128)[0]
+
+    def test_a_tile_past_the_cap_is_kept(self):
+        self.assertEqual(split_tile.MAX_HALVES, 2)
+        self.assertIsNone(self._split(self.BODY, block=128))
+        # the cap alone refuses it: the same text is halved once the cap allows
+        with mock.patch.object(split_tile, "MAX_HALVES", 4):
+            four = self._split(self.BODY, block=128)[0]
         self.assertIn("r0_index_3 = 96 + tl.arange(0, 32)[None, :]", four)
         self.assertIn(
             "tmp1 = tl.sum(_acc_0 + _acc_1 + _acc_2 + _acc_3, 1)[:, None]", four

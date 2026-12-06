@@ -17,6 +17,7 @@ from torch.utils._ordered_set import OrderedSet
 
 
 LANES = 32  # one warp
+MAX_HALVES = 2  # 4 and 8 halves measured slower than the unsplit text on some tiles
 
 
 def _is_call(n: ast.AST, mod: str, fn: str) -> bool:
@@ -99,9 +100,11 @@ def split_lanes(
     statement's lines are replaced at its first) and the number of lane
     reduces that now combine the halves. A half's mask conjunctions leave out
     `true_masks` (masks the caller knows are all true). None when some
-    statement along the tree is not one this knows how to halve; the caller
-    keeps its text."""
+    statement along the tree is not one this knows how to halve or the tile
+    is past MAX_HALVES halves; the caller keeps its text."""
     halves = block // LANES
+    if halves > MAX_HALVES:
+        return None
     token, index = f"{prefix.upper()}BLOCK", f"{prefix}index"
     text = "\n".join(lines)
     if not text.isascii():
@@ -265,4 +268,4 @@ def split_lanes(
     return out, reduces
 
 
-__all__ = ["LANES", "split_lanes"]
+__all__ = ["LANES", "MAX_HALVES", "split_lanes"]
