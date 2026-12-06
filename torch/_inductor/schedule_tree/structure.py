@@ -917,6 +917,11 @@ class Member:
                 hi - lo != 1 for i, (lo, hi) in enumerate(spec.pieces) if i != spec.main
             ):
                 partition, bad = {}, f"partition: a side piece of extent > 1 {spec}"
+        # a side piece has extent 1 along its cut var only: cut on one of
+        # several reduction vars its value still spans the others, and the
+        # side lowering folds it onto the main result unreduced
+        if len(body.reduce_vars) > 1 and any(v in body.reduce_vars for v in partition):
+            partition, bad = {}, "partition: side piece spans reduction vars"
         var_ranges = dict(body.var_ranges)
         for v, spec in partition.items():
             var_ranges[v] = sympy.Integer(spec.extent)
