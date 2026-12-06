@@ -7474,8 +7474,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(all(e == "evict_last" for e in row_loads[:-1]), loads)
         src = codes[0]
         kernel = src[src.index("@triton.jit") :]
+        # a load along a tile in named halves is spelled once per half
+        spelled = r"^(?! *\w+_[1-9]\d* = ).*eviction_policy='(\w+)'"
         self.assertEqual(
-            Counter(re.findall(r"eviction_policy='(\w+)'", kernel)),
+            Counter(re.findall(spelled, kernel, re.MULTILINE)),
             Counter(e for _, e in loads if e),
             (loads, kernel[:2000]),
         )

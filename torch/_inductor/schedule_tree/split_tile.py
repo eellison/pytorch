@@ -219,7 +219,7 @@ def split_lanes(
                 else:
                     continue
                 line, lo, hi = cut
-                if line != b.lineno or lo is None or hi is None:
+                if line != b.lineno or line is None or lo is None or hi is None:
                     continue
                 gap = seg[line - node.lineno][a.end_col_offset : b.col_offset]
                 if gap == " & ":
