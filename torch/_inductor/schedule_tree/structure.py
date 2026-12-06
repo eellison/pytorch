@@ -1669,8 +1669,16 @@ class Kernel:
         for m in members:
             for v, spec in m.partition.items():
                 self.moves.append(f"piece:{m.name}.{v}@{spec}")
-                if v in m.var_splits:
-                    self.pieces[m.atoms_of(v)[-1]] = spec
+                if v not in m.var_splits:
+                    continue
+                atom = m.atoms_of(v)[-1]
+                prev = self.pieces.setdefault(atom, spec)
+                # one atom has one slot offset: a second main piece is refused
+                if prev.pieces[prev.main] != spec.pieces[spec.main]:
+                    self.error = self.error or (
+                        f"partition: atom {atom} has main piece {prev} and "
+                        f"{spec} ({m.name}.{v})"
+                    )
         for n, i in self.split:
             m, v = named[n], named[n].vars[i]
             if (n, i) in self.held:
