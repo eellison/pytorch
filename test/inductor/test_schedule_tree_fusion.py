@@ -40,6 +40,7 @@ from torch._inductor.schedule_tree.legality import (
     identity_map,
     strided_write,
 )
+from torch._inductor.schedule_tree.lower import partial_dtype
 from torch._inductor.schedule_tree.structure import (
     _norm_div,
     Cmp,
@@ -5440,6 +5441,122 @@ class TestScheduleTreeFusion(TestCase):
                 return real_costs(*args, **kwargs)
 
         self.assertNotEqual(differing(*cases[0], unfloored), {})
+
+    def test_priced_partials_are_the_emitted_workspaces(self):
+        # the partials the model prices (KernelCost.cols, partial_width and
+        # partial_bytes under every config of the kernel's list) against the
+        # ones the lowering allocates: a wrapper form's workspace [parts,
+        # row] per partial (Program.partials), the node form's own [P, cols]
+        # buffer. sum_84a4's split 16 form keeps the grid dim x (512 chunks
+        # x 768 columns, 12 programs along x per chunk under XBLOCK 64),
+        # sum_4a44's lane form has a row per lane, T6's node form 4 chunks
+        # per program; an fp64 sum's elements are 8 B, a bf16 output's are
+        # the fp32 it is accumulated in (a half's too), an int32 sum's the
+        # int64 it promotes to; 8200 rows are 513 chunks of 16. The priced
+        # element size is the member buffer's, the emitted one the renamed
+        # final output's: asserted equal per partial. Control: the rule
+        # before (a row of one element per reduced output, a row per
+        # launched program) is not the split form's workspace
+        def sum_84a4(x, m, dtype=None, cast=torch.bfloat16):
+            y = (x.view(-1, 768) * m).to(cast)
+            return y, y.sum(0, dtype=dtype)
+
+        def sum_4a44(a, b, dtype=None):
+            y = (a.float() * b.float().sigmoid()).to(torch.bfloat16)
+            return y, y.sum((0, 2, 3), dtype=dtype)
+
+        def partials(fn, args, env):
+            seen = []
+            record = fusion._shadow_tree_record
+
+            def emitted(snodes, plan, *a, **kw):
+                hint = V.graph.sizevars.optimization_hint
+                bufs = [
+                    b
+                    for m in plan.kernel.members
+                    if m.grid_reduced
+                    for b in m.write_bufs
+                ]
+                finalize = plan.kernel.finalize.get("chunk")
+                lanes = bool(plan.kernel.lane_reduced)
+                form = "node" if finalize == "node" else "lanes" if lanes else "split"
+                ws = [p.ws for p in plan.emitter.p.partials.values()]
+                for b in bufs if ws else []:
+                    out = plan.emitter.p.partials[plan.renames.get(b, b)]
+                    self.assertEqual(partial_dtype(V.graph.get_dtype(b)), out.ws.dtype)
+                shapes = [(hint(math.prod(w.shape[1:])), w.dtype.itemsize) for w in ws]
+                nbytes = sum(hint(math.prod(w.shape)) * w.dtype.itemsize for w in ws)
+                if bufs and not ws:
+                    # the node form: the member's own [P, cols] buffer
+                    for b in bufs:
+                        size = [hint(n) for n in V.graph.get_buffer(b).get_size()]
+                        itemsize = V.graph.get_dtype(b).itemsize
+                        shapes.append((math.prod(size[1:]), itemsize))
+                        nbytes += math.prod(size) * itemsize
+                if bufs:
+                    priced = cost.kernel_costs(
+                        "k", plan.kernel, plan.real, V.graph.scheduler
+                    )
+                    seen.append((form, shapes, nbytes, priced))
+                return record(snodes, plan, *a, **kw)
+
+            torch._dynamo.reset()
+            patch = {"triton.schedule_tree_mode": "additive", "compile_threads": 1}
+            with (
+                inductor_config.patch({**patch, "triton.nested_reduction": False}),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(fusion, "_shadow_tree_record", emitted),
+            ):
+                run_and_get_code(torch.compile(fn), *args)
+            self.assertTrue(seen, fn)
+            return seen
+
+        forced = {"ST_FUSION_DECISION_BYPASS": "1"}
+        bf16 = dict(device=GPU_TYPE, dtype=torch.bfloat16)
+        args_84a4 = (
+            torch.randn(4, 2048, 768, device=GPU_TYPE),
+            torch.rand(8192, 768, device=GPU_TYPE) > 0.5,
+        )
+        args_4a44 = (
+            torch.randn(128, 16, 112, 112, **bf16),
+            torch.randn(128, 16, 112, 112, **bf16),
+        )
+        ragged = (
+            torch.randn(8200, 768, device=GPU_TYPE),
+            torch.rand(8200, 768, device=GPU_TYPE) > 0.5,
+        )
+        args_t6 = (
+            torch.randn(32768, 256, device=GPU_TYPE),
+            torch.randn(256, device=GPU_TYPE),
+        )
+        f64, f16, i32 = torch.float64, torch.float16, torch.int32
+        cases = [
+            (sum_84a4, (*args_84a4, torch.float32), forced, "split", [(768, 4)]),
+            (sum_84a4, args_84a4, forced, "split", [(768, 4)]),
+            (sum_84a4, (*args_84a4, f64), forced, "split", [(768, 8)]),
+            (sum_84a4, (*args_84a4, None, f16), forced, "split", [(768, 4)]),
+            (sum_84a4, (*args_84a4, None, i32), forced, "split", [(768, 8)]),
+            (sum_84a4, ragged, forced, "split", [(768, 4)]),
+            (sum_4a44, args_4a44, forced, "lanes", [(16, 4)]),
+            (sum_4a44, (*args_4a44, f64), forced, "lanes", [(16, 8)]),
+            (t6_rms_col, args_t6, {}, "node", [(256, 4)]),
+        ]
+        old_rule = []
+        for fn, args, env, want_form, want in cases:
+            for form, shapes, nbytes, priced in partials(fn, args, env):
+                self.assertEqual(form, want_form, fn.__name__)
+                self.assertEqual(shapes, want, fn.__name__)
+                if args is ragged:
+                    self.assertEqual(nbytes, 513 * 768 * 4)
+                elems = sum(n for n, _ in shapes)
+                width = sum(n * size for n, size in shapes) / elems
+                for k in priced:
+                    self.assertEqual(k.cols, elems, (fn.__name__, k.config))
+                    self.assertEqual(k.partial_width, width, (fn.__name__, k.config))
+                    self.assertEqual(k.partial_bytes, nbytes, (fn.__name__, k.config))
+                    if fn is sum_84a4:
+                        old_rule.append(k.programs * len(shapes) * 4 == nbytes)
+        self.assertEqual(old_rule, [False] * 18)
 
     def test_cost_fill_steps_logs_the_loop_tail(self):
         # sum_281f's pair (a pointwise producer under a column sum over 1152
