@@ -53,7 +53,7 @@ from torch._inductor.schedule_tree.structure import (
     terms,
     WHOLE,
 )
-from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import Placeholder, run_and_get_code as _run_and_get_code
@@ -2648,6 +2648,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(all(isinstance(k, str) and k for k in keys), keys)
         self.assertEqual(len(set(keys)), 3)
         self.assertEqual(keys[0], fusion.row_key(alts[0].launches))
+        # one text hash per launch, one per distinct kernel text
+        texts = [a["texts"] for a in r["alternatives"]]
+        self.assertEqual([len(t) for t in texts], [1, 1, 1])
+        self.assertEqual(len({t[0] for t in texts}), 3)
         self.assertIsNone(r["region"])  # a bare arbitrate call: no region named
         self.assertEqual([a["summary"] for a in r["alternatives"]], [None] * 3)
         self.assertEqual(
@@ -2789,6 +2793,8 @@ class TestScheduleTreeFusion(TestCase):
         node.absorbed = []
         node.get_device = lambda: torch.device(GPU_TYPE, 0)
         node.get_name = lambda: "fused"
+        node.min_order = 0
+        sched = types.SimpleNamespace(topological_sort_schedule=lambda nodes: nodes)
         with (
             mock.patch.object(
                 fusion,
@@ -2797,12 +2803,12 @@ class TestScheduleTreeFusion(TestCase):
             ),
             mock.patch.object(fusion, "_inductor_launch") as il,
         ):
-            launches = fusion.Sides(None, [node]).launches()
+            launches = fusion.Sides(sched, [node]).launches()
             self.assertEqual([l.src for l in launches], ["plan"])
             il.assert_not_called()
         node.plan = fake_plan(unspellable, {})
         with self.assertRaises(NotImplementedError):
-            fusion.Sides(None, [node]).launches()
+            fusion.Sides(sched, [node]).launches()
 
     def test_arbiter_sequence_shares_storage(self):
         # the sequence allocates one tensor per storage: an argument that
@@ -2952,10 +2958,14 @@ class TestScheduleTreeFusion(TestCase):
 
     @staticmethod
     def _fake_launch(
-        sig, args, storage=None, views=None, mutated=(), after=(), body="pass"
+        sig, args, storage=None, views=None, mutated=(), after=(), body=None
     ):
         alloc = "rand_strided([8], [1], device='cuda:0', dtype=torch.float32)"
-        src = f"def k({sig}): {body}"
+        if body is None:
+            # an out pointer is stored through whole, as Inductor's kernels do
+            outs = re.findall(r"\bout_ptr\d+", sig)
+            body = "\n    ".join(f"tl.store({o} + (x0), tmp0, None)" for o in outs)
+        src = f"def k({sig}): {body or 'pass'}"
         values = [alloc] * len(args)
         return fusion.Launch(
             src,
@@ -3214,6 +3224,20 @@ class TestScheduleTreeFusion(TestCase):
             slots = fusion._sequence_slots([inner, outer], device)
         self.assertEqual(slots.where["u"], ("base", ([2], [1], 5)))
         self.assertEqual(slots.where["w"], ("base", view(4, 4)))
+        # a different non-unit stride at each level: a view's stride counts
+        # the storage's elements already, so only the offsets add
+        sizes, copy = {"base": 16}, "out_ptr0.copy_(in_ptr0)"
+        odd = {"w": ([4], [2], 1)}
+        rows = L("in_ptr0, out_ptr0", copy, ["x", "w"], ["x", "base"], odd, n=4)
+        pick = {"u": ([2], [4], 2)}
+        last = L("in_ptr0, out_ptr0", copy, ["u", "y"], ["w", "y"], pick, n=2)
+        for order in ([rows, last], [last, rows]):
+            with V.set_graph_handler(self._cpu_graph(sizes)):
+                slots = fusion._sequence_slots(order, device)
+            self.assertEqual(slots.where["u"], ("base", ([2], [4], 3)))
+        first, reps = self._run_cpu_sequence([rows, last], sizes)
+        for rep in reps:
+            self.assertEqual(rep["y"], first["x"][[1, 3]])
 
     def test_arbiter_sequence_restarts_a_mutation_from_its_first_value(self):
         # a mutation's new name is the mutated buffer's storage: its reader
@@ -3356,24 +3380,226 @@ class TestScheduleTreeFusion(TestCase):
             ):
                 fusion._launch_of(kernel(lambda: (None, None, [])), "", device)
 
-    @unittest.expectedFailure
-    def test_arbiter_partial_store_leaves_the_rest_an_input(self):
-        # known gap: a pointer a kernel only stores through is taken as
-        # written whole (out_ptr by its name, in_out_ptr by _stores_only),
-        # so the elements a scatter or a masked store keeps are not region
-        # inputs when a later kernel reads them. Telling them needs the
-        # write's coverage from the scheduler node, which Launch lacks.
-        L = self._cpu_launch
-        use = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0)", ["b", "y"])
-        scatter = L("out_ptr0", "out_ptr0[:4] = 1", ["b"])
-        masked = L(
-            "in_out_ptr0", "tl.store(in_out_ptr0 + (2 * x0), tmp0, xmask)", ["b"]
+    def _six_kernels(self):
+        """p0 -> f0 -> e0 <- e1 <- f1 <- p1, each its own scheduler node (in
+        the schedule's order p0, f0, p1, f1, e1, e0), and a way to put
+        containers in the scheduler's fusion table for a block."""
+
+        def fn(x, y):
+            p0, p1 = x + 1, y + 1
+            f0, f1 = p0 * 2, p1 * 2
+            e1 = f1 + 3
+            return p0, p1, f0, f1, e1, f0 + e1
+
+        g = self._lowered(fn, torch.randn(8), torch.randn(8), max_fusion_size=1)
+        sched = g.scheduler
+        p0, f0, p1, f1, e1, e0 = sched.nodes
+
+        def named(scheduler, node):
+            return fusion.Launch(node.get_name(), [], [])
+
+        @contextlib.contextmanager
+        def fused(*containers, real_launch=False):
+            table = dict(sched.name_to_fused_node)
+            for c in containers:
+                table.update({n.get_name(): c for n in c.get_nodes()})
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(V.set_graph_handler(g))
+                stack.enter_context(
+                    mock.patch.object(sched, "name_to_fused_node", table)
+                )
+                if not real_launch:
+                    stack.enter_context(
+                        mock.patch.object(fusion, "_inductor_launch", named)
+                    )
+                yield
+
+        return sched, (p0, f0, p1, f1, e1, e0), fused
+
+    @staticmethod
+    def _names(nodes):
+        return [n.get_name() for n in nodes]
+
+    @staticmethod
+    def _residual_srcs(pair):
+        return tuple([l.src for l in ls] for ls in pair)
+
+    def test_arbiter_residuals_follow_the_scheduler_dependencies(self):
+        # the pending finalizes come in the partials' order (f0, f1), their
+        # containers c0 = [f0, e0], c1 = [f1, e1], and e0 reads e1: the
+        # shipped schedule runs what is left of c1 first. Timed in the
+        # partials' order, e0 reads e1's output before e1 wrote it, which
+        # then counts as a region input: a time of another program
+        # (Astra, a_arb_chainres.txt)
+        sched, (p0, f0, p1, f1, e1, e0), fused = self._six_kernels()
+        c0 = FusedSchedulerNode(sched, [f0, e0])
+        c1 = FusedSchedulerNode(sched, [f1, e1])
+        names, srcs = self._names, self._residual_srcs
+        with fused(c0, c1):
+            pair = fusion._residual_launches(sched, [p0, p1], [f0, f1], [f0, f1])
+            self.assertEqual(srcs(pair), ([], names([e1, e0])))
+            # the default side: the containers whole, c1 before c0, and the
+            # nodes kept aligned with their launches (_freeze_sides)
+            sides = fusion.Sides(sched, [p0, p1, c0, c1])
+            self.assertEqual([l.src for l in sides.launches()], names([p0, p1, c1, c0]))
+            self.assertEqual(names(sides.nodes), names([p0, p1, c1, c0]))
+        # a rest the tree's members read runs before the tree kernel: f1's
+        # container also holds p0, which the member f0 reads
+        c = FusedSchedulerNode(sched, [f1, p0])
+        with fused(c):
+            pair = fusion._residual_launches(sched, [p1, f0], [f1], [f1])
+            self.assertEqual(srcs(pair), (names([p0]), []))
+
+    def test_arbiter_residual_is_each_container_once_without_the_absorbed(self):
+        sched, (p0, f0, p1, f1, e1, e0), fused = self._six_kernels()
+        names, srcs = self._names, self._residual_srcs
+        # two finalizes in one container: the container once
+        c = FusedSchedulerNode(sched, [f0, f1, e1])
+        with fused(c):
+            self.assertEqual(fusion._containers(sched, [f0, f1]), [c])
+            self.assertIs(fusion._without(sched, c, []), c)
+            self.assertEqual(
+                names(fusion._without(sched, c, [f0]).get_nodes()), names([f1, e1])
+            )
+            self.assertIs(fusion._without(sched, c, [f0, f1]), e1)
+            self.assertIsNone(fusion._without(sched, f0, [f0]))
+            # the node form keeps f1: one kernel of [f1, e1]; the wrapper
+            # form absorbs both: e1 alone
+            pair = fusion._residual_launches(sched, [p0, p1], [f0, f1], [f0])
+            self.assertEqual(srcs(pair), ([], ["_".join(names([f1, e1]))]))
+            pair = fusion._residual_launches(sched, [p0, p1], [f0, f1], [f0, f1])
+            self.assertEqual(srcs(pair), ([], names([e1])))
+        # a finalize alone in its container leaves nothing; a container
+        # that keeps its finalize is emitted whole
+        c1 = FusedSchedulerNode(sched, [f1, e1])
+        with fused(c1):
+            pair = fusion._residual_launches(sched, [p0, p1], [f0, f1], [f0])
+            self.assertEqual(srcs(pair), ([], [c1.get_name()]))
+            self.assertEqual(
+                fusion._residual_launches(sched, [p0], [f0], [f0]), ([], [])
+            )
+        # what is left is no Triton kernel (here a CPU node): the error
+        # fusion_alternatives records as that alternative's exclusion
+        with fused(c1, real_launch=True):
+            with self.assertRaisesRegex(NotImplementedError, "not a Triton kernel"):
+                fusion._residual_launches(sched, [p0, p1], [f0, f1], [f0, f1])
+
+    def test_arbiter_declines_a_read_after_a_store_that_may_not_cover(self):
+        # a pointer a kernel stores through is taken as written whole, so the
+        # elements a scatter keeps would be neither region inputs nor
+        # restored. Launch does not carry a write's coverage: the decision is
+        # declined when a later kernel reads (or writes in place) a buffer
+        # stored through at a computed address or under a computed mask; an
+        # address of iteration variables and sizes is a dense write (a tiled
+        # kernel's, a partial's slot per program)
+        import json
+
+        L, A, device = self._fake_launch, fusion.Alternative, torch.device("cuda", 0)
+
+        def store(index, mask="xmask", more=""):
+            body = f"tl.store(out_ptr0 + {index}, tmp1, {mask}{more})"
+            return L("out_ptr0", ["b"], body=body)
+
+        slot = "(tl.program_id(0) + {} * tl.num_programs(0)) * r0_numel + r0_index"
+
+        rmw = "tl.store(in_out_ptr0 + (x0), tl.load(in_out_ptr0 + (x0)) + 1, None)"
+        use = L("in_ptr0, out_ptr0", ["b", "y"])
+        add = L("in_out_ptr0", ["b"], mutated=["b"], body=rmw)
+        whole = store("(x0)")
+        kept = [
+            store("(tmp0)"),
+            store("(x0)", "tmp2"),
+            store("(x0 + 16*tmp3)", "xmask"),
+            store("(x0 // 2)"),
+            store("(tl.full([XBLOCK], 1, tl.int32))", "None"),
+            store(slot.format(1), "r0_mask"),
+            L("out_ptr0", ["b"], body="pass"),
+        ]
+        covering = [
+            whole,
+            store("(r0_2)", "r0_mask & xmask"),
+            store("(x3)", "None", ", cache_modifier='.cs'"),
+            store("(x0 + 16*y1)", "xmask & ymask"),
+            store("(x2 + 16*r0_1 + 64*x3)", "r0_mask"),
+            store("(tl.full([XBLOCK, 1], 0, tl.int32))", "None"),
+            store(slot.format(0), "r0_mask"),
+        ]
+        atomic = "tl.atomic_add(out_ptr0 + (tmp0), tmp1, xmask, sem='relaxed')"
+
+        def inputs(*launches):
+            return sorted(fusion._region_inputs([A("a", list(launches), 0.0)], device))
+
+        with V.set_graph_handler(self._harness_graph()):
+            for k in kept:
+                for later in (use, add):
+                    with self.assertRaisesRegex(
+                        NotImplementedError,
+                        "b is read after a store that may not cover",
+                    ):
+                        inputs(k, later)
+                # nothing reads it, or a covering store came between
+                self.assertEqual(inputs(k), [])
+                self.assertEqual(inputs(k, whole, use), [])
+            for k in covering:
+                self.assertEqual(inputs(k, use), [])
+                self.assertEqual(inputs(k, add, use), [])
+            # an accumulate reads what the buffer held without being a read
+            with self.assertRaisesRegex(NotImplementedError, "other than a store"):
+                inputs(L("out_ptr0", ["b"], body=atomic))
+            # the limit of reading the text: a strided or offset address of
+            # iteration variables keeps elements and still passes. No emitter
+            # writes one into a buffer that is no view
+            for index in ("(2*x0)", "(x0 + 8)"):
+                self.assertEqual(inputs(store(index), add, use), [])
+
+        # the whole decision: nothing is timed, the default stands, and the
+        # record counts it as unmeasurable under this reason
+        feedback = os.path.join(tempfile.mkdtemp(), "arbiter.jsonl")
+        alts = [A("inductor", [whole, use], 0.0), A("fuse", [kept[0], use], -1.0)]
+        timed = []
+        cfg = {
+            "triton.schedule_tree_arbiter": True,
+            "triton.schedule_tree_arbiter_log": feedback,
+        }
+        with (
+            V.set_graph_handler(self._harness_graph()),
+            inductor_config.patch(cfg),
+            mock.patch.object(
+                fusion, "_time_sequence", lambda *a, **k: timed.append(a)
+            ),
+        ):
+            arb = fusion.arbitrate(self._FakeSched(), alts)
+        self.assertIsNone(arb.chosen)
+        self.assertIn("may not cover it", arb.why)
+        self.assertIn("inductor stands", arb.why)
+        self.assertEqual(timed, [])
+        with open(feedback) as f:
+            recs = [json.loads(ln) for ln in f]
+        decision = next(r for r in recs if r["kind"] == "decision")
+        self.assertEqual(decision["disposition"], "unmeasurable")
+        self.assertIn("may not cover it", decision["why"])
+
+    def test_arbiter_partial_store_then_in_place_write_drifts(self):
+        # what the decline above stands between: a buffer of ones, a store
+        # into its first half, an in-place add. The half the store kept is
+        # no region input and is not put back, so the harness run without
+        # the decline reads 2, then 3 there. When the harness tracks a
+        # write's coverage this half reads 2 in every repetition and the
+        # decline can go
+        L, A = self._cpu_launch, fusion.Alternative
+        ones = "torch.ones(8)"
+        part = dataclasses.replace(
+            L("out_ptr0", "out_ptr0[:4] = 1", ["b"]), values=[ones]
         )
-        device = torch.device("cpu")
+        add = L("in_out_ptr0", "in_out_ptr0.add_(1)", ["b"], mutated=["b"])
+        _, reps = self._run_cpu_sequence([part, add])
+        self.assertEqual([rep["b"][:4].tolist() for rep in reps], [[2.0] * 4] * 2)
+        self.assertEqual(
+            [rep["b"][4:].tolist() for rep in reps], [[2.0] * 4, [3.0] * 4]
+        )
         with V.set_graph_handler(self._cpu_graph()):
-            for partial in (scatter, masked):
-                slots = fusion._sequence_slots([partial, use], device)
-                self.assertIn("b", fusion._sequence_inputs([partial, use], slots))
+            with self.assertRaisesRegex(NotImplementedError, "may not cover it"):
+                fusion._region_inputs([A("a", [part, add], 0.0)], torch.device("cpu"))
 
     def test_arbiter_declines_inputs_it_cannot_tell(self):
         timed = []

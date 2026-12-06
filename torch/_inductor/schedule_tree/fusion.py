@@ -2480,6 +2480,68 @@ def _sequence_inputs(
     return {key: _merged(spans) for key, spans in inputs.items()}
 
 
+# a store's address spelled from iteration variables, sizes and integers (a
+# partial's slot is its program id): no loaded value, so no scatter
+_DENSE_ADDRESS = (
+    r"(?:[xyz]\d+|r\d+_\d+|(?:[xyz]|r\d+_)(?:index|numel)|[\d+*() ]"
+    r"|tl\.program_id\(\d\) \+ 0 \* tl\.num_programs\(\d\)"
+    r"|tl\.full\(\[[\w, ]+\], 0, tl\.int32\))+"
+)
+_RANGE_MASKS = r"(?:None|(?:[xyz]|r\d+_)mask(?: & (?:[xyz]|r\d+_)mask)*)"
+
+
+def _require_covering_stores(launches: list[Launch], slots: _Slots) -> None:
+    """Refuse a sequence that reads a buffer after a store that may have
+    kept some of its elements (a scatter, a data-dependent mask), or that
+    writes one through an out pointer by other than a store (an atomic).
+    _sequence_inputs takes a stored-through pointer as written whole, so
+    the kept elements are neither region inputs nor restored: a later
+    in-place write of them drifts over the repetitions. A store whose
+    address holds no computed value, under range masks, is taken to cover:
+    Inductor's indexer of a buffer that is no Scatter and the tree's
+    dense-write rule (Member) write every element, and a view's extent is
+    Launch.views. The text does not prove it."""
+    kept: dict[str, str] = {}
+
+    def read(name: Any) -> None:
+        if (key := slots.where[name][0]) in kept:
+            raise NotImplementedError(
+                f"arbiter: {key} is read after a store that may not cover it ({kept[key]})"
+            )
+
+    for l in launches:
+        m = re.search(r"def [\w.]+\(.*?\):", l.src, re.DOTALL)
+        lines = [ln.strip() for ln in l.src[m.end() :].splitlines()] if m else []
+        roles = list(zip(_arg_roles(l), l.args))
+        for role, name in roles:
+            in_out = role.startswith("in_out_ptr") and not _stores_only(l, role)
+            if role.startswith("in_ptr") or in_out:
+                read(name)
+        for role, name in roles:
+            if not role.startswith(("out_ptr", "in_out_ptr")):
+                continue
+            key, view = slots.where[name]
+            uses = [ln for ln in lines if re.search(rf"(?<!tl\.load\()\b{role}\b", ln)]
+            stores = [u for u in uses if u.startswith(f"tl.store({role} + ")]
+            if role.startswith("out_ptr") and len(stores) < len(uses):
+                other = next(u for u in uses if u not in stores)
+                raise NotImplementedError(
+                    f"arbiter: {key} is written by other than a store, which may not cover it ({other[:80]})"
+                )
+            covering = rf"tl\.store\({role} \+ {_DENSE_ADDRESS}, .*, {_RANGE_MASKS}(?:, cache_modifier='[.\w]*')?\)"
+            odd = [u for u in uses if not re.fullmatch(covering, u)]
+            if odd or (not uses and role.startswith("out_ptr")):
+                kept[key] = odd[0][:80] if odd else "no store"
+            elif uses and view is None:
+                kept.pop(key, None)
+        for stmt in l.after:
+            for _, field, _, _ in string.Formatter().parse(stmt):
+                if field in slots.where:
+                    read(field)
+        for buf in l.makes:
+            kept.pop(buf, None)
+
+
 def _region_inputs(alternatives: list[Alternative], device: torch.device) -> Inputs:
     """The inputs of a region, the same for every way to run it: the union
     of what each alternative's sequence reads before writing. Every
@@ -2491,6 +2553,7 @@ def _region_inputs(alternatives: list[Alternative], device: torch.device) -> Inp
     placed = []
     for a in alternatives:
         slots = _sequence_slots(a.launches, device)
+        _require_covering_stores(a.launches, slots)
         placed.append((a.name, slots.where))
         for key, own in _sequence_inputs(a.launches, slots).items():
             spans.setdefault(key, []).extend(own)
@@ -3254,6 +3317,8 @@ def _record_decision(
     compile's running totals. Written to trace_structured (artifact
     "schedule_tree_arbiter", one JSON line each) and, under
     config.triton.schedule_tree_arbiter_log, appended to that file."""
+    from ..codecache import code_hash
+
     default = alternatives[0]
     model = next((a for a in alternatives[1:] if a.verdict == "take"), default)
     times = {n: t.ms for n, t in timings.items()}
@@ -3363,6 +3428,9 @@ def _record_decision(
                 # the candidate dataset's row key (the sequence's code hash) and
                 # the interpreter's facts of a tree alternative at the priced config
                 "key": keys.get(a.name) if keys else None,
+                # each kernel's own text: two trees' records of one region are
+                # of one program only when these agree
+                "texts": [code_hash(kernel_text(l.src)) for l in a.launches],
                 "summary": a.describe.get("summary") if a.describe else None,
             }
             for a in alternatives
@@ -3540,9 +3608,10 @@ def _plan_launch(plan: Plan, device: torch.device) -> Launch:
 class Sides:
     """Inductor's kernels for a pair: the two nodes and the finalizes an
     unsplit attempt would absorb (in the containers the regular fuser put
-    them in). Emitted on first use and kept, so try_fuse captures them
-    before the attempt changes a body (`_cancel_split`); lazy when nothing
-    changes."""
+    them in), in the order they ship (`_shipped_order`: a container another
+    reads runs first). Emitted on first use and kept, so try_fuse captures
+    them before the attempt changes a body (`_cancel_split`); lazy when
+    nothing changes."""
 
     def __init__(self, scheduler: Scheduler, nodes: list[BaseSchedulerNode]) -> None:
         self.scheduler = scheduler
@@ -3551,10 +3620,20 @@ class Sides:
 
     def launches(self) -> list[Launch]:
         if self._launches is None:
+            # nodes stay aligned with their launches (_freeze_sides)
+            self.nodes = _shipped_order(self.scheduler, self.nodes)
             self._launches = [
                 l for n in self.nodes for l in _incumbent_launches(self.scheduler, n)
             ]
         return self._launches
+
+
+def _shipped_order(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+) -> list[BaseSchedulerNode]:
+    """Nodes in the order fuse_post_pass ships them (its re-sort after a
+    take): no node ahead of one whose output it reads."""
+    return scheduler.topological_sort_schedule(sorted(nodes, key=lambda n: n.min_order))
 
 
 def _containers(
@@ -3568,18 +3647,30 @@ def _containers(
 
 def _residual_launches(
     scheduler: Scheduler,
+    members: list[BaseSchedulerNode],
     finalizes: Iterable[SchedulerNode],
     absorbed: list[SchedulerNode],
-) -> list[Launch]:
-    """What ships after a tree kernel that absorbs some of a pair's pending
-    finalizes: each finalize's container as Inductor emits it, without the
-    absorbed ones (`_without`, the take's own drop). The kernel fused with
-    an absorbed finalize outlives it and reads what the wrapper's finalize
-    made (Launch.makes)."""
+) -> tuple[list[Launch], list[Launch]]:
+    """What ships beside a tree kernel over `members` that absorbs some of a
+    pair's pending finalizes: each finalize's container as Inductor emits
+    it, without the absorbed ones (`_without`, the take's own drop), as the
+    launches before the tree kernel and those after it in the shipped
+    order. The kernel fused with an absorbed finalize outlives it and reads
+    what the wrapper's finalize made (Launch.makes); one the members read
+    runs first."""
     rests = [
-        _without(scheduler, c, absorbed) for c in _containers(scheduler, finalizes)
+        r
+        for c in _containers(scheduler, finalizes)
+        if (r := _without(scheduler, c, absorbed)) is not None
     ]
-    return [_inductor_launch(scheduler, r) for r in rests if r is not None]
+    if not rests:
+        return [], []
+    # stands for the take's node in the sort; never scheduled
+    tree = FusedSchedulerNode(scheduler, [*members, *absorbed])
+    order = _shipped_order(scheduler, [tree, *rests])
+    at = next(i for i, n in enumerate(order) if n is tree)
+    launches = [_inductor_launch(scheduler, n) for n in order if n is not tree]
+    return launches[:at], launches[at:]
 
 
 def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
@@ -3633,7 +3724,7 @@ def fusion_alternatives(
     record_all = _record_all()
     # the wrapper form absorbs every pending finalize: what is left of their
     # containers, emitted once for all candidates
-    residual: list[Launch] | None = None
+    residual: tuple[list[Launch], list[Launch]] | None = None
     dev = cost.device_constants(device)
     symbolic = any(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
@@ -3695,9 +3786,11 @@ def fusion_alternatives(
                     absorbed = [
                         f for f in pending.values() if all(f is not k for k in kept)
                     ]
-                    launches = [_plan_launch(plan, device)] + _residual_launches(
-                        scheduler, pending.values(), absorbed
+                    tree = _plan_launch(plan, device)
+                    before, after = _residual_launches(
+                        scheduler, snodes, pending.values(), absorbed
                     )
+                    launches = before + [tree] + after
                     # the summary inside the attempt: the re-split partials'
                     # sizes, which undo() restores (Astra a_dataset.txt)
                     node_summary = (
@@ -3756,7 +3849,8 @@ def fusion_alternatives(
             launch = _plan_launch(plan, device)
             if residual is None:
                 finalizes = list((pending or {}).values())
-                residual = _residual_launches(scheduler, finalizes, finalizes)
+                residual = _residual_launches(scheduler, snodes, finalizes, finalizes)
+            before, after = residual
         except NotImplementedError as e:
             # the wrapper reduces its partials after the kernel in a form the
             # sequence cannot spell (no finalize op, a workspace that is not
@@ -3769,14 +3863,14 @@ def fusion_alternatives(
         alts.append(
             Alternative(
                 str(cand),
-                [launch] + residual,
+                before + [launch] + after,
                 -d.net if form == "mo2" else predicted,
                 ("wrapper", cand, rz, plan),
                 verdict,
                 dict(
                     describe,
                     form="wrapper",
-                    residual=len(residual),
+                    residual=len(before) + len(after),
                     kernel=plan.kernel.show(),
                     moves=list(plan.kernel.moves),
                     summary=_plan_summary(plan, rz, kc) if record_all else None,
