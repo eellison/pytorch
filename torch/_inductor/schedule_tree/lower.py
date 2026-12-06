@@ -1010,7 +1010,8 @@ class _Recorder(DefaultHandler):
             f"{out}_partial", "workspace", ws_dtype, [sympy.Mul(*parts_each), numel]
         )
         lw.prog.params.append(ws)
-        lw.prog.partials[out] = Partial(out, ws, rtype, dtype)
+        renamed = name if name != out else None
+        lw.prog.partials[out] = Partial(out, ws, rtype, dtype, renamed)
         return ws, index + numel * flat
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:

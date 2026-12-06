@@ -6481,6 +6481,63 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("ws_ptr", code)
         self.assertIn(".sum(dim=0)", code)
 
+    def test_wrapper_form_partial_is_no_inplace_target(self):
+        # LN bwd 8192x768 whose dw column sum also reads X, a computed
+        # [64, 768] intermediate with no other reader, at the address of the
+        # lowering's partial. In the wrapper form the kernel stores dw's
+        # partial to its workspace and the lowering's partial buffer is never
+        # bound, so X's storage must not become it: the in-place decision
+        # used to pass that unbound name to the kernel (NameError at run).
+        # Control: a Partial that does not name its member, as before.
+        from torch._inductor.schedule_tree import lower
+
+        def fn(x, dy, w, u):
+            xc = x - x.mean(1, keepdim=True)
+            rstd = torch.rsqrt((xc * xc).mean(1, keepdim=True) + 1e-5)
+            xhat = xc * rstd
+            X = torch.cumsum(u, 0).view(64, 768).repeat_interleave(128, 0)
+            dw = (dy * X * xhat).sum(0)
+            dxhat = dy * w
+            m1 = dxhat.mean(1, keepdim=True)
+            m2 = (dxhat * xhat).mean(1, keepdim=True)
+            return (dxhat - m1 - xhat * m2) * rstd, dw
+
+        torch.manual_seed(0)
+        shapes = [(8192, 768), (8192, 768), (768,), (49152,)]
+        args = [torch.randn(s, device=GPU_TYPE) for s in shapes]
+        args[3] *= 0.01
+        emitters, orig = [], fusion._emit
+
+        def emit(snodes, plan, *a, **kw):
+            emitters.append(plan.emitter)
+            return orig(snodes, plan, *a, **kw)
+
+        def run():
+            torch._dynamo.reset()
+            emitters.clear()
+            with (
+                inductor_config.patch({**patch, "triton.mix_order_reduction": False}),
+                mock.patch.dict(os.environ, {**seam, "ST_FUSION_DECISION_BYPASS": "1"}),
+                mock.patch.object(fusion, "_emit", emit),
+            ):
+                return run_and_get_code(torch.compile(fn), *args)
+
+        def unnamed(*a):
+            return loopir.Partial(*a[:4])
+
+        seam = {"ST_FUSION_DECISION_PREFER": "grid_reduce", "ST_WRAPPER_FINALIZE": "1"}
+        patch = {"triton.schedule_tree_mode": "take_all"}
+        with mock.patch.object(lower, "Partial", unnamed):
+            self.assertRaises(NameError, run)
+        out, codes = run()
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-2))
+        (em,) = [e for e in emitters if e.p.partials]
+        renamed = OrderedSet(q.renamed for q in em.p.partials.values())
+        self.assertNotIn(None, renamed)  # lowering-split pairs, wrapper form
+        inplaced = em.k.args.inplace_buffers
+        self.assertFalse(renamed & OrderedSet(inplaced), inplaced)
+        self.assertIn(".sum(dim=0)", "\n".join(codes))
+
     def test_fusion_decision_adds_no_shape_guards(self):
         # the terms read hints: a dynamic-rows T6 has the same guard set
         # with the post-pass as without. Control: an evaluate_expr planted in
