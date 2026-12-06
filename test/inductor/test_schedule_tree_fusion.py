@@ -6,6 +6,7 @@ import dataclasses
 import gc
 import importlib
 import inspect
+import itertools
 import logging
 import math
 import os
@@ -2456,6 +2457,51 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((real[0].failed, real[0].instrument), ("", "graph_replay"))
         self.assertTrue(math.isfinite(real[0].ms) and real[0].ms > 0, real[0])
 
+    def test_arbiter_excludes_a_candidate_whose_facts_were_not_captured(self):
+        # the tree kernel's storage lookup fails: every tree alternative is
+        # excluded with the reason and none is timed
+        import json
+
+        fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
+        seen: list[list[fusion.Launch]] = []
+        plan_launch = fusion._plan_launch
+        tree_srcs: list[str] = []
+
+        def failing(plan, device):
+            tree_srcs.append(plan.src)
+            with mock.patch.object(fusion, "_storage_of", side_effect=KeyError("gone")):
+                return plan_launch(plan, device)
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            seen.append(list(launches))
+            return fusion.Timing(1.0, 0, instrument="graph_replay")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch(
+                    {
+                        "triton.mix_order_reduction": False,
+                        "triton.schedule_tree_arbiter": True,
+                        "triton.schedule_tree_arbiter_mode": "record",
+                        "triton.schedule_tree_arbiter_budget": 100,
+                        "triton.schedule_tree_arbiter_log": path,
+                    }
+                ),
+                mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "1"}),
+                mock.patch.object(fusion, "_plan_launch", failing),
+                mock.patch.object(fusion, "_time_sequence", timer),
+            ):
+                torch.compile(fn)()
+            with open(path) as f:
+                recs = [json.loads(ln) for ln in f]
+        excluded = [r for r in recs if r.get("disposition") == "excluded"]
+        self.assertTrue(tree_srcs and excluded, (len(tree_srcs), recs))
+        for r in excluded:
+            self.assertRegex(r["why"], "facts were not captured .*KeyError.*gone")
+        self.assertFalse([l for seq in seen for l in seq if l.src in tree_srcs])
+
     def test_row_key_follows_the_source_not_the_buffer_names(self):
         # the dataset's row key (fusion.row_key): a renumbered buffer (another
         # compile of the same graph) keeps the key; one block size changed in
@@ -3019,6 +3065,266 @@ class TestScheduleTreeFusion(TestCase):
             # a kernel whose signature does not parse: its inputs are unknown
             with self.assertRaises(NotImplementedError):
                 inputs_of(fusion.Launch("k", ["x"], ["8"]))
+
+    @staticmethod
+    def _cpu_graph(sizes=None):
+        # a graph whose device ops spell a CPU sequence, so the arbiter's
+        # module runs as written with kernels that are plain Python
+        graph = _FakeGraph()
+        graph.device_ops = types.SimpleNamespace(
+            import_get_raw_stream_as=lambda name: f"{name} = lambda index: None",
+            device_guard=lambda index: "torch.no_grad()",
+            set_device=lambda index: "pass",
+        )
+
+        def buffer(name):
+            n = (sizes or {}).get(name)
+            if n is None:
+                return None
+            return types.SimpleNamespace(
+                get_size=lambda: [n],
+                get_stride=lambda: [1],
+                get_device=lambda: "cpu",
+                get_dtype=lambda: torch.float32,
+                get_layout=lambda: None,
+            )
+
+        graph.try_get_buffer = buffer
+        return graph
+
+    @staticmethod
+    def _cpu_launch(
+        sig, body, args, storage=None, views=None, mutated=(), after=(), n=8
+    ):
+        alloc = f"rand_strided([{n}], [1], device='cpu', dtype=torch.float32)"
+        src = f"class {Placeholder.KERNEL_NAME}:\n    @staticmethod\n    def run({sig}, stream=None):\n        {body}\n"
+        values = [alloc] * len(args)
+        return fusion.Launch(
+            src,
+            list(args),
+            values,
+            [],
+            storage,
+            views or {},
+            list(mutated),
+            [],
+            list(after),
+        )
+
+    def _run_cpu_sequence(self, launches, sizes=None):
+        """The sequence's module run as _replay_ms runs it (reset, produce,
+        call), twice: each argument's first value and its value after each
+        repetition."""
+        from torch._inductor.codecache import PyCodeCache
+
+        device = torch.device("cpu")
+        with V.set_graph_handler(self._cpu_graph(sizes)):
+            mod = PyCodeCache.load(fusion._sequence_source(launches, device))
+            slots = fusion._sequence_slots(launches, device).of
+        args = mod.get_args()
+        first = {n: args[i].clone() for n, i in slots.items()}
+        reps = []
+        for _ in range(2):
+            mod.reset(args)
+            mod.produce()
+            mod.call(args)
+            reps.append({n: args[i].clone() for n, i in slots.items()})
+        return first, reps
+
+    def test_arbiter_sequence_follows_a_reuse_chain(self):
+        # kernel 0 writes b in place of a, kernel 1 writes c in place of b:
+        # a, b and c are one tensor whichever launch names one first, and
+        # the consumer of c receives what the chain computed from a's first
+        # value, in every repetition
+        L, device = self._cpu_launch, torch.device("cpu")
+        make = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0 + 3)", ["x", "a"])
+        k0 = L("in_out_ptr0", "in_out_ptr0.mul_(2)", ["b"], ["a"], mutated=["b"])
+        k1 = L("in_out_ptr0", "in_out_ptr0.add_(1)", ["c"], ["b"], mutated=["c"])
+        use = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0)", ["c", "y"])
+        with V.set_graph_handler(self._cpu_graph()):
+            for order in itertools.permutations([make, k0, k1, use]):
+                slots = fusion._sequence_slots(list(order), device)
+                self.assertEqual(len({slots.of[n] for n in "abc"}), 1, order)
+                self.assertEqual([slots.where[n] for n in "bc"], [("a", None)] * 2)
+        first, reps = self._run_cpu_sequence([make, k0, k1, use])
+        for rep in reps:
+            self.assertEqual(rep["y"], (first["x"] + 3) * 2 + 1)
+        # the chain's head is the region's input: read before written, so
+        # put back before each repetition
+        first, reps = self._run_cpu_sequence([k0, k1, use])
+        for rep in reps:
+            self.assertEqual(rep["y"], first["b"] * 2 + 1)
+        # two launches that tell one argument two storages: no sequence
+        other = L("in_out_ptr0", "pass", ["c"], ["x"], mutated=["c"])
+        loop = L("in_out_ptr0", "pass", ["a"], ["c"], mutated=["a"])
+        with V.set_graph_handler(self._cpu_graph()):
+            with self.assertRaisesRegex(NotImplementedError, "two storages"):
+                fusion._sequence_slots([k0, k1, other], device)
+            with self.assertRaisesRegex(NotImplementedError, "cycle"):
+                fusion._sequence_slots([k0, k1, loop], device)
+
+    def test_arbiter_sequence_views_keep_their_place_in_the_storage(self):
+        L, device = self._cpu_launch, torch.device("cpu")
+        sizes = {"base": 8, "a": 8}
+
+        def view(lo, n):
+            return ([n], [1], lo)
+
+        def write(name, lo, value):
+            body = f"out_ptr0.fill_({value})"
+            return L("out_ptr0", body, [name], ["base"], {name: view(lo, 4)}, n=4)
+
+        whole = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0)", ["base", "y"])
+        # a partial write: the consumer of the whole storage reads kernel
+        # 0's half and, in the other half, the storage's first value
+        first, reps = self._run_cpu_sequence([write("v0", 0, 5.0), whole], sizes)
+        for rep in reps:
+            self.assertEqual(rep["y"][:4], torch.full([4], 5.0))
+            self.assertEqual(rep["y"][4:], first["base"][4:])
+        # the view named before its base, and two views side by side
+        first, reps = self._run_cpu_sequence(
+            [write("v1", 4, 7.0), write("v0", 0, 5.0), whole], sizes
+        )
+        for rep in reps:
+            self.assertEqual(rep["y"], torch.tensor([5.0] * 4 + [7.0] * 4))
+        # a view of a buffer another kernel wrote in place of a third: the
+        # view is of the first one's tensor, at its own place
+        k0 = L("in_out_ptr0", "in_out_ptr0.mul_(2)", ["b"], ["a"], mutated=["b"])
+        part = L(
+            "in_ptr0, out_ptr0",
+            "out_ptr0.copy_(in_ptr0)",
+            ["v", "z"],
+            ["b", "z"],
+            {"v": view(2, 4)},
+            n=4,
+        )
+        for order in ([k0, part], [part, k0]):
+            with V.set_graph_handler(self._cpu_graph(sizes)):
+                slots = fusion._sequence_slots(order, device)
+            self.assertEqual(slots.where["v"], ("a", view(2, 4)))
+        first, reps = self._run_cpu_sequence([k0, part], sizes)
+        for rep in reps:
+            self.assertEqual(rep["z"], first["b"][2:6] * 2)
+        # a view of a view: the offsets add, the size and strides are the
+        # inner view's
+        outer = L("out_ptr0", "pass", ["w"], ["base"], {"w": view(4, 4)}, n=4)
+        inner = L("out_ptr0", "pass", ["u"], ["w"], {"u": ([2], [1], 1)}, n=2)
+        with V.set_graph_handler(self._cpu_graph(sizes)):
+            slots = fusion._sequence_slots([inner, outer], device)
+        self.assertEqual(slots.where["u"], ("base", ([2], [1], 5)))
+        self.assertEqual(slots.where["w"], ("base", view(4, 4)))
+
+    def test_arbiter_sequence_restarts_a_mutation_from_its_first_value(self):
+        # a mutation's new name is the mutated buffer's storage: its reader
+        # receives the mutated value, and each repetition mutates the first
+        # value, not the last repetition's
+        L = self._cpu_launch
+        mutate = L("in_out_ptr0", "in_out_ptr0.add_(1)", ["m"], ["x"], mutated=["m"])
+        use = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0 * 2)", ["m", "y"])
+        first, reps = self._run_cpu_sequence([mutate, use])
+        for rep in reps:
+            self.assertEqual(rep["m"], first["m"] + 1)
+            self.assertEqual(rep["y"], (first["m"] + 1) * 2)
+
+    def test_arbiter_storage_of_follows_views_to_their_base(self):
+        # a view's offset is its own layout's (a NonOwningLayout's is 0),
+        # a view of a view adds them, and a mutation's or an in-place
+        # pair's name is followed first; a lookup that fails is an error
+        from torch._inductor import ir
+
+        device = torch.device("cpu")
+
+        def fixed(n, offset=0):
+            return ir.FixedLayout(
+                device, torch.float32, [n], [1], sympy.Integer(offset)
+            )
+
+        graph = _FakeGraph()
+        with V.set_graph_handler(graph):
+            base = ir.Buffer(name="base", layout=fixed(16))
+            mid = ir.Buffer(
+                name="mid",
+                layout=ir.NonOwningLayout(
+                    ir.ReinterpretView(data=base, layout=fixed(8, 4))
+                ),
+            )
+            leaf = ir.Buffer(
+                name="leaf",
+                layout=ir.NonOwningLayout(
+                    ir.ReinterpretView(data=mid, layout=fixed(2, 3))
+                ),
+            )
+            buffers = {b.get_name(): b for b in (base, mid, leaf)}
+            graph.try_get_buffer = buffers.get
+            graph.scheduler = types.SimpleNamespace(mutation_real_name={"new": "mid"})
+            pair = types.SimpleNamespace(other_names=["leaf", "out"])
+            kernel = types.SimpleNamespace(
+                args=types.SimpleNamespace(inplace_buffers={"out": pair})
+            )
+            self.assertEqual(fusion._storage_of(kernel, "base"), ("base", None))
+            self.assertEqual(fusion._storage_of(kernel, "mid"), ("base", ([8], [1], 4)))
+            self.assertEqual(fusion._storage_of(kernel, "new"), ("base", ([8], [1], 4)))
+            self.assertEqual(
+                fusion._storage_of(kernel, "leaf"), ("base", ([2], [1], 7))
+            )
+            self.assertEqual(fusion._storage_of(kernel, "out"), ("base", ([2], [1], 7)))
+            graph.try_get_buffer = mock.Mock(side_effect=KeyError("gone"))
+            with self.assertRaises(KeyError):
+                fusion._storage_of(kernel, "mid")
+
+    def test_arbiter_refuses_a_launch_whose_facts_were_not_captured(self):
+        # a kernel whose alias or mutation facts cannot be read is not timed
+        # as if it had none: the launch is refused, with the reason
+        device = torch.device("cpu")
+        argdefs = ([types.SimpleNamespace(name="in_ptr0")], ["buf0"], [None], None)
+
+        def kernel(signature):
+            return types.SimpleNamespace(
+                args=types.SimpleNamespace(
+                    python_argdefs=lambda: argdefs, inplace_buffers={}
+                ),
+                kernel_signature=signature,
+                kernel_benchmark_extra_args=list,
+            )
+
+        graph = self._cpu_graph({"buf0": 8})
+        graph.scheduler = types.SimpleNamespace(mutation_real_name={})
+        with V.set_graph_handler(graph):
+            launch = fusion._launch_of(
+                kernel(lambda: (None, None, ["in_ptr0"])), "", device
+            )
+            self.assertEqual((launch.storage, launch.mutated), (["buf0"], ["buf0"]))
+            no_signature = kernel(mock.Mock(side_effect=RuntimeError("no signature")))
+            with self.assertRaisesRegex(
+                NotImplementedError, "not captured .*no signature"
+            ):
+                fusion._launch_of(no_signature, "", device)
+            with (
+                mock.patch.object(fusion, "_storage_of", side_effect=KeyError("gone")),
+                self.assertRaisesRegex(
+                    NotImplementedError, "not captured .*KeyError.*gone"
+                ),
+            ):
+                fusion._launch_of(kernel(lambda: (None, None, [])), "", device)
+
+    @unittest.expectedFailure
+    def test_arbiter_partial_store_leaves_the_rest_an_input(self):
+        # known gap: a pointer a kernel only stores through is taken as
+        # written whole (out_ptr by its name, in_out_ptr by _stores_only),
+        # so the elements a scatter or a masked store keeps are not region
+        # inputs when a later kernel reads them. Telling them needs the
+        # write's coverage from the scheduler node, which Launch lacks.
+        L = self._cpu_launch
+        use = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0)", ["b", "y"])
+        scatter = L("out_ptr0", "out_ptr0[:4] = 1", ["b"])
+        masked = L(
+            "in_out_ptr0", "tl.store(in_out_ptr0 + (2 * x0), tmp0, xmask)", ["b"]
+        )
+        device = torch.device("cpu")
+        with V.set_graph_handler(self._cpu_graph()):
+            for partial in (scatter, masked):
+                slots = fusion._sequence_slots([partial, use], device)
+                self.assertIn("b", fusion._sequence_inputs([partial, use], slots))
 
     def test_arbiter_declines_inputs_it_cannot_tell(self):
         timed = []

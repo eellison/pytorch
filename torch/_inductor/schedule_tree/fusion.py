@@ -2259,7 +2259,11 @@ def _storage_of(
     """The storage an argument shares and, for a view, its (size, stride,
     offset): an in-place pair's first name (KernelArgs.inplace_buffers), a
     mutation's real buffer (the scheduler's mutation_real_name), a
-    NonOwningLayout's base."""
+    NonOwningLayout's base. The offset is the view's own layout's (a
+    NonOwningLayout's is always 0), in elements of its base, and a base
+    that is a view itself is followed, the offsets adding as
+    reinterpret_tensor's do. An error here is the caller's to report: a
+    sequence timed without an alias is a time of other kernels."""
     key = name
     inplaced = getattr(getattr(kernel, "args", None), "inplace_buffers", {}).get(name)
     names = getattr(inplaced, "other_names", None)
@@ -2267,21 +2271,21 @@ def _storage_of(
         key = names[0]
     real = getattr(getattr(V.graph, "scheduler", None), "mutation_real_name", {})
     key = real.get(key, key)
-    try:
+    hint = V.graph.sizevars.optimization_hint
+    view, seen = None, [key]
+    while True:
         buf = V.graph.try_get_buffer(key)
         layout = buf.get_layout() if buf is not None else None
-        if isinstance(layout, ir.NonOwningLayout):
-            base = layout.view.data.get_name()  # type: ignore[union-attr]
-            sv = V.graph.sizevars
-            view = (
-                [sv.optimization_hint(x) for x in layout.size],
-                [sv.optimization_hint(x) for x in layout.stride],
-                sv.optimization_hint(layout.offset),
-            )
-            return base, view
-    except Exception:  # a storage fact must never fail a measurement
-        pass
-    return key, None
+        if not isinstance(layout, ir.NonOwningLayout):
+            return key, view
+        inner = layout.view.get_layout()
+        if view is None:
+            view = ([hint(x) for x in inner.size], [hint(x) for x in inner.stride], 0)
+        view = (view[0], view[1], view[2] + hint(inner.offset))
+        key = layout.view.data.get_name()  # type: ignore[union-attr]
+        if key in seen:
+            raise NotImplementedError(f"{name} is a view of itself through {seen}")
+        seen.append(key)
 
 
 # a storage's elements as [lo, hi); _WHOLE: every one of them
@@ -2307,12 +2311,34 @@ class _Slots:
 
 
 def _sequence_slots(launches: list[Launch], device: torch.device) -> _Slots:
+    # what each launch tells of an argument's storage, joined over the
+    # sequence before anything is allocated: kernel 0 writes B in place of
+    # A and kernel 1 writes C in place of B, so C is A's tensor whichever
+    # launch names it first; a view of a view adds the offsets
+    told: dict[Any, tuple[str, tuple[list[int], list[int], int] | None]] = {}
+    for l in launches:
+        for name, key in zip(l.args, l.storage or l.args):
+            fact = (key, l.views.get(name))
+            if fact != (name, None) and told.setdefault(name, fact) != fact:
+                raise NotImplementedError(
+                    f"arbiter: {name} is told two storages, {told[name]} and {fact}"
+                )
     slots = _Slots({}, [], {}, {})
     for l in launches:
-        for name, value, key in zip(l.args, l.values, l.storage or l.args):
+        for name, value in zip(l.args, l.values):
             if name in slots.of:
                 continue
-            view = l.views.get(name)
+            key, view, seen = name, None, [name]
+            while key in told:
+                key, outer = told[key]
+                if outer is not None:
+                    size, stride, offset = view or (outer[0], outer[1], 0)
+                    view = (size, stride, offset + outer[2])
+                if key in seen:
+                    raise NotImplementedError(
+                        f"arbiter: the storage of {name} is a cycle through {seen}"
+                    )
+                seen.append(key)
             slots.where[name] = (key, view)
             if key not in slots.base_of:
                 slots.base_of[key] = len(slots.defs)
@@ -2441,11 +2467,21 @@ def _region_inputs(alternatives: list[Alternative], device: torch.device) -> Inp
     than one that fused them."""
     spans: dict[str, list[Interval]] = {}
     alloc: dict[str, str] = {}
+    placed = []
     for a in alternatives:
         slots = _sequence_slots(a.launches, device)
+        placed.append((a.name, slots.where))
         for key, own in _sequence_inputs(a.launches, slots).items():
             spans.setdefault(key, []).extend(own)
             alloc.setdefault(key, slots.defs[slots.base_of[key]])
+    # `produce` writes an input by its storage's name: an alternative that
+    # names it inside another storage would read a tensor `produce` missed
+    for name, where in placed:
+        for key in spans:
+            if where.get(key, (key, None)) != (key, None):
+                raise NotImplementedError(
+                    f"arbiter: the region input {key} is {where[key]} in {name}"
+                )
     return {key: (alloc[key], _merged(spans[key])) for key in sorted(spans)}
 
 
@@ -3373,20 +3409,20 @@ def _write_record(rec: dict[str, Any], suffix: str = "") -> None:
 def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
     _, call_args, signature, _ = kernel.args.python_argdefs()
     values = [_harness_value(n, sig, device) for n, sig in zip(call_args, signature)]
-    storage, views = [], {}
-    for n in call_args:
-        key, view = _storage_of(kernel, n)
-        storage.append(key)
-        if view is not None:
-            views[n] = view
     arg_defs, _, _, _ = kernel.args.python_argdefs()
     inner_to_call = {a.name: c for a, c in zip(arg_defs, call_args)}
-    mutated = []
     try:
+        placed = [_storage_of(kernel, n) for n in call_args]
         _, _, mutated_inner = kernel.kernel_signature()
-        mutated = [inner_to_call[m] for m in mutated_inner if m in inner_to_call]
-    except Exception:  # a kernel without the Triton signature (a test's fake)
-        pass
+    except Exception as e:
+        # timed without an alias or a mutation the sequence is another
+        # program: the candidate is excluded, with the reason
+        raise NotImplementedError(
+            f"arbiter: a kernel's storage or mutation facts were not captured ({type(e).__name__}: {e})"
+        ) from e
+    storage = [key for key, _ in placed]
+    views = {n: view for n, (_, view) in zip(call_args, placed) if view is not None}
+    mutated = [inner_to_call[m] for m in mutated_inner if m in inner_to_call]
     from ..codegen.common import WorkspaceArg, WorkspaceZeroMode
 
     zeroed = [
@@ -3615,6 +3651,7 @@ def fusion_alternatives(
                 scheduler, snodes, cand, rz, base, renames, pending, gate=False
             )
             if plan is not None:
+                node_why = None
                 try:
                     finalizes = [pending[by[n]] for n in cand.group]
                     launches = [_plan_launch(plan, device)] + [
@@ -3628,24 +3665,31 @@ def fusion_alternatives(
                     node_summary = (
                         _plan_summary(plan, rz, node_kc) if record_all else None
                     )
+                except NotImplementedError as e:
+                    # this form alone is excluded; the wrapper form is still tried
+                    node_why = str(e)
                 finally:
                     undo()
-                alts.append(
-                    Alternative(
-                        f"{cand} node form",
-                        launches,
-                        -node_d.net,
-                        ("node", cand, rz, None),
-                        verdict,
-                        dict(
-                            describe,
-                            form="node",
-                            kernel=plan.kernel.show(),
-                            moves=list(plan.kernel.moves),
-                            summary=node_summary,
-                        ),
+                if node_why is not None:
+                    whys.append(f"{cand} node form: {node_why}")
+                    record_disposition("excluded", f"{cand} node form", node_why)
+                else:
+                    alts.append(
+                        Alternative(
+                            f"{cand} node form",
+                            launches,
+                            -node_d.net,
+                            ("node", cand, rz, None),
+                            verdict,
+                            dict(
+                                describe,
+                                form="node",
+                                kernel=plan.kernel.show(),
+                                moves=list(plan.kernel.moves),
+                                summary=node_summary,
+                            ),
+                        )
                     )
-                )
             else:
                 whys.append(f"{cand}: {why}")
         verdict = offered(str(cand), d)
@@ -4874,11 +4918,19 @@ def lone_kernel_alternatives(
     base, why = plan_or_decline(scheduler, snodes, inductor_only=True)
     if base is None:
         return [], why
-    alts = [
-        Alternative(
-            "inductor", [_plan_launch(base, device)], 0.0, ({"inductor_only": True}, [])
-        )
-    ]
+    alts: list[Alternative] = []
+
+    def offer(name: str, plan: Plan, payload: Any, verdict: str = "") -> bool:
+        try:
+            launch = _plan_launch(plan, device)
+        except NotImplementedError as e:  # not comparable: excluded, with the reason
+            record_disposition("excluded", name, str(e))
+            return False
+        alts.append(Alternative(name, [launch], 0.0, payload, verdict))
+        return True
+
+    if not offer("inductor", base, ({"inductor_only": True}, [])):
+        return [], ""
     proposed = PARTITION_PROPOSER(snodes) if PARTITION_PROPOSER else {}
     if proposed:
         kw: dict[str, Any] = {
@@ -4888,9 +4940,7 @@ def lone_kernel_alternatives(
         }
         cut, why_part = plan_or_decline(scheduler, snodes, **kw)
         if cut is not None:
-            alts.append(
-                Alternative("cut", [_plan_launch(cut, device)], 0.0, (kw, []), "take")
-            )
+            offer("cut", cut, (kw, []), "take")
         else:
             log.debug("schedule_tree: partition of %s declined: %s", names, why_part)
     kw = {"inductor_only": True, "retile": True}
@@ -4898,21 +4948,12 @@ def lone_kernel_alternatives(
     if retiled is not None and any(
         m.startswith("retile:") for m in retiled.kernel.moves
     ):
-        alts.append(
-            Alternative(
-                "retile", [_plan_launch(retiled, device)], 0.0, (kw, []), "take"
-            )
-        )
+        offer("retile", retiled, (kw, []), "take")
     else:
         for cand, kw2, moves in _digit_candidates(
             scheduler, snodes, names, base.kernel.members, False
         ):
-            name = moves[0] if moves else "digit retile"
-            alts.append(
-                Alternative(
-                    name, [_plan_launch(cand, device)], 0.0, (kw2, moves), "take"
-                )
-            )
+            offer(moves[0] if moves else "digit retile", cand, (kw2, moves), "take")
     return alts, ""
 
 
