@@ -32,6 +32,7 @@ from torch._inductor.schedule_tree import (
     fusion,
     loopir,
     realization,
+    split_tile,
     structure,
     window,
 )
@@ -514,6 +515,101 @@ class TestScheduleTreeFusion(TestCase):
         dims = self._taken_dims()
         self.assertTrue(any((49, "block") in d for d in dims), dims)
         self.assertNotIn(7, [e for d in dims for e, _ in d])
+
+    @parametrize(
+        "n,hw,red,halved",
+        [
+            (32, 7, "mean", True),
+            (128, 7, "mean", True),
+            (32, 5, "mean", False),
+            (32, 9, "mean", False),
+            (32, 7, "amax", False),
+        ],
+    )
+    def test_tile_past_one_warp_is_emitted_in_named_halves(self, n, hw, red, halved):
+        # var_mean_mean_3a94's kernel (n 32) and 19ff's (n 128, n looped): the
+        # 49-lane tile is padded to 64, two warps along the last axis, and is
+        # written as two 32-lane halves combined before one lane reduce, at
+        # the rank of the unsplit text. Controls: a 25-lane tile fits one
+        # warp, 81 lanes (padded to 128) would be four halves, past
+        # split_tile.MAX_HALVES, and amax halves have no combine; all three
+        # keep one r0_index
+        x = torch.randn(n, 960, hw, hw, device=GPU_TYPE, dtype=torch.bfloat16)
+        w, b = torch.randn(960, device=GPU_TYPE), torch.randn(960, device=GPU_TYPE)
+
+        def fn(x, w, b):
+            wv, bv = w.view(1, -1, 1, 1), b.view(1, -1, 1, 1)
+            var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0, keepdim=True)
+            y = (x.float() - mean) * torch.rsqrt(var + 1e-5) * wv + bv
+            y = y.to(torch.bfloat16).float().clamp(0, 6)
+            pooled = y.mean((2, 3)) if red == "mean" else y.amax((2, 3))
+            return pooled, var.flatten(), mean.flatten()
+
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "additive"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w, b)
+        self._close(out, fn(x, w, b), dict(rtol=2e-2, atol=5e-2))
+        fused = [r.kernel_name for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(len(fused), 1, [(r.status, r.why) for r in fusion.shadow_log])
+        kernel = rf"def {fused[0]}\(.*?\n''', device_str"
+        found = re.search(kernel, "\n".join(codes), re.DOTALL)
+        self.assertIsNotNone(found, fused)
+        src = found.group(0)
+        block = {5: 32, 7: 64, 9: 128}[hw]
+        self.assertIn(f"R0_BLOCK: tl.constexpr = {block}\n", src)
+        shapes = re.findall(r"tl\.(?:full|broadcast_to)\(.*?\[([^\]]*)\]", src)
+        shapes += re.findall(r"\)\[((?:None|:)[^\]]*)\]", src)
+        self.assertEqual(max(len(dims.split(",")) for dims in shapes), 2, shapes)
+        self.assertNotRegex(src, r"reshape|permute")
+        index = re.findall(r"^ *r0_index(\w*) = (.*)$", src, re.MULTILINE)
+        lane_sums = re.findall(r"tl\.sum\(([^()]*), 1\)", src)
+        self.assertTrue(lane_sums, src)
+        if not halved:
+            self.assertEqual(index, [("", "tl.arange(0, R0_BLOCK)[None, :]")])
+            self.assertTrue(all(re.fullmatch(r"\w+", v) for v in lane_sums), lane_sums)
+            self.assertRegex(src, r"r0_mask( & r1_mask)? & xmask")
+            return
+        want = [
+            ("_0", "tl.arange(0, 32)[None, :]"),
+            ("_1", "32 + tl.arange(0, 32)[None, :]"),
+        ]
+        self.assertEqual(index, want)
+        self.assertTrue(
+            all(re.fullmatch(r"(\w+)_0 \+ \1_1", v) for v in lane_sums), lane_sums
+        )
+        self.assertNotIn("tl.arange(0, R0_BLOCK)", src)
+        # the scalar grid's mask is all true: a half's masks leave it out
+        self.assertRegex(src, r"tl\.load\(.*, r0_mask_0( & r1_mask)?, ")
+        self.assertNotRegex(src, r"r0_mask_\d[^,\n]*& xmask")
+        # n looped (19ff): the halves' welford states combined, then one reduce
+        combine = r"welford_combine\((\w+)_0, (\w+)_0, (\w+)_0, \1_1, \2_1, \3_1\)"
+        self.assertEqual(bool(re.search(combine, src)), n == 128)
+
+    @parametrize("dtype,halved", [(torch.bool, False), (torch.int64, True)])
+    def test_tile_with_a_bool_lane_sum_keeps_its_text(self, dtype, halved):
+        # tl.sum widens an int1 operand before it adds and the halves' `+`
+        # does not (two true lanes cancel), so a tile with a bool sum along
+        # its lanes is not halved; the int64 count of the same mask is
+        x = torch.randn(32, 960, 7, 7, device=GPU_TYPE, dtype=torch.bfloat16)
+        w, b = torch.randn(960, device=GPU_TYPE), torch.randn(960, device=GPU_TYPE)
+
+        def fn(x, w, b):
+            wv, bv = w.view(1, -1, 1, 1), b.view(1, -1, 1, 1)
+            var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0, keepdim=True)
+            y = (x.float() - mean) * torch.rsqrt(var + 1e-5) * wv + bv
+            y = y.to(torch.bfloat16).float().clamp(0, 6)
+            return y.mean((2, 3)), (x.float() > 2).sum((2, 3), dtype=dtype)
+
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "additive"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w, b)
+        self.assertEqual(out[1], fn(x, w, b)[1])
+        fused = [r.kernel_name for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(len(fused), 1, [(r.status, r.why) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        self.assertRegex(src, rf"def {fused[0]}\(")
+        self.assertEqual("r0_index_1 = 32 + tl.arange(0, 32)" in src, halved)
+        self.assertEqual("tl.arange(0, R0_BLOCK)" in src, not halved)
 
     def test_join_undone_when_another_member_reads_the_pair_apart(self):
         # The spatial sum's member has (h, w) as one var of 49; the consumer
@@ -3748,7 +3844,7 @@ class TestScheduleTreeFusion(TestCase):
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
     )
     def test_forwarded_value_rounds_under_emulate_precision_casts(self):
-        # BB's pytorch_unet row (sum_sum_sum_be6b9442c621): a pointwise writes
+        # BB's pytorch_unet row: a pointwise writes
         # a bf16 output that channel sums read; Inductor keeps them apart and
         # rounds through memory, the tree fuses them and forwards the fp32
         # value, so the sums see the unrounded one (nearer exact arithmetic,
@@ -4575,7 +4671,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_masked_load_invariant_along_a_loop_axis(self):
-        # GQA rope on rmsnormed q / k (mean_mean_37961b6339c1): the k path is
+        # GQA rope on rmsnormed q / k: the k path is
         # repeated over 2 query heads, a loop axis the fused kernel keeps
         # beside the 128-wide tile. The rotary half's predicated weight load
         # spans the tile alone, so TritonKernel keeps it [1, R0_BLOCK, 1] with
@@ -7605,8 +7701,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(all(e == "evict_last" for e in row_loads[:-1]), loads)
         src = codes[0]
         kernel = src[src.index("@triton.jit") :]
+        # a load along a tile in named halves is spelled once per half
+        spelled = r"^(?! *\w+_[1-9]\d* = ).*eviction_policy='(\w+)'"
         self.assertEqual(
-            Counter(re.findall(r"eviction_policy='(\w+)'", kernel)),
+            Counter(re.findall(spelled, kernel, re.MULTILINE)),
             Counter(e for _, e in loads if e),
             (loads, kernel[:2000]),
         )
@@ -12410,6 +12508,141 @@ class TestLevelRoles(TestCase):
                 ["l2", "l1"], cyc[::-1], OrderedSet(), [], members, sizes
             )
             self.assertEqual(one, two)
+
+
+class TestSplitTile(TestCase):
+    """split_tile.split_lanes on body text: all of a tree's statements in
+    named halves, or None (the caller keeps its text)."""
+
+    BODY = [
+        "r0_index = tl.arange(0, R0_BLOCK)[None, :]",
+        "r0_mask = r0_index < r0_numel",
+        "_acc = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)",
+        "for r1_offset in tl.range(0, r1_numel, R1_BLOCK):",
+        "    tmp0 = tl.load(in_ptr0 + (r0_index + 49*r1_offset), r0_mask, other=0.0)",
+        "    _acc = _acc + tmp0",
+        "tmp1 = tl.sum(_acc, 1)[:, None]",
+        "tl.store(out_ptr0 + (x0), tmp1, xmask)",
+    ]
+
+    DRAW = "tl.store(out_ptr0 + (x0), tl.rand(seed, r0_index), r0_mask)"
+
+    def _split(self, lines, block=64, true_masks=()):
+        res = split_tile.split_lanes(lines, "r0_", block, 1, true_masks)
+        return res and ([ln for group in res[0] for ln in group], res[1])
+
+    def test_halves_and_one_lane_reduce(self):
+        text, reduces = self._split(self.BODY)
+        self.assertEqual(reduces, 1)
+        self.assertEqual(
+            text,
+            [
+                "r0_index_0 = tl.arange(0, 32)[None, :]",
+                "r0_index_1 = 32 + tl.arange(0, 32)[None, :]",
+                "r0_mask_0 = r0_index_0 < r0_numel",
+                "r0_mask_1 = r0_index_1 < r0_numel",
+                "_acc_0 = tl.full([XBLOCK, 32], 0, tl.float32)",
+                "_acc_1 = tl.full([XBLOCK, 32], 0, tl.float32)",
+                "for r1_offset in tl.range(0, r1_numel, R1_BLOCK):",
+                "    tmp0_0 = tl.load(in_ptr0 + (r0_index_0 + 49*r1_offset), r0_mask_0, other=0.0)",
+                "    tmp0_1 = tl.load(in_ptr0 + (r0_index_1 + 49*r1_offset), r0_mask_1, other=0.0)",
+                "    _acc_0 = _acc_0 + tmp0_0",
+                "    _acc_1 = _acc_1 + tmp0_1",
+                "tmp1 = tl.sum(_acc_0 + _acc_1, 1)[:, None]",
+                "tl.store(out_ptr0 + (x0), tmp1, xmask)",
+            ],
+        )
+
+    def test_a_tile_past_the_cap_is_kept(self):
+        self.assertEqual(split_tile.MAX_HALVES, 2)
+        self.assertIsNone(self._split(self.BODY, block=128))
+        # the cap alone refuses it: the same text is halved once the cap allows
+        with mock.patch.object(split_tile, "MAX_HALVES", 4):
+            four = self._split(self.BODY, block=128)[0]
+        self.assertIn("r0_index_3 = 96 + tl.arange(0, 32)[None, :]", four)
+        self.assertIn(
+            "tmp1 = tl.sum(_acc_0 + _acc_1 + _acc_2 + _acc_3, 1)[:, None]", four
+        )
+
+    def test_a_half_leaves_out_masks_that_are_all_true(self):
+        lines = self.BODY[:2] + [
+            "tmp0 = tl.load(in_ptr0 + (r0_index), r0_mask & r1_mask & xmask, other=0.0)",
+            "tmp1 = tl.where(xmask & r0_mask, tmp0, 0)",
+            "tmp2 = tl.where(r0_mask & (xmask), tmp1, 0)",
+            "tl.store(out_ptr0 + (x0), tl.sum(tmp2, 1), r1_mask & xmask)",
+        ]
+        want = [
+            "tmp0_0 = tl.load(in_ptr0 + (r0_index_0), r0_mask_0 & r1_mask, other=0.0)",
+            "tmp1_0 = tl.where(r0_mask_0, tmp0_0, 0)",
+            "tmp2_0 = tl.where(r0_mask_0 & (xmask), tmp1_0, 0)",
+            "tl.store(out_ptr0 + (x0), tl.sum(tmp2_0 + tmp2_1, 1), r1_mask & xmask)",
+        ]
+        text, reduces = self._split(lines, true_masks=("xmask",))
+        # half 0 of each statement, then the store (not a half: mask kept)
+        self.assertEqual((text[4::2], reduces), (want, 1))
+        kept = self._split(lines)[0]
+        self.assertIn(want[0].replace("r1_mask", "r1_mask & xmask"), kept)
+
+    def test_welford_states_are_combined_before_the_reduce(self):
+        lines = self.BODY[:2] + [
+            "m, m2, wt = triton_helpers.welford_reduce(tl.load(in_ptr0 + r0_index, r0_mask), 0, 0, 0, r0_mask, True)",
+            "tmp1, tmp2, tmp3 = triton_helpers.welford(m, m2, wt, 1)",
+        ]
+        text, reduces = self._split(lines)
+        self.assertEqual(reduces, 1)
+        want = [
+            "tmp1, tmp2, tmp3 = triton_helpers.welford_combine(m_0, m2_0, wt_0, m_1, m2_1, wt_1)",
+            "tmp1, tmp2, tmp3 = triton_helpers.welford(tmp1, tmp2, tmp3, 1)",
+        ]
+        self.assertEqual(text[-2:], want)
+
+    def test_text_it_cannot_halve_is_kept(self):
+        # a statement form it does not know, a loop header over the tree, a
+        # name an `_i` spelling would shadow, a read of the tile's element
+        # count
+        for bad in (
+            self.BODY[:2] + ["if flag:", "    tmp1 = tl.sum(r0_mask, 1)"],
+            self.BODY[:2]
+            + ["for i in range(R0_BLOCK):", "    tmp1 = tl.sum(r0_mask, 1)"],
+            self.BODY + ["_acc_0 = 1"],
+            self.BODY[:2]
+            + [
+                "RBLOCK: tl.constexpr = R0_BLOCK",
+                "tmp1 = tl.full([RBLOCK], 0, tl.int32)",
+            ],
+            # the same through a second constexpr
+            self.BODY[:2]
+            + [
+                "A: tl.constexpr = R0_BLOCK",
+                "B: tl.constexpr = A",
+                "tmp1 = tl.full([B], 0, tl.int32)",
+            ],
+            # the block as a value, not a shape entry
+            self.BODY[:2]
+            + [
+                "tmp0 = tl.full([XBLOCK, R0_BLOCK], R0_BLOCK, tl.float32)",
+                "tmp1 = tl.sum(tmp0, 1)",
+            ],
+            # the block as a value inside a list that is not a shape
+            self.BODY[:2]
+            + [
+                "tmp0 = tl.full([XBLOCK, R0_BLOCK], [R0_BLOCK][0], tl.float32)",
+                "tmp1 = tl.sum(tmp0, 1)",
+            ],
+            # a statement that rebinds its own lane-reduce operand: half 1
+            # would read half 0's new value
+            self.BODY[:3] + ["_acc = _acc + tl.sum(_acc, 1)[:, None]"],
+            # draws placed by the flat block (four a Philox round)
+            self.BODY[:2] + [self.DRAW.replace("tl.rand", "triton_helpers.rand4x")],
+        ):
+            self.assertIsNone(self._split(bad), bad)
+        # a draw per element by its own offset is halved
+        half = "tl.store(out_ptr0 + (x0), tl.rand(seed, r0_index_1), r0_mask_1)"
+        self.assertIn(half, self._split(self.BODY[:2] + [self.DRAW])[0])
+        # a lane reduce it does not combine is not counted: the emitter holds
+        # the count against the IR's reduces over the tree and keeps its text
+        amax = self.BODY[:6] + ["tmp1 = triton_helpers.max2(_acc, 1)[:, None]"]
+        self.assertEqual(self._split(amax)[1], 0)
 
 
 class TestInvariants(TestCase):
