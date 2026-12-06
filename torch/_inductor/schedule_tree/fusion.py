@@ -2203,11 +2203,17 @@ def row_key(launches: list[Launch]) -> str:
     two sequences over different buffers apart within one compile). What else
     decides what a launch runs is part of it where the launch has any (so a
     launch with none keeps its key): an argument that shares another's
-    storage, an argument's view of its base, the eager statements after the
-    kernel (a sum and a max finalize of one kernel are two rows)."""
+    storage (as the first argument of the sequence on that storage, so the
+    key does not depend on which of them names it), an argument's view of
+    its base (in argument order), a size argument's hint, the eager
+    statements after the kernel (a sum and a max finalize of one kernel are
+    two rows). Not part of it: `mutated` and `zeroed`, which decide what the
+    harness restores and zeroes before a rep, outside the timed launches."""
     from ..codecache import code_hash
 
     names: dict[str, str] = {}
+    # storage -> the first argument of the sequence on it
+    first: dict[str, str] = {}
 
     def pos(a: Any) -> str:
         return names.setdefault(str(a), f"a{len(names)}")
@@ -2215,17 +2221,28 @@ def row_key(launches: list[Launch]) -> str:
     parts = []
     for l in launches:
         part = f"{l.src}|{','.join(map(pos, l.args))}|{','.join(l.extra)}"
-        shared = [
-            f"{pos(a)}={pos(s)}"
+        on = [
+            (pos(a), first.setdefault(str(s), pos(a)))
             for a, s in zip(l.args, l.storage or l.args)
-            if str(s) != str(a)
         ]
-        views = [f"{pos(a)}:{view}" for a, view in l.views.items()]
+        shared = [f"{a}={rep}" for a, rep in on if a != rep]
+        views = [f"{pos(a)}:{l.views[a]}" for a in l.args if a in l.views]
+        hints = [
+            f"{pos(a)}={v}"
+            for a, v in zip(l.args, l.values)
+            if re.fullmatch(r"-?\d+", v)
+        ]
         after = [
             re.sub(r"\{(\w+)\}", lambda m: "{" + pos(m[1]) + "}", stmt)
             for stmt in l.after
         ]
-        for tag, more in (("storage", shared), ("views", views), ("after", after)):
+        tagged = (
+            ("storage", shared),
+            ("views", views),
+            ("hints", hints),
+            ("after", after),
+        )
+        for tag, more in tagged:
             if more:
                 part += f"|{tag}:{';'.join(more)}"
         parts.append(part)
