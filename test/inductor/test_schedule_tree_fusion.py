@@ -7116,7 +7116,17 @@ class TestScheduleTreeFusion(TestCase):
                 [("buf2", 768 * d0 + d2)],
             )
             k = Kernel([row_sum(), col_sum(), pw1], chunked=({"op1": [d1, d2]}, 64))
-            self.assertIn("not parallel along the chunked rows", k.error or "")
+            self.assertIn("op2 is not parallel along the chunked rows", k.error or "")
+            # a reader of the column sum's result is named as its epilogue,
+            # not as a member that fails to share the rows
+            epi = _node("op2", [(d0, 768)], [], [("buf1", d0)], [("buf2", d0)])
+            cols = {"op1": [d1, d2]}
+            for form in ({"chunked": (cols, 64)}, {"grid_reduced": cols}):
+                k = Kernel([row_sum(), col_sum(), epi], **form)
+                self.assertIn("op2 is a pure epilogue of op1 (reads buf1)", k.error)
+            tot = _node("op2", [], [(d0, 768)], [("buf1", d0)], [("buf2", 0)], "sum")
+            k = Kernel([row_sum(), col_sum(), tot], chunked=(cols, 64))
+            self.assertIn("op2 is an epilogue of op1 (reads buf1)", k.error)
             # a column member reducing one row atom: not the shape
             partial = _node(
                 "op1",
