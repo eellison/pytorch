@@ -1079,8 +1079,9 @@ def _piece_offset_error(
     members: list[Member], pieces: dict[str, Partition]
 ) -> str | None:
     """Index.offset moves every member var on a piece's atom, a cut var or
-    not, so a main piece that starts above 0 needs each var on its atom cut
-    by the same spec there (a per-var offset would lift this)."""
+    not, so a main piece that starts above 0 needs each var on its atom to
+    have the same main piece there (the side pieces are each member's own
+    replays and may differ; a per-var offset would lift this)."""
     for m in members:
         for v in m.var_splits:
             atoms = m.atoms_of(v)
@@ -1089,7 +1090,7 @@ def _piece_offset_error(
                 own = m.partition.get(v) if a == atoms[-1] else None
                 offset = max(spec.offset if spec else 0, own.offset if own else 0)
                 if offset and not (
-                    spec and own and (spec.cuts, spec.main) == (own.cuts, own.main)
+                    spec and own and spec.pieces[spec.main] == own.pieces[own.main]
                 ):
                     return (
                         f"partition: {m.name}.{v} on atom {a} is cut "
