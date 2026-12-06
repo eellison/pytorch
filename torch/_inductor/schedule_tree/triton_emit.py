@@ -2141,12 +2141,26 @@ class Emitter:
             self.entered.add(res)
             return
         if whole:
-            vals = [
-                self.entering(code, v, self.tile_shape(list(s.axes)))
-                if getattr(v, "shape", None) == ()
-                else self.entering(code, v)
-                for v in vals
-            ]
+            tile = self.tile_shape(list(s.axes))
+            for i, v in enumerate(vals):
+                if getattr(v, "shape", None) == ():
+                    vals[i] = self.entering(code, v, tile)
+                    continue
+                vals[i] = v = self.entering(code, v)
+                shape = getattr(v, "shape", None)
+                if shape is None or len(shape) != len(tile):
+                    continue
+                rec = tuple(map(str, shape))
+                want = tuple(t if x == "1" else x for x, t in zip(rec, tile))
+                if want != rec:
+                    # a value with no extent along a reduced axis (the row's
+                    # own reduce result, expanded and reduced again) would
+                    # reduce over one lane: entering() leaves a reduce result
+                    # and a generalized kernel's values as they are, and the
+                    # dense tile of a value placed outside the reduction has
+                    # no reduced axis
+                    expr = f"tl.broadcast_to({v}, [{', '.join(want)}])"
+                    vals[i] = k.cse.generate(code, expr, dtype=v.dtype, shape=want)
         out_dtypes = [
             torch.float32 if o.dtype in (torch.float16, torch.bfloat16) else o.dtype
             for o in outs
