@@ -2707,6 +2707,7 @@ def arbitrate(
     def declined(why: str, disposition: str) -> Arbitration:
         log.debug("schedule_tree: %s", why)
         _record_decision(
+            device,
             st,
             reason,
             unsure,
@@ -2775,6 +2776,7 @@ def arbitrate(
         )
         log.debug("schedule_tree: %s", why)
         _record_decision(
+            device,
             st,
             reason,
             unsure,
@@ -2812,6 +2814,7 @@ def arbitrate(
         why = f"arbiter: unmeasurable: replay unavailable ({reasons}): {default.name} stands"
         log.debug("schedule_tree: %s", why)
         _record_decision(
+            device,
             st,
             reason,
             unsure,
@@ -2881,6 +2884,7 @@ def arbitrate(
     if config.triton.schedule_tree_arbiter_mode == "record" and not unstable:
         disposition = "record-only"
     _record_decision(
+        device,
         st,
         reason,
         unsure,
@@ -2906,6 +2910,7 @@ def arbitrate(
 
 
 def _record_decision(
+    device: torch.device,
     st: dict[str, Any],
     reason: str,
     unsure: list[str],
@@ -3011,7 +3016,7 @@ def _record_decision(
         # sample routed it, and the model the record was made under
         "family": family,
         "audit": audit,
-        "fingerprint": cost.MODEL_FINGERPRINT,
+        "fingerprint": cost.model_fingerprint(cost.device_constants(device).k),
         # the region's node names: the dataset's stable decision id (joined by
         # name, not by position: Astra a_weekend15 (1))
         "region": list(region) if region else None,
@@ -4008,7 +4013,8 @@ def try_fuse(
         pending.append((s, f))
     # a pair whose saving bound (shared reads, intermediates, launches of
     # tiny sides) cannot reach the margin is not realized at all
-    bound, smaller = cost.saving_bound(*_dep_bytes(a), *_dep_bytes(b))
+    dev = cost.device_constants(a.get_device() or torch.device("cpu"))
+    bound, smaller = cost.saving_bound(*_dep_bytes(a), *_dep_bytes(b), dev)
     if bound < (cost.MARGIN - 1) * smaller:
         log.debug(
             "schedule_tree: %s + %s: saving bound %.1f MB below the margin",
