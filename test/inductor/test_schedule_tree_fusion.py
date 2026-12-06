@@ -997,6 +997,36 @@ class TestScheduleTreeFusion(TestCase):
                     out[n] = out.get(n, False) or i in hinted
         return out
 
+    def test_sides_facts_are_built_only_for_the_shadow_record(self):
+        # the interpreter's facts of a take's sides have one reader, the
+        # shadow record: a compile that keeps no record never runs the
+        # interpreter (it enumerates every access's addresses in Python)
+        from torch._inductor.schedule_tree import interpret
+
+        B, D, G = 256, 4096, 32
+
+        def fn(x):
+            y = x / torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
+            return y.view(B, D // G, G).abs().amax(dim=-1)
+
+        x = torch.randn(B, D, device=GPU_TYPE)
+        take_all = {"triton.schedule_tree_mode": "take_all"}
+        for record in (True, False):
+            patch = {**take_all, "triton.schedule_tree_shadow_log": record}
+            fusion.shadow_log.clear()
+            counted = mock.patch.object(interpret, "summary", wraps=interpret.summary)
+            with inductor_config.patch(patch), counted as summary:
+                _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self.assertEqual(len(kernel_names(codes)), 1)
+            taken = [r for r in fusion.shadow_log if r.status != "fallback"]
+            sides = [len(r.interp_sides) for r in taken]
+            if record:
+                self.assertEqual(sides, [2])
+                self.assertGreater(summary.call_count, 2)
+            else:
+                self.assertEqual(sides, [])
+                self.assertEqual(summary.call_count, 0)
+
     def test_unbacked_pair_is_recorded(self):
         # a row count without a hint (unbacked): the post-pass cannot plan
         # the reduction and its epilogue, and says so in the shadow log

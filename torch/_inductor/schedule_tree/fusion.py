@@ -4572,13 +4572,14 @@ def _fuse_post_pass(
                     note_pair(a, b, why)
                     continue
                 plan, absorbed = result
-                # the sides' facts from their own Programs, for the record
-                # (plan 3w, shadow): None for a side with no Program
-                plan.interp_sides = [
-                    f
-                    for n in (a, b)
-                    if (f := _facts_alone(scheduler, n, cache)) is not None
-                ]
+                # the sides' facts from their own Programs, read by the shadow
+                # record only (plan 3w): None for a side with no Program
+                if config.triton.schedule_tree_shadow_log:
+                    plan.interp_sides = [
+                        f
+                        for n in (a, b)
+                        if (f := _facts_alone(scheduler, n, cache)) is not None
+                    ]
                 node3 = ScheduleTreeFusedNode(
                     scheduler, _members(a) + _members(b), absorbed, plan
                 )
