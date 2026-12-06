@@ -861,10 +861,15 @@ class Emitter:
         k, p = self.k, self.p
         with k:
             if self.inplace:
+                # a partial's member buffer is not this kernel's to store: the
+                # wrapper finalize binds it after the launch (a renamed lowering
+                # partial is never bound), so no input's storage can become it
+                finalized = OrderedSet(q.renamed or b for b, q in p.partials.items())
                 # a parity kernel takes Inductor's decisions on Inductor's deps
                 with self._ir_reads() if not k.parity else contextlib.nullcontext():
                     for n in self.nodes:
-                        n.decide_inplace_update()
+                        if not (n.get_buffer_names() & finalized):
+                            n.decide_inplace_update()
                 # a recomputed producer reads its inputs again after the
                 # kernel's first loop: none may share storage with an output
                 aliased = OrderedSet(

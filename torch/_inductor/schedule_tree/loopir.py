@@ -638,6 +638,9 @@ class Partial:  # split reduction: `ws` holds one slice per program along the sp
     ws: Param  # workspace param, shape [parts, numel]
     rtype: str
     dtype: torch.dtype
+    # the member buffer whose store `ws` takes when it is not `buf`: the
+    # lowering's partial renamed to its finalize's output, never materialized
+    renamed: str | None = None
 
 
 @dataclasses.dataclass(eq=False)
