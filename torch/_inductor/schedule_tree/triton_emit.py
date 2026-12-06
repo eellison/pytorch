@@ -2182,6 +2182,12 @@ class Emitter:
             res = k.reduce_tile(
                 code, s.rtype, src_dtype, tuple(vals), dtype, k.axis[d], out, whole
             )
+            for r in res:
+                # TritonKernel.reduction_resize_and_shape records the unreduced
+                # shape in a rank-1 kernel; a Store addresses what its value
+                # spans (a parity kernel keeps Inductor's record and its text)
+                if not k.parity and _spans(r, cast(int, k.axis[d])):
+                    r.shape = shape
             vals = list(res)
         for o, v, dt in zip(outs, vals, out_dtypes):
             if dt is None:

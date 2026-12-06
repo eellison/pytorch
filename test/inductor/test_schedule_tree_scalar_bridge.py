@@ -6,7 +6,13 @@ through shared memory (159 us against 15). The checks are structural and
 cannot pass vacuously: the replicating plan must be taken and run, the
 bridges must be `.item()` values the stores consume, the compiled kernel must
 have no wide convert_layout and no shared-memory stores, and the outputs must
-match eager."""
+match eager.
+
+A reduce result of a rank-1 generalized kernel (one row per program, the row
+its only tile dim) is recorded at its reduced shape, so its Store's pointer is
+as wide as the value: TritonKernel.reduction_resize_and_shape records the
+unreduced shape there, and the store addressed one element through a row of
+identical pointers (var_mean_sum_53c8: 512 stores per output element)."""
 
 import os
 import re
@@ -18,7 +24,12 @@ from torch._inductor import config
 from torch._inductor.schedule_tree import fusion, triton_audit
 from torch._inductor.schedule_tree.triton_emit import _triton_has_item
 from torch._inductor.utils import run_and_get_code
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 
 
@@ -39,9 +50,81 @@ def mbl_ce_bwd_manual(x, a, b):
     return go - lsm.exp() * go.sum(-1, keepdim=True), count
 
 
+ROW_REDUCES = {
+    "sum": lambda t: t.sum(-1),
+    "prod": lambda t: (t * 0.01 + 1).prod(-1),
+    "amax": lambda t: t.amax(-1),
+    "amin": lambda t: t.amin(-1),
+    "argmax": lambda t: t.argmax(-1),
+    "argmin": lambda t: t.argmin(-1),
+    "any": lambda t: (t > 2.5).any(-1),
+}
+# the row kernel with a cross-row partial per program (the lane spelling),
+# forced through the decision seam as test_schedule_tree_fusion's
+# SINK_ROW_SEAM: the model's own verdict on it depends on the device
+LANES_SEAM = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "lanes"}
+_PTR_SPLAT = r"(%[\w.]+) = tt\.splat %[\w.]+ : !tt\.ptr<\w+> -> tensor<(\d+)x"
+
+
 @unittest.skipUnless(HAS_CUDA_AND_TRITON, "CUDA and Triton")
 @unittest.skipIf(torch.version.hip, "the 0-d spelling is CUDA only")
+@instantiate_parametrized_tests
 class TestScheduleTreeScalarBridge(TestCase):
+    @parametrize("kind", tuple(ROW_REDUCES))
+    def test_rank1_reduce_result_is_stored_at_its_own_shape(self, kind):
+        def fn(x, w):
+            r = ROW_REDUCES[kind](x * w)
+            return r, r.sum()
+
+        cache = tempfile.mkdtemp(prefix="st_rank1_store_")
+        torch.manual_seed(0)
+        x = torch.randn(64, 512, device="cuda")
+        w = torch.rand(512, device="cuda") + 0.5
+        ref = fn(x, w)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        patch = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_mode": "additive",
+            "triton.schedule_tree_shadow_log": True,
+        }
+        env = {"TRITON_CACHE_DIR": cache, **LANES_SEAM}
+        with unittest.mock.patch.dict(os.environ, env), config.patch(patch):
+            out, (code,) = run_and_get_code(torch.compile(fn), x, w)
+        # the row kernel is the decision, rank 1, and it ran
+        rows = [
+            s
+            for s in fusion.shadow_log
+            if s.status == "tree_fused"
+            and any(m.startswith("grid_reduce:") for m in s.moves)
+        ]
+        self.assertEqual(len(rows), 1, [(s.status, s.moves) for s in fusion.shadow_log])
+        name = rows[0].kernel_name
+        self.assertIn(f"{name}.run(", code)
+        head = code[: code.find(f"def {name}(")]
+        self.assertIn("'no_x_dim': True", head[head.rfind("@triton_heuristics") :])
+        self.assertEqual(out[0], ref[0], atol=1e-4, rtol=1e-4)
+        self.assertEqual(out[1], ref[1], atol=1e-4, rtol=1e-4)
+        src = code[code.find(f"def {name}(") :]
+        src = src[: src.find("''', device_str")]
+        stores = re.findall(r"^\s+tl\.store\((.*)\)$", src, re.MULTILINE)
+        self.assertGreaterEqual(len(stores), 2, src[:2000])
+        self.assertEqual([s for s in stores if "broadcast_to" in s], [])
+        # the compiled kernel: no store through a pointer splat over the row
+        # (every lane the same address; Triton splats the value to match)
+        from torch._inductor.codecache import PyCodeCache
+
+        launchers = triton_audit.launchers_of([PyCodeCache.load(code)])
+        self.assertIn(name, launchers)
+        path = triton_audit._artifact(cache, name, ".ttir", launchers[name][1])
+        self.assertIsNotNone(path, "no artifact of the winning compile")
+        with open(path) as f:
+            ttir = f.read()
+        splat = dict(re.findall(_PTR_SPLAT, ttir))
+        ptrs = re.findall(r"tt\.store (%[\w.]+),", ttir)
+        self.assertGreaterEqual(len(ptrs), 2, ttir[:2000])
+        self.assertEqual([(p, splat[p]) for p in ptrs if int(splat.get(p, 1)) > 1], [])
+
     def test_held_plan_bridges_cross_tree_scalars_as_0d_values(self):
         if not _triton_has_item():
             self.skipTest("this Triton has no tensor.item")
