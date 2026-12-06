@@ -180,7 +180,8 @@ class Load:  # masked-off lanes do not access memory and read `other`
     loc: int = -1  # record position (Program.tick); the first out's id by default
     # the cache hint the program's own reuse derives (derive_cache_hints):
     # 'evict_last' on a load whose address the program loads again later,
-    # 'evict_first' on the last load of such an address, None otherwise.
+    # 'evict_first' on the last load of such an address and on a reduction's
+    # streamed input (a buffer loaded once), None otherwise.
     # The emitter spells it 1:1 and applies no rule of its own
     eviction: str | None = None
 
@@ -475,7 +476,14 @@ def derive_cache_hints(prog: Program, l2_bytes: int) -> None:
     these lost their hints and 30% of their speed). Every load of a buffer
     but the last gets `evict_last`; the last gets `evict_first` when an
     earlier load has its very index (the address is done), nothing when
-    the overlap is partial; a buffer loaded once gets no hint. A load whose
+    the overlap is partial. A buffer loaded once, at an address that moves
+    along every body dim of a program that has one and spans each dim it
+    uses, is a streamed input:
+    `evict_first`, TritonKernel's rule for the only load of a buffer inside
+    a persistent or looped reduction (BB mean_sum_60b7c9e320b2: 1.18 GB read
+    once by the fused kernel, 4% slower than the same kernel with the hint
+    Inductor's side has); in a program without body dims (a pointwise one)
+    it gets no hint. A load whose
     address does not move along some dim of the program's body (a loop it
     sits in, a sibling nest's dim, a lane: TritonKernel's is_broadcasted
     rule, derived) is read again along that dim by another step or lane:
@@ -504,6 +512,15 @@ def derive_cache_hints(prog: Program, l2_bytes: int) -> None:
     def shared_across_programs(index: sympy.Expr) -> bool:
         ds = dims_of(index)
         return bool(grid_dims) and any(g not in ds for g in grid_dims)
+
+    def covers_its_dims(index: sympy.Expr) -> bool:
+        # TritonKernel.is_broadcasted's notion: the index's slots on a dim
+        # span it (x % 32 alone walks 32 of x's 4096 steps and comes back)
+        numel: dict[Dim, sympy.Expr] = {}
+        for ix in prog.indices:
+            if ix.sym in index.free_symbols:
+                numel[ix.dim] = numel.get(ix.dim, sympy.S.One) * ix.length
+        return all((n - d.extent).is_nonnegative for d, n in numel.items())
 
     def coalesced(index: sympy.Expr) -> bool:
         if not index.free_symbols & OrderedSet(sym_dim):
@@ -548,6 +565,8 @@ def derive_cache_hints(prog: Program, l2_bytes: int) -> None:
         )
         if broadcast or shared_across_programs(ld.index) or not coalesced(ld.index):
             ld.eviction = "evict_last"
+        elif body_dims and len(by_buf[ld.buf]) == 1 and covers_its_dims(ld.index):
+            ld.eviction = "evict_first"
     for st in stores:
         st.cache_modifier = None
         if st.buf.role == "workspace" or st.mode is not None or st.buf in loaded_bufs:
