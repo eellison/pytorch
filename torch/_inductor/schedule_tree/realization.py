@@ -256,6 +256,38 @@ def collapsed(
     return None
 
 
+def padded_lane(members: list[Member], real: Realization) -> str | None:
+    """The padded-lane cut: a tile whose block is past its extent, which no
+    member reduces and some member is not parallel along. The dim is a tile
+    only because that member lacks it (Kernel's grid rule), so every value
+    along it pays the block's dead lanes for no reduction. Declining the
+    candidate leaves that member Inductor's own kernel and the dim in the
+    grid of the rest. Policy, like `collapsed`: the caller's forced mode
+    skips it."""
+    atoms: dict[str, list[str]] = {}
+    for m in members:
+        for a in m.loop_atoms:
+            d = real.indices[a].dim if a in real.indices else None
+            if d is None or not prefix_is_reduction(d.name) or d in real.looped:
+                continue
+            if a not in atoms.setdefault(d.name, []):
+                atoms[d.name].append(a)
+    for d in real.dims:
+        tile = atoms.get(d.name)
+        if not tile or not d.extent.is_Integer:
+            continue
+        block = next_power_of_2(int(d.extent))
+        if block == d.extent or any(a in m.reduced for m in members for a in tile):
+            continue
+        for m in members:
+            if any(a not in m.loop_atoms for a in tile):
+                return (
+                    f"padded lane: {d.name} {d.extent} -> {block}, reduced by no"
+                    f" member and {m.name} is not parallel along it"
+                )
+    return None
+
+
 def _hint(e: sympy.Expr) -> int:
     return V.graph.sizevars.optimization_hint(e)
 

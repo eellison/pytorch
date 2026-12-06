@@ -69,6 +69,7 @@ from .realization import (
     access_bytes,
     collapsed,
     inductor_shape_reason,
+    padded_lane,
     Realization,
     realize_inductor,
     structure_programs,
@@ -942,6 +943,8 @@ def realize_candidate(
                     [m.name for m in members],
                 )
         if (why := collapsed(members, kernel.sizes, real.programs, sms)) is not None:
+            return None, Decline(why, "policy")
+        if (why := padded_lane(members, real)) is not None:
             return None, Decline(why, "policy")
     # the realization checks, before anything reads the realization (the
     # post-pass costs it through autotune_candidates, where Inductor's
