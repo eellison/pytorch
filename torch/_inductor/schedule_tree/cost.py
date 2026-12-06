@@ -651,10 +651,13 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     saved = bytes_base - nbytes + launches * launch_bytes(dev)
     # the partials: the programs write them at the stream's rate; the eager
     # finalize reads them back at its own measured rate, the node form's
-    # second stages (kernels) at the stream's
+    # second stages at the stream's and, each a kernel, not under a
+    # kernel's floor (the members' partials are one shape)
     read_back = float(cand.partial_bytes)
     if cand.finalizes:
         read_back = dev.bytes_of(cand.partial_bytes / dev.k.finalize_bandwidth)
+    elif cand.finalize_launches:
+        read_back = max(read_back, cand.finalize_launches * floor_bytes(dev))
     partials = cand.partial_bytes + read_back
     added = partials + cand.finalize_out_bytes
     added += dev.bytes_of(cand.finalizes * dev.k.finalize_seconds)

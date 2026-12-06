@@ -5586,8 +5586,9 @@ class TestScheduleTreeFusion(TestCase):
         # a wrapper candidate's partials are written at the stream's rate and
         # read back by the eager finalize at the device's measured rate, with
         # its fixed time per output; the node form's second stages read them
-        # at the stream's rate and pay launches. The B200 prices the same
-        # candidate with its own two constants
+        # at the stream's rate, each a kernel under no less than a kernel's
+        # floor, and pay launches. The B200 prices the same candidate with
+        # its own two constants
         mb = 2**20
         side = cost.KernelCost("side", {"x": (64 * mb, 1.0)}, {}, 1024)
         wrapper = dataclasses.replace(
@@ -5609,10 +5610,16 @@ class TestScheduleTreeFusion(TestCase):
             self.assertAlmostEqual(d.added, 4 * mb + read_back + 4096 + fixed, delta=1)
             self.assertGreater(read_back, 4 * mb)
             added.append(d.added)
+            # 2 MB of partials a finalize kernel: the floor binds
+            launches = 2 * cost.launch_bytes(dev)
+            floors = 2 * cost.floor_bytes(dev)
+            self.assertGreater(floors, 4 * mb)
             d = cost.fusion_decision([side], node, dev)
-            self.assertAlmostEqual(
-                d.added, 8 * mb + 2 * cost.launch_bytes(dev), delta=1
-            )
+            self.assertAlmostEqual(d.added, 4 * mb + floors + launches, delta=1)
+            # 8 MB a finalize kernel: its read does
+            wide = dataclasses.replace(node, partial_elems=4 * mb)
+            d = cost.fusion_decision([side], wide, dev)
+            self.assertAlmostEqual(d.added, 32 * mb + launches, delta=1)
         self.assertLess(added[0], added[1])
 
     def test_screen_prices_the_node_form(self):
