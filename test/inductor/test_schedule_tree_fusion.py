@@ -9787,7 +9787,8 @@ class TestLoopIR(TestCase):
             inp, grid=[("x", 16, None), ("y", 64, None)], store_floor=("y", 10)
         )
         cfgs = candidates(odd)
-        self.assertTrue(all(c["YBLOCK"] in (16, 64) for c in cfgs), cfgs)
+        # 16 (the line fill) and its sector fill of 4 (test_sector_fill_alternate)
+        self.assertTrue(all(c["YBLOCK"] in (4, 16, 64) for c in cfgs), cfgs)
         # the held tile (the catalog's _tiled_hold, notes section 7): a lane
         # of rows on every var the member touches contiguously, the innermost
         # doubled until about two waves of programs; a var with no
@@ -9900,7 +9901,9 @@ class TestLoopIR(TestCase):
             store_floor=("x", 4),
         )
         cfgs = candidates(dim1)
-        self.assertTrue(all(c["XBLOCK"] >= 4 for c in cfgs), cfgs)
+        # 4 is the only grid block two waves admit; 1 is its sector fill
+        self.assertEqual(cfgs[0]["XBLOCK"], 4, cfgs)
+        self.assertTrue(all(c["XBLOCK"] in (1, 4) for c in cfgs), cfgs)
         # the fuzzer's seed 523 (var_mean over (N, W) of a padded [96, 8, 258]
         # tensor, 8 programs, the 512-wide (N, W) tile and the r1_ / r2_ loops):
         # with the welford's three outputs counted as one accumulator set
@@ -10025,6 +10028,66 @@ class TestLoopIR(TestCase):
         cfgs = candidates(small)
         self.assertEqual(cfgs[0]["num_warps"], 1)
         self.assertEqual(sum(c == cfgs[0] for c in cfgs), 1)
+
+    def test_sector_fill_alternate(self):
+        # the cross-entropy-backward + pad kernel (BB sum_6119 / sum_81b4):
+        # x = 16384 columns, two loops over r0_ = 50008 rows, the second
+        # storing bf16 transposed (a 2-byte run per program along x). The
+        # store floor is the line fill, XBLOCK 64, the list's only grid block:
+        # 1.03x Inductor's pair at best on H100 (spills from R0_BLOCK 512).
+        # The sector fill, XBLOCK 16 at 8192 elements a program, is 0.78x
+        from torch._inductor.schedule_tree.configs import (
+            candidates,
+            ConfigInputs,
+            Nest,
+            sector_fill,
+        )
+
+        ce = ConfigInputs(
+            grid=[("x", 16384, None)],
+            nests=[Nest(1, ("r0_",), 2, 64), Nest(1, ("r0_",), 2, 64)],
+            hints={"r0_": 65536},
+            lane=None,
+            persistent=False,
+            no_x_dim=False,
+            programs=16384,
+            sms=132,
+            elem_bytes=2,
+            store_floor=("x", 64),
+            floors={"r0_": 64},
+        )
+        want = {"XBLOCK": 16, "R0_BLOCK": 512, "num_warps": 16, "num_stages": 1}
+        cfgs = candidates(ce)
+        self.assertEqual(sector_fill(ce), {"x": 16})
+        self.assertEqual([c for c in cfgs if c["XBLOCK"] != 64], [want], cfgs)
+        self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["R0_BLOCK"]), (64, 256), cfgs)
+        # negative controls: with a second grid block in the list (a 16-byte
+        # run: line fill 8, with 16 beside it), with no store floor, and with
+        # the lane on the store's dim there is no alternate, and without the
+        # alternate every entry is at the line fill
+        for other in (
+            dataclasses.replace(ce, store_floor=("x", 8)),
+            dataclasses.replace(ce, store_floor=None),
+            dataclasses.replace(ce, lane=("x", 64)),
+        ):
+            self.assertIsNone(sector_fill(other), other)
+        with mock.patch(
+            "torch._inductor.schedule_tree.configs.sector_fill", lambda inp: None
+        ):
+            self.assertEqual(sorted({c["XBLOCK"] for c in candidates(ce)}), [64])
+        # a persistent kernel: one entry at the sector-fill block (the flat
+        # MX dual cast's 1-byte run along y: line fill 128, sector fill 32)
+        per = dataclasses.replace(
+            ce,
+            grid=[("y", 4096, None)],
+            nests=[Nest(tile=64, loops=(), live=2)],
+            hints={},
+            persistent=True,
+            programs=4096,
+            store_floor=("y", 128),
+            floors={},
+        )
+        self.assertEqual(sorted({c["YBLOCK"] for c in candidates(per)}), [32, 128])
 
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator
@@ -10628,6 +10691,20 @@ class TestConfigLists(TestCase):
         own = [p, w4, dict(w4), {**p, "num_warps": 4, "XBLOCK": 2}]
         theirs = [dict(p), {**p, "num_warps": 2}]
         self.assertEqual(self._list(own, theirs), [p, w4, {**p, "num_warps": 2}])
+
+    def test_sector_fill_entry_is_kept(self):
+        # configs.sector_fill's entry changes two blocks: kept when the grid
+        # blocks are named, dropped as any other two-block change otherwise
+        from torch._inductor.schedule_tree.triton_emit import default_list
+
+        p = {"XBLOCK": 64, "R0_BLOCK": 256, "num_warps": 16, "num_stages": 1}
+        half = {**p, "R0_BLOCK": 128}
+        alt = {**p, "XBLOCK": 16, "R0_BLOCK": 512}
+        own = [p, {**p, "num_stages": 2}, half, alt]
+        self.assertEqual(default_list(own, [], {"XBLOCK": 16}), [p, half, alt])
+        self.assertEqual(default_list(own, []), [p, half])
+        # floors raised the sector block back to the primary's: nothing more
+        self.assertEqual(default_list(own, [], {"XBLOCK": 64}), [p, half])
 
     def test_primary_alone_keeps_inductors(self):
         p = {"XBLOCK": 64, "R0_BLOCK": 32, "num_warps": 16, "num_stages": 1}

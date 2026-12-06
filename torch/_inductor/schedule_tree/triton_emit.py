@@ -52,7 +52,7 @@ from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
-from .configs import candidates
+from .configs import candidates, sector_fill
 from .loopir import (
     active_dims,
     Barrier,
@@ -305,19 +305,29 @@ def config_lists(
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
     if plan.configs is not None and not plan.configs.max_autotune:
-        return own, theirs, default_list(own, theirs)
+        sector = sector_fill(plan.configs)
+        if sector is not None:
+            sector = {
+                k: max(v, floors.get(k, 1))
+                for k, v in ((f"{p.upper()}BLOCK", b) for p, b in sector.items())
+            }
+        return own, theirs, default_list(own, theirs, sector)
     return own, theirs, union
 
 
 def default_list(
-    own: list[dict[str, int]], theirs: list[dict[str, int]]
+    own: list[dict[str, int]],
+    theirs: list[dict[str, int]],
+    sector: dict[str, int] | None = None,
 ) -> list[dict[str, int]]:
     """The autotune list without max_autotune, for the kernels config_lists
     routes here: the entries the analysis names rather than the generator's
     enumeration. The primary first (every nest at its widest block under the
     floors and the per-thread budget, the grid block by bytes in flight);
     then the ones in `own` that differ from it in what matters: the warps
-    axis alone, or one block at half with the warps kept; then Inductor's own
+    axis alone, or one block at half with the warps kept, or the grid blocks
+    `sector` (configs.sector_fill: the only other grid block the analysis
+    names, which changes two blocks); then Inductor's own
     picks for these hints. The generator's full alternates (a quarter and a
     sixteenth, every grid block, stages) only under max_autotune. Not capped
     at Inductor's list length: Inductor offers one config under a reduction
@@ -347,10 +357,19 @@ def default_list(
             and any(2 * c[k] == primary[k] for k in blocks)
         )
 
+    def is_sector(c: dict[str, int]) -> bool:
+        # floors may raise the sector block back to the primary's
+        return (
+            sector is not None
+            and any(primary.get(k) != v for k, v in sector.items())
+            and all(c.get(k) == v for k, v in sector.items())
+        )
+
     ranked = (
         ([primary] if primary else [])
         + [c for c in own[1:] if differs_only_in(c, ("num_warps",))]
         + [c for c in own[1:] if halves_a_block(c)]
+        + [c for c in own[1:] if is_sector(c)]
         + list(theirs)
     )
     out: list[dict[str, int]] = []

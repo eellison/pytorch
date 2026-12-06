@@ -301,6 +301,28 @@ def _grid_blocks(inp: ConfigInputs) -> list[dict[str, int]]:
     return [{**fixed, varying: v} for v in kept or [hint]]
 
 
+def sector_fill(inp: ConfigInputs) -> dict[str, int] | None:
+    """The grid blocks of the sector-fill alternate, or None. When the store
+    floor is on the varying grid dim and is its only value, the line fill
+    (SECTOR_LINE / run bytes) is the one grid block the list offers; the
+    block that fills one sector of the store (SECTOR / run bytes) is the
+    alternate. The cross-entropy-backward + pad kernel's transposed bf16
+    store (a 2-byte run: line fill 64, sector fill 16) is 1.03x Inductor's
+    pair at its best X 64 config and 0.78x at X 16."""
+    store = inp.store_floor
+    free = [p for p, h, pin in inp.grid if pin is None and h != 1 and not inp.no_x_dim]
+    if store is None or store[0] not in free:
+        return None
+    if inp.lane is not None and inp.lane[0] in free:
+        return None
+    grids = _grid_blocks(inp)
+    hint = next(h for p, h, _ in inp.grid if p == store[0])
+    sector = max(1, next_power_of_2(store[1]) * SECTOR // SECTOR_LINE)
+    if len(grids) != 1 or not grid_floor(store[0], hint) <= sector < grids[0][store[0]]:
+        return None
+    return {**grids[0], store[0]: sector}
+
+
 def _tiles(inp: ConfigInputs, nest: Nest) -> dict[str, int]:
     """The tile trees a nest's values span: its own tile product (the
     realization's per-path product), never the kernel's. Sibling persistent
@@ -336,6 +358,7 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     block under the budget, the grid block by bytes in flight), then per-nest
     and per-grid alternates, not their cross product."""
     grids = _grid_blocks(inp)
+    sector = sector_fill(inp)
     budget = LOOP_STATE_BUDGET
     out: list[dict[str, int]] = []
     if inp.persistent:
@@ -347,6 +370,13 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             elems = ge * tile
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
+        if sector is not None:
+            warps = _num_warps(
+                math.prod(sector.values()) * tile // 128,
+                max_num_warps=8,
+                min_num_warps=1,
+            )
+            out.append({**_kw(sector), "num_warps": warps, "num_stages": 1})
         elems = math.prod(grids[0].values()) * tile
         floored = tile * math.prod(
             max(b, inp.floors.get(p, 1)) for p, b in grids[0].items()
@@ -439,6 +469,21 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     for g in grids:
         if g != primary_g:
             out.append(config(g, blocks_for(g)))
+    if sector is not None and fits(sector):
+        # the sector-fill grid block, every nest at its widest that keeps the
+        # program at MAX_PROGRAM_ELEMS (16 elements a thread at 16 warps)
+        ge = math.prod(sector.values())
+        blocks = blocks_for(sector)
+        for n in looped:
+            inner = n.loops[-1]
+            low = max(n.floor, inp.floors.get(inner, 1))
+            while (
+                blocks[inner] // 2 >= low
+                and ge * n.tile * math.prod(blocks[p] for p in n.loops)
+                > MAX_PROGRAM_ELEMS
+            ):
+                blocks[inner] //= 2
+        out.append(config(sector, blocks))
     # num_warps as an axis for a small-work step (<= 4096 elements per
     # program): 1 / 2 / 4 warps, what torchao autotunes for its dim1 kernel
     ge = math.prod(primary_g.values())
