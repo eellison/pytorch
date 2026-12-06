@@ -65,7 +65,7 @@ class _Stmt:
         )
         store = isinstance(node, ast.Expr) and _is_call(node.value, "tl", "store")
         self.halvable = plain or store
-        if plain or isinstance(node, ast.AnnAssign):
+        if self.halvable or isinstance(node, ast.AnnAssign):
             self.binds = OrderedSet([n.id for n in targets])
             self.reads = OrderedSet(
                 [
@@ -92,13 +92,15 @@ def _collect(body: list[ast.stmt], out: list[ast.stmt], heads: list[ast.For]) ->
 
 
 def split_lanes(
-    lines: list[str], prefix: str, block: int, axis: int
+    lines: list[str], prefix: str, block: int, axis: int, true_masks: tuple[str, ...]
 ) -> tuple[list[list[str]], int] | None:
     """The body `lines` with the `prefix` tree (padded to `block` lanes on
     tensor axis `axis`) in named halves: the replacement of each line (a
     statement's lines are replaced at its first) and the number of lane
-    reduces that now combine the halves. None when some statement along the
-    tree is not one this knows how to halve; the caller keeps its text."""
+    reduces that now combine the halves. A half's mask conjunctions leave out
+    `true_masks` (masks the caller knows are all true). None when some
+    statement along the tree is not one this knows how to halve; the caller
+    keeps its text."""
     halves = block // LANES
     token, index = f"{prefix.upper()}BLOCK", f"{prefix}index"
     text = "\n".join(lines)
@@ -206,6 +208,22 @@ def split_lanes(
             if is_index and i and isinstance(node, ast.Assign):
                 v = node.value
                 edits.append((v.lineno, v.col_offset, v.col_offset, f"{LANES * i} + "))
+            for n in ast.walk(node) if i is not None else ():
+                if not isinstance(n, ast.BinOp) or not isinstance(n.op, ast.BitAnd):
+                    continue
+                a, b = n.left, n.right
+                if isinstance(b, ast.Name) and b.id in true_masks:
+                    cut = (a.end_lineno, a.end_col_offset, b.end_col_offset)
+                elif isinstance(a, ast.Name) and a.id in true_masks:
+                    cut = (a.lineno, a.col_offset, b.col_offset)
+                else:
+                    continue
+                line, lo, hi = cut
+                if line != b.lineno or lo is None or hi is None:
+                    continue
+                gap = seg[line - node.lineno][a.end_col_offset : b.col_offset]
+                if gap == " & ":
+                    edits.append((line, lo, hi, ""))
             res = list(seg)
             for line, lo, hi, new in sorted(edits, reverse=True):
                 at = line - node.lineno

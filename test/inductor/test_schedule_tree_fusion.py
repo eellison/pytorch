@@ -542,6 +542,7 @@ class TestScheduleTreeFusion(TestCase):
         if not halved:
             self.assertEqual(index, [("", "tl.arange(0, R0_BLOCK)[None, :]")])
             self.assertTrue(all(re.fullmatch(r"\w+", v) for v in lane_sums), lane_sums)
+            self.assertIn("r0_mask & xmask", src)
             return
         want = [
             ("_0", "tl.arange(0, 32)[None, :]"),
@@ -552,6 +553,9 @@ class TestScheduleTreeFusion(TestCase):
             all(re.fullmatch(r"(\w+)_0 \+ \1_1", v) for v in lane_sums), lane_sums
         )
         self.assertNotIn("tl.arange(0, R0_BLOCK)", src)
+        # the scalar grid's mask is all true: a half's masks leave it out
+        self.assertRegex(src, r"tl\.load\(.*, r0_mask_0( & r1_mask)?, ")
+        self.assertNotRegex(src, r"r0_mask_\d[^,\n]*& xmask")
         # n looped (19ff): the halves' welford states combined, then one reduce
         combine = r"welford_combine\((\w+)_0, (\w+)_0, (\w+)_0, \1_1, \2_1, \3_1\)"
         self.assertEqual(bool(re.search(combine, src)), n == 128)
@@ -12263,8 +12267,8 @@ class TestSplitTile(TestCase):
         "tl.store(out_ptr0 + (x0), tmp1, xmask)",
     ]
 
-    def _split(self, lines, block=64):
-        res = split_tile.split_lanes(lines, "r0_", block, 1)
+    def _split(self, lines, block=64, true_masks=()):
+        res = split_tile.split_lanes(lines, "r0_", block, 1, true_masks)
         return res and ([ln for group in res[0] for ln in group], res[1])
 
     def test_halves_and_one_lane_reduce(self):
@@ -12293,6 +12297,25 @@ class TestSplitTile(TestCase):
         self.assertIn(
             "tmp1 = tl.sum(_acc_0 + _acc_1 + _acc_2 + _acc_3, 1)[:, None]", four
         )
+
+    def test_a_half_leaves_out_masks_that_are_all_true(self):
+        lines = self.BODY[:2] + [
+            "tmp0 = tl.load(in_ptr0 + (r0_index), r0_mask & r1_mask & xmask, other=0.0)",
+            "tmp1 = tl.where(xmask & r0_mask, tmp0, 0)",
+            "tmp2 = tl.where(r0_mask & (xmask), tmp1, 0)",
+            "tl.store(out_ptr0 + (x0), tl.sum(tmp2, 1), r1_mask & xmask)",
+        ]
+        want = [
+            "tmp0_0 = tl.load(in_ptr0 + (r0_index_0), r0_mask_0 & r1_mask, other=0.0)",
+            "tmp1_0 = tl.where(r0_mask_0, tmp0_0, 0)",
+            "tmp2_0 = tl.where(r0_mask_0 & (xmask), tmp1_0, 0)",
+            "tl.store(out_ptr0 + (x0), tl.sum(tmp2_0 + tmp2_1, 1), r1_mask & xmask)",
+        ]
+        text, reduces = self._split(lines, true_masks=("xmask",))
+        # half 0 of each statement, then the store (not a half: mask kept)
+        self.assertEqual((text[4::2], reduces), (want, 1))
+        kept = self._split(lines)[0]
+        self.assertIn(want[0].replace("r1_mask", "r1_mask & xmask"), kept)
 
     def test_welford_states_are_combined_before_the_reduce(self):
         lines = self.BODY[:2] + [

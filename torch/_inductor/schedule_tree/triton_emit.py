@@ -966,7 +966,9 @@ class Emitter:
             return
         lines = [li() if isinstance(li, DeferredLineBase) else li for li in code._lines]
         text = [t for li in lines if isinstance(li, str) for t in li.split("\n")]
-        res = split_lanes(text, d.name, block, last)
+        # a scalar grid dim's mask is all true (its block is the constant 1)
+        true = [self.tree_of[g].mask_name() for g in p.grid_dims if k.axis[g] is None]
+        res = split_lanes(text, d.name, block, last, tuple(true))
         if res is None or res[1] != len(reduces):
             return
         halved = iter(res[0])
