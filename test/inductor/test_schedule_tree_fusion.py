@@ -5148,6 +5148,46 @@ class TestScheduleTreeFusion(TestCase):
         # the saving bound cannot reach a 10x margin: pruned before planning
         self.assertTrue(declined and "saving bound" in declined[0], declined)
 
+    def test_guard_latency_under_kernel_floor(self):
+        # a kernel whose round trips and bytes are both under the kernel floor
+        # (2.1 us) is priced at the floor either way: 1.8 us of round trips
+        # against 1.2 us of bytes is not a latency failure. Above the floor
+        # the guard is unchanged: 6 us of round trips against 1 us of bytes
+        # fails, and so does 2.4 us against 1.6 us
+        dev = cost.Device(132, 60 * 2**20)
+
+        def us(nbytes):
+            return nbytes / dev.k.bandwidth * 1e6
+
+        def kernel(programs, traffic_us):
+            nbytes = int(traffic_us * 1e-6 * dev.k.bandwidth)
+            return cost.KernelCost(
+                "k",
+                {"x": (nbytes // 2, 1.0)},
+                {"y": (nbytes // 2, 1.0)},
+                programs,
+                numel=nbytes // 8,
+                live=2,
+                realized_tile=1024,
+                realized_warps=4,
+                step_bytes=4096,
+            )
+
+        def latency_failed(k):
+            return any(g.startswith("latency") for g in cost.guards(k, dev))
+
+        self.assertAlmostEqual(us(cost.floor_bytes(dev)), 2.1)
+        under = kernel(158, 1.2)
+        self.assertAlmostEqual(us(cost.latency_bytes(under, dev)), 1.8, places=1)
+        self.assertGreater(us(cost.latency_bytes(under, dev)), cost.MARGIN * 1.2)
+        self.assertFalse(latency_failed(under))
+        starved = kernel(39, 1.0)
+        self.assertAlmostEqual(us(cost.latency_bytes(starved, dev)), 6.0, places=0)
+        self.assertTrue(latency_failed(starved))
+        over = kernel(158, 1.6)
+        self.assertAlmostEqual(us(cost.latency_bytes(over, dev)), 2.4, places=1)
+        self.assertTrue(latency_failed(over))
+
     def test_guard_latency_in_flight(self):
         # Little's law in bytes on hand-built costs: a kernel whose resident
         # programs keep less in flight than the bandwidth-delay product

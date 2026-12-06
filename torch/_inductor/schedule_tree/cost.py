@@ -569,9 +569,13 @@ def guards(k: KernelCost, dev: Device) -> list[str]:
         # occupancy is relative to the sides: named in fusion_decision
         # the round trips may exceed the bandwidth time by the margin, the
         # model's declared error, and no more: T6 fp32's kernel at 1.1x of
-        # its bytes is a measured 1.5x win, T6 bf16's at 2.2x a loss
+        # its bytes is a measured 1.5x win, T6 bf16's at 2.2x a loss. A
+        # kernel whose round trips and bytes are both under the kernel floor
+        # is priced at the floor either way: the ratio of two times it does
+        # not take says nothing
         "latency": (
-            latency_bytes(k, dev) > MARGIN * total_bytes(k, dev),
+            max(latency_bytes(k, dev), total_bytes(k, dev)) > floor_bytes(dev)
+            and latency_bytes(k, dev) > MARGIN * total_bytes(k, dev),
             f"latency ({latency_bytes(k, dev) / 2**20:.0f} MB of round trips over {total_bytes(k, dev) / 2**20:.0f} MB of bytes"
             + (
                 f"; x{starvation(k, dev):.1f} starved: {in_flight_bytes(k, dev) / 2**20:.1f} MB in flight"
