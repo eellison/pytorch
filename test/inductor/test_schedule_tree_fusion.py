@@ -2812,6 +2812,39 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("signature did not parse", arb.why)
         self.assertEqual(timed, [])
 
+    def test_arbiter_times_every_alternative_behind_one_input_set(self):
+        # every sequence the arbiter times (the default's bracket too) is
+        # handed the region's inputs, not its own: the default's intermediate
+        # `t` is in no set, `y` (read by the default only) and the storage `p`
+        # an in-place kernel loads from before storing are in every one
+        L, A, rw = self._fake_launch, fusion.Alternative, "in_ptr0, in_out_ptr1"
+        body = "tl.store(in_out_ptr1 + (x0), tl.load(in_out_ptr1 + (x0)), None)"
+        kw = dict(mutated=["e"], body=body)
+        default = [
+            L("in_ptr0, in_ptr1, out_ptr0", ["x", "y", "t"]),
+            L(rw, ["t", "e"], ["t", "p"], **kw),
+        ]
+        fused = [L(rw, ["x", "e"], ["x", "p"], **kw)]
+        alts = [A("default", default, 0.0), A("fused", fused, 0.0)]
+        handed = []
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            handed.append((len(launches), inputs))
+            return float(len(launches)), 0, False
+
+        with (
+            V.set_graph_handler(self._harness_graph()),
+            inductor_config.patch({"triton.schedule_tree_arbiter": True}),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            arb = fusion.arbitrate(self._FakeSched(), alts)
+        self.assertEqual(arb.chosen.name, "fused")
+        self.assertEqual([n for n, _ in handed], [2, 1, 2])
+        for _, inputs in handed:
+            self.assertIs(inputs, handed[0][1])
+        spans = {k: v for k, (_, v) in handed[0][1].items()}
+        self.assertEqual(spans, dict.fromkeys("pxy", [fusion._WHOLE]))
+
     @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
     def test_arbiter_produce_keeps_every_bit(self):
         # `produce` writes the region's inputs in place through a byte view of
