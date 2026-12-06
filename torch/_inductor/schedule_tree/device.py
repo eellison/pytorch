@@ -30,7 +30,8 @@ class DeviceConstants:
     t_cta_seconds: tuple[
         tuple[int, float], ...
     ]  # (warps, seconds an SM retires a CTA in)
-    finalize_seconds: float  # the eager per-output finalize
+    finalize_seconds: float  # the eager finalize's fixed time per output
+    finalize_bandwidth: float  # bytes per second the eager finalize reads partials at
     l2_reread: float  # the in-kernel L2-resident re-read rate over the DRAM rate
     l2_fraction: (
         float  # the share of L2 an in-kernel re-read footprint stays resident in
@@ -99,11 +100,21 @@ H100 = DeviceConstants(
     # 1-4 warps, 105 at 8, 213 at 16 (the mean_sum body itself 81-83; the
     # production kernel implies 111: the table is a lower bound)
     t_cta_seconds=((4, 80e-9), (8, 105e-9), (16, 213e-9)),
-    # today's eager per-output finalize (the wrapper's view().sum(dim=0), aten's
-    # reduce_kernel): a fixed cost whatever the partials' size, 6.1 us at 196 KB
-    # and 7.5 us at 6 MB on an H100 (probe2, kineto); MO2 makes it a kernel of
-    # its own and retires this
-    finalize_seconds=6.0e-6,
+    # today's eager finalize (the wrapper's ws.view(parts, row).sum(dim=0) per
+    # output, aten's reduce_kernel, and a cast for a half output), measured in
+    # situ: the region less the same region with the finalize lines removed,
+    # both in one chained CUDA-graph replay set, every split rung of the dev
+    # rows (st-astra/DEVICE_CONSTANTS.md; h100c, 75 points, workspaces 17 KB to
+    # 46 MB). Least squares: 10.07 us per output + 1.498 us per MiB of
+    # workspace, |residual| 3.5 us at p50 and 10.4 at p90 (alone the same
+    # lines take 7.74 us + 1.172 us/MiB). The time is not a line in every
+    # shape: aten sums up to 255 values per thread in one block before it
+    # splits a column over blocks, and the shapes just under that sit 15 to
+    # 26 us above the line; a lane form's 90 to 300 MB workspace reads at 0.6
+    # to 1.8 us/MiB. MO2 makes the finalize a kernel of its own and retires
+    # both
+    finalize_seconds=10.1e-6,
+    finalize_bandwidth=0.70e12,
     # an L2-resident re-read costs bytes / l2_reread; a footprint is resident up to
     # l2_fraction of the device's L2 (the window of traffic since the touch for the
     # sides' credit, the capacity for an in-kernel re-read). Measured by
@@ -138,5 +149,10 @@ H100 = DeviceConstants(
     store_completed_bytes=8 * 2**20,
 )
 
-# every field is H100's value: none is measured on a B200 by H100's method yet
-B200 = dataclasses.replace(H100, name="B200")
+# the eager finalize is measured on a B200 by H100's method (b200st GPU 4,
+# the 1845 MHz clock level; 70 points: 12.51 us per output + 1.538 us/MiB,
+# |residual| 5.5 us at p50, 14.2 at p90); every other field is H100's value,
+# not measured on a B200 by H100's method yet
+B200 = dataclasses.replace(
+    H100, name="B200", finalize_seconds=12.5e-6, finalize_bandwidth=0.68e12
+)

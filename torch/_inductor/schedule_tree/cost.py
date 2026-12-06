@@ -220,6 +220,11 @@ class KernelCost:
     # bytes of a partial element: the workspace's dtype (the member's own
     # buffer's in the node form), the mean over the partials' elements
     partial_width: float = 4.0
+    # the same in the members' own dtypes: the node form's partial
+    member_width: float = 4.0
+    # each partial's share of the partials' bytes in the members' dtypes (the
+    # node form's finalize kernels each read their own)
+    member_shares: tuple[float, ...] = ()
     # buf -> sectors per sector's worth before the completed-store discount
     # (the check reads these against the compiled layout)
     raw_amps: dict[str, float] = dataclasses.field(default_factory=dict)
@@ -272,6 +277,17 @@ class KernelCost:
     def with_chunk(self, k: int) -> KernelCost:
         programs = max(1, -(-self.rows // k))
         return dataclasses.replace(self, programs=programs, chunk=k)
+
+    def node_form(self) -> KernelCost:
+        """A chunked kernel's wrapper form as its node form (MO2): each
+        eager finalize a kernel over a partial in its member's dtype."""
+        return dataclasses.replace(
+            self,
+            finalizes=0,
+            finalize_out_bytes=0,
+            finalize_launches=self.finalizes,
+            partial_width=self.member_width,
+        )
 
 
 def saving_bound(
@@ -636,7 +652,18 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     reread, dram_phases = reread_cost(cand, dev)
     where = "on chip" if dram_phases == 1 else "from DRAM"
     saved = bytes_base - nbytes + launches * launch_bytes(dev)
-    added = 2 * cand.partial_bytes + cand.finalize_out_bytes
+    # the partials: the programs write them at the stream's rate; the eager
+    # finalize reads them back at its own measured rate, the node form's
+    # second stages at the stream's, each a kernel over its own partial (one
+    # shape, the members' dtypes) and not under a kernel's floor
+    read_back = float(cand.partial_bytes)
+    if cand.finalizes:
+        read_back = dev.bytes_of(cand.partial_bytes / dev.k.finalize_bandwidth)
+    elif n := cand.finalize_launches:
+        shares = cand.member_shares if len(cand.member_shares) == n else (1 / n,) * n
+        read_back = sum(max(cand.partial_bytes * s, floor_bytes(dev)) for s in shares)
+    partials = cand.partial_bytes + read_back
+    added = partials + cand.finalize_out_bytes
     added += dev.bytes_of(cand.finalizes * dev.k.finalize_seconds)
     # the issue beyond the sides is per lane, masked lanes included
     added += dev.bytes_of(cand.issue) / max(cand.fill, 1e-6)
@@ -647,7 +674,7 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
         + (f", re-reads {reread / 2**20:.1f} MB {where}" if reread else "")
         + f"), {cand.programs} programs"
         + (
-            f", chunk {cand.chunk}, partials {2 * cand.partial_bytes / 2**20:.1f} MB"
+            f", chunk {cand.chunk}, partials {partials / 2**20:.1f} MB"
             if cand.chunk
             else ""
         )
@@ -1023,7 +1050,8 @@ def kernel_costs(
     # grid atom is one), less the node form's chunk index, whose slot is the
     # chunk; the lane spelling has a row per lane along the grid-reduced
     # atoms, fixed by the structure and not by a config's blocks
-    cols = partial_elems = partial_nbytes = 0
+    cols = partial_elems = partial_nbytes = member_nbytes = out_bytes = 0
+    member_sizes = []
     for m in members:
         if not m.grid_reduced:
             continue
@@ -1044,7 +1072,15 @@ def kernel_costs(
             partial_elems += slots * row
             itemsize = (dtype if node else partial_dtype(dtype)).itemsize
             partial_nbytes += max(slots, 1) * row * itemsize
+            member_sizes.append(max(slots, 1) * row * dtype.itemsize)
+            member_nbytes += member_sizes[-1]
+            # an eager finalize writes its reduce's output, one row in the
+            # workspace's element (the member's buffer keeps the layout of
+            # the split the plan absorbed, [its parts, row]); the node
+            # form's second stages are priced as kernels
+            out_bytes += 0 if node else row * itemsize
     partial_width = partial_nbytes / (partial_elems or cols) if cols else 4.0
+    member_width = member_nbytes / (partial_elems or cols) if cols else 4.0
 
     # the primary the terms read: the generator's first candidate, the head
     # of the autotune list the kernel is emitted with (_emitted_configs). The
@@ -1470,15 +1506,6 @@ def kernel_costs(
             if store and covered and numel * itemsize <= dev.k.store_completed_bytes:
                 amp = 1 + (amp - 1) * dev.k.store_sector_completed
             (stores if store else loads)[buf] = (int(nbytes), amp)
-        out_bytes = sum(
-            hint(V.graph.get_numel(b)) * V.graph.get_dtype(b).itemsize
-            for b in partial_bufs
-        )
-        if node:
-            # the node form's finalizes are Inductor's second stages: priced
-            # as one launch per partial and the partials read back
-            # (2 x partial_bytes)
-            out_bytes = 0
         n_red = sum(1 for m in members if m.is_reduction)
         # a persistent kernel loads its elements once; the looped generalized
         # one passes over them once per reduction level
@@ -1625,6 +1652,10 @@ def kernel_costs(
             reread_bytes=reread,
             partial_elems=partial_elems,
             partial_width=partial_width,
+            member_width=member_width,
+            member_shares=tuple(
+                n / member_nbytes for n in member_sizes if member_nbytes
+            ),
             unlisted=unlisted,
         )
         if os.environ.get("ST_COST_DEBUG"):
