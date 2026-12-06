@@ -88,7 +88,7 @@ from .triton_emit import Emitter, TreeComboKernel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from ..codegen.triton import TritonScheduling
     from .cost import Decision, KernelCost
@@ -2016,6 +2016,10 @@ class Launch:
     # would (a split reduction's finalize of its partials): `{buffer}`
     # names an argument of the sequence and is rendered as its slot
     after: list[str] = dataclasses.field(default_factory=list)
+    # the buffers the after-statements make, each with the local that holds
+    # it: the wrapper binds the buffer's name to that tensor, so a later
+    # kernel of the sequence that names the buffer's storage receives it
+    makes: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -2182,7 +2186,7 @@ def _sequence_key(
     from ..codecache import code_hash
 
     text = "\n".join(
-        f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}|{';'.join(l.after)}"
+        f"{l.src}|{','.join(map(str, l.args))}|{','.join(l.extra)}|{';'.join(l.after)}|{sorted(l.makes.items())}"
         for l in launches
     )
     # a time is of a sequence behind its region's inputs: the same sequence
@@ -2352,6 +2356,20 @@ def _sequence_slots(launches: list[Launch], device: torch.device) -> _Slots:
                 slots.defs.append(
                     f"a{slots.base_of[key]}.as_strided({size}, {stride}, {offset})"
                 )
+    for i, l in enumerate(launches):
+        for buf in l.makes:
+            # the made tensor replaces the one of buf's storage from here on:
+            # a view made in get_args, or an earlier kernel, has the old one
+            views = [
+                n for n, (key, v) in slots.where.items() if key == buf and v is not None
+            ]
+            early = [
+                n for e in launches[:i] for n in e.args if slots.where[n][0] == buf
+            ]
+            if buf in told or views or early:
+                raise NotImplementedError(
+                    f"arbiter: the finalize's {buf} is not a storage of its own made before its readers ({told.get(buf)}, views {views}, earlier {early})"
+                )
     return slots
 
 
@@ -2456,6 +2474,9 @@ def _sequence_inputs(
             for _, field, _, _ in string.Formatter().parse(stmt):
                 if field in slots.where:
                     read(field)
+        for buf in l.makes:
+            written.setdefault(buf, []).append(_WHOLE)
+            written_views.append((buf, None))
     return {key: _merged(spans) for key, spans in inputs.items()}
 
 
@@ -2533,6 +2554,7 @@ def _sequence_source(
     # sequence does not name is allocated, so `produce` is the same write
     # whichever alternative runs behind it
     produced: list[tuple[int, int, int]] = []
+    named = dict(alloc.base_of)  # the storages this sequence's kernels name
     for key, (value, spans) in inputs.items():
         if key not in alloc.base_of:
             alloc.base_of[key] = len(defs)
@@ -2585,6 +2607,12 @@ def _sequence_source(
         body.append(f"        triton_{i}.run({', '.join(call_args)}, stream=stream)")
         for stmt in l.after:
             body.append(f"        {stmt.format_map(_SlotNames(slots))}")
+        # as the wrapper's `buf = <reduce>`: no copy, the name is rebound
+        body += [
+            f"        args[{named[b]}] = {local}"
+            for b, local in l.makes.items()
+            if b in named
+        ]
     return "\n".join(head + body) + "\n"
 
 
@@ -3462,52 +3490,31 @@ def _inductor_launch(scheduler: Scheduler, node: BaseSchedulerNode) -> Launch:
         metrics.generated_kernel_count = count
 
 
-def _finalize_statements(plan: Plan) -> list[str] | None:
-    """The wrapper's finalize of a plan's partials as eager statements for
-    the arbiter's sequence (triton_emit.finalize_partials' spelling: the
-    workspace slab viewed [parts, numel] and reduced over dim 0, cast to
-    the output's dtype), each `{buffer}` an argument of the kernel; None
-    when a partial cannot be spelled (its workspace is not an argument, a
-    reduction without a finalize op), the candidate staying excluded."""
+def _finalize_statements(plan: Plan) -> dict[str, str] | None:
+    """The wrapper's finalize of a plan's partials for the arbiter's
+    sequence: per output buffer, the expression the wrapper binds it to
+    (triton_emit.partial_reduces, the wrapper's own spelling at hint
+    sizes), `{buffer}` the workspace, an argument of the kernel; None when
+    a partial cannot be spelled (its workspace is not an argument, a
+    reduction without a finalize op, an output written through a view with
+    a copy_ of its own), the candidate staying excluded."""
     from .structure import FINALIZE_OPS
 
     emitter = plan.emitter
     if emitter is None:
         return None
-    partials = emitter.p.partials
-    for part in partials.values():
+    for part in emitter.p.partials.values():
         if part.rtype not in FINALIZE_OPS or part.ws not in emitter.workspace:
             return None
-    if not partials:
-        return []
     hint = V.graph.sizevars.optimization_hint
     args = OrderedSet(emitter.k.args.python_argdefs()[1])
-    out: list[str] = []
-    for i, (buf, part) in enumerate(partials.items()):
-        if buf in V.graph.removed_buffers:
-            continue
-        op = FINALIZE_OPS[part.rtype]
-        buffer = V.graph.try_get_buffer(buf)
-        if buffer is not None and isinstance(
-            buffer.get_output_spec(), ir.NonOwningLayout
-        ):
-            # the wrapper writes through a view of another buffer with a
-            # copy_ kernel of its own after the reduce: not spelled here
+    out: dict[str, str] = {}
+    for part, reduced, through_view in emitter.partial_reduces(
+        lambda x: str(hint(x)), "{{{}}}".format
+    ):
+        if through_view or emitter.workspace[part.ws][1] not in args:
             return None
-        _, outer, off = emitter.workspace[part.ws]
-        if outer not in args:
-            return None
-        parts, numel = (hint(x) for x in part.ws.shape)
-        if part.ws in emitter.ws_bytes:
-            boff, nbytes = (hint(x) for x in emitter.ws_bytes[part.ws])
-            slab = f"{{{outer}}}[{boff}:{boff + nbytes}].view({part.ws.dtype})"
-        else:
-            lo = hint(off)
-            slab = f"{{{outer}}}[{lo}:{lo + parts * numel}]"
-        stmt = f"_fin{i} = {slab}.view({parts}, {numel}).{op}(dim=0)"
-        if part.dtype != part.ws.dtype:
-            stmt += f".to({part.dtype})"
-        out.append(stmt)
+        out[part.buf] = reduced
     return out
 
 
@@ -3516,14 +3523,17 @@ def _plan_launch(plan: Plan, device: torch.device) -> Launch:
     with the wrapper's finalize of its partials as after-statements."""
     if plan.emitter is None:
         raise AssertionError("arbiter: a plan without its emission")
-    after = _finalize_statements(plan)
-    if after is None:
+    made = _finalize_statements(plan)
+    if made is None:
         raise NotImplementedError(
             "arbiter: the plan carries finalize work the sequence cannot spell"
         )
     with V.graph.set_current_device(device):
         launch = _launch_of(plan.emitter.k, plan.src, device)
-        launch.after = after
+        launch.makes = {buf: f"_fin{i}" for i, buf in enumerate(made)}
+        launch.after = [
+            f"_fin{i} = {reduced}" for i, reduced in enumerate(made.values())
+        ]
         return launch
 
 
@@ -3545,6 +3555,31 @@ class Sides:
                 l for n in self.nodes for l in _incumbent_launches(self.scheduler, n)
             ]
         return self._launches
+
+
+def _containers(
+    scheduler: Scheduler, finalizes: Iterable[SchedulerNode]
+) -> list[BaseSchedulerNode]:
+    """The nodes the regular fuser put the finalizes in, each once."""
+    return list(
+        dict.fromkeys(scheduler.name_to_fused_node[f.get_name()] for f in finalizes)
+    )
+
+
+def _residual_launches(
+    scheduler: Scheduler,
+    finalizes: Iterable[SchedulerNode],
+    absorbed: list[SchedulerNode],
+) -> list[Launch]:
+    """What ships after a tree kernel that absorbs some of a pair's pending
+    finalizes: each finalize's container as Inductor emits it, without the
+    absorbed ones (`_without`, the take's own drop). The kernel fused with
+    an absorbed finalize outlives it and reads what the wrapper's finalize
+    made (Launch.makes)."""
+    rests = [
+        _without(scheduler, c, absorbed) for c in _containers(scheduler, finalizes)
+    ]
+    return [_inductor_launch(scheduler, r) for r in rests if r is not None]
 
 
 def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
@@ -3596,6 +3631,9 @@ def fusion_alternatives(
         s.node.get_reduction_type() if s.is_reduction() else None for s in snodes
     )
     record_all = _record_all()
+    # the wrapper form absorbs every pending finalize: what is left of their
+    # containers, emitted once for all candidates
+    residual: list[Launch] | None = None
     dev = cost.device_constants(device)
     symbolic = any(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
@@ -3653,13 +3691,13 @@ def fusion_alternatives(
             if plan is not None:
                 node_why = None
                 try:
-                    finalizes = [pending[by[n]] for n in cand.group]
-                    launches = [_plan_launch(plan, device)] + [
-                        _inductor_launch(
-                            scheduler, scheduler.name_to_fused_node[f.get_name()]
-                        )
-                        for f in finalizes
+                    kept = [pending[by[n]] for n in cand.group]
+                    absorbed = [
+                        f for f in pending.values() if all(f is not k for k in kept)
                     ]
+                    launches = [_plan_launch(plan, device)] + _residual_launches(
+                        scheduler, pending.values(), absorbed
+                    )
                     # the summary inside the attempt: the re-split partials'
                     # sizes, which undo() restores (Astra a_dataset.txt)
                     node_summary = (
@@ -3716,10 +3754,14 @@ def fusion_alternatives(
             plan.estimate = f"wrapper form: {d.text}"
         try:
             launch = _plan_launch(plan, device)
+            if residual is None:
+                finalizes = list((pending or {}).values())
+                residual = _residual_launches(scheduler, finalizes, finalizes)
         except NotImplementedError as e:
             # the wrapper reduces its partials after the kernel in a form the
             # sequence cannot spell (no finalize op, a workspace that is not
-            # an argument, a destination written through a view): excluded
+            # an argument, a destination written through a view), or what
+            # it leaves of a finalize's container is no Triton kernel: excluded
             why = str(e)
             whys.append(f"{cand}: {why}")
             record_disposition("excluded", str(cand), why)
@@ -3727,13 +3769,14 @@ def fusion_alternatives(
         alts.append(
             Alternative(
                 str(cand),
-                [launch],
+                [launch] + residual,
                 -d.net if form == "mo2" else predicted,
                 ("wrapper", cand, rz, plan),
                 verdict,
                 dict(
                     describe,
                     form="wrapper",
+                    residual=len(residual),
                     kernel=plan.kernel.show(),
                     moves=list(plan.kernel.moves),
                     summary=_plan_summary(plan, rz, kc) if record_all else None,
@@ -4430,8 +4473,9 @@ def _try_fuse(
 
     why = ""
     if pending:
-        containers = [scheduler.name_to_fused_node[f.get_name()] for _, f in pending]
-        sides = Sides(scheduler, [a, b] + containers)
+        sides = Sides(
+            scheduler, [a, b] + _containers(scheduler, (f for _, f in pending))
+        )
         if config.triton.schedule_tree_arbiter:
             try:
                 sides.launches()  # Inductor's kernels, before the bodies change
@@ -4486,6 +4530,20 @@ def _try_fuse(
     return plan, absorbed
 
 
+def _without(
+    scheduler: Scheduler, container: BaseSchedulerNode, absorbed: list[SchedulerNode]
+) -> BaseSchedulerNode | None:
+    """A container without the finalizes a take absorbs (None: nothing is
+    left). The take's drop and the arbiter's sequence both come here, so
+    the residual kernel that is timed is the one that ships."""
+    rest = [s for s in container.get_nodes() if all(s is not f for f in absorbed)]
+    if len(rest) == len(container.get_nodes()):
+        return container
+    if not rest:
+        return None
+    return rest[0] if len(rest) == 1 else FusedSchedulerNode(scheduler, rest)
+
+
 def _drop_from_container(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode], f: SchedulerNode
 ) -> list[BaseSchedulerNode]:
@@ -4493,11 +4551,10 @@ def _drop_from_container(
     fuser had fused it with stays, as a smaller node."""
     container = scheduler.name_to_fused_node[f.get_name()]
     i = nodes.index(container)
-    rest = [s for s in container.get_nodes() if s is not f]
-    if not rest:
+    node = _without(scheduler, container, [f])
+    if node is None:
         return nodes[:i] + nodes[i + 1 :]
-    node = rest[0] if len(rest) == 1 else FusedSchedulerNode(scheduler, rest)
-    for s in rest:
+    for s in node.get_nodes():
         scheduler.name_to_fused_node[s.get_name()] = node
     scheduler.node_to_stream[node] = scheduler.get_node_stream(container)
     scheduler.node_to_mempool[node] = scheduler.node_to_mempool.get(container)

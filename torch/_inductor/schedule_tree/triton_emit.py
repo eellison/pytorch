@@ -85,6 +85,7 @@ from .loopir import (
     materialized,
     Op,
     Param,
+    Partial,
     Program,
     ranges,
     reads,
@@ -123,7 +124,7 @@ def _triton_has_item() -> bool:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from .realization import Realization
 
@@ -1155,7 +1156,25 @@ class Emitter:
         """The cross-program half of a split reduction: reduce the per-program
         partials in the wrapper (as the mix-order path does)."""
         wrapper = V.graph.wrapper_code
-        sv = wrapper.codegen_python_sizevar
+        for part, reduced, through_view in self.partial_reduces(
+            wrapper.codegen_python_sizevar
+        ):
+            if through_view:
+                # a view into another buffer's storage (a cat destination):
+                # write through it; copy_ converts from the workspace dtype
+                wrapper.codegen_allocation(V.graph.get_buffer(part.buf))
+                wrapper.writeline(f"{part.buf}.copy_({reduced})")
+                continue
+            wrapper.writeline(f"{part.buf} = {reduced}")
+            wrapper.allocated.add(part.buf)
+
+    def partial_reduces(
+        self, sv: Callable[[sympy.Expr], str], ws: Callable[[str], str] = str
+    ) -> Iterator[tuple[Partial, str, bool]]:
+        """Each live partial with the expression that reduces it and whether
+        its output is a view written with copy_. `sv` spells a size and `ws`
+        the workspace's name: the wrapper's, or the arbiter's sequence's
+        (fusion._finalize_statements), which times this same expression."""
         # one reduce per partial, spelled as the mix-order planner spells it
         # (a pooled `.view(n, S, R).op(dim=1)` is a different ATen reduce
         # configuration and need not be bitwise equal)
@@ -1169,9 +1188,7 @@ class Emitter:
             if part.ws in self.ws_bytes:
                 # the pooled byte workspace: the partial's bytes as its dtype
                 boff, nbytes = self.ws_bytes[part.ws]
-                slab = (
-                    f"{outer}[{sv(boff)} : {sv(boff + nbytes)}].view({part.ws.dtype})"
-                )
+                slab = f"{ws(outer)}[{sv(boff)} : {sv(boff + nbytes)}].view({part.ws.dtype})"
             else:
                 nth = V.graph.sizevars.simplify(off / size)
                 if nth.is_Integer:
@@ -1179,7 +1196,7 @@ class Emitter:
                     hi = f"({nth} + 1) * ({parts}) * ({numel})"
                 else:
                     lo, hi = sv(off), sv(off + size)
-                slab = f"{outer}[{lo} : {hi}]"
+                slab = f"{ws(outer)}[{lo} : {hi}]"
             reduced = f"{slab}.view({parts}, {numel}).{op}(dim=0)"
             buffer = V.graph.get_buffer(part.buf)
             if not isinstance(buffer, ir.Buffer):
@@ -1187,20 +1204,15 @@ class Emitter:
             shape = [sv(s) for s in buffer.get_layout().size]
             reduced += f".view([{', '.join(shape)}])"
             spec = buffer.get_output_spec()
-            if isinstance(spec, ir.NonOwningLayout):
-                # a view into another buffer's storage (a cat destination):
-                # write through it; copy_ converts from the workspace dtype
-                wrapper.codegen_allocation(buffer)
-                wrapper.writeline(f"{part.buf}.copy_({reduced})")
-                continue
-            if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
-                raise NotImplementedError(
-                    f"schedule_tree: partial output spec {type(spec).__name__}"
-                )
-            if part.dtype != part.ws.dtype:
-                reduced += f".to({part.dtype})"
-            wrapper.writeline(f"{part.buf} = {reduced}")
-            wrapper.allocated.add(part.buf)
+            through_view = isinstance(spec, ir.NonOwningLayout)
+            if not through_view:
+                if type(spec) not in (ir.FixedLayout, ir.FlexibleLayout):
+                    raise NotImplementedError(
+                        f"schedule_tree: partial output spec {type(spec).__name__}"
+                    )
+                if part.dtype != part.ws.dtype:
+                    reduced += f".to({part.dtype})"
+            yield part, reduced, through_view
 
     # ---------------------------------------------------------------- dims / masks
 
