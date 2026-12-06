@@ -8046,6 +8046,48 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(timing.kernels[0]["config_dict"])
         self.assertEqual(pins[0]["frozen"], timing.kernels[0]["config_dict"])
 
+    @parametrize("first", ("full", "padded"))
+    def test_cost_fill_reads_the_padded_member_on_a_tie(self, first):
+        # bb amax_sum_bf78's [op8, op9, op10]: two members allocate the same
+        # lanes, one over 4 rows and one over 3 padded to 4. fill is the
+        # in-bounds fraction of the widest member's step; where two members
+        # are widest the one with fewer lanes in bounds sets it, whichever
+        # comes first. Here: two softmaxes under one mask, 4 and 3 rows
+        m = torch.randn(4096, device=GPU_TYPE)
+        full = torch.randn(4096, 4, 100, device=GPU_TYPE)
+        padded = torch.randn(4096, 3, 100, device=GPU_TYPE)
+        order = (full, padded) if first == "full" else (padded, full)
+
+        def fn(m, s0, s1):
+            keep = m > 0
+            return [
+                torch.softmax(torch.where(keep[:, None, None], s, -1e4), -1)
+                for s in (s0, s1)
+            ]
+
+        priced = []
+        real_costs = cost.kernel_costs
+
+        def costs(*a):
+            priced.extend(ks := real_costs(*a))
+            return ks
+
+        # the guards and the margin out of the way
+        with mock.patch.object(cost, "kernel_costs", costs):
+            self._decision(
+                fn, (m, *order), "additive", attrs={"GUARDS": (), "MARGIN": 0.0}
+            )
+        tied = []
+        for k in priced:
+            widest = max((t[1] for t in k.member_tiles), default=0)
+            active = OrderedSet([t[2] for t in k.member_tiles if t[1] == widest])
+            if len(active) > 1:
+                tied.append(k)
+                self.assertAlmostEqual(
+                    k.fill, min(active) / widest, places=6, msg=k.member_tiles
+                )
+        self.assertTrue(tied, [k.member_tiles for k in priced])
+
     def test_cost_fill_steps_logs_the_loop_tail(self):
         # sum_281f's pair (a pointwise producer under a column sum over 1152
         # rows, st-integ/agent_space/sumfam/EVIDENCE.md): the fused kernel

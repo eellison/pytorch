@@ -201,6 +201,8 @@ class KernelCost:
     # the realized step's in-bounds fraction (tile quantization): masked
     # lanes move no DRAM bytes but hold registers and issue slots
     fill: float = 1.0
+    # per member: (name, allocated lanes, active lanes) of its own tile
+    member_tiles: tuple[tuple[str, int, int], ...] = ()
     # fill averaged over a program's steps, the loop tail included (sum_281f's
     # 1152 rows over 3 x 512: 0.75 where `fill` reads the first step's 1.0);
     # logged for the candidate dataset, not priced (Dec 5: features, not terms)
@@ -1565,7 +1567,9 @@ def kernel_costs(
         tile = 1
         allocated = 1
         active = 1
+        in_bounds = 1
         busy = 1.0
+        member_tiles = []
         for m in members:
             m_numel = 1
             spans: dict[str, int] = {}  # dim -> the member's elements along it
@@ -1596,9 +1600,15 @@ def kernel_costs(
                     m_alloc *= min(sb, next_power_of_2(max(span, 1)))
             numel = max(numel, m_numel)
             tile = max(tile, m_tile)
+            member_tiles.append((m.name, m_alloc, m_active))
             if m_alloc > allocated:
-                allocated, active, busy = m_alloc, m_active, m_busy
-        fill = active / max(allocated, 1)
+                allocated, active, in_bounds, busy = m_alloc, m_active, m_active, m_busy
+            elif m_alloc == allocated and m_active < in_bounds:
+                # among the widest members the one with fewer lanes in bounds
+                # sets fill, whichever comes first (the step's bytes below
+                # still read the first one)
+                in_bounds, busy = m_active, m_busy
+        fill = in_bounds / max(allocated, 1)
         fill_steps = busy / max(allocated, 1)
         # a step's bytes: each load at the lanes its own address spans in a
         # step (a per-row scalar is one lane), the widest member's active
@@ -1646,6 +1656,7 @@ def kernel_costs(
             raw_amps=raw_amps,
             step_bytes=step_bytes,
             fill=fill,
+            member_tiles=tuple(member_tiles),
             fill_steps=fill_steps,
             reread_footprint=footprint,
             config=dict(cfg),
