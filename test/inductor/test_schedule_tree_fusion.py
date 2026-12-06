@@ -26,7 +26,7 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.source import ConstantSource
 from torch._inductor import metrics
-from torch._inductor.codecache import _load_triton_kernel_from_source
+from torch._inductor.codecache import _load_triton_kernel_from_source, code_hash
 from torch._inductor.schedule_tree import (
     configs,
     cost,
@@ -2784,6 +2784,8 @@ class TestScheduleTreeFusion(TestCase):
         def fin(buf, op):
             return [f"_fin0 = {{{buf}}}[0:64].view(4, 16).{op}(dim=0)"]
 
+        # the key a plain launch had before any of this was part of it
+        self.assertEqual(key(), code_hash(f"{src}|a0,a1|8"))
         self.assertEqual(key(), key(storage=["buf3", "buf7"], views={}, after=[]))
         self.assertNotEqual(
             key(after=fin("buf7", "sum")), key(after=fin("buf7", "max"))
@@ -2801,6 +2803,12 @@ class TestScheduleTreeFusion(TestCase):
             key(storage=["buf3", "buf3"]),
             key(("buf12", "buf40"), storage=["buf12", "buf12"]),
         )
+        # one alias topology under either name of the shared storage, or a
+        # name that is no argument
+        for name in ("buf7", "buf1"):
+            self.assertEqual(key(storage=["buf3", "buf3"]), key(storage=[name, name]))
+        # a storage no other argument is on is no alias
+        self.assertEqual(key(storage=["buf3", "buf1"]), key())
         views = [{"buf7": ([4, 16], [stride, 1], 0)} for stride in (16, 32)]
         based = dict(storage=["buf3", "buf1"])
         self.assertNotEqual(key(**based, views=views[0]), key(**based, views=views[1]))
@@ -2813,6 +2821,44 @@ class TestScheduleTreeFusion(TestCase):
                 views={"buf40": views[0]["buf7"]},
             ),
         )
+
+    def test_row_key_is_one_per_execution(self):
+        # two descriptions of one execution have one key: the views dictionary
+        # filled in either order; and what the harness does outside the timed
+        # launches (mutated, zeroed) is not in it, a size argument's hint is
+        src = "def triton_(in_ptr0, out_ptr0, ks0, xnumel, XBLOCK: tl.constexpr = 64): pass"
+        args, values = (
+            ["buf3", "buf7", "s0"],
+            ["rand_strided([64])", "rand_strided([64])", "64"],
+        )
+
+        def key(values=values, **more):
+            return fusion.row_key([fusion.Launch(src, args, values, ["8"], **more)])
+
+        g3, g7 = ([4, 16], [16, 1], 0), ([4, 16], [32, 1], 0)
+        based = dict(storage=["buf1", "buf2", "s0"])
+        k = key(**based, views={"buf3": g3, "buf7": g7})
+        self.assertEqual(k, key(**based, views={"buf7": g7, "buf3": g3}))
+        self.assertNotEqual(k, key(**based, views={"buf3": g7, "buf7": g3}))
+
+        self.assertEqual(key(), code_hash(f"{src}|a0,a1,a2|8|hints:a2=64"))
+        self.assertNotEqual(key(), key(values[:2] + ["128"]))
+        self.assertEqual(key(), key(["rand_strided([128])"] + values[1:]))
+        self.assertEqual(key(), key(mutated=["buf7"], zeroed=["buf7"]))
+
+        # a consumer on its producer's storage, whichever buffer names it
+        def pair(out, read):
+            produce = fusion.Launch(
+                src, ["buf3", "buf7", "s0"], [], ["8"], ["buf3", out, "s0"]
+            )
+            consume = fusion.Launch(
+                src, ["buf9", "buf8", "s0"], [], ["8"], [read, "buf8", "s0"]
+            )
+            return fusion.row_key([produce, consume])
+
+        for shared in ("buf9", "buf1"):
+            self.assertEqual(pair("buf7", "buf7"), pair(shared, shared))
+        self.assertNotEqual(pair("buf7", "buf7"), pair("buf7", "buf9"))
 
     def test_record_all_times_every_alternative(self):
         # the candidate dataset's collection: record mode with
