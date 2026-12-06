@@ -6356,7 +6356,7 @@ class TestScheduleTreeFusion(TestCase):
         )
         # screened at the wrapper form's price (two eager finalizes) it is
         # inside the margin and declined, no hard guard names it
-        with mock.patch.object(cost.KernelCost, "node_form", lambda self: self):
+        with mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "1"}):
             _, _, fused, declined = self._decision(
                 fn, (), "additive", patch=patch, fullgraph=False
             )
@@ -7069,10 +7069,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("1 finalize kernels", chunked)
         self.assertNotIn("1 finalizes", chunked)
         self.assertEqual(re.search(price, chunked)[0], re.search(price, node)[0])
-        # priced as the wrapper (the routing patched out), the same rung is
+        # priced as the wrapper (the node form switched off), the same rung is
         # under the margin at the measured eager finalize and the region is
         # declined: the constants do not land without the routing
-        with mock.patch.object(cost.KernelCost, "node_form", lambda self: self):
+        with mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "1"}):
             _, _, fused, declined = self._decision(t6_rms_col, args, "additive")
         self.assertEqual(fused, [], [r.estimate for r in fused])
         priced = [m for m in declined if "(chunked 16)" in m]
@@ -7161,14 +7161,16 @@ class TestScheduleTreeFusion(TestCase):
         # rung 32 on its own realization: the wrapper, priced at the screen
         # with its eager finalize (by hand), no finalize kernel
         seen, fused, code, priced, declines = run(32)
-        self.assertEqual(len(seen), 1)
-        self.assertEqual((seen[0].cand.chunk, seen[0].form[0]), (32, "wrapper"))
+        self.assertTrue(seen)
+        for s in seen:
+            self.assertEqual((s.cand.chunk, s.form[0]), (32, "wrapper"))
+            self.assertEqual(s.priced.name, str(s.cand))
         self.assertIn("no chunked grid dim", seen[0].form[1])
-        rows = str(seen[0].realized_as)
-        rung = [(kc, d, dev) for kc, d, dev in priced if kc.name == rows]
-        self.assertTrue(rung)
+        rows = {str(s.cand) for s in seen}
+        rung = [(kc, d, dev) for kc, d, dev in priced if kc.name in rows]
+        self.assertEqual({kc.name for kc, _, _ in rung}, rows)
         for kc, d, dev in rung:
-            self.assertEqual((kc.chunk, kc.finalizes, kc.finalize_launches), (32, 1, 0))
+            self.assertEqual((kc.finalizes, kc.finalize_launches), (1, 0))
             self.assertAlmostEqual(d.added, self._wrapper_added(kc, dev), delta=1)
         # this wrapper does not lower (its partial has no chunk slot): the
         # candidate is declined by name, with no node form attempted
@@ -7177,11 +7179,11 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([kc.name for kc, _, _ in priced if kc.finalize_launches], [])
 
     def test_changed_chunk_wrapper_records_its_realized_price(self):
-        # a wrapper-form take at a chunk other than the one it was realized
+        # a wrapper-form take at a chunk other than the one it was proposed
         # at (the ladder pinned to 32; the wrapper forced as the gate's
-        # control does): the chunk's own realization is priced again and
-        # that decision, not the screen's on the placeholder's kernel, is
-        # the plan's record, beside the eager finalize in the emitted code
+        # control does): the screen prices the chunk's own realization and
+        # that decision is the plan's record, beside the eager finalize in
+        # the emitted code
         args = (
             torch.randn(32768, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
@@ -7207,11 +7209,11 @@ class TestScheduleTreeFusion(TestCase):
         code = "\n".join(codes)
         self.assertIn("ws_ptr", code)
         self.assertEqual(code.count(".sum(dim=0)"), 1)
-        self.assertIn("; wrapper form: ", fused[0].estimate)
-        screen, own = fused[0].estimate.split("; wrapper form: ")
+        screen = fused[0].estimate
+        self.assertNotIn("wrapper form: ", screen)
         self.assertRegex(screen, r" 32\): ok [^|]*1 finalizes")
-        took = [(kc, d, dev) for kc, d, dev in priced if d.text == own]
-        self.assertTrue(took, own)
+        took = [(kc, d, dev) for kc, d, dev in priced if f"ok {d.text}" in screen]
+        self.assertTrue(took, screen)
         for kc, d, dev in took:
             # the kernel realized at 32, not the placeholder's re-chunked
             self.assertRegex(kc.name, r" 32\)$")

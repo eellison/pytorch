@@ -275,21 +275,6 @@ class KernelCost:
         primary pick names none: one element per thread, 1 to 8 warps."""
         return self.realized_warps or max(1, min(8, self.realized_tile // 256))
 
-    def with_chunk(self, k: int) -> KernelCost:
-        programs = max(1, -(-self.rows // k))
-        return dataclasses.replace(self, programs=programs, chunk=k)
-
-    def node_form(self) -> KernelCost:
-        """A chunked kernel's wrapper form as its node form (MO2): each
-        eager finalize a kernel over a partial in its member's dtype."""
-        return dataclasses.replace(
-            self,
-            finalizes=0,
-            finalize_out_bytes=0,
-            finalize_launches=self.finalizes,
-            partial_width=self.member_width,
-        )
-
 
 def saving_bound(
     reads_a: dict[str, int],
