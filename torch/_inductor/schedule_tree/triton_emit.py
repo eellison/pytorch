@@ -962,6 +962,8 @@ class Emitter:
         rtypes = ("sum", "welford_reduce", "welford_combine")
         if not reduces or any(s.rtype not in rtypes for s in reduces):
             return
+        if any(v.dtype == torch.bool for s in reduces for v in values(s.value)):
+            return  # tl.sum widens an int1 operand; the halves' `+` would not
         if any(isinstance(s, (Scan, Sort, LastLane)) for s in stmts):
             return
         lines = [li() if isinstance(li, DeferredLineBase) else li for li in code._lines]

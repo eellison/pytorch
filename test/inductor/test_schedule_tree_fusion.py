@@ -564,6 +564,32 @@ class TestScheduleTreeFusion(TestCase):
         combine = r"welford_combine\((\w+)_0, (\w+)_0, (\w+)_0, \1_1, \2_1, \3_1\)"
         self.assertEqual(bool(re.search(combine, src)), n == 128)
 
+    @parametrize("dtype,halved", [(torch.bool, False), (torch.int64, True)])
+    def test_tile_with_a_bool_lane_sum_keeps_its_text(self, dtype, halved):
+        # tl.sum widens an int1 operand before it adds and the halves' `+`
+        # does not (two true lanes cancel), so a tile with a bool sum along
+        # its lanes is not halved; the int64 count of the same mask is
+        x = torch.randn(32, 960, 7, 7, device=GPU_TYPE, dtype=torch.bfloat16)
+        w, b = torch.randn(960, device=GPU_TYPE), torch.randn(960, device=GPU_TYPE)
+
+        def fn(x, w, b):
+            wv, bv = w.view(1, -1, 1, 1), b.view(1, -1, 1, 1)
+            var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0, keepdim=True)
+            y = (x.float() - mean) * torch.rsqrt(var + 1e-5) * wv + bv
+            y = y.to(torch.bfloat16).float().clamp(0, 6)
+            return y.mean((2, 3)), (x.float() > 2).sum((2, 3), dtype=dtype)
+
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "additive"}):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w, b)
+        self.assertEqual(out[1], fn(x, w, b)[1])
+        fused = [r.kernel_name for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(len(fused), 1, [(r.status, r.why) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        self.assertRegex(src, rf"def {fused[0]}\(")
+        self.assertEqual("r0_index_1 = 32 + tl.arange(0, 32)" in src, halved)
+        self.assertEqual("tl.arange(0, R0_BLOCK)" in src, not halved)
+
     def test_join_undone_when_another_member_reads_the_pair_apart(self):
         # The spatial sum's member has (h, w) as one var of 49; the consumer
         # reads a second input transposed (49*c + w//7 + 7*(w % 7) over its
@@ -12273,6 +12299,8 @@ class TestSplitTile(TestCase):
         "tl.store(out_ptr0 + (x0), tmp1, xmask)",
     ]
 
+    DRAW = "tl.store(out_ptr0 + (x0), tl.rand(seed, r0_index), r0_mask)"
+
     def _split(self, lines, block=64, true_masks=()):
         res = split_tile.split_lanes(lines, "r0_", block, 1, true_masks)
         return res and ([ln for group in res[0] for ln in group], res[1])
@@ -12356,8 +12384,29 @@ class TestSplitTile(TestCase):
                 "RBLOCK: tl.constexpr = R0_BLOCK",
                 "tmp1 = tl.full([RBLOCK], 0, tl.int32)",
             ],
+            # the same through a second constexpr
+            self.BODY[:2]
+            + [
+                "A: tl.constexpr = R0_BLOCK",
+                "B: tl.constexpr = A",
+                "tmp1 = tl.full([B], 0, tl.int32)",
+            ],
+            # the block as a value, not a shape entry
+            self.BODY[:2]
+            + [
+                "tmp0 = tl.full([XBLOCK, R0_BLOCK], R0_BLOCK, tl.float32)",
+                "tmp1 = tl.sum(tmp0, 1)",
+            ],
+            # a statement that rebinds its own lane-reduce operand: half 1
+            # would read half 0's new value
+            self.BODY[:3] + ["_acc = _acc + tl.sum(_acc, 1)[:, None]"],
+            # draws placed by the flat block (four a Philox round)
+            self.BODY[:2] + [self.DRAW.replace("tl.rand", "triton_helpers.rand4x")],
         ):
             self.assertIsNone(self._split(bad), bad)
+        # a draw per element by its own offset is halved
+        half = "tl.store(out_ptr0 + (x0), tl.rand(seed, r0_index_1), r0_mask_1)"
+        self.assertIn(half, self._split(self.BODY[:2] + [self.DRAW])[0])
         # a lane reduce it does not combine is not counted: the emitter holds
         # the count against the IR's reduces over the tree and keeps its text
         amax = self.BODY[:6] + ["tmp1 = triton_helpers.max2(_acc, 1)[:, None]"]

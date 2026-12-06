@@ -27,6 +27,19 @@ def _is_call(n: ast.AST, mod: str, fn: str) -> bool:
     return n.func.attr == fn and isinstance(base, ast.Name) and base.id == mod
 
 
+def _draws_a_block(n: ast.AST) -> bool:
+    """A triton_helpers rand* call: its draws are placed by the flat block
+    (rand4x: four a Philox round over contiguous offsets), not lane by lane."""
+    if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute):
+        return False
+    base = n.func.value
+    return (
+        n.func.attr.startswith("rand")
+        and isinstance(base, ast.Name)
+        and base.id == "triton_helpers"
+    )
+
+
 def _reduces_lanes(n: ast.AST | None, fn: str, nargs: int, axis: int) -> bool:
     """`fn(name, ..., axis)` over `nargs` plain names."""
     if n is None or not _is_call(n, "tl" if fn == "sum" else "triton_helpers", fn):
@@ -136,7 +149,7 @@ def split_lanes(
         if isinstance(s.node, ast.AnnAssign):
             if s.reads & split:
                 return None
-            if token in s.reads:
+            if token in s.reads or s.reads & stale:
                 stale |= s.binds
     for h in heads:
         head = [h.target, h.iter]
@@ -159,6 +172,8 @@ def split_lanes(
         operands = OrderedSet([n.id for n in s.names if id(n) in s.operands])
         if operands & split and not operands <= split:
             return None
+        if operands & split & s.binds:
+            return None  # a later half would read the earlier half's new value
         halved = bool(s.reads & split) or token in s.reads
         if s.binds & split and not halved:
             return None  # an init of a split name from an unsplit value
@@ -166,12 +181,19 @@ def split_lanes(
             continue
         if halved and not s.halvable:
             return None
+        if halved and any(_draws_a_block(n) for n in ast.walk(node)):
+            return None
         end = node.end_lineno
         if end is None:
             raise AssertionError("statement without an end line")
         seg = lines[node.lineno - 1 : end]
         is_index = isinstance(node, ast.Assign) and s.binds == OrderedSet([index])
         arange = [n for n in ast.walk(node) if _is_call(n, "tl", "arange")]
+        # the block is a count only as a shape entry (and the header's bound)
+        counts = [e for n in ast.walk(node) if isinstance(n, ast.List) for e in n.elts]
+        counts += [a for c in arange if isinstance(c, ast.Call) for a in c.args[1:2]]
+        if any(n.id == token and all(n is not c for c in counts) for n in s.names):
+            return None
         if is_index:
             # the tree's header: half i covers lanes [32 * i, 32 * i + 32)
             value = node.value if isinstance(node, ast.Assign) else None
