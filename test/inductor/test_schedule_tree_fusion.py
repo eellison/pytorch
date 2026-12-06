@@ -9074,6 +9074,19 @@ class TestScheduleTreeLegality(TestCase):
         derive_cache_hints(poi, 50 * 2**20)
         self.assertIsNone(lone.eviction)
         prog.body.pop()
+        # a flattened grid of 32 rows x 128 batches whose address uses the
+        # row slot alone: every batch re-reads the 32 rows, not a stream
+        g, b = Dim("g", 128 * 32), Dim("b", 128)
+        t = Param("t", "in", torch.float32, [32, 128])
+        ig, ib = Index("g0", g, 1, 32), Index("b", b)
+        part = Load(t, 128 * ig.sym + ib.sym, None, 0.0, Value(15))
+        body = [Loop(b, body=[part])]
+        rep = Program("u", [g, b], [t], indices=[ig, ib], body=body, grid=[GridDim(g)])
+        derive_cache_hints(rep, 50 * 2**20)
+        self.assertIsNone(part.eviction)
+        ig.length = sympy.Integer(128 * 32)
+        derive_cache_hints(rep, 50 * 2**20)
+        self.assertEqual(part.eviction, "evict_first")
         # a sibling nest's dim the address does not move along (the MLA
         # indexer's weight loads beside the row's second nest): read again
         # along it, evict_last, whether the load sits in a loop or not
