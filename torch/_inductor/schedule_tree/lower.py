@@ -162,12 +162,21 @@ class Leaf:
 
     def exprs(self) -> list[sympy.Expr]:
         out = []
-        for _, _, ixs in self.vars:
+        for v, _, ixs in self.vars:
             expr, stride = sympy.S.Zero, sympy.S.One
             for ix in reversed(ixs):
                 expr, stride = expr + ix.sym * stride, stride * ix.length
+            spec = self.member.partition.get(v)
             for ix in ixs:
-                expr = expr + ix.offset  # a partitioned var's main piece start
+                # a slot's offset is its atom's: it must be this var's own
+                # main piece start or the var's addresses move with another's
+                own = spec.offset if spec is not None and ix is ixs[-1] else 0
+                if ix.offset != own:
+                    raise AssertionError(
+                        f"partition: slot {ix.name} of {self.name}.{v} carries "
+                        f"offset {ix.offset}, the var's main piece starts at {own}"
+                    )
+                expr = expr + ix.offset
             out.append(expr)
         return out
 

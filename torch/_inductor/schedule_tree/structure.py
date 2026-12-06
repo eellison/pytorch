@@ -1075,6 +1075,30 @@ class Member:
         return [self.split_atom[(v, p)] for p, _ in reversed(self.var_splits[v])]
 
 
+def _piece_offset_error(
+    members: list[Member], pieces: dict[str, Partition]
+) -> str | None:
+    """Index.offset moves every member var on a piece's atom, a cut var or
+    not, so a main piece that starts above 0 needs each var on its atom cut
+    by the same spec there (a per-var offset would lift this)."""
+    for m in members:
+        for v in m.var_splits:
+            atoms = m.atoms_of(v)
+            for a in atoms:
+                spec = pieces.get(a)
+                own = m.partition.get(v) if a == atoms[-1] else None
+                offset = max(spec.offset if spec else 0, own.offset if own else 0)
+                if offset and not (
+                    spec and own and (spec.cuts, spec.main) == (own.cuts, own.main)
+                ):
+                    return (
+                        f"partition: {m.name}.{v} on atom {a} is cut "
+                        f"{own or 'nowhere'}, the atom's piece is {spec or 'none'} "
+                        f"(main piece starts at {offset})"
+                    )
+    return None
+
+
 class _UF:
     def __init__(self) -> None:
         self.p: dict[Any, Any] = {}
@@ -1709,6 +1733,7 @@ class Kernel:
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
+        self.error = self.error or _piece_offset_error(self.members, self.pieces)
         writers: dict[str, str] = {}
         for m in self.members:
             for b in m.write_bufs:
