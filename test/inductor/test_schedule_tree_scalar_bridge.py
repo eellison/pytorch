@@ -12,7 +12,11 @@ A reduce result of a rank-1 generalized kernel (one row per program, the row
 its only tile dim) is recorded at its reduced shape, so its Store's pointer is
 as wide as the value: TritonKernel.reduction_resize_and_shape records the
 unreduced shape there, and the store addressed one element through a row of
-identical pointers (var_mean_sum_53c8: 512 stores per output element)."""
+identical pointers (var_mean_sum_53c8: 512 stores per output element). One
+case per reduction kind: sum, prod, amax, amin and any fail without the
+record fix, on the printed pointer and on the compiled one; argmax and argmin
+are controls (an arg reduce's result was always allocated at its reduced
+shape). A row-shaped consumer of the result keeps its lane-by-lane store."""
 
 import os
 import re
@@ -51,35 +55,36 @@ def mbl_ce_bwd_manual(x, a, b):
 
 
 ROW_REDUCES = {
-    "sum": lambda t: t.sum(-1),
+    "sum": lambda t: t.abs().sum(-1),
     "prod": lambda t: (t * 0.01 + 1).prod(-1),
     "amax": lambda t: t.amax(-1),
     "amin": lambda t: t.amin(-1),
-    "argmax": lambda t: t.argmax(-1),
-    "argmin": lambda t: t.argmin(-1),
+    "argmax": lambda t: t.argmax(-1).float(),
+    "argmin": lambda t: t.argmin(-1).float(),
     "any": lambda t: (t > 2.5).any(-1),
 }
-# the row kernel with a cross-row partial per program (the lane spelling),
+# each over the row centered on its mean (abs: that sum would cancel).
+# argmax and argmin are controls: an arg reduce allocates its result at the
+# reduced shape (Emitter.reduce's `out`), so their stores never had the wide
+# pointer. The cast keeps the cross-row partial's dtype the workspace's.
+# The row kernel with a cross-row partial per program (the lane spelling),
 # forced through the decision seam as test_schedule_tree_fusion's
 # SINK_ROW_SEAM: the model's own verdict on it depends on the device
 LANES_SEAM = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "lanes"}
 _PTR_SPLAT = r"(%[\w.]+) = tt\.splat %[\w.]+ : !tt\.ptr<\w+> -> tensor<(\d+)x"
+_TT_STORE = r"tt\.store (%[\w.]+), .* : tensor<(\d+)x!tt\.ptr"
 
 
 @unittest.skipUnless(HAS_CUDA_AND_TRITON, "CUDA and Triton")
 @unittest.skipIf(torch.version.hip, "the 0-d spelling is CUDA only")
 @instantiate_parametrized_tests
 class TestScheduleTreeScalarBridge(TestCase):
-    @parametrize("kind", tuple(ROW_REDUCES))
-    def test_rank1_reduce_result_is_stored_at_its_own_shape(self, kind):
-        def fn(x, w):
-            r = ROW_REDUCES[kind](x * w)
-            return r, r.sum()
-
+    def _lanes_row_kernel(self, fn, x, w, dynamic=False):
+        """fn compiled under the lanes seam: the row kernel's source stores and
+        its compiled stores as (pointer width, width of the splat the pointer
+        is, 0 if it is not one). A pointer that is a splat wider than 1 stores
+        every lane to the same address."""
         cache = tempfile.mkdtemp(prefix="st_rank1_store_")
-        torch.manual_seed(0)
-        x = torch.randn(64, 512, device="cuda")
-        w = torch.rand(512, device="cuda") + 0.5
         ref = fn(x, w)
         torch._dynamo.reset()
         fusion.shadow_log.clear()
@@ -89,9 +94,11 @@ class TestScheduleTreeScalarBridge(TestCase):
             "triton.schedule_tree_shadow_log": True,
         }
         env = {"TRITON_CACHE_DIR": cache, **LANES_SEAM}
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0)
         with unittest.mock.patch.dict(os.environ, env), config.patch(patch):
             out, (code,) = run_and_get_code(torch.compile(fn), x, w)
-        # the row kernel is the decision, rank 1, and it ran
+        # the row kernel is the decision and it ran
         rows = [
             s
             for s in fusion.shadow_log
@@ -100,18 +107,20 @@ class TestScheduleTreeScalarBridge(TestCase):
         ]
         self.assertEqual(len(rows), 1, [(s.status, s.moves) for s in fusion.shadow_log])
         name = rows[0].kernel_name
-        self.assertIn(f"{name}.run(", code)
+        call = re.search(rf"{name}\.run\((.*)\)", code)
+        self.assertIsNotNone(call, code[-2000:])
+        if dynamic:
+            self.assertRegex(call.group(1), r"\bs\d+\b")
+        # rank 1: one row per program, the row its only tile dim
         head = code[: code.find(f"def {name}(")]
-        self.assertIn("'no_x_dim': True", head[head.rfind("@triton_heuristics") :])
-        self.assertEqual(out[0], ref[0], atol=1e-4, rtol=1e-4)
-        self.assertEqual(out[1], ref[1], atol=1e-4, rtol=1e-4)
+        head = head[head.rfind("@triton_heuristics") :]
+        self.assertIn("@triton_heuristics.persistent_reduction(", head)
+        self.assertIn("'no_x_dim': True", head)
+        for o, r in zip(out, ref):
+            self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
         src = code[code.find(f"def {name}(") :]
         src = src[: src.find("''', device_str")]
         stores = re.findall(r"^\s+tl\.store\((.*)\)$", src, re.MULTILINE)
-        self.assertGreaterEqual(len(stores), 2, src[:2000])
-        self.assertEqual([s for s in stores if "broadcast_to" in s], [])
-        # the compiled kernel: no store through a pointer splat over the row
-        # (every lane the same address; Triton splats the value to match)
         from torch._inductor.codecache import PyCodeCache
 
         launchers = triton_audit.launchers_of([PyCodeCache.load(code)])
@@ -121,9 +130,47 @@ class TestScheduleTreeScalarBridge(TestCase):
         with open(path) as f:
             ttir = f.read()
         splat = dict(re.findall(_PTR_SPLAT, ttir))
-        ptrs = re.findall(r"tt\.store (%[\w.]+),", ttir)
-        self.assertGreaterEqual(len(ptrs), 2, ttir[:2000])
-        self.assertEqual([(p, splat[p]) for p in ptrs if int(splat.get(p, 1)) > 1], [])
+        tt = re.findall(_TT_STORE, ttir)
+        compiled = [(int(n), int(splat.get(p, 0))) for p, n in tt]
+        self.assertEqual(len(compiled), len(stores), ttir[:2000])
+        return stores, compiled
+
+    @parametrize("kind", tuple(ROW_REDUCES))
+    def test_rank1_reduce_result_is_stored_at_its_own_shape(self, kind):
+        # two passes over the row (the reduce reads the row centered on its
+        # mean): the form that keeps the row resident, one row per program
+        def fn(x, w):
+            c = x * w
+            r = ROW_REDUCES[kind](c - c.mean(-1, keepdim=True))
+            return r, r.sum()
+
+        torch.manual_seed(0)
+        x = torch.randn(64, 512, device="cuda")
+        w = torch.rand(512, device="cuda") + 0.5
+        stores, compiled = self._lanes_row_kernel(fn, x, w)
+        self.assertGreaterEqual(len(stores), 2, stores)
+        with self.subTest("printed pointer"):
+            self.assertEqual([s for s in stores if "broadcast_to" in s], [])
+        with self.subTest("compiled pointer"):
+            self.assertEqual([c for c in compiled if c[1] > 1], [])
+
+    @parametrize("dynamic", (False, True))
+    def test_rank1_row_shaped_store_keeps_the_row(self, dynamic):
+        # a row-shaped consumer of the reduce result beside the result's own
+        # stores, on a row with a masked tail (500 of 512 lanes)
+        def fn(x, w):
+            z = x * w
+            r = z.sum(-1, keepdim=True)
+            return z + r, r, r.sum()
+
+        torch.manual_seed(0)
+        x = torch.randn(64, 500, device="cuda")
+        w = torch.rand(500, device="cuda") + 0.5
+        stores, compiled = self._lanes_row_kernel(fn, x, w, dynamic=dynamic)
+        # the row, addressed lane by lane; the result and its partial, once
+        self.assertEqual(sorted(compiled), [(1, 1), (1, 1), (512, 0)])
+        self.assertEqual(len([s for s in stores if "r0_mask" in s]), 1, stores)
+        self.assertEqual([s for s in stores if "broadcast_to" in s], [])
 
     def test_held_plan_bridges_cross_tree_scalars_as_0d_values(self):
         if not _triton_has_item():
