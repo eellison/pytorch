@@ -2845,6 +2845,59 @@ class TestScheduleTreeFusion(TestCase):
         spans = {k: v for k, (_, v) in handed[0][1].items()}
         self.assertEqual(spans, dict.fromkeys("pxy", [fusion._WHOLE]))
 
+    def test_arbiter_timer_releases_the_sequence_tensors(self):
+        # PyCodeCache keeps a sequence's module, so the tensors its globals
+        # hold (the views `produce` writes through, the snapshots `reset`
+        # copies from) are dropped when the timing ends: timed, aborted or
+        # failed, and for the generated module under the names it uses
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime.benchmarking import benchmarker
+
+        def fake_module(fail):
+            at = types.SimpleNamespace(launchers=[])
+            mod = types.SimpleNamespace(SPANS=[], SNAP={}, triton_0=at)
+
+            def get_args():
+                mod.SPANS[:] = [torch.zeros(4)]
+                mod.SNAP[0] = torch.zeros(4)
+                return []
+
+            def call(args):
+                if fail:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate")
+
+            mod.get_args, mod.call = get_args, call
+            return mod
+
+        graph = self._harness_graph()
+        graph.set_current_device = lambda device: contextlib.nullcontext()
+        device, sched = torch.device("cpu"), self._FakeSched()
+        alloc = "rand_strided([8], [1], device='cpu', dtype=torch.float32)"
+        body = "tl.store(in_out_ptr1 + (x0), tl.load(in_out_ptr1 + (x0)), None)"
+        src = f"def k(in_ptr0, in_out_ptr1): {body}"
+        launches = [fusion.Launch(src, ["x", "e"], [alloc] * 2, [], mutated=["e"])]
+        bench = lambda fn, **kw: (fn(), 50.0)[1]  # noqa: E731
+        interface = "torch._dynamo.device_interface.get_interface_for_device"
+        with (
+            V.set_graph_handler(graph),
+            mock.patch(interface, mock.MagicMock()),
+            mock.patch.object(benchmarker, "benchmark_gpu", bench),
+            mock.patch.object(benchmarker, "benchmark", bench),
+        ):
+            for bound, fail in ((None, False), (1.0, False), (None, True)):
+                mod = fake_module(fail)
+                with mock.patch.object(PyCodeCache, "load", lambda src: mod):
+                    t = fusion._time_sequence(sched, launches, device, bound)
+                self.assertEqual((t.aborted, bool(t.failed)), (bound == 1.0, fail))
+                self.assertEqual((mod.SPANS, mod.SNAP), ([], {}))
+            mod = PyCodeCache.load(fusion._sequence_source(launches, device))
+            mod.get_args()
+            self.assertEqual((len(mod.SPANS), len(mod.SNAP)), (2, 1))
+            # no kernel behind the text: the timing fails after get_args
+            t = fusion._time_sequence(sched, launches, device)
+            self.assertIn("triton_0", t.failed)
+            self.assertEqual((mod.SPANS, mod.SNAP), ([], {}))
+
     @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
     def test_arbiter_produce_keeps_every_bit(self):
         # `produce` writes the region's inputs in place through a byte view of

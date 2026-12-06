@@ -2685,6 +2685,7 @@ def _time_sequence(
 
     iface = get_interface_for_device(device.type)
     index = device.index if device.index is not None else iface.current_device()
+    mod: Any = None
     try:
         with iface.device(index), V.graph.set_current_device(device):
             mod = PyCodeCache.load(_sequence_source(launches, device, inputs))
@@ -2790,6 +2791,12 @@ def _time_sequence(
         if device.type == "cuda":
             torch.cuda.empty_cache()
         return Timing(float("inf"), 0, failed=_internal_text(e)[:300])
+    finally:
+        # PyCodeCache keeps the module for the life of the process: the
+        # tensors its globals hold would stay allocated with it
+        for held in (getattr(mod, "SPANS", None), getattr(mod, "SNAP", None)):
+            if held:
+                held.clear()
     for at in autotuners:
         launchers = getattr(at, "launchers", None) or []
         if launchers and hasattr(at, "fn"):
