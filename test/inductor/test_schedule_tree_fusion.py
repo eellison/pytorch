@@ -6266,6 +6266,7 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(768, device=GPU_TYPE),
         )
         patch = {"triton.schedule_tree_mode": "additive"}
+        fusion.shadow_log.clear()
         with self._priced() as priced, inductor_config.patch(patch):
             out, codes = run_and_get_code(torch.compile(rms_col_count), *args)
         ref = rms_col_count(*args)
@@ -6284,6 +6285,19 @@ class TestScheduleTreeFusion(TestCase):
             floor, launches = cost.floor_bytes(dev), 2 * cost.launch_bytes(dev)
             self.assertTrue(3 * mb < floor < 6 * mb and 9 * mb > 2 * floor, floor)
             self.assertAlmostEqual(d.added, 9 * mb + floor + 6 * mb + launches, delta=1)
+
+    def test_step_sectors_read_the_slot_divisor(self):
+        # x[8] of 4-byte elements, 32-byte sectors: a stride-1 digit stays in
+        # one sector, x // 2 at stride 8 is a sector per slot, and a constant
+        # offset of half the stride lands in the sectors between
+        fast = [(1, 1, None, [(1, "x", 1, 8)])]
+        self.assertEqual(cost.step_sectors(fast, {"x": 8}, 0, 4), (OrderedSet([0]), 8))
+        slow = [(8, 1, None, [(1, "x", 2, 4)])]
+        per_slot = cost.step_sectors(slow, {"x": 8}, 0, 4)[0]
+        self.assertEqual(per_slot, OrderedSet(range(4)))
+        wide = [(16, 1, None, [(1, "x", 1, 2)])]
+        self.assertEqual(cost.step_sectors(wide, {"x": 2}, 0, 4)[0], OrderedSet([0, 2]))
+        self.assertEqual(cost.step_sectors(wide, {"x": 2}, 8, 4)[0], OrderedSet([1, 3]))
 
     def test_screen_prices_the_node_form(self):
         # the screen's mo2 branch (finalize_form: rows a static multiple of
