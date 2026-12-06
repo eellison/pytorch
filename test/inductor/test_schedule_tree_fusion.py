@@ -6,6 +6,7 @@ import dataclasses
 import gc
 import importlib
 import inspect
+import itertools
 import logging
 import math
 import os
@@ -52,7 +53,7 @@ from torch._inductor.schedule_tree.structure import (
     terms,
     WHOLE,
 )
-from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import Scheduler, SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import Placeholder, run_and_get_code as _run_and_get_code
@@ -1828,6 +1829,243 @@ class TestScheduleTreeFusion(TestCase):
             est = " | ".join(r.estimate or "" for r in recs)
             self.assertIn("arbiter (lone kernel): inductor", est)
             self.assertIn("-> retile:lane" if grouped_wins else "-> inductor", est)
+
+    @staticmethod
+    def _module_text(code):
+        # less what differs from one compile to the next
+        skip = ("# AOT ID", "# kernel path")
+        return "\n".join(l for l in code.splitlines() if not l.startswith(skip))
+
+    @staticmethod
+    def _state(scheduler):
+        """What a kernel build could leave behind: every attribute of the
+        scheduler, its nodes and buffers, the graph and the wrapper (objects
+        by identity, plain containers and scalars by content), the loop
+        bodies' text and the metrics' counters."""
+
+        def attrs(obj):
+            out = {}
+            for k, v in vars(obj).items():
+                if isinstance(v, (int, float, str, bool, itertools.count, type(None))):
+                    out[k] = repr(v)
+                elif isinstance(v, (list, tuple, dict, set, frozenset, OrderedSet)):
+                    out[k] = (id(v), len(v), repr(v) if len(v) < 64 else None)
+                else:
+                    out[k] = id(v)
+            return out
+
+        nodes = {id(m): m for n in scheduler.nodes for m in (n, *n.get_nodes())}
+        return {
+            "scheduler": attrs(scheduler),
+            "graph": attrs(V.graph),
+            "wrapper": attrs(V.graph.wrapper_code),
+            "nodes": {m.get_name(): attrs(m) for m in nodes.values()},
+            "buffers": {k: attrs(b) for k, b in scheduler.name_to_buf.items()},
+            "deps": {
+                m.get_name(): (repr(m.read_writes), repr(m.unmet_dependencies))
+                for m in nodes.values()
+            },
+            "bodies": {
+                m.get_name(): m._body.debug_str()
+                for m in nodes.values()
+                if isinstance(m, SchedulerNode) and m._body is not None
+            },
+            "metrics": {
+                k: v for k, v in vars(metrics).items() if isinstance(v, (int, float))
+            },
+        }
+
+    def _side_builds(self, fn, args, patches=(), raising=False, check=True):
+        """fn compiled with every node of the final schedule built as an
+        arbiter side (`_inductor_launch`) where the post-pass builds them,
+        between fusion and Scheduler.merge_loops: the sides' kernel texts by
+        node, whether merge_loops then changed a member's loops, and the
+        module's code. The schedule's state is asserted the same after the
+        builds as before them; with `raising`, each build raises after its
+        kernel is generated."""
+        orig, texts, merged, inside = Scheduler.merge_loops, {}, [], []
+
+        def merge_loops(scheduler):
+            if inside:  # _loops_merged's own call
+                return orig(scheduler)
+            inside.append(True)
+            try:
+                before = self._state(scheduler)
+                for node in scheduler.nodes:
+                    try:
+                        launch = fusion._inductor_launch(scheduler, node)
+                    except (NotImplementedError, ZeroDivisionError):
+                        continue
+                    texts[node.get_name()] = fusion.kernel_text(launch.src)
+                if check:
+                    self.assertEqual(self._state(scheduler), before)
+            finally:
+                inside.clear()
+            members = [
+                m
+                for n in scheduler.nodes
+                for m in n.get_nodes()
+                if isinstance(m, SchedulerNode)
+            ]
+            sizes = [m._sizes for m in members]
+            orig(scheduler)
+            merged.append(any(m._sizes != s for m, s in zip(members, sizes)))
+
+        def boom(*a, **k):
+            raise ZeroDivisionError("injected")
+
+        torch._dynamo.reset()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(Scheduler, "merge_loops", merge_loops)
+            )
+            for p in patches:
+                stack.enter_context(p)
+            if raising:
+                stack.enter_context(mock.patch.object(fusion, "_launch_of", boom))
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        return texts, any(merged), [self._module_text(c) for c in codes]
+
+    @inductor_config.patch({"triton.schedule_tree_fusion": False})
+    def test_arbiter_side_build_leaves_the_schedule_as_it_was(self):
+        # the arbiter builds an Inductor side from the loops codegen will
+        # have: Scheduler.merge_loops applied to the side's nodes for the
+        # build and undone after it (`_loops_merged`). Nothing of that may
+        # stay: the schedule's state after the builds is the state before
+        # them, and the module is the one compiled without them, for a side
+        # with an in-place reuse, a fused side, a raising build and a refused
+        # merge (loop_ordering_after_fusion off: the side is today's text)
+        def inplace(x):
+            return x.sum(-1).relu() + 1
+
+        def fused(x):
+            a = x + 1
+            return a, a.sum(-1), a.sum(0)
+
+        x = torch.randn(8, 16, 32, device=GPU_TYPE)
+        unmerged = mock.patch.object(
+            fusion, "_loops_merged", lambda scheduler, node: contextlib.nullcontext()
+        )
+        for fn in (inplace, fused):
+            torch._dynamo.reset()
+            _, plain = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            plain = [self._module_text(c) for c in plain]
+            texts, merged, codes = self._side_builds(fn, (x,))
+            self.assertEqual(codes, plain)
+            self.assertTrue(merged)  # merge_loops has loops to merge here
+            self.assertTrue(texts)
+            # every side is the kernel the module defines
+            for name, text in texts.items():
+                self.assertEqual(
+                    sum(
+                        text.replace(str(Placeholder.KERNEL_NAME), k) in codes[0]
+                        for k in set(kernel_names(codes))
+                    ),
+                    1,
+                    (name, text, codes[0]),
+                )
+            if fn is inplace:
+                self.assertTrue(any("in_out_ptr0" in t for t in texts.values()), texts)
+            else:
+                self.assertTrue(any("_" in name for name in texts), list(texts))
+            # a build that raises restores as well
+            none, _, codes = self._side_builds(fn, (x,), raising=True)
+            self.assertEqual((none, codes), ({}, plain))
+            # the refused merge: the build is the one over the loops as they
+            # are, and it too leaves the module alone; the leftover-memo case:
+            # no loop state to undo, but the build's memos on the fused node
+            # (get_coalesce_analysis, get_operation_names) go as well
+            off = inductor_config.patch(loop_ordering_after_fusion=False)
+            texts_off, merged, codes_off = self._side_builds(fn, (x,), [off])
+            self.assertFalse(merged)
+            as_is, _, codes = self._side_builds(fn, (x,), [off, unmerged], check=False)
+            self.assertEqual((texts_off, codes_off), (as_is, codes))
+
+    def test_arbiter_times_the_inductor_side_that_ships(self):
+        # an Inductor side the arbiter keeps by measurement ships at the
+        # measured config only when codegen's kernel is the measured text.
+        # Scheduler.merge_loops runs between the measurement and codegen: a
+        # side built from the loops as they are at the decision is not the
+        # kernel the module defines (a [4, 2**18] column sum here), so it
+        # was timed for nothing and shipped autotuned. Every comparison is
+        # recorded and counted (side_checked / side_mismatch)
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        def config_of(src):
+            cfg = {"XBLOCK": 1 if "reduction(" in src else 512}
+            if "R0_BLOCK : tl.constexpr" in src:
+                cfg["R0_BLOCK"] = 64
+            return {**cfg, "num_warps": 8, "num_stages": 1}
+
+        def compiled(*patches):
+            sides, recs = [], []
+
+            def timer(scheduler, launches, device, bound=None, inputs=None):
+                # Inductor's sides come first and win
+                ms = 1.0 if sides else 0.5
+                if not sides:
+                    sides.extend(fusion.kernel_text(l.src) for l in launches)
+                kernels = [{"config_dict": config_of(l.src)} for l in launches]
+                return fusion.Timing(ms, kernels=kernels, instrument="graph_replay")
+
+            def write(rec, suffix=""):
+                recs.append(rec)
+
+            x = torch.randn(4, 1 << 18, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    inductor_config.patch(
+                        {**self.ARBITER_ON, "triton.schedule_tree_mode": "additive"}
+                    )
+                )
+                stack.enter_context(mock.patch.object(fusion, "_time_sequence", timer))
+                stack.enter_context(mock.patch.object(fusion, "_write_record", write))
+                for p in patches:
+                    stack.enter_context(p)
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self._close(out, (x.sum(-1), x.sum(0)), dict(rtol=1e-3, atol=1e-2))
+            pins = [r for r in recs if r.get("disposition") == "codegen"]
+            return sides, pins, self._module_text(codes[0])
+
+        def shipped(sides, code):
+            return [
+                any(
+                    t.replace(str(Placeholder.KERNEL_NAME), k) in code
+                    for k in set(kernel_names([code]))
+                )
+                for t in sides
+            ]
+
+        sides, pins, code = compiled()
+        self.assertEqual(len(sides), 3)
+        self.assertEqual(shipped(sides, code), [True] * 3)
+        self.assertEqual([r["side_hit"] for r in pins], [True] * 3)
+        self.assertEqual(
+            [r["measured_text"] == r["shipped_text"] for r in pins], [True] * 3
+        )
+        self.assertEqual((pins[-1]["side_checked"], pins[-1]["side_mismatch"]), (3, 0))
+        self.assertEqual(code.count("frozen_config"), 3)
+
+        # the control: sides built from the loops as they are at the decision
+        # are counted (one of the three is not the shipped kernel, and the
+        # module defines it without the measured config)
+        as_is = mock.patch.object(
+            fusion, "_loops_merged", lambda scheduler, node: contextlib.nullcontext()
+        )
+        old_sides, pins, old_code = compiled(as_is)
+        self.assertEqual(sorted(shipped(old_sides, old_code)), [False, True, True])
+        self.assertEqual((pins[-1]["side_checked"], pins[-1]["side_mismatch"]), (3, 1))
+        self.assertEqual(sum(not r["side_hit"] for r in pins), 1)
+        self.assertEqual(old_code.count("frozen_config"), 2)
+
+        # loop_ordering_after_fusion off: Scheduler.merge_loops merges
+        # nothing, and the side is the text built from the loops as they are
+        off = inductor_config.patch(loop_ordering_after_fusion=False)
+        sides_off, pins, code_off = compiled(off)
+        self.assertEqual(pins[-1]["side_mismatch"], 0)
+        self.assertEqual((sides_off, code_off), compiled(off, as_is)[::2])
 
     def test_harness_value_takes_a_size_literal_call_arg(self):
         # KernelArgs.python_argdefs lists a size argument's call value as
