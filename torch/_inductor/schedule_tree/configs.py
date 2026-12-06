@@ -187,6 +187,9 @@ class ConfigInputs:
     store_floor: tuple[str, int] | None = None
     # loop tree -> the floor the runtime raises its block to (min_blocks)
     floors: dict[str, int] = dataclasses.field(default_factory=dict)
+    # the kernel's reduction hint is INNER (SIMDKernelFeatures.get_reduction_hint
+    # at the plan's tiling scores, the one the decorator is emitted with)
+    inner: bool = False
 
 
 SECTOR = 32  # bytes: the DRAM sector, the unit a strided access pays per element
@@ -351,6 +354,7 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
         floored = tile * math.prod(
             max(b, inp.floors.get(p, 1)) for p, b in grids[0].items()
         )
+        counted = out[0]
         if floored <= 32 * REGS_PER_THREAD:
             # one warp reduces its tile without shared memory (Inductor's
             # persistent INNER pick). Offered whatever the register estimate
@@ -360,14 +364,26 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             # per register of the thread budget (at the block the runtime
             # raises to its floor) one warp lost on every dev kernel and its
             # compile is the list's longest
-            out.append({**out[0], "num_warps": 1})
-        if elems // (32 * out[0]["num_warps"]) >= 8:
+            out.append({**counted, "num_warps": 1})
+            xnumel = 1 if inp.no_x_dim else math.prod(h for _, h, _ in inp.grid)
+            if inp.inner and 256 <= tile <= 1024 and xnumel // 8 >= 128:
+                # Inductor's condition for its one-warp INNER config
+                # (get_persistent_configs), read on the largest nest's tile
+                # and the grid's extent: there the one-warp entry heads the
+                # list and the counted warps stay in it. On the ten dev kernels
+                # per device under it the autotuner already picked a one-warp
+                # entry (the counted head ran 1.9x slower summed on H100,
+                # WARPS_AUDIT.md), so only the order changes. The rule's other
+                # two branches (elems // 128 from 2, r // 128) are not taken:
+                # no gain on 30 kernels, 3x to 6x slower on two lanes
+                out.insert(0, out.pop())
+        if elems // (32 * counted["num_warps"]) >= 8:
             # eight or more elements per thread at the primary's warps (an
             # 8-warp primary of 2048 elements or more): the per-element work
             # (the held move's stochastic-rounding cast, the dim1 band best
             # at 4 warps where the count says 8) may want half the warps. The
             # 16-warp double was never the best config of a dev kernel
-            out.append({**out[0], "num_warps": out[0]["num_warps"] // 2})
+            out.append({**counted, "num_warps": counted["num_warps"] // 2})
         cap = 8 if inp.max_autotune else 6
         return _powers_of_two(_unique(out)[:cap])
     looped = [n for n in inp.nests if n.loops]

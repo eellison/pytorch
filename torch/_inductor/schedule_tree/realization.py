@@ -35,7 +35,12 @@ from ..codegen.simd_kernel_features import (
     EnableReduction,
     SIMDKernelFeatures,
 )
-from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
+from ..runtime.hints import (
+    DeviceProperties,
+    get_warp_size,
+    ReductionHint,
+    TRITON_MAX_BLOCK,
+)
 from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
 from ..utils import prefix_is_reduction, sympy_product
@@ -665,8 +670,9 @@ def _realize_inductor_shaped(
     )
     configs, store_lane = None, None
     if inside and red and config.triton.schedule_tree_mode != "replace":
+        inner = features.get_reduction_hint(scores) == ReductionHint.INNER
         shaped = _inductor_shaped_configs(
-            kernel, grid, red, pw_trees, r_trees, slots, persistent, programs
+            kernel, grid, red, pw_trees, r_trees, slots, persistent, programs, inner
         )
         if shaped is not None:
             configs, store_lane = shaped
@@ -697,6 +703,7 @@ def _inductor_shaped_configs(
     slots: Slots,
     persistent: bool,
     programs: int,
+    inner: bool,
 ) -> tuple[ConfigInputs, tuple[str, int, int]] | None:
     """The structural candidates of an Inductor-shaped reduction kernel, for
     the one shape Inductor's generator has no term for: a store that runs
@@ -752,6 +759,7 @@ def _inductor_shaped_configs(
         max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
         elem_bytes=lane_elem or 4,
         store_floor=store_floor,
+        inner=inner,
     )
     return inputs, store_lane
 
@@ -1563,6 +1571,7 @@ def _realize_generalized_levels(
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
             elem_bytes=lane_elem or 4,
             store_floor=store_floor_of(store_lane),
+            inner=features.get_reduction_hint(scores) == ReductionHint.INNER,
         )
     plan = InductorPlan(
         dict(numels),

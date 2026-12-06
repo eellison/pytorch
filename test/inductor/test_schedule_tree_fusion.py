@@ -11641,6 +11641,60 @@ class TestLoopIR(TestCase):
         self.assertEqual(cfgs[0]["num_warps"], 1)
         self.assertEqual(sum(c == cfgs[0] for c in cfgs), 1)
 
+    def test_persistent_inner_primary_is_one_warp(self):
+        # Inductor's one-warp INNER config (get_persistent_configs: hint
+        # INNER, a tile of 256 to 1024, the grid // 8 at least 128) as the
+        # generator's primary, read on the largest nest's tile and the grid's
+        # extent; the counted warps stay second. mean_mean_3084's kernel:
+        # 4.6 us at the counted 4 warps, 4.0 at one (H100); max_amax_sum_66e6's
+        # 270 -> 153 us. The set is the one the generator had: the primary
+        # the model prices is what moves
+        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs, Nest
+
+        b30 = ConfigInputs(
+            grid=[("x", 4096, None)],
+            nests=[Nest(tile=512, loops=(), live=6, floor=1)],
+            hints={},
+            lane=None,
+            persistent=True,
+            no_x_dim=False,
+            programs=4000,
+            sms=132,
+            inner=True,
+        )
+        counted = candidates(dataclasses.replace(b30, inner=False))
+        self.assertEqual([c["num_warps"] for c in counted], [4, 8, 8, 1])
+        cfgs = candidates(b30)
+        self.assertEqual(cfgs[0], {**counted[0], "num_warps": 1})
+        self.assertEqual(cfgs[1:], counted[:-1])
+        b66 = dataclasses.replace(
+            b30,
+            grid=[("x", 65536, None)],
+            nests=[Nest(tile=1024, loops=(), live=9)],
+            programs=64000,
+        )
+        self.assertEqual([c["num_warps"] for c in candidates(b66)], [1, 8])
+        # the half-warps entry halves the counted warps, not the primary's
+        floor2 = dataclasses.replace(b66, store_floor=("x", 2))
+        self.assertEqual(
+            [(c["XBLOCK"], c["num_warps"]) for c in candidates(floor2)],
+            [(2, 1), (2, 8), (2, 4)],
+        )
+        # outside Inductor's condition the counted warps stay the primary: a
+        # scalar grid (Inductor reads its x as 1: A_mla_indexer's 4.1 us at
+        # the counted 2 warps is 4.3 at one), a tile over 1024, a grid under
+        # 1024 programs; the other two branches of Inductor's rule (elems //
+        # 128 from 2 warps, r // 128) are not the generator's
+        outside = [
+            dataclasses.replace(b30, no_x_dim=True),
+            dataclasses.replace(b30, nests=[Nest(tile=2048, loops=(), live=2)]),
+            dataclasses.replace(b30, grid=[("x", 512, None)], programs=512),
+        ]
+        for inp in outside:
+            off = candidates(dataclasses.replace(inp, inner=False))
+            self.assertEqual(candidates(inp), off, inp)
+            self.assertGreater(off[0]["num_warps"], 1, inp)
+
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator
         from torch._inductor.runtime.hints import DeviceProperties, ReductionHint
