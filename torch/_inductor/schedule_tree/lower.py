@@ -1138,7 +1138,15 @@ class _Recorder(DefaultHandler):
         if not seq and rtype == "online_softmax_reduce" and len(vals) == 1:
             # all rows are in registers: TritonKernel's two-pass fallback
             vmax = self.reduction(dtype, src_dtype, "fmax", value)
-            exp = self._default("exp", (self._default("sub", (value, vmax), {}),), {})
+            shift = vmax
+            if self.partitioned:
+                # the side pieces fold onto (max, sum): a piece with every
+                # element -inf is (-inf, 0), not the nan of -inf - -inf
+                ninf = self._default("constant", (float("-inf"), dtype), {})
+                zero = self._default("constant", (0.0, dtype), {})
+                empty = self._default("eq", (vmax, ninf), {})
+                shift = self._default("where", (empty, zero, vmax), {})
+            exp = self._default("exp", (self._default("sub", (value, shift), {}),), {})
             return vmax, self.reduction(dtype, src_dtype, "sum", exp)
         if not seq and rtype == "welford_reduce":
             # all rows are in registers: TritonKernel's welford_reduce_fallback
