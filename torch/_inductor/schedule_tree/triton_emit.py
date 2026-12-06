@@ -2156,6 +2156,13 @@ class Emitter:
             shape = k.dense_size_list()
         shape = tuple(shape)
         expr = f"tl.broadcast_to({v}, [{', '.join(map(str, shape))}])"
+        if not shape and getattr(v, "shape", None):
+            # a 0-d accumulator (a whole tree's reduce result, _scalarize) a
+            # partition folds a side piece onto: Triton broadcasts a 0-d value
+            # to [], not a load's [1, ..., 1] tile
+            if any(str(x) != "1" for x in v.shape):
+                raise NotImplementedError(f"schedule_tree: {v.shape} fold onto a 0-d")
+            expr = f"{v}.item()"
         out = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
         self.entered.add(out)
         return out
