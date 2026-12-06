@@ -486,6 +486,10 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.buffers: list[ir.Buffer] = []
         self.operations: list[ir.Operation] = []
+        # lowering's reduction splits, for the schedule tree (compilation-local)
+        self.split_events: list[ir.SplitEvent] | None = (
+            [] if config.triton.schedule_tree_fusion else None
+        )
         self.const_output_index: dict[str, int] = (
             const_output_index if const_output_index else {}
         )

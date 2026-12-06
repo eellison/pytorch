@@ -1397,6 +1397,81 @@ def get_reduction_combine_fn(
         raise NotImplementedError(f"unknown reduction_type={reduction_type}")
 
 
+@dataclasses.dataclass
+class SplitStage:
+    """The block split of one Reduction.create_multilayer call: the first stage
+    reduces [*ranges, parts] x [block] of the unsplit reduction (inner_fn, ranges,
+    reduction_ranges), the second its [parts]. Filled while lowering builds the
+    split, read-only afterwards."""
+
+    device: torch.device
+    src_dtype: torch.dtype
+    dst_dtype: torch.dtype
+    inner_fn: Callable[..., Any]
+    ranges: tuple[_IntLike, ...]
+    reduction_ranges: tuple[_IntLike, ...]
+    numel: _IntLike
+    parts: _IntLike
+    block: _IntLike
+    default: _NumLike | Sequence[_NumLike]
+    indexing: str = "lowering_block"  # flat index = block * part + r
+    masked: bool = False  # lowering's need_mask predicate
+    dense_dim: int | None = None
+    reindex: Callable[..., Any] | None = None  # reduction_ranges -> [numel]
+
+
+@dataclasses.dataclass(frozen=True)
+class SplitEvent:
+    """A reduction split made by lowering, recorded on GraphLowering.split_events
+    under config.triton.schedule_tree_fusion. Records keep their nodes and
+    closures alive until the graph dies."""
+
+    kind: str  # "block" | "existing_ranges" | "welford" | "online_softmax" | "scan"
+    cls_name: str
+    reduction_type: str
+    partials: tuple[IRNode, ...]  # the realized first-stage buffers
+    partial_nodes: tuple[IRNode, ...]  # what lowering made for each of them
+    finals: tuple[IRNode, ...]  # the nodes reading them, bound by identity
+    children: tuple[SplitEvent, ...]  # events recorded while this one was built
+    stage: SplitStage | None = None  # kind "block" only
+
+
+def _split_events() -> list[SplitEvent] | None:
+    return V.graph.split_events if config.triton.schedule_tree_fusion else None
+
+
+def _split_mark() -> int:
+    events = _split_events()
+    return len(events) if events is not None else 0
+
+
+def _unbox(node: IRNode) -> IRNode:
+    while isinstance(node, MutableBox):
+        node = node.data
+    return node
+
+
+def _record_split(
+    kind: str,
+    cls: type,
+    reduction_type: str,
+    partials: Sequence[IRNode],
+    finals: Sequence[IRNode],
+    mark: int,
+    stage: SplitStage | None = None,
+) -> None:
+    """Appends one SplitEvent; events appended since `mark` become its children."""
+    events = _split_events()
+    if events is None:
+        return
+    bufs = tuple(_unbox(p) for p in partials)
+    nodes = tuple(b.data if isinstance(b, ComputedBuffer) else b for b in bufs)
+    ends = tuple(_unbox(f) for f in finals)
+    name, below = cls.__name__, tuple(events[mark:])
+    event = SplitEvent(kind, name, reduction_type, bufs, nodes, ends, below, stage)
+    events.append(event)
+
+
 @ir_dataclass
 class Reduction(Loops):
     r"""IR node representing a reduction over one or more iteration dimensions."""
@@ -2158,6 +2233,7 @@ class Reduction(Loops):
         block_size: _IntLike,
         default: _NumLike | Sequence[_NumLike],
         input_node: IRNode | None = None,
+        stage: SplitStage | None = None,
     ) -> Callable[..., object]:
         dense_index = cls.check_for_split_dense_dim_reindexing(
             reduction_numel, input_node
@@ -2168,6 +2244,9 @@ class Reduction(Loops):
         need_mask = not V.graph.sizevars.statically_known_true(
             sympy.Eq(Mod(reduction_numel, split), 0)
         )
+        if stage is not None:
+            stage.masked, stage.dense_dim = need_mask, dense_index
+            stage.reindex = reindex
 
         def wrapper_fn(
             index: Sequence[Symbol], reduction_index: Sequence[Symbol]
@@ -2236,6 +2315,7 @@ class Reduction(Loops):
         split: _IntLike,
         reduction_hint: ReductionHint,
         strict_reduction: bool = False,
+        stage: SplitStage | None = None,
     ) -> TensorBox:
         """
         Break a large reduction up into multiple smaller reductions
@@ -2249,6 +2329,7 @@ class Reduction(Loops):
             if dst_dtype not in (torch.float16, torch.bfloat16)
             else torch.float
         )
+        mark = _split_mark()
         intermediate = Reduction.create(
             device,
             intermediate_dtype,
@@ -2277,19 +2358,20 @@ class Reduction(Loops):
             raise AssertionError(
                 "Expected original_ranges == new_ranges[: len(original_ranges)]"
             )
-        return TensorBox.create(
-            Reduction(
-                device=device,
-                dtype=dst_dtype,
-                inner_fn=intermediate_fn,
-                ranges=original_ranges,
-                reduction_ranges=new_ranges[len(original_ranges) :],
-                reduction_type=reduction_type,
-                src_dtype=src_dtype,
-                reduction_hint=reduction_hint,
-                strict_reduction_rblock=1 if strict_reduction else None,
-            )
+        final = Reduction(
+            device=device,
+            dtype=dst_dtype,
+            inner_fn=intermediate_fn,
+            ranges=original_ranges,
+            reduction_ranges=new_ranges[len(original_ranges) :],
+            reduction_type=reduction_type,
+            src_dtype=src_dtype,
+            reduction_hint=reduction_hint,
+            strict_reduction_rblock=1 if strict_reduction else None,
         )
+        kind = "block" if stage is not None else "existing_ranges"
+        _record_split(kind, cls, reduction_type, [intermediate], [final], mark, stage)
+        return TensorBox.create(final)
 
     @classmethod
     def create_multilayer(
@@ -2315,6 +2397,20 @@ class Reduction(Loops):
         reduction_numel = sympy_product(reduction_ranges)
         block_size = FloorDiv(reduction_numel + (split - 1), split)
         default = cls.default_value(reduction_type, dst_dtype)
+        stage = None
+        if _split_events() is not None:
+            stage = SplitStage(
+                device=device,
+                src_dtype=src_dtype,
+                dst_dtype=dst_dtype,
+                inner_fn=inner_fn,
+                ranges=tuple(ranges),
+                reduction_ranges=tuple(reduction_ranges),
+                numel=reduction_numel,
+                parts=split,
+                block=block_size,
+                default=default,
+            )
         wrapper_fn = cls._multilayer_wrap_loader(
             inner_fn,
             reduction_ranges,
@@ -2323,6 +2419,7 @@ class Reduction(Loops):
             block_size,
             default,
             input_node,
+            stage,
         )
 
         return cls.create_multilayer_helper(
@@ -2338,6 +2435,7 @@ class Reduction(Loops):
             split,
             reduction_hint,
             strict_reduction,
+            stage,
         )
 
     @classmethod
@@ -2721,6 +2819,7 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             if dst_dtype not in (torch.float16, torch.bfloat16)
             else torch.float
         )
+        mark = _split_mark()
         intermediates = cls._create_no_split(
             device,
             intermediate_dtype,
@@ -2748,7 +2847,7 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             split, numel_hint, reduction_hint
         )
 
-        return cls._create_no_split(
+        finals = cls._create_no_split(
             device,
             dst_dtype,
             intermediate_dtype,
@@ -2758,6 +2857,9 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             num_output,
             reduction_hint,
         )
+        kind, rtype = "online_softmax", "online_softmax_reduce"
+        _record_split(kind, cls, rtype, intermediates, finals, mark)
+        return finals
 
 
 class WelfordReduction(MultiOutputReduction):
@@ -2941,6 +3043,7 @@ class WelfordReduction(MultiOutputReduction):
             )
 
         block_size = FloorDiv(reduction_numel + (split - 1), split)
+        mark = _split_mark()
         intermediates = WelfordReduction.create(
             device,
             dtype,
@@ -2976,7 +3079,7 @@ class WelfordReduction(MultiOutputReduction):
         reduction_hint = cls._multilayer_second_step_hint(
             split, numel_hint, reduction_hint
         )
-        return WelfordReduction.create(
+        finals = WelfordReduction.create(
             device,
             dtype,
             tuple(
@@ -2989,6 +3092,8 @@ class WelfordReduction(MultiOutputReduction):
             "welford_combine",
             reduction_hint,
         )
+        _record_split("welford", cls, reduction_type, intermediates, finals, mark)
+        return finals
 
 
 @ir_dataclass
@@ -3173,6 +3278,8 @@ class Scan(Loops):
 
         for result in results:
             result.realize()
+        if scan_type is SplitScan:
+            _record_split("scan", scan_type, "scan", [], results, _split_mark())
 
         return results
 
