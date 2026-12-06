@@ -1763,37 +1763,24 @@ def _emitted_configs(
     real: Realization, plan: Any, extents: dict[str, int], kernel: Kernel, pointers: int
 ) -> tuple[list[dict[str, int]], str]:
     """The autotune list the kernel is emitted with (block kwargs with
-    num_warps), as the emitter builds it (triton_emit.heuristics_decorator):
-    the config generator's candidates when the realization built config
-    inputs, plus Inductor's own configs for the kernel's hints put through
-    the plan's floors (the normalized union the runtime autotunes); an
-    Inductor-shaped kernel's is Inductor's own list (its reduction,
-    persistent reduction or pointwise heuristic, `pointers` buffers in its
-    signature). With why the list is not the emitter's ("" when it is): the
-    generator's candidates when the union fails, the empty config when no
-    list is known (the realization's blocks and the table estimate stand)."""
-    n_red = _reduction_count(kernel)
-    loads = _load_buffers(kernel)
-    # the emitter's predicate (heuristics_decorator): a kernel with reduce
-    # trees is inside_reduction whatever its members' kinds (the tiny-member
-    # pair's pointwise over 64 x 640 loops a tree with no reduction)
-    reduce_trees = any(
-        prefix_is_reduction(d.name) and extents[d.name] != 1 for d in real.dims
-    )
-    if plan.configs is not None and reduce_trees:
-        # the emitter's own list (triton_emit.inductor_union_configs): the
-        # model's candidates are the emitted ones by construction
-        from .triton_emit import inductor_union_configs
+    num_warps): `triton_emit.launch_configs`, the function the emitter's
+    decorator names its list from, on the model's counts of the kernel's
+    loads, reductions and `pointers` buffers; the fp8 cast's floor is the
+    emitter's alone (0 here). With why the list is not the emitter's ("" when
+    it is): the generator's candidates when the function raises, the empty
+    config when no list is known (the realization's blocks and the table
+    estimate stand)."""
+    from .triton_emit import launch_configs
 
-        why = ""
-        try:
-            out = inductor_union_configs(real, _device_of(kernel), len(loads), n_red)
-        except Exception as e:
-            log.debug("schedule_tree: the emitter's union raised", exc_info=True)
-            out = candidates(plan.configs)
-            why = f"the emitter's union raised {type(e).__name__}: {e}"[:160]
-    else:
-        out, why = _inductor_list(real, plan, extents, kernel, reduce_trees, pointers)
+    n_red, loads = _reduction_count(kernel), _load_buffers(kernel)
+    try:
+        _, out, why = launch_configs(
+            real, _device_of(kernel), len(loads), n_red, pointers
+        )
+    except Exception as e:
+        log.debug("schedule_tree: the launch list raised", exc_info=True)
+        out = candidates(plan.configs) if plan.configs is not None else []
+        why = f"the launch list raised {type(e).__name__}: {e}"[:160]
     if not out:
         return [{}], why or "an empty list"
     return out, why
@@ -1835,74 +1822,6 @@ def _load_buffers(kernel: Kernel) -> OrderedSet[str]:
             if not a.is_write and a.buf not in written
         ]
     )
-
-
-def _inductor_list(
-    real: Realization,
-    plan: Any,
-    extents: dict[str, int],
-    kernel: Kernel,
-    reduce_trees: bool,
-    pointers: int,
-) -> tuple[list[dict[str, int]], str]:
-    """An Inductor-shaped kernel's autotune list: Inductor's own
-    (`reduction`, `persistent_reduction`, `pointwise` with return_configs)
-    on the meta the emitted kernel carries as far as the realization knows
-    it (triton_emit.kernel_meta_for_configs), picked as the emitter picks it
-    (TritonKernel._get_heuristic): reduce trees take the reduction lists
-    whatever the members' kinds (a finalize's partials, a recompute), and a
-    kernel with none is a pointwise kernel to the runtime even when a member
-    reduces (grid_reduce's lanes); the list is raised to the plan's block
-    floors as the runtime raises it. ([], why) when Inductor's generator
-    does not name the kernel's trees or fails."""
-    from ..codegen.triton_utils import select_tile_hint
-    from ..runtime import triton_heuristics as th
-    from ..runtime.hints import DeviceProperties
-    from .triton_emit import block_pins, kernel_meta_for_configs
-
-    # TritonKernel's size_hints: the reduce trees only inside a reduction,
-    # a pinned grid dim's its chunk (Emitter.size_hints)
-    dims = [d.name for d in real.dims if reduce_trees or not d.name.startswith("r")]
-    hints = {p: next_power_of_2(extents[p]) for p in dims}
-    pins = block_pins(real.grid, real.looped)
-    hints.update({p: next_power_of_2(b) for p, b in pins.items() if p in hints})
-    if plan.persistent_hint is not None:
-        hints = {p: n for p, n in hints.items() if not p.startswith("r")}
-        hints["r0_"] = plan.persistent_hint
-    rtrees = [p for p in hints if p.startswith("r")]
-    if (rtrees and "z" in hints) or any(p not in ("r0_", "r1_") for p in rtrees):
-        return [], f"Inductor's generators do not name the trees {sorted(hints)}"
-    try:
-        n_red = _reduction_count(kernel)
-        loads = _load_buffers(kernel)
-        meta = kernel_meta_for_configs(real, len(loads), n_red)
-        hint = meta["reduction_hint"]
-        if meta.get("no_x_dim"):
-            hints["x"] = 1
-        device = DeviceProperties.create(_device_of(kernel))
-        triton_meta = {"device": device, "signature": {}}
-        if rtrees and plan.persistent:
-            cfgs = th.persistent_reduction(
-                hints, hint, triton_meta, None, meta, return_configs=True
-            )
-        elif rtrees:
-            cfgs = th.reduction(
-                hints, hint, triton_meta, None, meta, return_configs=True
-            )
-        else:
-            # the signature's non-constexpr args: the buffers and the numels
-            tile = select_tile_hint(hints, [None] * (pointers + len(hints)))
-            cfgs = th.pointwise(
-                hints, triton_meta, tile, None, 0, meta, return_configs=True
-            )
-        # the generators return before cached_autotune, which raises the list
-        # to the meta's floors and folds its duplicates before it times it
-        floors = th._enforce_reduction_config_block_minimums
-        timed = th.unique_configs(floors(cfgs, hints, meta))
-        return [{**dict(c.kwargs), "num_warps": c.num_warps} for c in timed], ""
-    except Exception as e:
-        log.debug("schedule_tree: Inductor's generator raised", exc_info=True)
-        return [], f"Inductor's generator raised {type(e).__name__}: {e}"[:160]
 
 
 __all__ = [

@@ -476,7 +476,11 @@ def tile_within_budget(
             cfgs = list(eval("[" + m.group(1) + "]"))  # the decorator's literal list
         except Exception:
             cfgs = []
-    if not cfgs:
+    from .triton_emit import config_lists, rides_inductor
+
+    # a list that is Inductor's static rule is not the generator's offer: the
+    # text's tile constants alone are checked
+    if not cfgs or rides_inductor(real):
         cfgs = [{}]
     # Inductor's own configs for these hints are not the generator's offer.
     # On an Inductor-shaped kernel (not generalized) they are the configs
@@ -486,8 +490,6 @@ def tile_within_budget(
     # held to the budget
     theirs: list[dict[str, Any]] = []
     if prog is not None and plan.configs is not None and not plan.generalized:
-        from .triton_emit import config_lists
-
         loads = OrderedSet(
             st.buf.name for st in _statements(prog.body) if isinstance(st, Load)
         )

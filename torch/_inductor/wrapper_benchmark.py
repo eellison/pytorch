@@ -34,8 +34,12 @@ def get_kernel_category_by_source_code(src_code: str) -> str:
     Similar to get_kernel_category but use the source code. Call this API
     if we have not compiled the src_code to module yet.
     """
+    # a schedule-tree kernel names schedule_tree/launch.py's decorator of its kind
+    marks = ("@triton_heuristics.", "@tree_launch.")
     choices = [
-        ch for ch in _kernel_category_choices if f"@triton_heuristics.{ch}" in src_code
+        ch
+        for ch in _kernel_category_choices
+        if any(f"{mark}{ch}" in src_code for mark in marks)
     ]
     if len(choices) == 1:
         return choices[0]

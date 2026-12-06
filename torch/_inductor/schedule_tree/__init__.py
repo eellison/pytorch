@@ -11,9 +11,7 @@ Layers (one module each):
   triton_emit loopir.Program -> Triton source through a TritonKernel adapter
   fusion      the additive post-pass over the scheduler's node list
   peel        the peel move: a looped piecewise row cut into pieces
+
+Importing the package imports none of them: an emitted kernel imports
+`launch`, the runtime side, in every compile worker.
 """
-
-from . import peel as _peel  # registers the move with the post-pass
-
-
-__all__ = ["_peel"]

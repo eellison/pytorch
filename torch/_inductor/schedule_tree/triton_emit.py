@@ -22,7 +22,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-from typing import Any, cast, TYPE_CHECKING
+import logging
+from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
 import sympy
 
@@ -103,6 +104,9 @@ from .loopir import (
 from .realization import tensor_axes
 from .split_tile import LANES, split_lanes
 from .structure import Cmp, FINALIZE_OPS
+
+
+log = logging.getLogger(__name__)
 
 
 def _spans(v: Any, axis: int) -> bool:
@@ -308,12 +312,6 @@ def check_block_pins(
             )
 
 
-def inductor_union_configs(
-    real: Realization, device: Any, n_load: int, n_red: int
-) -> list[dict[str, int]]:
-    return config_lists(real, device, n_load, n_red)[2]
-
-
 def config_lists(
     real: Realization, device: Any, n_load: int, n_red: int
 ) -> tuple[list[dict[str, int]], list[dict[str, int]], list[dict[str, int]]]:
@@ -323,8 +321,7 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune and `default_list` otherwise;
-    `inductor_union_configs` returns it alone (the cost model's call).
+    list is the union under max_autotune and `default_list` otherwise.
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
@@ -447,6 +444,137 @@ def default_list(
     return out
 
 
+def rides_inductor(real: Realization) -> bool:
+    """The kernel's launch list is Inductor's static rule (`launch_configs`):
+    it has no config inputs or no reduce tree (TritonKernel's
+    inside_reduction: a kernel with reduce trees, whatever its members'
+    kinds)."""
+    sv = V.graph.sizevars
+    reduce_trees = any(
+        prefix_is_reduction(d.name) and int(sv.optimization_hint(d.extent)) != 1
+        for d in real.dims
+    )
+    return real.inductor.configs is None or not reduce_trees
+
+
+class BodyFacts(NamedTuple):
+    """What Inductor's generators read of a kernel that exists only once its
+    body is emitted. The priced list is made without them, so a kernel riding
+    Inductor's rule with any of them set can launch a config the model did
+    not price (st-astra/INHERITED.md)."""
+
+    min_elem_per_thread: int = 0  # the fp8 cast's legality floor
+    # the emitted body's hints (a carry read after its loop, a bucketize's one
+    # per thread); None before emission: the plan's scalar-accumulator estimate
+    autotune_hints: tuple[AutotuneHint, ...] | None = None
+    signature: tuple[str, ...] = ()  # the reduction rule counts its symbol sizes
+    # the emitted body's load statements (TritonKernel.num_load); None before
+    # emission: the caller's count of loaded buffers
+    num_load: int | None = None
+
+
+def launch_configs(
+    real: Realization,
+    device: Any,
+    n_load: int,
+    n_red: int,
+    pointers: int,
+    body: BodyFacts = BodyFacts(),
+) -> tuple[str, list[dict[str, Any]], str]:
+    """(kind, list, why): the configs a tree kernel is launched with, for
+    every kind. The decorator (launch.kernel) names this list and the cost
+    model prices it; no heuristic of Inductor's runtime runs on the way. A
+    kernel with config inputs and reduce trees: `config_lists`. Any other
+    (pointwise, an Inductor-shaped reduction, the mix-order plan) rides
+    Inductor's static rule for now (st-astra/INHERITED.md): its generator on
+    the realization's hints and `kernel_meta_for_configs`, the square-tile
+    test on `pointers` buffers, raised to the plan's floors. What the runtime's
+    wrappers did to a list is done here: the mix-order split's blocks, and
+    in deterministic mode Inductor's one pick. `body` is the emitter's; the
+    cost model prices the list without it. ([], why) when the generator does
+    not name the kernel's trees or raises."""
+    from ..codegen.triton_utils import select_tile_hint
+    from ..runtime import triton_heuristics as th
+    from ..runtime.hints import DeviceProperties
+
+    plan = real.inductor
+    sv = V.graph.sizevars
+    extents = {d.name: int(sv.optimization_hint(d.extent)) for d in real.dims}
+    reduce_trees = any(prefix_is_reduction(p) and n != 1 for p, n in extents.items())
+    heuristic = "pointwise"
+    if reduce_trees:
+        heuristic = "persistent_reduction" if plan.persistent else "reduction"
+    if not rides_inductor(real):
+        out = config_lists(real, device, n_load, n_red)[2]
+        cfgs = th._explicit_configs(out)
+        meta = kernel_meta_for_configs(real, n_load, n_red)
+        kept = OrderedSet(
+            id(c) for c in th.filter_reduction_configs_for_determinism(meta, cfgs)
+        )
+        return heuristic, [e for e, c in zip(out, cfgs) if id(c) in kept], ""
+    # TritonKernel's size_hints: the reduce trees only inside a reduction,
+    # a pinned grid dim's its chunk (Adapter.size_hints)
+    hints = {
+        p: next_power_of_2(n)
+        for p, n in extents.items()
+        if reduce_trees or not prefix_is_reduction(p)
+    }
+    pins = block_pins(real.grid, real.looped)
+    hints.update({p: next_power_of_2(b) for p, b in pins.items() if p in hints})
+    if plan.persistent_hint is not None:
+        hints = {p: n for p, n in hints.items() if not prefix_is_reduction(p)}
+        hints["r0_"] = plan.persistent_hint
+    rtrees = [p for p in hints if prefix_is_reduction(p)]
+    if (rtrees and "z" in hints) or any(p not in ("r0_", "r1_") for p in rtrees):
+        why = f"Inductor's generators do not name the trees {sorted(hints)}"
+        return heuristic, [], why
+    try:
+        meta = kernel_meta_for_configs(real, n_load, n_red)
+        if body.autotune_hints is not None:
+            meta["autotune_hints"] = body.autotune_hints
+        if body.num_load is not None:
+            meta["num_load"] = body.num_load
+        hint = meta["reduction_hint"]
+        if meta.get("no_x_dim"):
+            hints["x"] = 1
+        if not isinstance(device, DeviceProperties):
+            device = DeviceProperties.create(device)
+        names = dict.fromkeys(body.signature)
+        triton_meta = {"device": device, "signature": names}
+        if heuristic == "persistent_reduction":
+            cfgs = th.persistent_reduction(
+                hints, hint, triton_meta, None, meta, return_configs=True
+            )
+        elif heuristic == "reduction":
+            cfgs = th.reduction(
+                hints, hint, triton_meta, None, meta, return_configs=True
+            )
+        else:
+            # the signature's non-constexpr args: the buffers and the numels
+            tile = select_tile_hint(hints, [None] * (pointers + len(hints)))
+            cfgs = th.pointwise(
+                hints,
+                triton_meta,
+                tile,
+                min_elem_per_thread=body.min_elem_per_thread,
+                inductor_meta=meta,
+                return_configs=True,
+            )
+        # the generators return before cached_autotune, which raises the list
+        # to the meta's floors and folds its duplicates before it times it
+        floors = th._enforce_reduction_config_block_minimums
+        timed = th.unique_configs(floors(cfgs, hints, meta))
+    except Exception as e:
+        log.debug("schedule_tree: Inductor's generator raised", exc_info=True)
+        why = f"Inductor's generator raised {type(e).__name__}: {e}"[:160]
+        return heuristic, [], why
+    out = [
+        {**c.kwargs, "num_warps": c.num_warps, "num_stages": c.num_stages}
+        for c in timed
+    ]
+    return heuristic, out, ""
+
+
 class Adapter(TritonKernel):
     """TritonKernel hosting the ops handler, CSE, args and indexing for a
     Program; its range trees are the Program's dims, and its prologue, body
@@ -490,6 +618,7 @@ class Adapter(TritonKernel):
         # realization's and the ones Inductor's generator would have produced
         self.tree_configs: list[dict[str, int]] | None = None
         self.inductor_configs: list[dict[str, int]] | None = None
+        self.launch_list: list[dict[str, Any]] | None = None  # launch_configs
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -642,13 +771,10 @@ class Adapter(TritonKernel):
         triton_meta: Any,
         inductor_meta: dict[str, Any],
     ) -> str:
-        """A generalized reduction kernel's decorator names its configs: the
-        realization's candidates (configs.candidates) and, when Inductor's
-        generator accepts the kernel's hints, the configs it would have
-        produced, enforced with the same floors (a superset of the old list);
-        the runtime keeps its filters, floors, cache and rblock scaling. The
-        list is `inductor_union_configs`, the one the cost model prices, so
-        the model's candidates are the emitted ones by construction."""
+        """Every tree kernel's decorator names its configs: `launch_configs`,
+        the list the cost model prices. TritonKernel's decorator, which
+        leaves the list to Inductor's runtime, is never reached; the runtime
+        keeps its floors, cache, tuning and rblock scaling."""
         extra = self._implied_divisible(signature)
         if extra:
             triton_meta["configs"] = [
@@ -661,26 +787,43 @@ class Adapter(TritonKernel):
             ]
         plan = self.real.inductor
         pins = block_pins(self.prog.grid, self.prog.loop_dims())
-        if plan.configs is None or not self.inside_reduction or self.fixed_config:
-            check_block_pins(pins, size_hints, inductor_meta, None)
-            return super().heuristics_decorator(
-                size_hints, signature, triton_meta, inductor_meta
-            )
-        reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
         loads = OrderedSet(
             s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
         )
-        own, theirs, configs = config_lists(
-            self.real, triton_meta["device"], len(loads), self.prog.n_reductions
+        device, n_red = triton_meta["device"], self.prog.n_reductions
+        # the buffers: the square-tile rule counts them, not the symbol args
+        buffers = sum(not isinstance(a, (SizeArg, ConstexprArg)) for a in signature)
+        hints, names = tuple(self.autotune_hints), tuple(triton_meta["signature"])
+        n_stmts = inductor_meta["num_load"]
+        body = BodyFacts(self.min_elem_per_thread, hints, names, n_stmts)
+        heuristic, configs, why = launch_configs(
+            self.real, device, len(loads), n_red, buffers, body
         )
-        # the fingerprint: the generator's list and Inductor's, whatever the
-        # emitted list keeps of each (default_list cuts at Inductor's count)
-        self.tree_configs, self.inductor_configs = own, theirs
+        if heuristic != self._get_heuristic() or not configs:
+            raise AssertionError(
+                f"schedule_tree: no launch list for a {self._get_heuristic()} "
+                f"kernel: the planner's is {heuristic} {configs} ({why})"
+            )
+        self.launch_list = configs
+        if plan.configs is not None and self.inside_reduction:
+            # the fingerprint: the generator's list and Inductor's, whatever
+            # the emitted list keeps of each
+            own, theirs, _ = config_lists(self.real, device, len(loads), n_red)
+            self.tree_configs, self.inductor_configs = own, theirs
         check_block_pins(pins, size_hints, inductor_meta, configs)
+        tma = inductor_meta.get("tma_min_block_sizes") or {}
+        if any(c.get(k, n) < n for c in configs for k, n in tma.items()):
+            raise AssertionError(
+                f"schedule_tree: a launch config under the TMA minimums {tma}: {configs}"
+            )
+        hint = ""
+        if self.inside_reduction:
+            hint = self.features.get_reduction_hint(self.tiling_scores)
+            hint = f"reduction_hint={hint},"
         return f"""
-            @triton_heuristics.{self._get_heuristic()}(
-                size_hints={size_hints!r},
-                reduction_hint={reduction_hint},
+            from torch._inductor.schedule_tree import launch as tree_launch
+            @tree_launch.{heuristic}(
+                size_hints={size_hints!r}, {hint}
                 configs={configs!r},
                 filename=__file__,
                 triton_meta={triton_meta!r},

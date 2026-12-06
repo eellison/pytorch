@@ -129,8 +129,8 @@ class TestScheduleTreeScalarBridge(TestCase):
             self.assertRegex(call.group(1), r"\bs\d+\b")
         # rank 1: one row per program, the row its only tile dim
         head = code[: code.find(f"def {name}(")]
-        head = head[head.rfind("@triton_heuristics") :]
-        self.assertIn("@triton_heuristics.persistent_reduction(", head)
+        head = head[head.rfind("@tree_launch") :]
+        self.assertIn("@tree_launch.persistent_reduction(", head)
         self.assertIn("'no_x_dim': True", head)
         for o, r in zip(out, ref):
             self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
@@ -228,8 +228,8 @@ class TestScheduleTreeScalarBridge(TestCase):
         name = peeled[0].kernel_name
         self.assertIn(f"{name}.run(", code)
         head = code[: code.find(f"def {name}(")]
-        head = head[head.rfind("@triton_heuristics") :]
-        self.assertIn("@triton_heuristics.persistent_reduction(", head)
+        head = head[head.rfind("@tree_launch") :]
+        self.assertIn("@tree_launch.persistent_reduction(", head)
         self.assertEqual(out, ref, atol=1e-6, rtol=1e-5)
         stores, compiled = self._stores(code, name, cache)
         # the row's result or the remainder element, once; the 1024 piece
@@ -460,7 +460,7 @@ class TestScheduleTreeScalarBridge(TestCase):
             name = peeled[0][2]
             self.assertIn(f"{name}.run(", code)
             head = code[: code.find(f"def {name}(")]
-            self.assertIn("'no_x_dim': True", head[head.rfind("@triton_heuristics") :])
+            self.assertIn("'no_x_dim': True", head[head.rfind("@tree_launch") :])
 
     def test_held_plan_bridges_cross_tree_scalars_as_0d_values(self):
         if not _triton_has_item():

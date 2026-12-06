@@ -6,6 +6,7 @@ paired by node set, canonicalized and diffed, and every diff hunk must match a
 named perf-neutral rewrite rule. The wrapper's call body is diffed too.
 `classify` is importable by the corpus analysis."""
 
+import ast
 import collections
 import contextlib
 import difflib
@@ -20,6 +21,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.runtime import hints as runtime_hints, triton_heuristics
 from torch._inductor.schedule_tree import fusion, loopir, triton_emit
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -101,6 +103,41 @@ _OPS = re.compile(
 )
 
 
+# the decorators whose wrapper takes return_configs
+KINDS = ("pointwise", "reduction", "persistent_reduction")
+
+
+def launch_head(head: str) -> str:
+    """The decorator as its kind and one `name=value` line per argument, the
+    launch list spelled out. A tree kernel's decorator names the list
+    (`configs=`); Inductor's leaves it to the runtime, and here it is what
+    that wrapper hands the autotuner for the decorator's arguments (the
+    generator on size_hints, tile_hint / reduction_hint and
+    min_elem_per_thread, the wrapper's filters, the block floors). Equal heads
+    are then kernels that time the same configs."""
+    call = ast.parse(head.strip()[1:], mode="eval").body
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+        raise AssertionError(f"not a heuristics decorator: {head}")
+    text = {str(k.arg): ast.unparse(k.value) for k in call.keywords}
+    th, cfgs = triton_heuristics, None
+    if "configs" in text:
+        text["configs"] = repr(ast.literal_eval(text["configs"]))
+    elif "triton_meta" in text and "config" not in text and call.func.attr in KINDS:
+        scope = {"triton_heuristics": th, "__file__": "", **vars(runtime_hints)}
+        args = {k: eval(v, scope) for k, v in text.items()}
+        cfgs = getattr(th, call.func.attr)(**args, return_configs=True)
+    # a combo kernel's wrapper returns its decorator: that head stays verbatim
+    if isinstance(cfgs, list):
+        hints, meta = args["size_hints"], args["inductor_meta"]
+        cfgs = th._enforce_reduction_config_block_minimums(cfgs, hints, meta)
+        cfgs = th.unique_configs(cfgs)
+        stages = [{"num_warps": c.num_warps, "num_stages": c.num_stages} for c in cfgs]
+        text["configs"] = repr([{**c.kwargs, **s} for c, s in zip(cfgs, stages)])
+        text.pop("tile_hint", None)
+        text.pop("min_elem_per_thread", None)
+    return "\n".join([f"@{call.func.attr}(", *(f"{k}={text[k]}" for k in sorted(text))])
+
+
 def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
     """(decorator + signature + raw op counts, body lines, dead grid-mask
     wheres dropped, duplicate reductions merged, textual duplicate loads,
@@ -109,9 +146,9 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
     decorator/meta and the signature stay verbatim; the counts of loads,
     stores, atomics and reductions in the raw text are part of the head, so
     no canonicalization can merge two of them away."""
-    start = src.find("@triton_heuristics")
+    start = max(src.find("@triton_heuristics"), src.find("@tree_launch"))
     jit = src.find("@triton.jit", start)
-    head = src[start:jit]
+    head = launch_head(src[start:jit])
     head = re.sub(r"'kernel_name': '[^']*'", "'kernel_name': K", head)
     head = re.sub(r"'backend_hash': '[A-F0-9]+'", "'backend_hash': H", head)
     rest = src[jit:]
@@ -1119,7 +1156,10 @@ def _is_head_hunk(hunk: tuple[list[str], list[str]]) -> bool:
             (
                 "def ",
                 "# ops",
-                "@triton_heuristics",
+                "@pointwise(",
+                "@reduction(",
+                "@persistent_reduction(",
+                "configs",
                 "size_hints",
                 "filename",
                 "triton_meta",
@@ -2944,8 +2984,10 @@ print("NO ASSERT")
                     _, k, _, shadow = self._run(fn, make_args(n), on, dynamic=True)
                     guards.append(sum(len(e.guards) for e in envs[start:]))
                 self.assertEqual(guards[0], guards[1], "the tree added a guard")
-                # size_hints and tiling_scores are hint-derived by design
-                hints = re.compile(r"size_hints=\{[^}]*\}|'tiling_scores': \{[^}]*\}")
+                # size_hints, tiling_scores and a tree kernel's launch list
+                # (made of the hints at plan time) are hint-derived by design
+                hints = r"size_hints=\{[^}]*\}|'tiling_scores': \{[^}]*\}|configs=\[[^\]]*\]"
+                hints = re.compile(hints)
                 strip = lambda src: hints.sub("", src)  # noqa: E731
                 texts.append({nodes: strip(k[nodes][2]) for nodes in k})
                 census.append([s[:3] for s in shadow])

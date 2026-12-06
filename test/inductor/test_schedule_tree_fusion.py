@@ -358,7 +358,7 @@ def mix_order_kernel(codes):
         i = code.find("'grid_type': 'MixOrderReductionGrid'")
         if i < 0:
             continue
-        start = code.rfind("@triton_heuristics", 0, i)
+        start = max(code.rfind(m, 0, i) for m in ("@triton_heuristics", "@tree_launch"))
         return code[start : code.find("''', device_str", start)]
     return None
 
@@ -4536,7 +4536,7 @@ class TestScheduleTreeFusion(TestCase):
         moves = [m for r in fusion.shadow_log for m in r.moves]
         self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
         kind = "persistent_reduction" if persistent else "reduction"
-        self.assertEqual(codes[0].count(f"@triton_heuristics.{kind}("), 1)
+        self.assertEqual(codes[0].count(f"@tree_launch.{kind}("), 1)
         self.assertIn("online_softmax_combine(", codes[0])
         self.assertEqual(out.isnan(), ref.isnan())
         self.assertEqual(out, ref, rtol=1e-4, atol=1e-5)
@@ -4607,7 +4607,7 @@ class TestScheduleTreeFusion(TestCase):
         moves = [m for r in fusion.shadow_log for m in r.moves]
         self.assertTrue(any(m.startswith("piece:") for m in moves), moves)
         kind = "reduction" if looped else "persistent_reduction"
-        self.assertEqual(codes[0].count(f"@triton_heuristics.{kind}("), 1)
+        self.assertEqual(codes[0].count(f"@tree_launch.{kind}("), 1)
         self.assertEqual(out, ref, rtol=1e-4, atol=1e-5)
 
     def test_carry_across_a_nested_loop_declines(self):
@@ -5302,7 +5302,7 @@ class TestScheduleTreeFusion(TestCase):
             return codes[0], self._lanes_list(codes[0])
 
         code, emitted = run()
-        self.assertIn("@triton_heuristics.persistent_reduction", code)
+        self.assertIn("@tree_launch.persistent_reduction", code)
         self.assertGreater(len(OrderedSet(c["XBLOCK"] for c in emitted)), 1)
         self.assertLessEqual(
             max(c["XBLOCK"] for c in emitted) * 512, configs.MAX_PROGRAM_ELEMS
@@ -6663,7 +6663,7 @@ class TestScheduleTreeFusion(TestCase):
         fusion.shadow_log.clear()
         out, codes = run_and_get_code(torch.compile(fn), a, b)
         src = next(c for c in codes if "ws_ptr" in c)
-        self.assertIn("@triton_heuristics.pointwise(", src)
+        self.assertIn("@tree_launch.pointwise(", src)
         # the chunk pin (and the lane floor on x) in the runtime's floors
         floors = ast.literal_eval(re.search(r"'min_blocks': (\{[^}]*\})", src).group(1))
         self.assertEqual(floors["YBLOCK"], 16, floors)
@@ -7720,9 +7720,8 @@ class TestScheduleTreeFusion(TestCase):
         self.assertLess(max(k.programs for k in lanes), 128 * 16 * 112 * 112)
         self.assertTrue(all("YBLOCK" in k.config for k in lanes), lanes[0].config)
 
-        with unittest.mock.patch.object(
-            cost, "_inductor_list", lambda *a: ([], "unknown")
-        ):
+        unknown = lambda *a: ([{}], "unknown")  # noqa: E731
+        with unittest.mock.patch.object(cost, "_emitted_configs", unknown):
             _, _, fused, declined = self._decision(fn, (a, b), "additive")
         self.assertGreater(cost.unlisted_kernels["unknown"], 0)
         texts = [r.estimate for r in fused] + list(declined)
@@ -7852,6 +7851,131 @@ class TestScheduleTreeFusion(TestCase):
                 return real_costs(*args, **kwargs)
 
         self.assertNotEqual(differing(*cases[0], unfloored), {})
+
+    def test_every_tree_kernel_launches_the_planners_list(self):
+        # no tree kernel leaves its config list to Inductor's runtime: the
+        # decorator of each (a split form the runtime sees as pointwise, a
+        # chunked node form, a looped and a persistent reduction) is
+        # launch's, its list is one `launch_configs` returned, TritonKernel's
+        # decorator is never reached from an Adapter, and the config each
+        # launches is one it declared (or a halved reduce block of one).
+        # Control: a rewrite of the warps hidden in cached_autotune fails the
+        # first launch
+        from torch._inductor.codegen.triton import TritonKernel
+        from torch._inductor.runtime import triton_heuristics as th
+        from torch._inductor.schedule_tree import launch, triton_emit
+
+        def sum_84a4(x, m):
+            y = (x.view(8192, 768) * m).to(torch.bfloat16)
+            return y, y.sum(0, dtype=torch.float32)
+
+        stock = TritonKernel.heuristics_decorator
+        lists, origin = triton_emit.launch_configs, launch.launch_origin
+        head = re.compile(
+            r"@(\w+)\.(\w+)\(\n(.*?)\n\)\n@triton\.jit\ndef (\w+)\(", re.DOTALL
+        )
+
+        def not_from_a_tree(self, *args):
+            if isinstance(self, triton_emit.Adapter):
+                raise AssertionError("TritonKernel's decorator on a tree kernel")
+            return stock(self, *args)
+
+        def launched(fn, args, env, autotune=th.cached_autotune, **extra):
+            returned, origins = [], {}
+
+            def listed(*a, **kw):
+                out = lists(*a, **kw)
+                returned.append(out[1])
+                return out
+
+            def checked(tuner, declared):
+                origins[tuner.fn.__name__] = origin(tuner, declared)
+                return origins[tuner.fn.__name__]
+
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            patch = {"triton.schedule_tree_mode": "additive", "compile_threads": 1}
+            patch.update(extra)
+            with (
+                inductor_config.patch({**patch, "force_disable_caches": True}),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(
+                    TritonKernel, "heuristics_decorator", not_from_a_tree
+                ),
+                mock.patch.object(triton_emit, "launch_configs", listed),
+                mock.patch.object(launch, "launch_origin", checked),
+                mock.patch.object(th, "cached_autotune", autotune),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn), *args)
+            self._close(out, fn(*args), dict(atol=1e-2, rtol=1e-2))
+            heads = {m[3]: m for c in codes for m in head.findall(c)}
+            kinds = []
+            names = [
+                r.kernel_name
+                for r in fusion.shadow_log
+                if r.status in ("tree", "tree_fused")
+            ]
+            self.assertTrue(names, [r.why for r in fusion.shadow_log])
+            for name in names:
+                module, kind, text, _ = heads[name]
+                self.assertEqual(module, "tree_launch", name)
+                emitted = re.search(r"configs=(\[.*?\]),\n", text).group(1)
+                self.assertIn(ast.literal_eval(emitted), returned, name)
+                self.assertIn(origins[name], ("declared", "rblock"), name)
+                kinds.append(kind)
+            return kinds
+
+        forced = {"ST_FUSION_DECISION_BYPASS": "1"}
+        # integers: the fused sum reads the product before its bf16 rounding
+        x84 = torch.randint(-8, 8, (4, 2048, 768), device=GPU_TYPE).float()
+        m84 = torch.rand(8192, 768, device=GPU_TYPE) > 0.5
+        rms = (
+            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        row = (torch.randn(4096, 1025, device=GPU_TYPE),)
+        softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
+        take = {"triton.schedule_tree_mode": "take_all"}
+        looped = {**take, "triton.persistent_reductions": False}
+        kinds = [
+            launched(sum_84a4, (x84, m84), forced),
+            launched(t6_rms_col, rms, {}),
+            launched(softmax, row, {}, **take),
+            launched(softmax, row, {}, **looped),
+        ]
+        expect = [["pointwise"], ["persistent_reduction"], ["persistent_reduction"]]
+        self.assertEqual(kinds, [*expect, ["reduction"]])
+
+        autotune = th.cached_autotune
+
+        def other_warps(size_hints, configs, **kwargs):
+            used = [c.num_warps for c in configs]
+            for c in configs:
+                c.num_warps = next(w for w in (2, 4, 8, 16, 1) if w not in used)
+            return autotune(size_hints, configs, **kwargs)
+
+        with self.assertRaisesRegex(AssertionError, "not in its declared list"):
+            launched(sum_84a4, (x84, m84), forced, other_warps)
+
+        # deterministic mode: the declared list is what Inductor's filter
+        # keeps of it. Control: the list of the default mode is not
+        timed = []
+
+        def recorded(size_hints, configs, **kwargs):
+            timed.append((configs, kwargs["inductor_meta"]))
+            return autotune(size_hints, configs, **kwargs)
+
+        def kept(meta, configs):
+            keep = th.filter_reduction_configs_for_determinism(meta, configs)
+            return [str(c) for c in keep] == [str(c) for c in configs]
+
+        launched(softmax, row, {}, recorded, **looped, deterministic=True)
+        self.assertTrue(timed)
+        for cfgs, meta in timed:
+            self.assertTrue(meta["deterministic"] and kept(meta, cfgs), cfgs)
+        launched(softmax, row, {}, recorded, **looped)
+        cfgs, meta = timed[-1]
+        self.assertFalse(kept({**meta, "deterministic": True}, cfgs), cfgs)
 
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and
@@ -8511,7 +8635,7 @@ class TestScheduleTreeFusion(TestCase):
         # a persistent kernel's tile is modelcheck's to compare
         from types import SimpleNamespace
 
-        from torch._inductor.schedule_tree import invariants
+        from torch._inductor.schedule_tree import invariants, triton_emit
 
         members = [
             SimpleNamespace(rtype="sum", is_reduction=True),
@@ -8520,30 +8644,37 @@ class TestScheduleTreeFusion(TestCase):
         real = SimpleNamespace(inductor=SimpleNamespace(persistent=False, configs=None))
         head = "    configs=[{'XBLOCK': 1, 'R2_BLOCK': %d, 'R1_BLOCK': %d, 'num_warps': 16, 'num_stages': 1}],\n"
         body = "    XBLOCK: tl.constexpr = 1\n    R0_BLOCK: tl.constexpr = 1024\n"
-        bad = invariants.tile_within_budget(
-            None, real, None, head % (8, 4) + body, members, None
-        )
-        self.assertEqual(len(bad), 1, bad)
-        self.assertIn(
-            "32768 elements x 3 live per step, 192 words a thread over 128 (512 threads)",
-            bad[0],
-        )
-        self.assertEqual(
-            invariants.tile_within_budget(
-                None, real, None, head % (2, 4) + body, members, None
-            ),
-            [],
-        )
-        persistent = SimpleNamespace(
-            inductor=SimpleNamespace(persistent=True, configs=None)
-        )
-        src = "    configs=[{'XBLOCK': 1, 'num_warps': 8, 'num_stages': 1}],\n    XBLOCK: tl.constexpr = 1\n    R1_BLOCK: tl.constexpr = 2048\n    R0_BLOCK: tl.constexpr = 1024\n"
-        self.assertEqual(
-            invariants.tile_within_budget(
-                None, persistent, None, src, members[:1], None
-            ),
-            [],
-        )
+        # the decorator of every tree kernel names a list; the budget is the
+        # planner's, so a list that is Inductor's rule is not held to it
+        over = head % (8, 4) + body
+        with mock.patch.object(triton_emit, "rides_inductor", lambda real: True):
+            riding = invariants.tile_within_budget(
+                None, real, None, over, members, None
+            )
+        self.assertEqual(riding, [])
+        with mock.patch.object(triton_emit, "rides_inductor", lambda real: False):
+            bad = invariants.tile_within_budget(None, real, None, over, members, None)
+            self.assertEqual(len(bad), 1, bad)
+            self.assertIn(
+                "32768 elements x 3 live per step, 192 words a thread over 128 (512 threads)",
+                bad[0],
+            )
+            self.assertEqual(
+                invariants.tile_within_budget(
+                    None, real, None, head % (2, 4) + body, members, None
+                ),
+                [],
+            )
+            persistent = SimpleNamespace(
+                inductor=SimpleNamespace(persistent=True, configs=None)
+            )
+            src = "    configs=[{'XBLOCK': 1, 'num_warps': 8, 'num_stages': 1}],\n    XBLOCK: tl.constexpr = 1\n    R1_BLOCK: tl.constexpr = 2048\n    R0_BLOCK: tl.constexpr = 1024\n"
+            self.assertEqual(
+                invariants.tile_within_budget(
+                    None, persistent, None, src, members[:1], None
+                ),
+                [],
+            )
 
     def test_cost_read_back_slab_times_resident_programs(self):
         # the on-chip credit for a buffer stored and read back in one kernel
@@ -9616,7 +9747,7 @@ class TestScheduleTreeFusion(TestCase):
         codes, moves = self._peel_case(fn, (s, sinks))
         self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
         src = codes[0]
-        self.assertIn("@triton_heuristics.persistent_reduction(", src)
+        self.assertIn("@tree_launch.persistent_reduction(", src)
         self.assertNotIn("for r0_offset", src)
         self.assertIn("triton_helpers.online_softmax_combine(", src)
 
@@ -9757,7 +9888,7 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 1025, device=GPU_TYPE)
         codes, moves = self._peel_case(fn, (x,))
         self.assertTrue(any("@[0:1024, 1024:1025]" in m for m in moves), moves)
-        self.assertIn("@triton_heuristics.persistent_reduction(", codes[0])
+        self.assertIn("@tree_launch.persistent_reduction(", codes[0])
 
     @parametrize("op", sorted(_PIECE_REDUCTIONS))
     @parametrize("width", [9, 17])
@@ -10248,7 +10379,9 @@ class TestScheduleTreeFusion(TestCase):
             for c in codes:
                 i = 0
                 while (i := c.find("'grid_type': 'MixOrderReductionGrid'", i)) >= 0:
-                    start = c.rfind("@triton_heuristics", 0, i)
+                    start = max(
+                        c.rfind(m, 0, i) for m in ("@triton_heuristics", "@tree_launch")
+                    )
                     out.append(c[start : c.find("'", c.find("device_str", start) - 4)])
                     i += 1
             return out

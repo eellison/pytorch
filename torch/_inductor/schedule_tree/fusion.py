@@ -5715,3 +5715,5 @@ __all__ = [
     "select",
     "try_fuse",
 ]
+
+from . import peel as _peel  # noqa: F401  registers the move with the post-pass
