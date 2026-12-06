@@ -5170,11 +5170,14 @@ class TestScheduleTreeFusion(TestCase):
         out, tuned = self._split_pinned(fn, args, patch=cd)
         self.assertEqual(tuned, emitted)
         self._close(out, ref, tol)
-        # a block of two chunks: the emit-time check turns the plan into an
-        # internal decline (Inductor's kernels run) ...
+        # a block of two chunks: the emit-time check raises under strict and
+        # otherwise turns the plan into an internal decline (Inductor's kernels run) ...
         wide = {**emitted[0], "XBLOCK": 2 * emitted[0]["XBLOCK"]}
+        with self.assertRaisesRegex(Exception, "pinned to its chunk"):
+            self._split_pinned(fn, args, [wide], patch)
+        lax = {**patch, "triton.schedule_tree_strict": False}
         with self._declines() as whys:
-            out, declined = self._split_pinned(fn, args, [wide], patch)
+            out, declined = self._split_pinned(fn, args, [wide], lax)
         self.assertIsNone(declined)
         self.assertTrue(any("pinned to its chunk" in w for w in whys), whys)
         self._close(out, ref, tol)
@@ -9124,6 +9127,7 @@ class TestScheduleTreeFusion(TestCase):
         logs = self._lead_peel_case(fn, mode)
         self.assertTrue(any("main piece starts at 1" in line for line in logs))
 
+    @inductor_config.patch({"triton.schedule_tree_strict": False})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_lead_piece_uncut_member_lowering_raises(self):
         # the plan-time refusal off: the lowering must raise (a decline of
@@ -9817,8 +9821,12 @@ class TestScheduleTreeFusion(TestCase):
 
         metrics.reset()
         fusion.shadow_log.clear()
+        flags = {
+            "triton.schedule_tree_mode": "replace",
+            "triton.schedule_tree_strict": False,
+        }
         with (
-            inductor_config.patch({"triton.schedule_tree_mode": "replace"}),
+            inductor_config.patch(flags),
             unittest.mock.patch.object(realization, "_realize_chunked", boom),
         ):
             out, codes = run_and_get_code(torch.compile(f), x)
@@ -14473,14 +14481,21 @@ class TestLoopIR(TestCase):
             fusion.kind_of(fusion.Decline(f"{why}; split p1: no", fusion.kind_of(why))),
             "illegal",
         )
-        # the producers: an injected planning error is internal
-        with mock.patch.object(
-            fusion, "plan_kernel", side_effect=KeyError("r1_[2048]")
-        ):
-            plan, why = fusion.plan_or_decline(None, [])
-        self.assertIsNone(plan)
-        self.assertEqual(fusion.kind_of(why), "internal")
-        self.assertTrue(str(why).startswith("internal error: KeyError"))
+        # the producers: an injected planning error is internal, and raised
+        # under strict
+        boom = KeyError("r1_[2048]")
+        planning = mock.patch.object(fusion, "plan_kernel", side_effect=boom)
+        realizing = mock.patch.object(fusion, "realize_candidate", side_effect=boom)
+        with planning, realizing:
+            with inductor_config.patch({"triton.schedule_tree_strict": False}):
+                for produce in (fusion.plan_or_decline, fusion.realize_or_decline):
+                    plan, why = produce(None, [])
+                    self.assertIsNone(plan)
+                    self.assertEqual(fusion.kind_of(why), "internal")
+                    self.assertTrue(str(why).startswith("internal error: KeyError"))
+            with inductor_config.patch({"triton.schedule_tree_strict": True}):
+                for produce in (fusion.plan_or_decline, fusion.realize_or_decline):
+                    self.assertRaises(KeyError, produce, None, [])
 
     def test_verify_reload_after_loop(self):
         # a buffer stored inside a loop is complete for the program once the

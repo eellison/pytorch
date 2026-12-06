@@ -1097,11 +1097,14 @@ def plan_or_decline(
     in replace mode, an unfused pair in the post-pass): a Python error in
     planning, lowering or emission becomes a named decline of kind
     `internal`, with the innermost tree frame in the text, and a warning
-    with the traceback. `_codegen_fused` has no fallback and calls
-    plan_kernel itself, keeping the real traceback."""
+    with the traceback; under config.triton.schedule_tree_strict it is
+    raised. `_codegen_fused` has no fallback and calls plan_kernel itself,
+    keeping the real traceback."""
     try:
         return plan_kernel(scheduler, snodes, *args, **kwargs)
     except Exception as e:
+        if config.triton.schedule_tree_strict:
+            raise
         names = [s.get_name() for s in snodes]
         log.warning("schedule_tree: internal error planning %s", names, exc_info=True)
         return None, Decline(_internal_text(e), "internal")
@@ -1610,6 +1613,8 @@ def realize_or_decline(
             x_kept=cand.x_kept,
         )
     except Exception as e:
+        if config.triton.schedule_tree_strict:
+            raise
         names = [s.get_name() for s in snodes]
         log.warning("schedule_tree: internal error realizing %s", names, exc_info=True)
         return None, Decline(_internal_text(e), "internal")
