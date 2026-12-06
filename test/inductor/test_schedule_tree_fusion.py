@@ -2775,7 +2775,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(n.startswith("grid_reduce") for n in timed), timed)
         with_fin = [s for seq in seen for l in seq if l.after for s in l.after]
         self.assertTrue(with_fin, [[l.after for l in seq] for seq in seen])
-        pat = r"^_fin\d+ = \{\w+\}\[\d+:\d+\](\.view\(torch\.\w+\))?\.view\(\d+, \d+\)\.sum\(dim=0\)(\.to\(torch\.\w+\))?$"
+        pat = r"^_fin\d+ = \{\w+\}\[[^\]]+\](\.view\(torch\.\w+\))?\.view\(\d+, \d+\)\.sum\(dim=0\)\.view\(\[[\d, ]*\]\)(\.to\(torch\.\w+\))?$"
         for stmt in with_fin:
             self.assertRegex(stmt, pat)
         # the capture itself succeeded (a failed capture falls back to do_bench)
@@ -3514,7 +3514,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @staticmethod
     def _cpu_launch(
-        sig, body, args, storage=None, views=None, mutated=(), after=(), n=8
+        sig, body, args, storage=None, views=None, mutated=(), after=(), n=8, makes=None
     ):
         alloc = f"rand_strided([{n}], [1], device='cpu', dtype=torch.float32)"
         src = f"class {Placeholder.KERNEL_NAME}:\n    @staticmethod\n    def run({sig}, stream=None):\n        {body}\n"
@@ -3529,6 +3529,7 @@ class TestScheduleTreeFusion(TestCase):
             list(mutated),
             [],
             list(after),
+            makes or {},
         )
 
     def _run_cpu_sequence(self, launches, sizes=None):
@@ -3645,6 +3646,54 @@ class TestScheduleTreeFusion(TestCase):
         for rep in reps:
             self.assertEqual(rep["m"], first["m"] + 1)
             self.assertEqual(rep["y"], (first["m"] + 1) * 2)
+
+    def test_arbiter_sequence_binds_a_finalize_to_its_reader(self):
+        # the wrapper binds a partial's buffer to the eager reduce of the
+        # tree kernel's workspace; the kernel left of the finalize's
+        # container reads that tensor, out of place or reusing it in place
+        L = self._cpu_launch
+        fin = dict(after=["_fin0 = {ws}.view(2, 4).sum(dim=0)"], makes={"buf": "_fin0"})
+        tree = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0 + 1)", ["x", "ws"], **fin)
+        reads = L("in_ptr0, out_ptr0", "out_ptr0.copy_(in_ptr0 * 2)", ["buf", "y"], n=4)
+        reuses = L(
+            "in_out_ptr0", "in_out_ptr0.mul_(2)", ["y"], ["buf"], mutated=["y"], n=4
+        )
+        device = torch.device("cpu")
+        for residual in (reads, reuses):
+            first, reps = self._run_cpu_sequence([tree, residual])
+            for rep in reps:
+                self.assertEqual(rep["y"], (first["x"] + 1).view(2, 4).sum(dim=0) * 2)
+            with V.set_graph_handler(self._cpu_graph()):
+                slots = fusion._sequence_slots([tree, residual], device)
+                inputs = fusion._sequence_inputs([tree, residual], slots)
+                src = fusion._sequence_source([tree, residual], device)
+            # the finalize makes buf: no producer outside the sequence does
+            self.assertEqual(list(inputs), ["x"])
+            self.assertIn(f"args[{slots.base_of['buf']}] = _fin0", src)
+            self.assertIn("RESET = False", src)
+        with V.set_graph_handler(self._cpu_graph()):
+            # a buffer no kernel of the sequence names stays a local
+            alone = fusion._sequence_source([tree], device)
+            other = L("in_ptr0, out_ptr0", "pass", ["z", "y"], n=4)
+            self.assertNotIn("] = _fin0", alone)
+            self.assertNotIn(
+                "] = _fin0", fusion._sequence_source([tree, other], device)
+            )
+            # the made tensor cannot replace a view made before it, another
+            # buffer's storage, or what an earlier kernel was given
+            view = L("in_ptr0", "pass", ["v"], ["buf"], {"v": ([2], [1], 1)}, n=4)
+            alias = L(
+                "in_ptr0, in_ptr1", "pass", ["buf", "base"], ["base", "base"], n=4
+            )
+            for bad in ([tree, view], [tree, alias], [reads, tree]):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "not a storage of its own"
+                ):
+                    fusion._sequence_source(bad, device)
+        self.assertNotEqual(
+            fusion._sequence_key([tree], device),
+            fusion._sequence_key([dataclasses.replace(tree, makes={})], device),
+        )
 
     def test_arbiter_storage_of_follows_views_to_their_base(self):
         # a view's offset is its own layout's (a NonOwningLayout's is 0),
