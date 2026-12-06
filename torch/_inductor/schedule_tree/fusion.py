@@ -3914,6 +3914,7 @@ def _arbitrated(
                 chunked=cand.chunked,
                 realized=rz,
                 frozen=frozen,
+                partition=cand.partition,
                 window=True,
             )
             if remade is not None:
