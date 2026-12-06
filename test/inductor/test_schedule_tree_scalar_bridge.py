@@ -16,18 +16,26 @@ identical pointers (var_mean_sum_53c8: 512 stores per output element). One
 case per reduction kind: sum, prod, amax, amin and any fail without the
 record fix, on the printed pointer and on the compiled one; argmax and argmin
 are controls (an arg reduce's result was always allocated at its reduced
-shape). A row-shaped consumer of the result keeps its lane-by-lane store."""
+shape). A row-shaped consumer of the result keeps its lane-by-lane store.
+
+That result is then a 0-d value (the bridge above), and a peeled row (1025 =
+1024 + 1) folds its remainder element into it: Emitter.entering leaves the
+element to the combine's own broadcast, since a 0-d accumulator has no tile
+(`tl.broadcast_to(v, [])` does not compile). Without the record fix the
+remainder was broadcast to the row and stored 1024 times."""
 
 import os
 import re
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.triton import TritonCSEVariable
 from torch._inductor.schedule_tree import fusion, triton_audit
-from torch._inductor.schedule_tree.triton_emit import _triton_has_item
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.schedule_tree.triton_emit import _triton_has_item, Emitter
+from torch._inductor.utils import IndentedBuffer, run_and_get_code
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -35,6 +43,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.utils._sympy.value_ranges import ValueRanges
 
 
 def mbl_ce_bwd_manual(x, a, b):
@@ -80,10 +89,7 @@ _TT_STORE = r"tt\.store (%[\w.]+), .* : tensor<(\d+)x!tt\.ptr"
 @instantiate_parametrized_tests
 class TestScheduleTreeScalarBridge(TestCase):
     def _lanes_row_kernel(self, fn, x, w, dynamic=False):
-        """fn compiled under the lanes seam: the row kernel's source stores and
-        its compiled stores as (pointer width, width of the splat the pointer
-        is, 0 if it is not one). A pointer that is a splat wider than 1 stores
-        every lane to the same address."""
+        """fn compiled under the lanes seam: the row kernel's stores."""
         cache = tempfile.mkdtemp(prefix="st_rank1_store_")
         ref = fn(x, w)
         torch._dynamo.reset()
@@ -118,6 +124,13 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertIn("'no_x_dim': True", head)
         for o, r in zip(out, ref):
             self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
+        return self._stores(code, name, cache)
+
+    def _stores(self, code, name, cache):
+        """The kernel's source stores and its compiled stores as (pointer
+        width, width of the splat the pointer is, 0 if it is not one). A
+        pointer that is a splat wider than 1 stores every lane to the same
+        address."""
         src = code[code.find(f"def {name}(") :]
         src = src[: src.find("''', device_str")]
         stores = re.findall(r"^\s+tl\.store\((.*)\)$", src, re.MULTILINE)
@@ -171,6 +184,65 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertEqual(sorted(compiled), [(1, 1), (1, 1), (512, 0)])
         self.assertEqual(len([s for s in stores if "r0_mask" in s]), 1, stores)
         self.assertEqual([s for s in stores if "broadcast_to" in s], [])
+
+    @parametrize("kind", ("softmax", "logsumexp"))
+    def test_peeled_remainder_folds_into_a_0d_reduce_result(self, kind):
+        # a 1025-wide row peels at the power of two: the 1024 piece is the
+        # kernel's only tile, so its reduce result is a 0-d value and the
+        # remainder element folds into it with no tile to broadcast to
+        def fn(x):
+            return getattr(torch, kind)(x, -1)
+
+        cache = tempfile.mkdtemp(prefix="st_peel_store_")
+        torch.manual_seed(0)
+        x = torch.randn(4096, 1025, device="cuda")
+        ref = fn(x)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        patch = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_shadow_log": True,
+        }
+        with (
+            unittest.mock.patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}),
+            config.patch(patch),
+        ):
+            out, (code,) = run_and_get_code(torch.compile(fn), x)
+        peeled = [
+            s for s in fusion.shadow_log if any(m.startswith("piece:") for m in s.moves)
+        ]
+        self.assertEqual(
+            len(peeled), 1, [(s.status, s.moves) for s in fusion.shadow_log]
+        )
+        name = peeled[0].kernel_name
+        self.assertIn(f"{name}.run(", code)
+        head = code[: code.find(f"def {name}(")]
+        head = head[head.rfind("@triton_heuristics") :]
+        self.assertIn("@triton_heuristics.persistent_reduction(", head)
+        self.assertEqual(out, ref, atol=1e-6, rtol=1e-5)
+        stores, compiled = self._stores(code, name, cache)
+        # the row's result or the remainder element, once; the 1024 piece
+        # of a softmax lane by lane
+        row = [(1024, 0)] if kind == "softmax" else []
+        self.assertEqual(sorted(compiled), [(1, 1)] + row)
+        self.assertEqual([s for s in stores if "broadcast_to" in s], [])
+
+    def test_value_entering_a_0d_accumulator(self):
+        # a single element is left to the combine's own broadcast; no plan
+        # folds a tile into a 0-d accumulator, and that emission declines
+        # rather than print a broadcast to []
+        em = SimpleNamespace(k=None, entered=set())
+        for shape in ((), ("1",), ("1", "1")):
+            v = TritonCSEVariable("tmp0", ValueRanges.unknown(), torch.float32, shape)
+            self.assertIs(Emitter.entering(em, IndentedBuffer(), v, ()), v)
+        v = TritonCSEVariable(
+            "tmp0", ValueRanges.unknown(), torch.float32, ("R0_BLOCK",)
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError, "schedule_tree: .* 0-d accumulator"
+        ):
+            Emitter.entering(em, IndentedBuffer(), v, ())
 
     def test_held_plan_bridges_cross_tree_scalars_as_0d_values(self):
         if not _triton_has_item():

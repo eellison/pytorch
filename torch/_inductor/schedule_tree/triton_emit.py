@@ -2089,6 +2089,14 @@ class Emitter:
                 return v
             shape = k.dense_size_list()
         shape = tuple(shape)
+        if not shape:
+            # a 0-d accumulator (a rank-1 kernel's reduce result through the
+            # scalar bridge) has no tile to broadcast to: the combine broadcasts
+            if any(str(x) != "1" for x in getattr(v, "shape", None) or ()):
+                raise NotImplementedError(
+                    f"schedule_tree: a {list(v.shape)} value into a 0-d accumulator"
+                )
+            return v
         expr = f"tl.broadcast_to({v}, [{', '.join(map(str, shape))}])"
         out = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
         self.entered.add(out)
