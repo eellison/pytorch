@@ -348,12 +348,19 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             warps = _num_warps(elems // 128, max_num_warps=8, min_num_warps=1)
             out.append({**_kw(g), "num_warps": warps, "num_stages": 1})
         elems = math.prod(grids[0].values()) * tile
-        # one warp reduces its tile without shared memory (Inductor's
-        # persistent INNER pick). Offered whatever the register estimate says:
-        # ptxas' counts do not follow it (elems / 32 x live of 80 to 448
-        # compiled to 44 to 255 registers without a spill), and the autotuner
-        # drops an entry that does spill
-        out.append({**out[0], "num_warps": 1})
+        floored = tile * math.prod(
+            max(b, inp.floors.get(p, 1)) for p, b in grids[0].items()
+        )
+        if floored <= 32 * REGS_PER_THREAD:
+            # one warp reduces its tile without shared memory (Inductor's
+            # persistent INNER pick). Offered whatever the register estimate
+            # says: ptxas' counts do not follow it (elems / 32 x live of 80
+            # to 448 compiled to 44 to 255 registers without a spill), and
+            # the autotuner drops an entry that does spill. Past one element
+            # per register of the thread budget (at the block the runtime
+            # raises to its floor) one warp lost on every dev kernel and its
+            # compile is the list's longest
+            out.append({**out[0], "num_warps": 1})
         if elems // (32 * out[0]["num_warps"]) >= 8:
             # eight or more elements per thread at the primary's warps: the
             # per-element work (the held move's stochastic-rounding cast, the
