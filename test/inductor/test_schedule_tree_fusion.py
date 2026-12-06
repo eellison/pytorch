@@ -7920,6 +7920,35 @@ class TestScheduleTreeFusion(TestCase):
         out = torch.compile(f, fullgraph=True)(*args)
         self.assertEqual(out, f(*args), rtol=1e-3, atol=1e-2)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_declined_pair_is_recorded(self):
+        # sum_6119d597d188's shape: a row statistic applied to its row, the
+        # result padded along the row. The pad reads g past its columns, so
+        # the pair is not fused, and the reason is in the arbiter's records
+        # (it was only in the debug log)
+        import json
+
+        def f(x, y):
+            g = x - torch.exp(y) * x.sum(1, keepdim=True)
+            return F.pad(g, (0, 3)), g
+
+        args = (
+            torch.randn(2048, 1027, device=GPU_TYPE),
+            torch.randn(2048, 1027, device=GPU_TYPE),
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            with inductor_config.patch({"triton.schedule_tree_arbiter_log": path}):
+                out = torch.compile(f, fullgraph=True)(*args)
+            self.assertTrue(os.path.exists(path), "no arbiter record written")
+            with open(path) as fh:
+                recs = [json.loads(ln) for ln in fh]
+        self.assertEqual(out, f(*args), rtol=1e-3, atol=1e-2)
+        declined = [r for r in recs if r.get("disposition") == "declined"]
+        self.assertEqual([r["name"] for r in declined], ["op0_op1 + op2"])
+        self.assertEqual(declined[0]["kind"], "disposition")
+        self.assertIn("past atom", declined[0]["why"])
+
     @inductor_config.patch(
         {
             "triton.schedule_tree_mode": "replace",
