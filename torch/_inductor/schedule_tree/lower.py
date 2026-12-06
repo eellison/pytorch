@@ -973,7 +973,13 @@ class _Recorder(DefaultHandler):
         it."""
         lw = self.lw
         ivars = self.leaf.vars[: self.leaf.member.n_iter]
-        rtype = lw.rtype_of[value]
+        rtype = lw.rtype_of.get(value)
+        if rtype is None:
+            # a window member's scale or cast after its reduction (window.py):
+            # the partial would hold the scaled value, not the reduction
+            raise NotImplementedError(
+                "schedule_tree: split partial of a value computed after its reduction"
+            )
         if not splittable(rtype):
             raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
         parts_each, slots = [], []

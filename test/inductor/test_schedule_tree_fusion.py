@@ -11243,6 +11243,37 @@ class TestScheduleTreeFusion(TestCase):
             forms = self._window_forms(fn, self._bn_args(8), tol=tol, fused=False)
         self.assertEqual(forms, [None])
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_window_scale_after_reduction_has_no_split_partial(self):
+        # an avg pool of a whole plane beside a sum over the batch: one
+        # candidate grid-reduces the pool's window, whose stored value is the
+        # scaled sum (window.py's epilogue), not a reduction result. It is
+        # declined by name (partial_target raised KeyError) and the planner
+        # goes on to the candidate that grid-reduces the batch sum
+        def fn(x, w, b):
+            y = (x * w + b).clamp(0, 6)
+            return F.avg_pool2d(y[None], 4), y.sum(0)
+
+        args = (
+            torch.randn(9, 4, 4, device=GPU_TYPE),
+            torch.randn(4, device=GPU_TYPE),
+            torch.randn(4, device=GPU_TYPE),
+        )
+        whys = []
+        plan_kernel = fusion.plan_kernel
+
+        def planned(*a, **kw):
+            plan, why = plan_kernel(*a, **kw)
+            whys.append(str(why))
+            return plan, why
+
+        with mock.patch.object(fusion, "plan_kernel", planned):
+            self._check(fn, args, 1, 1, tol=dict(rtol=1e-5, atol=1e-5))
+        self.assertTrue(any("after its reduction" in w for w in whys), whys)
+        moves = [r.moves for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(moves, [["grid_reduce:op2.l2"]])
+
     def _lowered(self, fn, *args, **patch):
         from torch._inductor.graph import GraphLowering
 
