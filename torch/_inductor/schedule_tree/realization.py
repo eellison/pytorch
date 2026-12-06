@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -209,6 +210,11 @@ def launch_exceeds(hints: list[tuple[str, int]], pinned: dict[str, int]) -> str 
 # (num_warps = numel // 128: 32 lanes x 4 per thread): the smallest program
 # of a wave, the unit a pointwise member's parallel extent is counted in
 WAVE_LANES = 128
+# default off: a kernel that reduces a member across its one grid atom (one
+# partial per lane, grid_reduce's lanes form) keeps x as a tensor axis, so
+# XBLOCK is the config list's instead of 1. Experiment flag: "1" for those
+# kernels, "all" for every kernel with a grid atom
+LANES_X_FREE = os.environ.get("TORCHINDUCTOR_ST_LANES_X_FREE")
 
 
 def structure_programs(kernel: Kernel) -> int | None:
@@ -1124,8 +1130,10 @@ def _realize_generalized_levels(
       values per element) fits REGS_PER_THREAD (persistent_fits); a seq tree adds
       nothing to the state;
     - a single grid dim is scalar (Inductor's XBLOCK = 1 idiom) when some
-      tree is a tile and the grid atom is not the lane; no grid atom is x
-      with numel 1 and one program;
+      tree is a tile and the grid atom is not the lane (under LANES_X_FREE,
+      nor a member's reduce level placed across programs: several rows of
+      partials are one program's work there); no grid atom is x with numel 1
+      and one program;
     - dims and tails from range_tree_layout and TritonKernel's constant-mask
       rule; a looped kernel's tile blocks are body constants, its lane tree
       keeps a full-line floor (inductor_meta["min_blocks"]), and the configs
@@ -1347,6 +1355,9 @@ def _realize_generalized_levels(
         "schedule_tree grid order %s from heavy %s (grid %s)", outer_first, heavy, grid
     )
     scalar = any_tile and len(grid) <= 1 and not chunked and lane_atom not in grid
+    lanes_kernel = any(m.grid_reduced for m in members)
+    if grid and (LANES_X_FREE == "all" or (LANES_X_FREE == "1" and lanes_kernel)):
+        scalar = False
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
     if not scalar and not chunked:
         selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
