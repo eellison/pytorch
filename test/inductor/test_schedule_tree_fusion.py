@@ -6237,6 +6237,162 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("no chunked grid dim", why)
         undo()
 
+    def test_node_form_decline_texts(self):
+        # the wrapper form stands, by name, when the rows are no static
+        # multiple of the chunk or a column member is no lowering-split pair
+        from types import SimpleNamespace
+
+        def decline(extent, pending):
+            dim = SimpleNamespace(name="l0", extent=extent)
+            rz = SimpleNamespace(
+                real=SimpleNamespace(grid=[SimpleNamespace(chunk=64, dim=dim)])
+            )
+            chunked = ({"op1": [sympy.Symbol("r0")]}, 64)
+            cand = fusion.Candidate("grid_reduce", ("op1",), ("l0",), chunked)
+            snodes = [mock.Mock(**{"get_name.return_value": "op1"})]
+            with V.set_graph_handler(_FakeGraph()):
+                plan, why, undo = fusion._take_node_form(
+                    None, snodes, cand, rz, [], {}, pending
+                )
+            self.assertIsNone(plan)
+            undo()
+            return why
+
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        self.assertEqual(
+            decline(sympy.Integer(100), {}),
+            "node form: 100 rows are not a multiple of 64",
+        )
+        self.assertEqual(decline(s0, {}), "node form: s0 rows are not a multiple of 64")
+        self.assertEqual(
+            decline(sympy.Integer(128), {}),
+            "node form: a column member is not a lowering-split pair",
+        )
+
+    def _compile_with_emitted_plans(self, fn, args, env):
+        plans = []
+        orig = fusion._emit
+
+        def emit(snodes, plan, *a, **kw):
+            plans.append(plan)
+            return orig(snodes, plan, *a, **kw)
+
+        torch._dynamo.reset()
+        with mock.patch.dict(os.environ, env), mock.patch.object(fusion, "_emit", emit):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
+        return out, codes, plans
+
+    def _check_wrapper_finalized_pair(self, plan, code, shape, alloc, tail):
+        # the form of a lowering-split pair's finalize today: the partial is
+        # a workspace argument of the tree kernel, reduced by an eager ATen
+        # statement in the wrapper that writes the absorbed finalize's output
+        k = plan.kernel
+        self.assertIsNone(k.chunked)
+        self.assertEqual(set(k.finalize.values()), {"wrapper"})
+        ((buf, part),) = plan.emitter.p.partials.items()
+        self.assertEqual(list(plan.renames.values()), [buf])
+        ws = part.ws
+        self.assertEqual(
+            (ws.name, ws.role, ws.dtype, ws.shape),
+            (f"{buf}_partial", "workspace", torch.float32, shape),
+        )
+        (kernel,) = [
+            n
+            for n in kernel_names([code])
+            if f"def {n}(" in code
+            and "ws_ptr" in code.split(f"def {n}(")[1].split(")")[0]
+        ]
+        call_args = (
+            re.search(rf"{kernel}\.run\((.*), stream=", code).group(1).split(", ")
+        )
+        (name,) = [a for a in call_args if a.startswith("workspace_")]
+        P, L = shape
+        self.assertIn(
+            f"{name} = empty_strided_cuda(({alloc}, ), (1, ), torch.float32)\n", code
+        )
+        fin = f"{buf} = {name}[0 * ({P}) * ({L}) : (0 + 1) * ({P}) * ({L})].view({P}, {L}).sum(dim=0){tail}\n"
+        self.assertIn(fin, code)
+        self.assertLess(code.index(f"{kernel}.run("), code.index(fin))
+        self.assertLess(code.index(fin), code.index(f"del {name}\n"))
+
+    def test_wrapper_finalize_of_a_split_spelling_pair(self):
+        # selu backward with its column sum, a lowering-split pair taken in
+        # the split spelling (16 parts of 16 rows)
+        def selu_bwd(a, b):
+            af, bf = a.float(), b.float()
+            return torch.where(bf <= 0, af * 1.758 * torch.exp(bf), af * 1.0507)
+
+        def fn(a, b):
+            w = selu_bwd(a, b).to(torch.bfloat16)
+            return w, w.sum(0, dtype=torch.float32)
+
+        a = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        env = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"}
+        out, (code,), plans = self._compile_with_emitted_plans(fn, (a, b), env)
+        (plan,) = [p for p in plans if p.emitter.p.partials]
+        self.assertEqual(plan.kernel.lane_reduced, [])
+        self._check_wrapper_finalized_pair(plan, code, [16, 512], 8192, ".view([512])")
+        self.assertEqual(len(kernel_names([code])), 1)
+        self._close(out[1], selu_bwd(a, b).sum(0), dict(rtol=1e-3, atol=1e-2))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_wrapper_finalize_of_a_lane_spelling_pair(self):
+        # the attention-sink softmax backward's row kernel: the sink grad is
+        # a lowering-split pair taken in the lane spelling, one fp32 partial
+        # per row lane (2048 x 16), the bf16 cast in the wrapper statement
+        B, H, S = 2, 16, 1024
+
+        def fn(scores, sinks, dp):
+            x = torch.cat([scores, sinks.reshape(1, -1, 1, 1).expand(B, -1, S, 1)], -1)
+            p = torch.softmax(x.float(), -1)[..., :-1].to(scores.dtype)
+            return torch.autograd.grad(p, (scores, sinks), dp)
+
+        scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        dp = torch.randn_like(scores)
+        scores.requires_grad_()
+        sinks.requires_grad_()
+        args = (scores, sinks, dp)
+        out, codes, plans = self._compile_with_emitted_plans(fn, args, SINK_ROW_SEAM)
+        (plan,) = [p for p in plans if p.emitter.p.partials]
+        self.assertTrue(plan.kernel.lane_reduced)
+        (code,) = [c for c in codes if "ws_ptr" in c]
+        tail = ".view([1, 16, 1, 1]).to(torch.bfloat16)"
+        self._check_wrapper_finalized_pair(plan, code, [2048, 16], 32768, tail)
+        self._close(out, fn(*args), dict(rtol=1e-2, atol=1e-2))
+
+    def test_node_form_launch_sequence(self):
+        # MO2's node form on LN bwd 8192x768: no workspace and no wrapper
+        # statement; each [512, 768] partial is an output of the tree kernel
+        # and the only input of an Inductor reduction kernel launched after it
+        fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
+        soft = tuple(g for g in cost.GUARDS if g != "latency")
+        with (
+            inductor_config.patch({"triton.mix_order_reduction": False}),
+            mock.patch.object(cost, "GUARDS", soft),
+        ):
+            env = {"ST_WRAPPER_FINALIZE": "0"}
+            out, codes, plans = self._compile_with_emitted_plans(fn, (), env)
+        (plan,) = [p for p in plans if p.kernel.chunked is not None]
+        self.assertEqual(plan.kernel.finalize, {"chunk": "node"})
+        self.assertEqual((plan.renames, plan.emitter.p.partials), ({}, {}))
+        (code,) = [c for c in codes if "native_layer_norm_backward" in c]
+        self.assertNotIn("workspace_", code)
+        partials = re.findall(
+            r"(buf\d+) = empty_strided_cuda\(\(512, 768\), \(768, 1\), torch.float32\)",
+            code,
+        )
+        self.assertEqual(len(partials), 2)
+        runs = re.findall(r"(triton_\w+)\.run\((.*), stream=", code)
+        self.assertEqual(
+            [n[:10] for n, _ in runs], ["triton_per", "triton_red", "triton_red"]
+        )
+        self.assertEqual(runs[0][1].split(", ")[-4:-2], partials)
+        for pb, (_, call_args) in zip(partials, runs[1:]):
+            self.assertRegex(call_args, rf"^{pb}, buf\d+, 768, 512$")
+        self._close(out, fn(), dict(rtol=1e-3, atol=1e-2))
+
     def test_mo2_split_reduction_in_scheduler(self):
         # MO2 step 1: a column sum split in the scheduler into a [16, 768]
         # fp32 partial node and the second stage in the original buffer;
