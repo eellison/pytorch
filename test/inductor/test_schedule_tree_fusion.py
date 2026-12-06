@@ -6512,10 +6512,10 @@ class TestScheduleTreeFusion(TestCase):
         measure, arbitrate = fusion._time_sequence, fusion.arbitrate
         offered, results = [], []
 
-        def fixed_times(scheduler, launches, device, bound=None):
+        def fixed_times(scheduler, launches, device, bound=None, inputs=None):
             # measured for real (the config that ran); the times fixed, the
             # default at 1 ms and a candidate at half of it
-            t = fusion._as_timing(measure(scheduler, launches, device, None))
+            t = fusion._as_timing(measure(scheduler, launches, device, None, inputs))
             default = any(launches is alts[0].launches for alts in offered)
             return (
                 t
