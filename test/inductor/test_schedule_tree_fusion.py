@@ -55,7 +55,7 @@ from torch._inductor.schedule_tree.structure import (
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import Placeholder, run_and_get_code
+from torch._inductor.utils import Placeholder, run_and_get_code as _run_and_get_code
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
@@ -69,6 +69,17 @@ from torch.utils._sympy.value_ranges import ValueRanges
 
 
 E4 = torch.float8_e4m3fn
+
+
+def strip_kernel_paths(codes):
+    # A "# kernel path:" comment names the cache directory, a random temp name
+    # that a short-token assertion on the text can match.
+    return [re.sub(r"(?m)^[ \t]*# kernel path: .*\n", "", c) for c in codes]
+
+
+def run_and_get_code(fn, *args, **kwargs):
+    out, codes = _run_and_get_code(fn, *args, **kwargs)
+    return out, strip_kernel_paths(codes)
 
 
 def kernel_names(codes):
@@ -3311,6 +3322,14 @@ class TestScheduleTreeFusion(TestCase):
         # recompute, on the integration branch its hook may keep the pair
         # apart); whichever is taken, no slot symbol may leak into the text
         self.assertNotIn("i_l", "\n".join(codes))
+
+    def test_text_assertions_do_not_see_the_cache_dir(self):
+        from torch._inductor.runtime.cache_dir_utils import cache_dir
+
+        x = torch.randn(64, 64, device=GPU_TYPE)
+        _, raw = _run_and_get_code(torch.compile(lambda x: x + 1), x)
+        self.assertIn(cache_dir(), "\n".join(raw))
+        self.assertNotIn(cache_dir(), "\n".join(strip_kernel_paths(raw)))
 
     def test_retile_keeps_inductor_2d(self):
         # a transposed operand beside a contiguous one: Inductor's own
