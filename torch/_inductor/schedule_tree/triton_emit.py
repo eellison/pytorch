@@ -58,7 +58,13 @@ from ..dependencies import MemoryDep, ReadWrites
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..shape_propagation import get_broadcasted_shape
-from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
+from ..utils import (
+    DeferredLineBase,
+    IndentedBuffer,
+    prefix_is_reduction,
+    ScopedDict,
+    triton_type,
+)
 from ..virtualized import V
 from .configs import candidates
 from .loopir import (
@@ -94,6 +100,7 @@ from .loopir import (
     walk,
 )
 from .realization import tensor_axes
+from .split_tile import LANES, split_lanes
 from .structure import Cmp, FINALIZE_OPS
 
 
@@ -930,8 +937,49 @@ class Emitter:
         # kernel-local buffers were removed on exit; the signature follows
         with V.set_kernel_handler(k):
             k.active = OrderedSet(d.name for d in p.dims)
+            if not body_only:
+                self.name_halves(root.code)
             k.tree_body = root.code
             return root.code.getvalue() if body_only else k.codegen_kernel()
+
+    def name_halves(self, code: IndentedBuffer) -> None:
+        """A tile whose lane tree (the last tensor axis) is padded past one
+        warp and reduced along it by sum or welford only is rewritten in
+        `code` as named halves (split_tile); any other kernel, and a body
+        split_tile does not know how to halve, keeps its text. Inductor's
+        own kernels (parity) and combo sub-kernels are not respelled."""
+        k, p = self.k, self.p
+        last = k.triton_tensor_ndim() - 1
+        lane = [d for d in self.inner if k.axis[d] == last and not p.is_loop(d)]
+        if k.parity or not lane or not lane[0].extent.is_Integer:
+            return
+        (d,) = lane
+        block = next_power_of_2(int(d.extent))
+        if block <= LANES:
+            return
+        stmts = list(walk(p.body))
+        reduces = [s for s in stmts if isinstance(s, Reduce) and d in s.axes]
+        rtypes = ("sum", "welford_reduce", "welford_combine")
+        if not reduces or any(s.rtype not in rtypes for s in reduces):
+            return
+        if any(isinstance(s, (Scan, Sort, LastLane)) for s in stmts):
+            return
+        lines = [li() if isinstance(li, DeferredLineBase) else li for li in code._lines]
+        text = [t for li in lines if isinstance(li, str) for t in li.split("\n")]
+        res = split_lanes(text, d.name, block, last)
+        if res is None or res[1] != len(reduces):
+            return
+        halved = iter(res[0])
+        code._lines = [
+            t
+            for li in lines
+            if li is not None
+            for t in (
+                [n for _ in li.split("\n") for n in next(halved)]
+                if isinstance(li, str)
+                else [li]
+            )
+        ]
 
     def declare_workspaces(self) -> None:
         """One KernelArgs.workspace call for every partial of the kernel
