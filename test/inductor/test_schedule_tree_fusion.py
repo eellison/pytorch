@@ -4887,7 +4887,26 @@ class TestScheduleTreeFusion(TestCase):
         if node:
             self.assertIn("tl.program_id(0) + 0 * tl.num_programs(0)) * r0_numel", src)
             self.assertNotIn("ws_ptr", src)
+        # the per-row rsqrt has one reader, the kernel's own column sum
+        self.assertEqual(src.count("tl.store("), 1, src)
         self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
+
+    @parametrize("fn", [t6_rms_col, t6_rownorm_col])
+    def test_t6_symbolic_rows_member_buffer_is_kernel_local(self, fn):
+        # symbolic rows keep the wrapper finalize: the finalize is absorbed
+        # and the partial is keyed by its output, not the column sum's. The
+        # column sum is still one of the kernel's ops, so the per-row value it
+        # alone reads is not allocated or stored
+        args = [torch.rand(32768, 768, device=GPU_TYPE) + 0.5]
+        if fn is t6_rms_col:
+            args.append(torch.randn(768, device=GPU_TYPE))
+        torch._dynamo.mark_dynamic(args[0], 0)
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assertEqual(len(kernel_names(codes)), 1, kernel_names(codes))
+        self.assertIn("ws_ptr", codes[0])
+        self.assertEqual(codes[0].count("tl.store("), 1, codes[0])
+        self.assertEqual(codes[0].count(f"= empty_strided_{GPU_TYPE}("), 1, codes[0])
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-2))
 
     def test_split_partial_never_fuses_with_finalize(self):
         # colstat -> row: the only partner the split partial could take is its
