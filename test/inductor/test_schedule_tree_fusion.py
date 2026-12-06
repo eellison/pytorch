@@ -5312,6 +5312,218 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertLess(fused[0].programs, 64)
 
+    @parametrize("width, block", [(3, 4), (12, 16), (26, 32), (768, 1024), (16, 16)])
+    def test_padded_lane_cut(self, width, block):
+        # a [x] producer and its broadcast consumer over [x, width]: fused,
+        # width is a tile that no member reduces, padded to its block, and
+        # the producer (not parallel along it) runs once per padded lane.
+        # The planner declines that candidate ahead of the estimate
+        # (realization.padded_lane) and Inductor's two kernels stay; at a
+        # power of two the tile has no padding and the pair fuses
+        a = torch.randn(4096, width, device=GPU_TYPE)
+        b = torch.randn(4096, device=GPU_TYPE)
+
+        def f(a, b):
+            u = torch.tanh(b) * 2
+            return u, a * u.unsqueeze(1) + 1
+
+        # the estimate's guards and margin lifted, as the collapse tests do,
+        # in the rule's legs and in the control: the rule is the only decline
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        off = self._decision(f, (a, b), patch={"triton.schedule_tree_fusion": False})[1]
+        self.assertEqual(len(off), 2)
+        for mode in ("additive", "take_all"):
+            out, names, fused, declined = self._decision(f, (a, b), mode, attrs=attrs)
+            self._close(out, f(a, b), dict(rtol=1e-5, atol=1e-5))
+            if width == block:
+                self.assertEqual((len(names), len(fused)), (1, 1), declined)
+                continue
+            self.assertEqual((names, fused), (off, []))
+            self.assertIn(f"fuse: padded lane: r0_ {width} -> {block}", declined[0])
+        # control: the rule out of the way, the pair fuses on the padded tile
+        with mock.patch.object(fusion, "padded_lane", lambda *a: None):
+            out, names, fused, _ = self._decision(f, (a, b), "additive", attrs=attrs)
+        self.assertEqual((len(names), len(fused)), (1, 1))
+        self._close(out, f(a, b), dict(rtol=1e-5, atol=1e-5))
+
+    @parametrize("width", [16, 1024])
+    def test_padded_lane_unpadded_take_untouched(self, width):
+        # the pair of test_padded_lane_cut at a power-of-two width: the lane
+        # is a tile no member reduces and the producer is not parallel along
+        # it, but nothing is padded. The rule is asked and says nothing, and
+        # the take is the one the planner emits with the rule out of the way
+        a = torch.randn(4096, width, device=GPU_TYPE)
+        b = torch.randn(4096, device=GPU_TYPE)
+
+        def f(a, b):
+            u = torch.tanh(b) * 2
+            return u, a * u.unsqueeze(1) + 1
+
+        asked = []
+
+        def rule(members, real):
+            asked.append(realization.padded_lane(members, real))
+            return asked[-1]
+
+        # guards and margin lifted as the collapse tests do
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        for mode in ("additive", "take_all"):
+            del asked[:]
+            with mock.patch.object(fusion, "padded_lane", rule):
+                out, names, fused, _ = self._decision(f, (a, b), mode, attrs=attrs)
+            self._close(out, f(a, b), dict(rtol=1e-5, atol=1e-5))
+            self.assertEqual(set(asked), {None})
+            with mock.patch.object(fusion, "padded_lane", lambda *a: None):
+                _, names_off, fused_off, _ = self._decision(
+                    f, (a, b), mode, attrs=attrs
+                )
+            takes, takes_off = (
+                [(r.nodes, r.moves) for r in rs] for rs in (fused, fused_off)
+            )
+            self.assertEqual((names, takes), (names_off, takes_off))
+            self.assertEqual((len(names), len(fused)), (1, 1))
+
+    @parametrize("heads", [12, 16])
+    def test_padded_lane_cut_masked_softmax(self, heads):
+        # bb amax_sum_1b3d54d2fe57's shape: a [x, r0] mask and the softmax
+        # over r0 of scores [x, heads, r0]. heads is a tile nobody reduces
+        # (the softmax reduces r0): at 12 heads the fused kernel ran the mask
+        # and its store on 16 lanes per row (1.19x Inductor on H100) and the
+        # planner declines it; at 16 heads nothing is padded and it fuses
+        s = torch.randn(16, heads, 128, 128, device=GPU_TYPE)
+        m = torch.randn(16, 128, 128, device=GPU_TYPE)
+
+        def f(s, m):
+            keep = m > 0
+            return keep, torch.softmax(torch.where(keep.unsqueeze(1), s, -1e4), -1)
+
+        # guards and margin lifted as the collapse tests do, control included
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        off = self._decision(f, (s, m), patch={"triton.schedule_tree_fusion": False})[1]
+        out, names, fused, declined = self._decision(f, (s, m), "additive", attrs=attrs)
+        self._close(out, f(s, m), dict(rtol=1e-4, atol=1e-5))
+        if heads == 16:
+            self.assertEqual((len(names), len(fused)), (1, 1), declined)
+            return
+        self.assertEqual((names, fused), (off, []))
+        self.assertIn(
+            "fuse: padded lane: r1_ 12 -> 16, reduced by no member", declined[0]
+        )
+        with mock.patch.object(fusion, "padded_lane", lambda *a: None):
+            out, names, fused, _ = self._decision(f, (s, m), "additive", attrs=attrs)
+        self.assertEqual((len(names), len(fused)), (1, 1))
+        self._close(out, f(s, m), dict(rtol=1e-4, atol=1e-5))
+
+    @parametrize("rows", [4, 3])
+    def test_padded_lane_reduced_tile_fuses(self, rows):
+        # the common broadcast pair: a per-batch mask [x] beside the softmax
+        # of scores [x, rows, 100]. The softmax tile is padded (100 -> 128)
+        # and the mask is not parallel along it, but a member reduces it: the
+        # rule is asked and says nothing about that tile. The rows tile, which
+        # nobody reduces, decides: 4 fuses, 3 -> 4 is cut
+        s = torch.randn(4096, rows, 100, device=GPU_TYPE)
+        m = torch.randn(4096, device=GPU_TYPE)
+
+        def f(s, m):
+            keep = m > 0
+            return keep, torch.softmax(torch.where(keep[:, None, None], s, -1e4), -1)
+
+        asked = []
+
+        def rule(members, real):
+            asked.append(realization.padded_lane(members, real))
+            return asked[-1]
+
+        # guards and margin lifted as the collapse tests do
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        off = self._decision(f, (s, m), patch={"triton.schedule_tree_fusion": False})[1]
+        self.assertEqual(len(off), 2)
+        with mock.patch.object(fusion, "padded_lane", rule):
+            out, names, fused, declined = self._decision(
+                f, (s, m), "additive", attrs=attrs
+            )
+        self._close(out, f(s, m), dict(rtol=1e-4, atol=1e-5))
+        if rows == 4:
+            self.assertEqual(asked, [None])
+            self.assertEqual((len(names), len(fused)), (1, 1), declined)
+            return
+        self.assertEqual((names, fused), (off, []))
+        self.assertEqual(len(asked), 1)
+        self.assertIn("padded lane: r1_ 3 -> 4, reduced by no member", asked[0])
+
+    def test_padded_lane_symbolic_extent_not_cut(self):
+        # the cut pair of test_padded_lane_cut at width 12 with the width
+        # symbolic: there is no block to compare the extent with, so the rule
+        # is asked and says nothing, and the kernels are the ones the planner
+        # emits with the rule out of the way
+        a = torch.randn(4096, 12, device=GPU_TYPE)
+        b = torch.randn(4096, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(a, 1)
+
+        def f(a, b):
+            u = torch.tanh(b) * 2
+            return u, a * u.unsqueeze(1) + 1
+
+        asked = []
+
+        def rule(members, real):
+            asked.append(realization.padded_lane(members, real))
+            return asked[-1]
+
+        # guards and margin lifted as the collapse tests do
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        with mock.patch.object(fusion, "padded_lane", rule):
+            out, names, fused, _ = self._decision(f, (a, b), "additive", attrs=attrs)
+        self._close(out, f(a, b), dict(rtol=1e-5, atol=1e-5))
+        self.assertEqual(asked, [None])
+        with mock.patch.object(fusion, "padded_lane", lambda *a: None):
+            _, names_off, fused_off, _ = self._decision(
+                f, (a, b), "additive", attrs=attrs
+            )
+        self.assertEqual((names, len(fused)), (names_off, len(fused_off)))
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+
+    def test_padded_lane_decline_keeps_the_cut_realization(self):
+        # the softmax of a cat row of 512 + 1 and its pointwise consumer in
+        # another layout: two realizations of the same nodes. Plain "fuse"
+        # carries the consumer's 513 as a tile of its own, padded to 1024,
+        # that the softmax is not parallel along, and the rule declines it;
+        # "fuse cut" peels the last column, pads nothing, and is the take
+        # with the rule or with the rule out of the way
+        s = torch.randn(2, 512, 12, 512, device=GPU_TYPE)
+        sinks = torch.randn(12, device=GPU_TYPE)
+
+        def f(s, sinks):
+            x = torch.cat([s, sinks.reshape(1, 1, -1, 1).expand(2, 512, -1, 1)], -1)
+            return torch.softmax(x, -1).permute(0, 2, 1, 3).reshape(24, 512, 513) * 2.0
+
+        asked = []
+
+        def rule(members, real):
+            asked.append(realization.padded_lane(members, real))
+            return asked[-1]
+
+        # guards and margin lifted as the collapse tests do
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        with mock.patch.object(fusion, "padded_lane", rule):
+            out, names, fused, _ = self._decision(
+                f, (s, sinks), "additive", attrs=attrs
+            )
+        self._close(out, f(s, sinks), dict(rtol=1e-4, atol=1e-5))
+        said = [a for a in asked if a is not None]
+        self.assertEqual((len(asked), len(said)), (2, 1), asked)
+        self.assertIn("padded lane: r0_ 513 -> 1024, reduced by no member", said[0])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertTrue(all("@[0:512, 512:513]" in m for m in fused[0].moves))
+        with mock.patch.object(fusion, "padded_lane", lambda *a: None):
+            _, names_off, fused_off, _ = self._decision(
+                f, (s, sinks), "additive", attrs=attrs
+            )
+        takes, takes_off = (
+            [(r.nodes, r.moves) for r in rs] for rs in (fused, fused_off)
+        )
+        self.assertEqual((names, takes), (names_off, takes_off))
+
     def test_repeated_pair_reuses_its_decline(self):
         # the internal corpus repeats a tower's pair hundreds of times per
         # graph, each re-planned to the same decline (TODO.md 5): two
