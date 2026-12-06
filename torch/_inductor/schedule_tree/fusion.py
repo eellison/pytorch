@@ -943,7 +943,7 @@ def realize_candidate(
                 )
         if (why := collapsed(members, kernel.sizes, real.programs, sms)) is not None:
             return None, Decline(why, "policy")
-        if (why := padded_lane(members, real)) is not None:
+        if (why := padded_lane(members, real, kernel.read_maps)) is not None:
             return None, Decline(why, "policy")
     # the realization checks, before anything reads the realization (the
     # post-pass costs it through autotune_candidates, where Inductor's

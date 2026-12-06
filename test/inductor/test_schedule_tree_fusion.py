@@ -167,6 +167,11 @@ def t7_mla(x, ln_w, ln_b, cos, sin, split=(64, 192)):
     return k_rot * cos + k_rot * sin, k_pass * 2
 
 
+def softmax_cat_row(s, sinks):
+    x = torch.cat([s, sinks.reshape(1, 1, -1, 1).expand(2, 512, -1, 1)], -1)
+    return torch.softmax(x, -1).permute(0, 2, 1, 3).reshape(24, 512, 513) * 2.0
+
+
 def blockwise_weight_quant(w):
     # torchao torch_blockwise_scale_weight_quant(w, 128) in plain torch
     h, wd = w.shape
@@ -5361,8 +5366,8 @@ class TestScheduleTreeFusion(TestCase):
 
         asked = []
 
-        def rule(members, real):
-            asked.append(realization.padded_lane(members, real))
+        def rule(*a):
+            asked.append(realization.padded_lane(*a))
             return asked[-1]
 
         # guards and margin lifted as the collapse tests do
@@ -5430,8 +5435,8 @@ class TestScheduleTreeFusion(TestCase):
 
         asked = []
 
-        def rule(members, real):
-            asked.append(realization.padded_lane(members, real))
+        def rule(*a):
+            asked.append(realization.padded_lane(*a))
             return asked[-1]
 
         # guards and margin lifted as the collapse tests do
@@ -5466,8 +5471,8 @@ class TestScheduleTreeFusion(TestCase):
 
         asked = []
 
-        def rule(members, real):
-            asked.append(realization.padded_lane(members, real))
+        def rule(*a):
+            asked.append(realization.padded_lane(*a))
             return asked[-1]
 
         # guards and margin lifted as the collapse tests do
@@ -5492,15 +5497,11 @@ class TestScheduleTreeFusion(TestCase):
         # with the rule or with the rule out of the way
         s = torch.randn(2, 512, 12, 512, device=GPU_TYPE)
         sinks = torch.randn(12, device=GPU_TYPE)
-
-        def f(s, sinks):
-            x = torch.cat([s, sinks.reshape(1, 1, -1, 1).expand(2, 512, -1, 1)], -1)
-            return torch.softmax(x, -1).permute(0, 2, 1, 3).reshape(24, 512, 513) * 2.0
-
+        f = softmax_cat_row
         asked = []
 
-        def rule(members, real):
-            asked.append(realization.padded_lane(members, real))
+        def rule(*a):
+            asked.append(realization.padded_lane(*a))
             return asked[-1]
 
         # guards and margin lifted as the collapse tests do
@@ -5523,6 +5524,119 @@ class TestScheduleTreeFusion(TestCase):
             [(r.nodes, r.moves) for r in rs] for rs in (fused, fused_off)
         )
         self.assertEqual((names, takes), (names_off, takes_off))
+
+    @parametrize("split", [(64, 192), (96, 160)])
+    def test_padded_lane_piece_of_a_reduced_row(self, split):
+        # the MLA indexer (t7_mla): the split pieces of the layer norm's row
+        # are tiles of their own, padded past their extents, that no member
+        # reduces and the row's reducers are not parallel along. Each piece is
+        # a second pass over the row the kernel reduces (Kernel.read_maps
+        # ties the piece's atom to a reduced atom), not an axis the producers
+        # lack: not cut, one kernel; without the read maps the same asks are
+        # declined. The twin: rotation tables of 3 rows, an axis the layer
+        # norm does not have, padded 3 -> 4. The rule declines the rotation
+        # with the read maps as without them, and the pass piece stays in the
+        # layer norm's kernel
+        fn = lambda *a: t7_mla(*a, split=split)  # noqa: E731
+        asked, blind = [], []
+
+        def rule(members, real, read_maps):
+            asked.append(realization.padded_lane(members, real, read_maps))
+            blind.append(realization.padded_lane(members, real, {}))
+            return asked[-1]
+
+        args = _mla_args(split[0])
+        with mock.patch.object(fusion, "padded_lane", rule):
+            self._check(fn, args, 1, 1, tol=dict(rtol=1e-3, atol=1e-3))
+        self.assertEqual(set(asked), {None})
+        self.assertTrue(any(b is not None for b in blind), blind)
+        table = [torch.randn(4096, 3, split[0], device=GPU_TYPE) for _ in range(2)]
+        del asked[:], blind[:]
+        with mock.patch.object(fusion, "padded_lane", rule):
+            out, names, fused, declined = self._decision(
+                fn, (*args[:3], *table), "additive"
+            )
+        self._close(out, fn(*args[:3], *table), dict(rtol=1e-3, atol=1e-3))
+        said = [(a, b) for a, b in zip(asked, blind) if a is not None]
+        self.assertTrue(said and all("3 -> 4" in a and b for a, b in said), asked)
+        self.assertTrue(any(a is None and b is not None for a, b in zip(asked, blind)))
+        self.assertEqual((len(names), len(fused)), (2, 1), declined)
+        self.assertEqual(len(fused[0].nodes), 4)
+
+    def test_padded_lane_cat_row_softmax_reads_no_fused_value(self):
+        # the case nearest the rule's boundary: the consumer of the softmax
+        # over the 512 + 1 cat row walks the row a second time, but along its
+        # padded 513 tile it reads the kernel's input, not a fused member's
+        # value: no fused read map names the tile's atom, the tile is an axis
+        # the producers lack, and plain "fuse" is declined with the read maps
+        # as without them
+        s = torch.randn(2, 512, 12, 512, device=GPU_TYPE)
+        sinks = torch.randn(12, device=GPU_TYPE)
+        asked, blind, driven = [], [], []
+
+        def rule(members, real, read_maps):
+            asked.append(realization.padded_lane(members, real, read_maps))
+            blind.append(realization.padded_lane(members, real, {}))
+            tile = [a for a, ix in real.indices.items() if ix.dim.name == "r0_"]
+            driven.append(
+                [
+                    a
+                    for _, maps in read_maps.values()
+                    for read_map in maps.values()
+                    for _, parts, _, _ in read_map.values()
+                    for a, _ in parts
+                    if a in tile
+                ]
+            )
+            return asked[-1]
+
+        attrs = {"GUARDS": (), "MARGIN": 0.0}
+        with mock.patch.object(fusion, "padded_lane", rule):
+            out = self._decision(softmax_cat_row, (s, sinks), "additive", attrs=attrs)[
+                0
+            ]
+        self._close(out, softmax_cat_row(s, sinks), dict(rtol=1e-4, atol=1e-5))
+        said = [i for i, a in enumerate(asked) if a is not None]
+        self.assertEqual(len(said), 1, asked)
+        self.assertIn("padded lane: r0_ 513 -> 1024", asked[said[0]])
+        self.assertEqual(driven[said[0]], [])
+        self.assertEqual(asked, blind)
+
+    def test_padded_lane_reads_what_the_tile_drives(self):
+        # the rule's branches on a padded tile (r1_ 192 -> 256) beside a row
+        # two members reduce (l1): the tile's atom drives no producer atom (an
+        # axis the producers lack), drives an atom nobody reduces, or drives
+        # the reduced atom (a piece of the row: not cut). A tile of two atoms
+        # of which one drives the reduced atom and one drives nothing is cut
+        dims = {
+            n: loopir.Dim(n, e) for n, e in (("x", 4096), ("r0_", 256), ("r1_", 192))
+        }
+        at = {"l0": "x", "l1": "r0_", "l2": "r1_", "l3": "r1_"}
+        real = types.SimpleNamespace(
+            indices={a: loopir.Index(a, dims[d]) for a, d in at.items()},
+            looped=[],
+            dims=list(dims.values()),
+        )
+
+        def member(name, atoms, reduced=()):
+            return types.SimpleNamespace(
+                name=name, loop_atoms=list(atoms), reduced=list(reduced)
+            )
+
+        norm, scale = member("op0", ["l0", "l1"], ["l1"]), member("op1", ["l0", "l1"])
+        piece, other = member("op2", ["l0", "l2"]), member("op3", ["l0", "l3"])
+
+        def reads(atom, off):
+            read_map = {atom: (off, [("l2", 1)], None, None)}
+            return {("op2", "buf1"): (scale, {sympy.S.Zero: read_map})}
+
+        fused = [norm, scale, piece]
+        cut = "padded lane: r1_ 192 -> 256, reduced by no member and op0 is not parallel along it"
+        self.assertEqual(realization.padded_lane(fused, real, {}), cut)
+        self.assertEqual(realization.padded_lane(fused, real, reads("l0", 0)), cut)
+        self.assertIsNone(realization.padded_lane(fused, real, reads("l1", 64)))
+        mixed = [*fused, other]
+        self.assertEqual(realization.padded_lane(mixed, real, reads("l1", 64)), cut)
 
     def test_repeated_pair_reuses_its_decline(self):
         # the internal corpus repeats a tower's pair hundreds of times per
