@@ -35,6 +35,7 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from .. import config, ir, metrics
 from ..runtime.hints import DeviceProperties
+from ..runtime.runtime_utils import next_power_of_2
 from ..scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
@@ -62,10 +63,12 @@ from .loopir import (
     Reduce,
     Store,
     verify_combo,
+    walk,
 )
 from .lower import lower, RANDOM_OPS
 from .realization import (
     _forced_finalize,
+    _lane_accesses,
     _lane_atom,
     _lane_group,
     access_bytes,
@@ -80,6 +83,7 @@ from .realization import (
 from .regs import pin_config, unpin_config
 from .retile import group_gain
 from .structure import (
+    AtomLoop,
     contiguous_atom,
     Kernel,
     Member,
@@ -192,6 +196,11 @@ class ShadowRecord:
     # kernel argument name -> graph buffer (in_ptr0 -> arg0_1): modelcheck
     # maps the compiled kernel's loads and stores back to the buffers
     args: dict[str, str] = dataclasses.field(default_factory=dict)
+    # one entry per r dim of constant extent that is not a power of two
+    # (_atom_facts): its form (padded tile or walked in steps), the lanes it
+    # allocates and fills, what is reduced or stored along it; no decision
+    # reads it
+    atoms: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -249,6 +258,78 @@ def record_shadow(make: Callable[[], ShadowRecord]) -> ShadowRecord | None:
     rec = make()
     shadow_log.append(rec)
     return rec
+
+
+def _atom_facts(plan: Plan, prog: Program) -> list[dict[str, Any]]:
+    """ShadowRecord.atoms. `useful` is extent / lanes allocated over the
+    trips. A reduction along a walked dim carries `lanes` accumulator lanes
+    across `trips` and reduces them after the loop (`carried`); along a
+    padded tile it is one cross-lane reduce. `tile_reduced_inside` are the
+    tiles a member reduces within every trip. `narrow` is a walked dim that is
+    the contiguous axis of an access whose step covers under 16 bytes.
+    `invariant` of the `body` statements of the dim's loops read neither the
+    dim nor a carry: the emitter leaves them inside (no hoist)."""
+    real, members = plan.real, plan.kernel.members
+    steps = real.inductor.atom_steps
+    looped = OrderedSet([d.name for d in real.looped])
+    dim_of: dict[tuple[str, str | None], str] = {}
+    for m in members:
+        for a in m.loop_atoms:
+            ix = real.member_indices.get((m.name, a)) or real.indices.get(a)
+            if ix is not None:
+                dim_of[m.name, a] = ix.dim.name
+    walks = {m.name: [dim_of.get((m.name, a)) for a in m.loop_atoms] for m in members}
+    reduces = {m.name: [dim_of.get((m.name, a)) for a in m.reduced] for m in members}
+    out: list[dict[str, Any]] = []
+    for d in real.dims:
+        p = d.name
+        if not (p.startswith("r") and d.extent.is_Integer):
+            continue
+        n = int(d.extent)
+        if n & (n - 1) == 0 or (p in looped and p not in steps):
+            continue
+        lanes = steps.get(p, next_power_of_2(n))
+        trips = -(-n // lanes)
+        inside = [m for m in members if p in walks[m.name]]
+        reduced = [m.name for m in inside if p in reduces[m.name]]
+        elem = [
+            V.graph.get_dtype(acc.buf).itemsize
+            for m in inside
+            for acc in _lane_accesses(m, True)
+            if dim_of.get((m.name, contiguous_atom(m, acc))) == p
+        ]
+        tiles = OrderedSet([q for m in inside for q in reduces[m.name] if q and q != p])
+        body = invariant = 0
+        for lp in walk(prog.body):
+            if not (isinstance(lp, Loop) and lp.dim.name == p):
+                continue
+            moving = OrderedSet(lp.iter_args)
+            for st in lp.body:
+                body += 1
+                made = defs(st)
+                if any(d in v.dims for v in made) or moving & OrderedSet(reads(st)):
+                    moving.update(made)
+                elif made:
+                    invariant += 1
+        out.append(
+            {
+                "dim": p,
+                "extent": n,
+                "form": "loop" if p in steps else "pad",
+                "lanes": lanes,
+                "trips": trips,
+                "useful": round(n / (lanes * trips), 4),
+                "reduced": reduced,
+                "stored": [m.name for m in inside if m.name not in reduced],
+                "carried": p in steps and bool(reduced),
+                "tile_reduced_inside": sorted(q for q in tiles if q not in looped),
+                "contiguous_bytes": min(elem, default=None),
+                "narrow": p in steps and bool(elem) and lanes * min(elem) < 16,
+                "body": body,
+                "invariant": invariant,
+            }
+        )
+    return out
 
 
 def _shadow_tree_record(
@@ -417,6 +498,7 @@ def _shadow_tree_record(
         or _register_census_table().get(_register_key(snodes, plan.src)),
         interp_sides=list(plan.interp_sides),
         args=args,
+        atoms=_atom_facts(plan, plan.emitter.p),
         tree=plan.kernel.show(),
         program=plan.emitter.p,
         opaque=sum(a.opaque for m in plan.kernel.members for a in m.accesses),
@@ -849,6 +931,7 @@ def realize_candidate(
     window: bool = False,
     baseline_programs: int | None = None,
     x_kept: bool = False,
+    atom_loop: AtomLoop | None = None,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -876,7 +959,8 @@ def realize_candidate(
             return None, Decline(f"{m.name}: {m.bad}")
     split = dict(split or {})
     refined = OrderedSet(refined or ())
-    kernel = Kernel(members, split, grid_reduced, refined, chunked, held, x_kept)
+    args = (members, split, grid_reduced, refined, chunked, held)
+    kernel = Kernel(*args, x_kept, atom_loop)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -884,7 +968,7 @@ def realize_candidate(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(members, split, grid_reduced, refined, chunked, held, x_kept)
+        kernel = Kernel(*args, x_kept, atom_loop)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     if backend is None:
@@ -922,9 +1006,7 @@ def realize_candidate(
                     real = res
                     break
                 split.update(res)
-                kernel = Kernel(
-                    members, split, grid_reduced, refined, chunked, held, x_kept
-                )
+                kernel = Kernel(*args, x_kept, atom_loop)
                 if kernel.error:
                     return None, _why(kernel.error, members, "illegal")
             else:
@@ -986,6 +1068,7 @@ def plan_kernel(
     baseline_programs: int | None = None,
     recompute_reloads: bool = False,
     x_kept: bool = False,
+    atom_loop: AtomLoop | None = None,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -1013,6 +1096,7 @@ def plan_kernel(
             window=window,
             baseline_programs=baseline_programs,
             x_kept=x_kept,
+            atom_loop=atom_loop,
         )
         if realized is None:
             return None, why
@@ -1281,6 +1365,9 @@ class Candidate:
     # across (Kernel.x_kept); proposed beside the default form for the
     # arbiter's measurement only
     x_kept: bool = False
+    # the realization walks the tree's small padded tile levels in steps
+    # (Kernel.atom_loop): a second form of the same tree
+    atom_loop: AtomLoop | None = None
 
     @property
     def chunk(self) -> int:
@@ -1295,6 +1382,8 @@ class Candidate:
 
     def __str__(self) -> str:
         cut = " cut" if self.partition else ""
+        if self.atom_loop is not None:
+            cut += f", {self.atom_loop}"
         if self.kind == "fuse":
             return "fuse" + cut
         if self.kind == "held":
@@ -1620,6 +1709,7 @@ def realize_or_decline(
             window=True,
             partition=cand.partition,
             x_kept=cand.x_kept,
+            atom_loop=cand.atom_loop,
         )
     except Exception as e:
         if config.triton.schedule_tree_strict:
@@ -5086,6 +5176,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         frozen=node.plan.frozen,
         partition=node.plan.partition,
         x_kept=node.plan.kernel.x_kept,
+        atom_loop=node.plan.kernel.atom_loop,
     )
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")

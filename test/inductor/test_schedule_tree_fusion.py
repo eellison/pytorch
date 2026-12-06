@@ -5343,6 +5343,49 @@ class TestScheduleTreeFusion(TestCase):
 """
         self.assertEqual(widened_layout_conversions(mbl_ce), [(1, 2048)])
 
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_atom_loop_form(self):
+        # ST_ATOM_LOOP=<bound>[:<step>] walks a small level that is not a
+        # power of two in steps instead of padding its tile: 12 reduced and
+        # stored along (3 trips of 4 lanes, or the step asked for, the last
+        # trip masked where it does not divide 12) and 3 stored along. Unset,
+        # above the bound, or at a step no smaller than the extent, the
+        # kernel is the padded persistent one
+        def reduced(x):
+            s = x.sum(-1)
+            return s * 2, s.amax(-1)
+
+        def stored(x, w):
+            y = x.sin()
+            return y, y[:, None, :] * w
+
+        x = torch.randn(1024, 12, 64, device=GPU_TYPE)
+        y = torch.randn(4096, 64, device=GPU_TYPE)
+        w = torch.randn(4096, 3, 64, device=GPU_TYPE)
+        cases = [
+            (reduced, (x,), "", "pad", 16, 1, 0.75),
+            (reduced, (x,), "26", "loop", 4, 3, 1.0),
+            (reduced, (x,), "26:1", "loop", 1, 12, 1.0),
+            (reduced, (x,), "26:8", "loop", 8, 2, 0.75),
+            (reduced, (x,), "26:16", "pad", 16, 1, 0.75),
+            (reduced, (x,), "8", "pad", 16, 1, 0.75),
+            (stored, (y, w), "", "pad", 4, 1, 0.75),
+            (stored, (y, w), "26", "loop", 1, 3, 1.0),
+            (stored, (y, w), "26:2", "loop", 2, 2, 0.75),
+        ]
+        for fn, args, spec, form, lanes, trips, useful in cases:
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": spec}):
+                self._check(fn, args, 1, 1)
+            (rec,) = [r for r in fusion.shadow_log if r.atoms]
+            (atom,) = rec.atoms
+            got = (atom["form"], atom["lanes"], atom["trips"], atom["useful"])
+            self.assertEqual(got, (form, lanes, trips, useful), spec)
+            self.assertEqual(atom["carried"], form == "loop" and fn is reduced)
+            self.assertEqual(rec.fingerprint["persistent"], form == "pad", spec)
+            walked = [m for m in rec.moves if m.startswith("atom_loop:")]
+            self.assertEqual(len(walked), form == "loop", rec.moves)
+
     @parametrize("row", ["rms", "var"])
     def test_grid_reduced_x_kept_is_a_measured_form(self, row):
         # x kept is a second form of a chunkless grid_reduce candidate, not
@@ -15522,6 +15565,35 @@ class TestLevelRoles(TestCase):
                 ["l2", "l1"], cyc[::-1], OrderedSet(), [], members, sizes
             )
             self.assertEqual(one, two)
+
+    def test_atom_loop_steps(self):
+        # the atom-loop form walks a tile level whose small extent is not a
+        # power of two, in steps of the largest power of two dividing it
+        # unless the form names the step. A level a member stores along
+        # inside a level it reduces stays a tile: the reduce would have to
+        # carry across the walk
+        AtomLoop = structure.AtomLoop
+        extents = (("l0", 12), ("l1", 16), ("l2", 3), ("l3", 100), ("l4", 3))
+        sizes = {a: sympy.Integer(n) for a, n in extents}
+        roles = dict.fromkeys(sizes, "tile") | {"l3": "seq"}
+        nested = types.SimpleNamespace(parallel=["l2"], reduced=["l0", "l1"])
+        flat = types.SimpleNamespace(parallel=["l4"], reduced=["l3"])
+        placed = [(nested, ["l0", "l1", "l2"]), (flat, ["l4", "l3"])]
+
+        def steps(form):
+            args = (list(sizes), roles, placed, OrderedSet(), sizes)
+            return realization._atom_loop_steps(form, *args)
+
+        self.assertEqual(steps(AtomLoop(26)), {"l0": 4, "l4": 1})
+        self.assertEqual(steps(AtomLoop(26, 8)), {"l0": 8})
+        self.assertEqual(steps(AtomLoop(26, 2)), {"l0": 2, "l4": 2})
+        self.assertEqual(steps(AtomLoop(8)), {"l4": 1})
+        with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": "26:8"}):
+            forced = realization._forced_form([], True)
+            self.assertEqual(forced["atom_loop"], AtomLoop(26, 8))
+            self.assertIsNone(forced["asked"])
+        with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": ""}):
+            self.assertIsNone(realization._forced_form([], True))
 
 
 class TestSplitTile(TestCase):

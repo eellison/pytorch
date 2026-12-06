@@ -24,7 +24,7 @@ import dataclasses
 import itertools
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 import sympy
 
@@ -1603,6 +1603,20 @@ def _topo(members: list[Member]) -> list[Member]:
     return out
 
 
+class AtomLoop(NamedTuple):
+    """The atom-loop form of a kernel (Kernel.atom_loop): a reduce level of
+    small constant extent that is not a power of two is walked in-thread in
+    steps instead of held as a tile of padded lanes. `bound`: the largest
+    extent walked; `step`: lanes per trip (a power of two), 0 for the largest
+    power of two dividing the extent."""
+
+    bound: int
+    step: int = 0
+
+    def __str__(self) -> str:
+        return f"atom loop {self.bound}" + (f" step {self.step}" if self.step else "")
+
+
 class Kernel:
     """A candidate kernel: unified members, grid atoms and the placement tree."""
 
@@ -1615,6 +1629,7 @@ class Kernel:
         chunked: tuple[dict[str, list[sympy.Symbol]], int] | None = None,
         held: dict[tuple[str, int], int] | None = None,
         x_kept: bool = False,
+        atom_loop: AtomLoop | None = None,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -1641,9 +1656,12 @@ class Kernel:
         grid-reduces all of them, and holds them in flat order. `x_kept`:
         the realization keeps x on a single grid atom a member is reduced
         across (a program holds XBLOCK lanes of partials), where its rule
-        makes the grid scalar; it declines where that rule keeps x itself."""
+        makes the grid scalar; it declines where that rule keeps x itself.
+        `atom_loop`: the realization walks its small padded tile levels in
+        steps (AtomLoop); it declines where no level is one."""
         self.cmp = Cmp()
         self.x_kept = x_kept
+        self.atom_loop = atom_loop
         self.error: str | None = None
         # the held move: a split whose inner atoms stay inside the program as
         # loops; the outer atom joins the grid and members that do not

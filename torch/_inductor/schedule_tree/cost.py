@@ -1102,6 +1102,8 @@ def kernel_costs(
         extent, a pinned block, the chunked spelling's XBLOCK from its chunk."""
         if prefix.startswith("r") and prefix not in looped:
             return extents[prefix]
+        if (b := plan.atom_steps.get(prefix)) is not None:
+            return b
         if (b := plan.min_blocks.get(f"{prefix.upper()}BLOCK")) is not None:
             return int(b)
         if chunked is not None and chunked.dim.name == prefix:

@@ -57,6 +57,7 @@ from .configs import (
 from .loopir import Dim, GridDim, Index
 from .retile import retile as retile_tiling
 from .structure import (
+    AtomLoop,
     Cmp,
     contiguous_atom,
     Kernel,
@@ -139,6 +140,10 @@ class InductorPlan:
     # ST_FORCE_FORM applied to this kernel: what was asked, the form it got
     # and the realization's own; None when the switch is unset
     forced_form: dict[str, Any] | None = None
+    # the atom-loop form (Kernel.atom_loop): prefix -> the step a level of
+    # small extent is walked in, a body constant like a tile block; the tree
+    # is looped and no config names its block
+    atom_steps: dict[str, int] = dataclasses.field(default_factory=dict)
     # a generalized reduction kernel's config inputs (configs.candidates)
     configs: ConfigInputs | None = None
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
@@ -419,24 +424,34 @@ def _constant_mask(
 
 
 def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
-    """ST_FORCE_FORM=FORM[:KERNEL], a probe switch read only when set: the
-    reduction form asked of this kernel beside the realization's own
-    (`persistent`), or None when the switch is unset or names another kernel.
-    FORM is persistent, looped or flip (the form the realization did not
-    choose); KERNEL is a plan record's nodes joined by "+" in sorted order,
-    every kernel when absent. The forced form skips the register budget, not
-    legality: a form the kernel has no spelling for declines by name."""
-    spec = os.environ.get("ST_FORCE_FORM")
-    if not spec:
-        return None
-    asked, _, name = spec.partition(":")
-    if name and name != "+".join(sorted(s.get_name() for s in snodes)):
-        return None
-    if asked not in ("persistent", "looped", "flip"):
-        raise ValueError(f"ST_FORCE_FORM={spec}: persistent, looped or flip")
+    """The probe switches, read only here and only when set; None when
+    neither applies to this kernel.
+
+    ST_FORCE_FORM=FORM[:KERNEL]: the reduction form asked of this kernel
+    beside the realization's own (`persistent`). FORM is persistent, looped
+    or flip (the form the realization did not choose); KERNEL is a plan
+    record's nodes joined by "+" in sorted order, every kernel when absent.
+    The forced form skips the register budget, not legality: a form the
+    kernel has no spelling for declines by name.
+
+    ST_ATOM_LOOP=BOUND[:STEP] (`atom_loop`): every generalized kernel takes
+    the atom-loop form (structure.AtomLoop) where it applies and its own
+    form where it does not."""
+    spec, atom = os.environ.get("ST_FORCE_FORM"), os.environ.get("ST_ATOM_LOOP")
     own = "persistent" if persistent else "looped"
-    form = asked if asked != "flip" else "looped" if persistent else "persistent"
-    return {"asked": asked, "form": form, "default": own}
+    forced: dict[str, Any] = {"asked": None, "form": own, "default": own}
+    asked, _, name = (spec or "").partition(":")
+    if spec and name in ("", "+".join(sorted(s.get_name() for s in snodes))):
+        if asked not in ("persistent", "looped", "flip"):
+            raise ValueError(f"ST_FORCE_FORM={spec}: persistent, looped or flip")
+        flip = "looped" if persistent else "persistent"
+        forced.update(asked=asked, form=flip if asked == "flip" else asked)
+    if atom:
+        bound, _, step = atom.partition(":")
+        forced["atom_loop"] = form = AtomLoop(int(bound), int(step or 0))
+        if form.step & (form.step - 1):
+            raise ValueError(f"ST_ATOM_LOOP={atom}: the step is a power of two")
+    return forced if forced["asked"] or atom else None
 
 
 def _forced_finalize() -> str | None:
@@ -1125,6 +1140,38 @@ def _canonical_levels(
     return out
 
 
+def _atom_loop_steps(
+    form: AtomLoop,
+    levels: list[str],
+    roles: dict[str, str],
+    placed: list[tuple[Member, list[str]]],
+    lo_atoms: OrderedSet[str],
+    sizes: dict[str, sympy.Expr],
+) -> dict[str, int]:
+    """level -> the step the atom-loop form walks it in: a tile level whose
+    constant extent n is not a power of two (its tile has padded lanes) and
+    is at most `form.bound`. The step is `form.step` where it is below n, or
+    the largest power of two dividing n (every trip full; another step masks
+    its last trip). A level some member stores along inside a level it
+    reduces stays a tile: as a loop it declines ("must be a tile for it")."""
+    steps: dict[str, int] = {}
+    for a in levels:
+        if roles[a] != "tile" or not sizes[a].is_Integer:
+            continue
+        n = int(sizes[a])
+        if n > form.bound or n & (n - 1) == 0:
+            continue
+        carried_across = False
+        for m, mpath in placed:
+            inner = [b for b in mpath if b not in lo_atoms]
+            if a in inner and a in m.parallel:
+                carried_across |= any(o in m.reduced for o in inner[: inner.index(a)])
+        step = form.step or (n & -n)
+        if not carried_across and step < n:
+            steps[a] = step
+    return steps
+
+
 def _level_roles(
     levels: list[str],
     nests: list[tuple[list[str], int, int]],
@@ -1306,11 +1353,22 @@ def _realize_generalized_levels(
     if forced is not None:
         forced["default_roles"] = dict(roles_atom)
         role = "tile" if forced["form"] == "persistent" else "seq"
-        if any(r != role for r in roles_atom.values()):
+        if forced["asked"] and any(r != role for r in roles_atom.values()):
             tag = f"forced form {forced['form']}: "
             if role == "tile" and (why := _no_tile(kernel.sizes, nests)):
                 return None, tag + why
             roles_atom = dict.fromkeys(roles_atom, role)
+    # the atom-loop form: a second realization of the same tree, asked for by
+    # the candidate or forced where it applies by the probe switch
+    form = kernel.atom_loop or (forced or {}).get("atom_loop")
+    steps_atom: dict[str, int] = {}
+    if form is not None:
+        steps_atom = _atom_loop_steps(
+            form, levels, roles_atom, placed, lo_atoms, kernel.sizes
+        )
+        if kernel.atom_loop is not None and not steps_atom:
+            return None, "atom loop: no padded tile level it can walk"
+        roles_atom.update(dict.fromkeys(steps_atom, "seq"))
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
@@ -1331,7 +1389,10 @@ def _realize_generalized_levels(
         for a in rest:
             if roles_atom[a] == "tile":
                 tiles *= next_power_of_2(int(kernel.sizes[a]))
-        seq = [a for a in rest if roles_atom[a] == "seq"]
+            # a walked level's step is part of the program's tile; its block
+            # is the realization's, not a loop the config generator widens
+            tiles *= steps_atom.get(a, 1)
+        seq = [a for a in rest if roles_atom[a] == "seq" and a not in steps_atom]
         nest_specs.append((seq, tiles, step_live(rtypes), nest_live))
     # the nests in the levels' order (the config generator enumerates and
     # caps its per-nest alternatives in this order): by their whole path's
@@ -1387,6 +1448,9 @@ def _realize_generalized_levels(
     slots: Slots = {a: (p, sympy.S.One, kernel.sizes[a]) for a, p in r_prefix.items()}
     numels: dict[str, sympy.Expr] = {p: kernel.sizes[a] for a, p in r_prefix.items()}
     roles = {r_prefix[a]: r for a, r in roles_atom.items()}
+    steps = {r_prefix[a]: b for a, b in steps_atom.items()}
+    for p, b in steps.items():
+        kernel.moves.append(f"atom_loop:{p}:{numels[p]}/{b}")
     persistent = n_r > 0 and all(r == "tile" for r in roles.values())
     any_tile = any(r == "tile" for r in roles.values())
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level
@@ -1522,6 +1586,8 @@ def _realize_generalized_levels(
             True,
             None,
         )
+    for p, b in steps.items():
+        tails[p] = int(numels[p]) % b != 0
     # a chunked dim's own entry first (a var spanning the rows is `x0 = xindex`)
     indices = {p: Index(p, dims[p]) for p in pinned}
     indices.update(_entry_order(dims, slots, kernel))
@@ -1539,6 +1605,7 @@ def _realize_generalized_levels(
         for p, r in roles.items()
         if r == "tile" and not persistent
     }
+    tile_blocks.update(steps)
     min_blocks = {f"{p.upper()}BLOCK": chunk for p, chunk in pinned.items()}
     lane_info = None
     lane_prefix = None
@@ -1551,6 +1618,7 @@ def _realize_generalized_levels(
         lane_prefix is not None
         and lane_prefix not in pinned
         and roles.get(lane_prefix) != "tile"
+        and lane_prefix not in steps
     ):
         # the lane tree keeps a block that fetches a full line per lane
         # (inductor_meta["min_blocks"]: the runtime's floor); the hook reads
@@ -1578,6 +1646,7 @@ def _realize_generalized_levels(
         # not on the scalar grid (no_x_dim: XBLOCK is 1 by construction and
         # check_config refuses a floor above it; the fuzzer's seeds 57, 235)
         floored = nxt_prefix is not None and nxt_prefix not in pinned
+        floored = floored and nxt_prefix not in steps
         if floored and not (scalar and nxt_prefix == "x") and run < SECTOR_LINE:
             nb = f"{nxt_prefix.upper()}BLOCK"
             # a Triton block is a power of two (a 14-byte run asks for 10 rows
@@ -1643,7 +1712,7 @@ def _realize_generalized_levels(
             hints={
                 p: next_power_of_2(_hint(numels[p]))
                 for p, r in roles.items()
-                if r == "seq"
+                if r == "seq" and p not in steps
             },
             lane=lane_grid,
             persistent=persistent,
@@ -1668,6 +1737,7 @@ def _realize_generalized_levels(
         store_lane=store_lane,
         tile_blocks=tile_blocks,
         forced_form=forced,
+        atom_steps=steps,
         configs=configs,
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
