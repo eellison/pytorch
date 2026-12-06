@@ -530,8 +530,16 @@ def close(a, b):
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
     a, b = a.float(), b.float()
+    # a NaN or an infinity is where the other has the same one; an infinite
+    # scale would pass every finite element
+    fin = a.isfinite()
+    if not torch.equal(fin, b.isfinite()):
+        return False
+    if not ((a[~fin] == b[~fin]) | (a[~fin].isnan() & b[~fin].isnan())).all():
+        return False
+    a, b = a[fin], b[fin]
     scale = max(1.0, float(b.abs().max())) if b.numel() else 1.0
-    return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale, equal_nan=True)
+    return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale)
 
 
 def evaluate(src, gen, seed):
@@ -693,6 +701,21 @@ class TestScheduleTreeFuzz(TestCase):
                 for (fam, sd), (c, d, src) in failures.items()
             ),
         )
+
+    def test_close_special_values(self):
+        """An inf in the reference used to scale atol to inf: every finite
+        mismatch in that tensor compared close."""
+        for special in (float("inf"), float("-inf"), float("nan")):
+            ref = torch.tensor([1.0, special, -2.0, 0.5])
+            self.assertTrue(close(ref.clone(), ref))
+            self.assertTrue(close(ref + 0.01, ref))
+            planted = [(0, 5.0), (1, 3.0), (2, special)]
+            if ref[1].isinf():
+                planted.append((1, -special))
+            for i, v in planted:
+                out = ref.clone()
+                out[i] = v
+                self.assertFalse(close(out, ref), f"{special}: [{i}] = {v}")
 
 
 if __name__ == "__main__":
