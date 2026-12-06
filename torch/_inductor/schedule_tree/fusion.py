@@ -11,6 +11,7 @@ the tree's own Triton emitter.
 from __future__ import annotations
 
 import dataclasses
+import gc
 import itertools
 import logging
 import math
@@ -2464,8 +2465,19 @@ def _replay_ms(
     torch.cuda.current_stream(device).wait_stream(side)
     torch.cuda.synchronize(device)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=side):
-        mod.call(args)
+    # A collection inside the capture finalizes the kernels the tuning sweeps
+    # dropped; unloading their modules (Triton's CompiledKernel.__del__,
+    # StaticallyLaunchedTritonKernel.__del__) is refused on a capturing stream
+    # and invalidates the capture. With the collector off they stay pending
+    # until after it; collecting them here first costs 0.25-0.33 s per replay.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with torch.cuda.graph(graph, stream=side):
+            mod.call(args)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     torch.cuda.synchronize(device)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)

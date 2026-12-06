@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import dataclasses
+import gc
 import importlib
 import inspect
 import logging
@@ -996,6 +997,73 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(fusion, "_time_sequence", timer),
         ):
             return fusion.arbitrate(self._FakeSched(), alts)
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
+    def test_arbiter_replay_capture_with_dead_kernels_pending(self):
+        # A collection inside the replay's capture finalizes the kernels a
+        # tuning sweep dropped; their module unload is refused on a capturing
+        # stream and the capture fails (901), so the arbiter would fall back
+        # to do_bench. The replay keeps the collector off inside the capture
+        # and leaves the dead kernels pending.
+        from triton.compiler.compiler import CompiledKernel
+
+        from torch._inductor.runtime import static_triton_launcher
+
+        Static = static_triton_launcher.StaticallyLaunchedTritonKernel
+
+        unloads = []  # per unload of a loaded module: was the stream capturing
+
+        def spy(orig):
+            def run(kernel):
+                if kernel.module is not None or getattr(kernel, "modules", None):
+                    unloads.append(torch.cuda.is_current_stream_capturing())
+                return orig(kernel)
+
+            return run
+
+        x = torch.randn(1 << 16, device=GPU_TYPE)
+        out = torch.empty_like(x)
+        enabled_in_capture = []
+
+        def call(args):
+            if torch.cuda.is_current_stream_capturing():
+                enabled_in_capture.append(gc.isenabled())
+                if gc.isenabled():  # stands in for an automatic collection
+                    gc.collect()
+            torch.add(args[0], 1, out=args[1])
+
+        mod = types.SimpleNamespace(call=call)
+        patch = {"coordinate_descent_tuning": True, "force_disable_caches": True}
+        gc.collect()
+        thresholds = gc.get_threshold()
+        # collector on but never triggered: the sweep's losers stay pending
+        gc.set_threshold(0)
+        try:
+            with inductor_config.patch(patch):
+                torch.compile(lambda a: (a * 2 + 1).sum())(x)
+            triton_del, static_close = spy(CompiledKernel.__del__), spy(Static.close)
+            with (
+                mock.patch.object(CompiledKernel, "__del__", triton_del),
+                mock.patch.object(Static, "close", static_close),
+            ):
+                ms = fusion._replay_ms(mod, [x, out], None, x.device, 5)
+                pending_after_replay = not unloads
+                gc.collect()
+        finally:
+            gc.set_threshold(*thresholds)
+        self.assertGreater(ms, 0)
+        self.assertEqual(enabled_in_capture, [False])
+        self.assertTrue(gc.isenabled())
+        self.assertTrue(pending_after_replay, "the replay collected")
+        self.assertTrue(unloads, "no dead kernel was pending: nothing was tested")
+        self.assertFalse(any(unloads), unloads)
+        # a caller that runs with the collector off stays that way
+        gc.disable()
+        try:
+            self.assertGreater(fusion._replay_ms(mod, [x, out], None, x.device, 5), 0)
+            self.assertFalse(gc.isenabled())
+        finally:
+            gc.enable()
 
     def test_arbiter_keeps_the_default_when_a_sequence_was_not_replayed(self):
         # a sequence the replay could not capture is timed by do_bench for the
