@@ -3990,13 +3990,11 @@ def try_fuse(
     taken = OrderedSet(f.get_name() for f in absorbed)
     for m in members:
         if reads := taken & m.ancestors:
+            why = f"{m.get_name()} reads absorbed finalize {', '.join(sorted(reads))}"
             log.debug(
-                "schedule_tree: %s + %s rejected: %s reads absorbed finalize %s",
-                a.get_name(),
-                b.get_name(),
-                m.get_name(),
-                ", ".join(sorted(reads)),
+                "schedule_tree: %s + %s rejected: %s", a.get_name(), b.get_name(), why
             )
+            cache["last_why"] = why
             return None
     pending: list[tuple[BaseSchedulerNode, SchedulerNode]] = []
     for s in members:
@@ -4004,11 +4002,13 @@ def try_fuse(
         if f is None or f in absorbed:
             continue
         if f.get_name() in member_names:
+            cache["last_why"] = "finalize"
             return None
         container = scheduler.name_to_fused_node.get(f.get_name())
         if type(container) not in (SchedulerNode, FusedSchedulerNode):
             continue
         if any(f.get_name() in m.ancestors for m in members):
+            cache["last_why"] = "finalize"
             return None
         pending.append((s, f))
     # a pair whose saving bound (shared reads, intermediates, launches of
@@ -4016,12 +4016,9 @@ def try_fuse(
     dev = cost.device_constants(a.get_device() or torch.device("cpu"))
     bound, smaller = cost.saving_bound(*_dep_bytes(a), *_dep_bytes(b), dev)
     if bound < (cost.MARGIN - 1) * smaller:
-        log.debug(
-            "schedule_tree: %s + %s: saving bound %.1f MB below the margin",
-            a.get_name(),
-            b.get_name(),
-            bound / 2**20,
-        )
+        why = f"saving bound {bound / 2**20:.1f} MB below the margin"
+        log.debug("schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), why)
+        cache["last_why"] = why
         return None
     # a pair of the structure of one already declined decides alike: its
     # decline is reused, with the first pair's reason (a taken plan is its
@@ -4037,9 +4034,10 @@ def try_fuse(
             first,
             why,
         )
+        cache["last_why"] = why
         return None
     result = _try_fuse(scheduler, a, b, cache, finalizes, members, absorbed, pending)
-    why = cache.pop("last_why", "")
+    why = cache.get("last_why", "")
     # a decline that reads an access's absolute offset (a read past an
     # atom's extent, a negative offset) is the pair's own, not its shape's
     if result is None and key is not None and not OFFSET_DECLINES.search(why):
@@ -4113,6 +4111,7 @@ def _try_fuse(
                 sides.launches()  # Inductor's kernels, before the bodies change
             except NotImplementedError as e:
                 log.debug("schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), e)
+                cache["last_why"] = str(e)
                 return None
         restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
         trial = dict(renames)
@@ -4237,6 +4236,15 @@ def _fuse_post_pass(
             lambda: ShadowRecord(names, "fallback", Decline(f"post-pass: {why}"))
         )
 
+    # a pair that shares data and is not fused says why once, in the
+    # arbiter's records: the debug log alone left nothing to count
+    said: OrderedSet[tuple[int, int, str]] = OrderedSet()
+
+    def note_pair(a: BaseSchedulerNode, b: BaseSchedulerNode, why: str) -> None:
+        if (id(a), id(b), why) not in said:
+            said.add((id(a), id(b), why))
+            record_disposition("declined", f"{a.get_name()} + {b.get_name()}", why)
+
     fused_any = False
     changed = True
     while changed:
@@ -4252,26 +4260,34 @@ def _fuse_post_pass(
                     note_ineligible(a if why_a else b, why_a or why_b)
                     continue
                 if a.group == b.group and not take_all:
+                    note_pair(a, b, "group")
                     continue
                 if a.get_device() != b.get_device():
+                    note_pair(a, b, "device")
                     continue
                 if scheduler.get_node_stream(a) != scheduler.get_node_stream(b):
+                    note_pair(a, b, "stream")
                     continue
                 if scheduler.node_to_mempool.get(a) != scheduler.node_to_mempool.get(b):
+                    note_pair(a, b, "mempool")
                     continue
                 absorbable = OrderedSet(
                     f.get_name() for s in _members(a) if (f := finalizes.get(s))
                 )
-                if scheduler.will_fusion_create_cycle(a, b) or _has_intermediate(
-                    scheduler, a, b, absorbable
-                ):
+                if scheduler.will_fusion_create_cycle(a, b):
+                    note_pair(a, b, "cycle")
+                    continue
+                if _has_intermediate(scheduler, a, b, absorbable):
+                    note_pair(a, b, "intermediate")
                     continue
                 key = pair_id(a, b)
                 if key in tried:
                     continue
                 result = try_fuse(scheduler, a, b, cache, finalizes)
+                why = cache.pop("last_why", "")
                 if result is None:
                     tried.add(key)
+                    note_pair(a, b, why)
                     continue
                 plan, absorbed = result
                 # the sides' facts from their own Programs, for the record
