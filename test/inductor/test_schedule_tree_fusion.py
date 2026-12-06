@@ -102,6 +102,13 @@ def rms_flat_col(x, w, s):
     return (x * torch.rsqrt(ms.view(-1, 1)) * w).sum(0)
 
 
+def rms_col_count(x, w):
+    # a column sum and a column count of one normalized tensor: two partials
+    # of one shape, fp32 and int64
+    y = x * torch.rsqrt(x.pow(2).mean(1, keepdim=True)) * w
+    return y.sum(0), (y > 0).sum(0)
+
+
 def t6_rms_col_epilogue(x, w):
     # the column sum's finalize with an epilogue Inductor fuses into it
     return t6_rms_col(x, w) * 2 + 1
@@ -5698,7 +5705,46 @@ class TestScheduleTreeFusion(TestCase):
             wide = dataclasses.replace(node, partial_elems=4 * mb)
             d = cost.fusion_decision([side], wide, dev)
             self.assertAlmostEqual(d.added, 32 * mb + launches, delta=1)
+            # two partials of one shape, fp32 (3 MB) and int64 (6 MB): the
+            # floor is each finalize kernel's and binds the fp32 one's read;
+            # their sum is over two floors (flooring the sum charges neither)
+            floor = cost.floor_bytes(dev)
+            self.assertTrue(3 * mb < floor < 6 * mb and 9 * mb > 2 * floor, floor)
+            mixed = dataclasses.replace(
+                node, partial_elems=3 * mb // 2, partial_width=6.0
+            )
+            mixed = dataclasses.replace(mixed, member_shares=(1 / 3, 2 / 3))
+            d = cost.fusion_decision([side], mixed, dev)
+            self.assertAlmostEqual(d.added, 9 * mb + floor + 6 * mb + launches, delta=1)
         self.assertLess(added[0], added[1])
+
+    def test_node_finalize_floor_is_each_kernels(self):
+        # the same two partials from a region: fp32 and int64 over
+        # [1024, 768], finalized by one kernel each. kernel_costs records
+        # their shares and the fp32 kernel alone is charged the floor
+        args = (
+            torch.randn(16384, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        patch = {"triton.schedule_tree_mode": "additive"}
+        with self._priced() as priced, inductor_config.patch(patch):
+            out, codes = run_and_get_code(torch.compile(rms_col_count), *args)
+        ref = rms_col_count(*args)
+        self.assertEqual(out[0], ref[0], rtol=1e-3, atol=1e-2)
+        self.assertEqual(out[1], ref[1])
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("finalize {'chunk': 'node'}", fused[0].tree)
+        self.assertNotIn(".sum(dim=0)", "\n".join(codes))
+        node = [(kc, d, dev) for kc, d, dev in priced if kc.finalize_launches == 2]
+        self.assertTrue(node)
+        mb = 1 << 20
+        for kc, d, dev in node:
+            self.assertEqual(kc.partial_bytes, 9 * mb)
+            self.assertEqual(kc.member_shares, (1 / 3, 2 / 3))
+            floor, launches = cost.floor_bytes(dev), 2 * cost.launch_bytes(dev)
+            self.assertTrue(3 * mb < floor < 6 * mb and 9 * mb > 2 * floor, floor)
+            self.assertAlmostEqual(d.added, 9 * mb + floor + 6 * mb + launches, delta=1)
 
     def test_screen_prices_the_node_form(self):
         # the screen's mo2 branch (finalize_form: rows a static multiple of

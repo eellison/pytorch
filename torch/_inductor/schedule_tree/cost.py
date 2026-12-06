@@ -222,6 +222,9 @@ class KernelCost:
     partial_width: float = 4.0
     # the same in the members' own dtypes: the node form's partial
     member_width: float = 4.0
+    # each partial's share of the partials' bytes in the members' dtypes (the
+    # node form's finalize kernels each read their own)
+    member_shares: tuple[float, ...] = ()
     # buf -> sectors per sector's worth before the completed-store discount
     # (the check reads these against the compiled layout)
     raw_amps: dict[str, float] = dataclasses.field(default_factory=dict)
@@ -651,13 +654,14 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     saved = bytes_base - nbytes + launches * launch_bytes(dev)
     # the partials: the programs write them at the stream's rate; the eager
     # finalize reads them back at its own measured rate, the node form's
-    # second stages at the stream's and, each a kernel, not under a
-    # kernel's floor (the members' partials are one shape)
+    # second stages at the stream's, each a kernel over its own partial (one
+    # shape, the members' dtypes) and not under a kernel's floor
     read_back = float(cand.partial_bytes)
     if cand.finalizes:
         read_back = dev.bytes_of(cand.partial_bytes / dev.k.finalize_bandwidth)
-    elif cand.finalize_launches:
-        read_back = max(read_back, cand.finalize_launches * floor_bytes(dev))
+    elif n := cand.finalize_launches:
+        shares = cand.member_shares if len(cand.member_shares) == n else (1 / n,) * n
+        read_back = sum(max(cand.partial_bytes * s, floor_bytes(dev)) for s in shares)
     partials = cand.partial_bytes + read_back
     added = partials + cand.finalize_out_bytes
     added += dev.bytes_of(cand.finalizes * dev.k.finalize_seconds)
@@ -1047,6 +1051,7 @@ def kernel_costs(
     # chunk; the lane spelling has a row per lane along the grid-reduced
     # atoms, fixed by the structure and not by a config's blocks
     cols = partial_elems = partial_nbytes = member_nbytes = out_bytes = 0
+    member_sizes = []
     for m in members:
         if not m.grid_reduced:
             continue
@@ -1067,7 +1072,8 @@ def kernel_costs(
             partial_elems += slots * row
             itemsize = (dtype if node else partial_dtype(dtype)).itemsize
             partial_nbytes += max(slots, 1) * row * itemsize
-            member_nbytes += max(slots, 1) * row * dtype.itemsize
+            member_sizes.append(max(slots, 1) * row * dtype.itemsize)
+            member_nbytes += member_sizes[-1]
             # an eager finalize writes its reduce's output, one row in the
             # workspace's element (the member's buffer keeps the layout of
             # the split the plan absorbed, [its parts, row]); the node
@@ -1647,6 +1653,9 @@ def kernel_costs(
             partial_elems=partial_elems,
             partial_width=partial_width,
             member_width=member_width,
+            member_shares=tuple(
+                n / member_nbytes for n in member_sizes if member_nbytes
+            ),
             unlisted=unlisted,
         )
         if os.environ.get("ST_COST_DEBUG"):
