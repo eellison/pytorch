@@ -9,7 +9,8 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
-from torch._inductor import virtualized
+from torch._inductor import metrics, virtualized
+from torch._inductor.schedule_tree import replan
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -214,6 +215,44 @@ class TestLoneReplan(TestCase):
         self.assertEqual(counters["inductor"]["schedule_tree_lone_recompute"], 0)
         self.assertIn("debug_barrier", code)
         self.assertIn("in-place reuse of", logs)
+
+    def test_op_folded_into_a_mix_order_kernel_is_left_to_inductor(self):
+        # Inductor's mix-order codegen folds the finalize of a split reduction
+        # into its kernel (removed_ops) and removes the partial it reads: the
+        # finalize has nothing to plan, and planning it reads a missing buffer
+        def g(x):
+            return x.sum(-1), x.sum(0)
+
+        # integer-valued floats: both sums are exact in fp32
+        x = torch.randint(0, 4, (32768, 768), device=GPU_TYPE).float()
+        ref = g(x)
+        offered = []
+        original = replan.replan_lone
+
+        def record(scheduler, node, backend):
+            removed = scheduler.removed_ops
+            offered.append(any(s.get_name() in removed for s in node.get_nodes()))
+            return original(scheduler, node, backend)
+
+        cfg = {
+            **ADDITIVE,
+            "triton.schedule_tree_lone_replan": True,
+            "triton.mix_order_reduction": True,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "split_reductions": True,
+        }
+        torch._dynamo.reset()
+        metrics.reset()
+        with (
+            inductor_config.patch(cfg),
+            patch.object(replan, "replan_lone", record),
+            self.assertNoLogs("torch._inductor.schedule_tree", "WARNING"),
+        ):
+            out, _ = run_and_get_code(torch.compile(g), x)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertEqual(offered, [True])
+        self.assertEqual(out, ref, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
