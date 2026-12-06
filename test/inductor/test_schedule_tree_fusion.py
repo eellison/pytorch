@@ -11721,6 +11721,54 @@ class TestLoopIR(TestCase):
         self.assertEqual(cfgs[0]["num_warps"], 1)
         self.assertEqual(sum(c == cfgs[0] for c in cfgs), 1)
 
+    def test_persistent_candidates_offer_four_times_the_lane_block(self):
+        # a one- or two-warp persistent primary whose lane is a free grid dim
+        # is also offered at four times the lane block with its warps kept
+        # (the grid entries recompute their warps), up to 32 x REGS_PER_THREAD
+        # elements a program at the larger block
+        from torch._inductor.schedule_tree.configs import candidates, ConfigInputs, Nest
+        from torch._inductor.schedule_tree.triton_emit import default_list
+
+        base = ConfigInputs(
+            grid=[("x", 1048576, None)],
+            nests=[Nest(tile=64, loops=(), live=3, floor=1)],
+            hints={},
+            lane=("x", 1),
+            persistent=True,
+            no_x_dim=False,
+            programs=1048576,
+            sms=132,
+        )
+        cfgs = candidates(base)
+        self.assertEqual((cfgs[0]["XBLOCK"], cfgs[0]["num_warps"]), (1, 1), cfgs)
+        entry = {**cfgs[0], "XBLOCK": 4}
+        self.assertIn(entry, cfgs)
+        self.assertIn(entry, default_list(cfgs, [], True))
+        self.assertNotIn(entry, default_list(cfgs, []))
+        # not without an x dimension, on a pinned lane, above two warps, past
+        # the element cap (at the floored block) or past the lane's extent
+        tile = lambda t: [Nest(tile=t, loops=(), live=3, floor=1)]  # noqa: E731
+        for other in (
+            dataclasses.replace(base, no_x_dim=True),
+            dataclasses.replace(base, lane=None),
+            dataclasses.replace(base, grid=[("x", 1048576, 1)]),
+            dataclasses.replace(base, nests=tile(512)),
+            dataclasses.replace(base, nests=tile(256), floors={"x": 4}),
+            dataclasses.replace(base, grid=[("x", 2, None)], programs=2),
+        ):
+            cfgs = candidates(other)
+            grown = [c for c in cfgs if c["XBLOCK"] == 4 * cfgs[0]["XBLOCK"]]
+            self.assertFalse(
+                [c for c in grown if c["num_warps"] == cfgs[0]["num_warps"]], cfgs
+            )
+        # an eight-warp primary's generated grid entry at the same (capped)
+        # warps stays out of the default list
+        own = [
+            {"XBLOCK": 1, "num_warps": 8, "num_stages": 1},
+            {"XBLOCK": 4, "num_warps": 8, "num_stages": 1},
+        ]
+        self.assertEqual(default_list(own, [], True), own[:1])
+
     def test_explicit_configs_entry(self):
         # the runtime takes the realization's list in place of its generator
         from torch._inductor.runtime.hints import DeviceProperties, ReductionHint

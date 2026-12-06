@@ -381,20 +381,21 @@ def config_lists(
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
     if plan.configs is not None and not plan.configs.max_autotune:
-        return own, theirs, default_list(own, theirs)
+        return own, theirs, default_list(own, theirs, plan.persistent)
     return own, theirs, union
 
 
 def default_list(
-    own: list[dict[str, int]], theirs: list[dict[str, int]]
+    own: list[dict[str, int]], theirs: list[dict[str, int]], persistent: bool = False
 ) -> list[dict[str, int]]:
     """The autotune list without max_autotune, for the kernels config_lists
     routes here: the entries the analysis names rather than the generator's
     enumeration. The primary first (every nest at its widest block under the
     floors and the per-thread budget, the grid block by bytes in flight);
     then the ones in `own` that differ from it in what matters: the warps
-    axis alone, or one block at half with the warps kept; then Inductor's own
-    picks for these hints. The generator's full alternates (a quarter and a
+    axis alone, or one block at half with the warps kept (a persistent
+    kernel's: one grid block at four times); then Inductor's own picks for
+    these hints. The generator's full alternates (a quarter and a
     sixteenth, every grid block, stages) only under max_autotune. Not capped
     at Inductor's list length: Inductor offers one config under a reduction
     hint, and a one-entry tree list left 19 of 109 BB rows 1.1x-1.6x behind
@@ -423,10 +424,24 @@ def default_list(
             and any(2 * c[k] == primary[k] for k in blocks)
         )
 
+    def quadruples_a_block(c: dict[str, int]) -> bool:
+        # configs.candidates' launch-bound entry: a persistent primary at one
+        # or two warps with one grid block at four times, the warps kept
+        blocks = [k for k in primary if k.endswith("BLOCK")]
+        moved = [k for k in blocks if c.get(k) != primary[k]]
+        return (
+            persistent
+            and primary["num_warps"] <= 2
+            and differs_only_in(c, tuple(blocks))
+            and len(moved) == 1
+            and c[moved[0]] == 4 * primary[moved[0]]
+        )
+
     ranked = (
         ([primary] if primary else [])
         + [c for c in own[1:] if differs_only_in(c, ("num_warps",))]
         + [c for c in own[1:] if halves_a_block(c)]
+        + [c for c in own[1:] if quadruples_a_block(c)]
         + list(theirs)
     )
     out: list[dict[str, int]] = []

@@ -368,6 +368,21 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
             # at 4 warps where the count says 8) may want half the warps. The
             # 16-warp double was never the best config of a dev kernel
             out.append({**out[0], "num_warps": out[0]["num_warps"] // 2})
+        lane = inp.lane[0] if inp.lane is not None else ""
+        block = max(grids[0].get(lane, 0), inp.floors.get(lane, 1))
+        hint = next((h for p, h, pin in inp.grid if p == lane and pin is None), 0)
+        if (
+            not inp.no_x_dim
+            and out[0]["num_warps"] <= 2
+            and 4 * floored <= 32 * REGS_PER_THREAD
+            and 4 * block <= hint
+        ):
+            # four times the lane grid block at the primary's warps: a one-
+            # or two-warp program of a short tile is launch-bound, and the
+            # grid entries above recompute their warps from the element
+            # count, so no listed entry had fewer programs at the same warps.
+            # Same cap as the one-warp entry (elements at the larger block)
+            out.append({**out[0], f"{lane.upper()}BLOCK": 4 * block})
         cap = 8 if inp.max_autotune else 6
         return _powers_of_two(_unique(out)[:cap])
     looped = [n for n in inp.nests if n.loops]
