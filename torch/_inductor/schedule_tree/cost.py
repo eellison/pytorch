@@ -48,7 +48,8 @@ from torch.utils._ordered_set import OrderedSet
 from ..runtime.runtime_utils import next_power_of_2
 from ..utils import prefix_is_reduction
 from ..virtualized import V
-from .configs import candidates, ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM
+from . import device as device_tables
+from .configs import candidates
 from .device import B200, DeviceConstants, H100
 from .lower import partial_dtype
 from .realization import tensor_axes, TILE_ELEMS
@@ -102,9 +103,9 @@ GUARDS = ("amplification", "occupancy", "latency", "state")
 class Device:
     sms: int
     l2_bytes: int
-    regfile_bytes: int = 256 * 2**10  # one SM's register file
-    warp_slots: int = 64  # resident warps an SM holds
-    blocks: int = 32  # resident programs an SM holds
+    regfile_bytes: int = device_tables.DEFAULT_REGFILE_BYTES
+    warp_slots: int = device_tables.DEFAULT_WARP_SLOTS
+    blocks: int = device_tables.DEFAULT_BLOCKS
     k: DeviceConstants = H100  # the measured constants it is priced with
 
     def bytes_of(self, seconds: float) -> float:
@@ -116,17 +117,23 @@ class Device:
 @functools.cache
 def _device(index: int) -> Device:
     props = torch.cuda.get_device_properties(index)
-    l2 = getattr(props, "L2_cache_size", None) or 50 * 2**20
-    regs = getattr(props, "regs_per_multiprocessor", None) or 64 * 2**10
-    threads = getattr(props, "max_threads_per_multi_processor", None) or 2048
+    t = device_tables
+    l2 = getattr(props, "L2_cache_size", None) or t.DEFAULT_L2_BYTES
+    regs = getattr(props, "regs_per_multiprocessor", None)
+    threads = getattr(props, "max_threads_per_multi_processor", None)
     sms = props.multi_processor_count
-    b200 = (props.major, props.minor) == (10, 0) and sms == 148
-    return Device(sms, l2, regs * 4, threads // 32, k=B200 if b200 else H100)
+    return Device(
+        sms,
+        l2,
+        regs * 4 if regs else t.DEFAULT_REGFILE_BYTES,
+        threads // 32 if threads else t.DEFAULT_WARP_SLOTS,
+        k=t.constants(t.device_name(props.major, props.minor, sms)),
+    )
 
 
 def device_constants(device: torch.device) -> Device:
     if device.type != "cuda":
-        dev = Device(132, 50 * 2**20)
+        dev = Device(device_tables.DEFAULT_SMS, device_tables.DEFAULT_L2_BYTES)
     else:
         index = (
             device.index if device.index is not None else torch.cuda.current_device()
@@ -153,9 +160,9 @@ def floor_bytes(dev: Device) -> float:
 
 def issue_seconds(elements: int, dev: Device) -> float:
     """Statement-elements at a streaming program's issue rate (the SMs' fp32
-    lanes at the clock; configs.ISSUE_*), the issue term's currency before
+    lanes at the clock; device.py's issue_*), the issue term's currency before
     `decide` prices it in bytes at the bandwidth."""
-    return elements / (dev.sms * ISSUE_LANES_PER_SM * ISSUE_CLOCK_HZ)
+    return elements / (dev.sms * dev.k.issue_lanes_per_sm * dev.k.issue_clock_hz)
 
 
 @dataclasses.dataclass
@@ -723,11 +730,7 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
 # the declared error of the terms the arbiter's unsure band reads: the
 # bytes, the wave factor, the re-read charge and the issue price at the
 # model's margin; the stream round trip at the spread of its measurements
-# (persm_bench 0.44 us against the catalog agent's 0.8-1.0 us per dependent
-# step on the split channel-statistics kernels, BB_SLOW_ROWS.md 2)
-# A ratio of H100's two numbers: whether it holds on a device whose round
-# trip differs (a B200's 0.77 us would be moved to 1.75) is that device's data
-STREAM_ROUND_ERROR = 1.0e-6 / H100.stream_round_seconds
+# (device.py's stream_round_slow_seconds)
 
 
 def predicted_ratio(base: list[KernelCost], cand: KernelCost, dev: Device) -> float:
@@ -815,7 +818,7 @@ def unsure_terms(base: list[KernelCost], cand: KernelCost, dev: Device) -> list[
             moved = dataclasses.replace(dev, k=k)
             return fusion_decision(base, cand, moved).profitable != sure
 
-    slow = dev.k.stream_round_seconds * STREAM_ROUND_ERROR
+    slow = dev.k.stream_round_slow_seconds
     for name, k, attrs in (
         ("bytes", dev.k, {"MARGIN": 1.0}),
         ("bytes", dev.k, {"MARGIN": MARGIN * MARGIN}),
@@ -1888,6 +1891,8 @@ def _inductor_list(
 
 
 __all__ = [
+    "B200",
+    "H100",
     "Decision",
     "Device",
     "KernelCost",

@@ -8411,9 +8411,10 @@ class TestScheduleTreeFusion(TestCase):
             finalize_seconds=cost.H100.finalize_seconds,
             finalize_bandwidth=cost.H100.finalize_bandwidth,
         )
-        copied = dataclasses.replace(cost.B200, name="H100", **finalize)
+        names = dict(name="H100", device="H100")
+        copied = dataclasses.replace(cost.B200, **names, **finalize)
         self.assertEqual(copied, cost.H100)
-        self.assertNotEqual(dataclasses.replace(cost.B200, name="H100"), cost.H100)
+        self.assertNotEqual(dataclasses.replace(cost.B200, **names), cost.H100)
         self.assertNotEqual(cost.model_fingerprint(cost.B200), cost.MODEL_FINGERPRINT)
         b200 = dataclasses.replace(dev, k=cost.B200)
         self.assertEqual(cost.predicted_ratio(base, clear, b200), ratio)
@@ -8431,6 +8432,32 @@ class TestScheduleTreeFusion(TestCase):
         cost._calibration.cache_clear()
         slow = dataclasses.replace(cost.H100, kernel_floor_seconds=3.0e-6)
         self.assertNotEqual(cost.model_fingerprint(slow), cost.MODEL_FINGERPRINT)
+
+    def test_constant_sets_name_each_field_source(self):
+        # a device's table comes in named sets with a source per field, and
+        # the set a build prices with is one switch (device.ACTIVE)
+        from torch._inductor.schedule_tree import device as tables
+
+        fields = [f.name for f in dataclasses.fields(tables.DeviceConstants)][2:]
+        sources = (tables.MICRO, tables.CORPUS, tables.BORROWED, tables.NOMINAL)
+        for name, s in tables.SETS.items():
+            self.assertIs(getattr(tables, name), s.k)
+            self.assertIn(s.k.device, tables.ACTIVE)
+            for f in s.sources:
+                self.assertIn(f, fields)
+            for f in fields:
+                self.assertIn(s.source(f), sources)
+        self.assertIs(tables.constants("H100"), cost.H100)
+        self.assertIs(tables.constants("B200"), cost.B200)
+        self.assertEqual(tables.SETS["B200"].source("bandwidth"), "BORROWED")
+        self.assertEqual(tables.SETS["B200_MICRO"].source("bandwidth"), "MICRO")
+        micro = tables.SETS["B200_MICRO"].k
+        self.assertEqual(micro.device, "B200")
+        self.assertNotEqual(micro.bandwidth, cost.B200.bandwidth)
+        with mock.patch.dict(tables.ACTIVE, B200="B200_MICRO"):
+            self.assertIs(tables.constants("B200"), micro)
+            self.assertIs(tables.constants("H100"), cost.H100)
+        self.assertIs(tables.constants("B200"), cost.B200)
 
     def test_audit_sample_is_deterministic_and_sparse(self):
         # a sure decision is still measured for AUDIT_FRACTION of the sequence

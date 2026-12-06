@@ -2,12 +2,14 @@
 prices with the table of the device it decides for: `cost.Device.k`).
 
 Data only: times in seconds and rates in bytes per second as measured; the
-conversion to the decision's bytes currency is `cost.Device.bytes_of`. A
-field is a microbenchmark's number, cited where it is set. Policy (the
-margin, the guards, the register budgets) and geometry the device reports
-(SMs, L2, register file) are not here. A device's field takes its own value
-only when both devices were measured by one method; until then it keeps
-H100's (st-astra/DEVICE_CONSTANTS.md).
+conversion to the decision's bytes currency is `cost.Device.bytes_of`. Policy
+(the margin, the guards, the register budgets) is not here.
+
+A device has named sets of the one table (`SETS`), each field with its source
+(MICRO, CORPUS, BORROWED, NOMINAL), cited where it is set. `ACTIVE` is the
+one switch: the set a build prices each device with. Offline scoring passes
+a set instead (`SETS[name].k`), so swapping a field's source is one argument
+there and one line here.
 """
 
 from __future__ import annotations
@@ -15,12 +17,20 @@ from __future__ import annotations
 import dataclasses
 
 
+MICRO = "MICRO"  # a standalone microbenchmark's number
+CORPUS = "CORPUS"  # a scalar fitted on corpus kernels
+BORROWED = "BORROWED"  # another device's value (st-astra/INHERITED.md)
+NOMINAL = "NOMINAL"  # a datasheet number, not measured
+
+
 @dataclasses.dataclass(frozen=True)
 class DeviceConstants:
-    name: str
+    name: str  # the set's name: what a score table prints
+    device: str  # the device the set prices: "H100" or "B200"
     bandwidth: float  # bytes per second a streaming kernel moves
     round_seconds: float  # a dependent round trip under the kernel's own traffic
     stream_round_seconds: float  # one load's round trip in a streaming program
+    stream_round_slow_seconds: float  # the slow end of that round trip's spread
     warp_outstanding_bytes: int  # bytes a warp keeps on the way
     kernel_floor_seconds: float  # a kernel's least time
     launch_seconds: float  # one more launch in a sequence, above the floor
@@ -40,10 +50,13 @@ class DeviceConstants:
     l2_credit_fraction: float  # the share of L2 that credit holds within
     store_sector_completed: float  # an amplified store sector the kernel completes
     store_completed_bytes: int  # the buffer size that discount was measured to
+    issue_lanes_per_sm: int  # fp32 lanes an SM issues a statement on per cycle
+    issue_clock_hz: float  # the SM clock a streaming program issues at
 
 
 H100 = DeviceConstants(
     name="H100",
+    device="H100",
     # the bytes currency's rate: what a streaming kernel moves per second on an
     # H100 (l2_rate_bench.py: a read stream 2.25 TB/s, torch copy_ 2.18 TB/s
     # moved, torch.sum 2.20; Inductor's T6 row kernel 50 MB in 22.6 us = 2.2;
@@ -71,6 +84,10 @@ H100 = DeviceConstants(
     # this term's. L0 holds from 14% to 100% of the bandwidth: the full rate
     # needs 0.95 MB in flight, 7 KB an SM.
     stream_round_seconds=0.44e-6,
+    # the unsure band moves the round trip to the catalog agent's 0.8-1.0 us
+    # per dependent step on the split channel-statistics kernels
+    # (BB_SLOW_ROWS.md 2)
+    stream_round_slow_seconds=1.0e-6,
     warp_outstanding_bytes=1024,
     # a kernel's fixed costs, measured (agent_space/microbench/launch_gap.py,
     # H100, do_bench of k back-to-back copy kernels, k = 1 .. 8): a kernel takes
@@ -147,12 +164,87 @@ H100 = DeviceConstants(
     # stands (sum_30fd's x16 store on 38 MB measured as part of its 36x)
     store_sector_completed=0.3,
     store_completed_bytes=8 * 2**20,
+    # a streaming program's issue rate, in emitted statements per element per
+    # second: the SMs times 128 fp32 lanes at about 1.7 GHz. Provisional (the
+    # post-pass's cost terms: cost.issue_seconds, retile)
+    issue_lanes_per_sm=128,
+    issue_clock_hz=1.7e9,
 )
 
 # the eager finalize is measured on a B200 by H100's method (b200st GPU 4,
 # the 1845 MHz clock level; 70 points: 12.51 us per output + 1.538 us/MiB,
-# |residual| 5.5 us at p50, 14.2 at p90); every other field is H100's value,
-# not measured on a B200 by H100's method yet
-B200 = dataclasses.replace(
-    H100, name="B200", finalize_seconds=12.5e-6, finalize_bandwidth=0.68e12
+# |residual| 5.5 us at p50, 14.2 at p90); every other field is H100's value
+_B200_FINALIZE = {"finalize_seconds": 12.5e-6, "finalize_bandwidth": 0.68e12}
+B200 = dataclasses.replace(H100, name="B200", device="B200", **_B200_FINALIZE)
+
+# the fields a B200 was measured for by H100's own scripts
+# (st-astra/DEVICE_CONSTANTS.md D, H). l2_rate_bench.py: a read stream
+# 6.72 TB/s (6.36 for torch copy_), an in-kernel re-read 4.35x the DRAM rate
+# at its peak and resident to 0.38 of L2; persm_bench.py + persm_fit.py: L0
+# 0.48 us, 768 B a warp. Not the build's set: over the B200 takes measured
+# both ways it keeps -166 us where today's keeps +242 (st-astra/INHERITED.md)
+_B200_MICRO = {
+    "bandwidth": 6.72e12,
+    "stream_round_seconds": 0.48e-6,
+    "warp_outstanding_bytes": 768,
+    "l2_reread": 4.35,
+    "l2_fraction": 0.38,
+}
+B200_MICRO = dataclasses.replace(B200, name="B200_MICRO", **_B200_MICRO)
+
+
+@dataclasses.dataclass(frozen=True)
+class ConstantSet:
+    """One device's table with where its numbers came from."""
+
+    k: DeviceConstants
+    default_source: str
+    sources: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def source(self, field: str) -> str:
+        return self.sources.get(field, self.default_source)
+
+
+# round_seconds is set by the table's kernels within latency_bench's bounds,
+# the slow round by the catalog's kernels, the finalize by the dev rows in situ
+_FITTED = dict.fromkeys(
+    (
+        "round_seconds",
+        "stream_round_slow_seconds",
+        "finalize_seconds",
+        "finalize_bandwidth",
+    ),
+    CORPUS,
 )
+_ISSUE = dict.fromkeys(("issue_lanes_per_sm", "issue_clock_hz"), NOMINAL)
+_B200_OWN = dict.fromkeys(_B200_FINALIZE, CORPUS)
+
+_SETS = (
+    ConstantSet(H100, MICRO, {**_FITTED, **_ISSUE}),
+    ConstantSet(B200, BORROWED, _B200_OWN),
+    ConstantSet(
+        B200_MICRO, BORROWED, {**_B200_OWN, **dict.fromkeys(_B200_MICRO, MICRO)}
+    ),
+)
+SETS: dict[str, ConstantSet] = {s.k.name: s for s in _SETS}
+
+# the one switch: the set a build prices each device with
+ACTIVE = {"H100": "H100", "B200": "B200"}
+
+# an H100's geometry, for a device that does not report its own (CPU, an old
+# driver); a GPU's own is read from the driver (cost._device)
+DEFAULT_SMS = 132
+DEFAULT_L2_BYTES = 50 * 2**20
+DEFAULT_REGFILE_BYTES = 256 * 2**10  # one SM's register file
+DEFAULT_WARP_SLOTS = 64  # resident warps an SM holds
+DEFAULT_BLOCKS = 32  # resident programs an SM holds
+
+
+def device_name(major: int, minor: int, sms: int) -> str:
+    """The device whose sets a GPU is priced with: H100's unless it is a B200."""
+    return "B200" if (major, minor) == (10, 0) and sms == 148 else "H100"
+
+
+def constants(device: str) -> DeviceConstants:
+    """The table a build prices `device` with."""
+    return SETS[ACTIVE[device]].k

@@ -36,7 +36,7 @@ from ..tiling_utils import (
 )
 from ..utils import get_gpu_dram_gbps
 from ..virtualized import V
-from .configs import ISSUE_CLOCK_HZ, ISSUE_LANES_PER_SM, lane_floor, SECTOR
+from .configs import lane_floor, SECTOR
 
 
 log = logging.getLogger(__name__)
@@ -86,8 +86,11 @@ def retile(
     if not accesses:
         return None, "no accesses"
     elem = min(item for *_, item, _ in accesses)
+    from .cost import device_constants
+
     sms = DeviceProperties.create(device).multi_processor_count
-    rate = sms * ISSUE_LANES_PER_SM * ISSUE_CLOCK_HZ
+    k = device_constants(device).k
+    rate = sms * k.issue_lanes_per_sm * k.issue_clock_hz
     bw = get_gpu_dram_gbps() * 2**30
 
     red = [tiling[p] for p in tiling if p.startswith("r")]

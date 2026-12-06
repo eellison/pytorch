@@ -59,12 +59,6 @@ MAX_GRID = {"x": 2**31 - 1, "y": 65535, "z": 65535}
 # gaining, Q_fp8_tensorwise_2k / Q_nvfp4_global)
 PERSISTENT_WAVES = 8
 
-# A streaming program's issue rate, in emitted statements per element per
-# second: the device's SMs times 128 fp32 lanes at about 1.7 GHz. A
-# provisional constant of the post-pass's cost terms (fusion.issue_traffic,
-# retile), beside fusion.LAUNCH_GAP_S.
-ISSUE_LANES_PER_SM = 128
-ISSUE_CLOCK_HZ = 1.7e9
 ACC_WIDTH = {
     "welford_reduce": 3,
     "welford_combine": 3,
