@@ -25,7 +25,13 @@ tile (`tl.broadcast_to(v, [])` does not compile) and stays 0-d across the
 combine. Without the record fix the
 remainder was broadcast to the row and stored 1024 times. Without the bridge
 the result is a [1] tensor, and a remainder element that is printed row-wide
-(it reads a constant address) has no spelling there: the peel declines."""
+(it reads a constant address) has no spelling there: the peel declines.
+
+A value that does not span the axis a whole-tile reduce runs over (the row's
+mean summed over the row again) is broadcast along it first, as
+TritonKernel.reduction broadcasts to the dense tile: a 0-d value always was,
+a [1] tensor (the same result where the bridge is off) reduced over its one
+lane, a wrong sum."""
 
 import os
 import re
@@ -231,6 +237,61 @@ class TestScheduleTreeScalarBridge(TestCase):
         row = [(1024, 0)] if kind == "softmax" else []
         self.assertEqual(sorted(compiled), [(1, 1)] + row)
         self.assertEqual([s for s in stores if "broadcast_to" in s], [])
+
+    @parametrize("bridge", (True, False))
+    def test_row_result_reduced_over_the_row_again(self, bridge):
+        # the row's mean, one element, summed over the row a second time
+        # counts once per lane. Without the 0-d bridge (ROCm, a Triton with no
+        # `.item()`) the mean is a [1] tensor and reduced over its one lane
+        def fn(x, w):
+            c = x * w
+            m = c.mean(-1, keepdim=True)
+            t = (c - m).abs().sum(-1) + m.expand_as(c).sum(-1)
+            return t, t.sum()
+
+        if bridge and not _triton_has_item():
+            self.skipTest("this Triton has no tensor.item")
+        torch.manual_seed(0)
+        x = torch.randn(64, 512, device="cuda") + 1
+        w = torch.rand(512, device="cuda") + 0.5
+        has_item = unittest.mock.patch.object(
+            triton_emit, "_triton_has_item", return_value=bridge
+        )
+        with has_item:
+            stores, compiled = self._lanes_row_kernel(fn, x, w)
+        self.assertEqual([c for c in compiled if c[1] > 1], [])
+
+    @parametrize("scaled", (False, True))
+    def test_row_result_reduced_over_the_row_again_keeping_x(self, scaled):
+        # the same in a kernel of Inductor's shape (rows in x): the result
+        # itself, which entering() never re-broadcasts, and arithmetic on it,
+        # placed outside the reduction where the dense tile is [XBLOCK, 1]
+        def fn(x, w):
+            c = x * w
+            m = c.mean(-1, keepdim=True)
+            v = m * 2 + 1 if scaled else m
+            return (c - m).abs().sum(-1) + v.expand_as(c).sum(-1)
+
+        torch.manual_seed(0)
+        x = torch.randn(64, 512, device="cuda") + 1
+        w = torch.rand(512, device="cuda") + 0.5
+        ref = fn(x, w)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        patch = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_shadow_log": True,
+        }
+        with config.patch(patch):
+            out, (code,) = run_and_get_code(torch.compile(fn), x, w)
+        trees = [s for s in fusion.shadow_log if s.status == "tree"]
+        self.assertEqual(len(trees), 1, [(s.status, s.why) for s in fusion.shadow_log])
+        name = trees[0].kernel_name
+        self.assertIn(f"{name}.run(", code)
+        src = code[code.find(f"def {name}(") :]
+        self.assertRegex(src[: src.find("\n")], r"XBLOCK ?: tl\.constexpr")
+        self.assertEqual(out, ref, atol=1e-4, rtol=1e-4)
 
     def test_value_entering_a_0d_accumulator(self):
         # a 0-d accumulator stays 0-d across the combine: a single element is
