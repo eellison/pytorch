@@ -23,6 +23,12 @@ case also compares the tree's outputs with eager (numerics-vs-eager) and
 records the spellings taken (detail["taken"]: status, realizer, moves,
 programs per tree record). Nightly: on the remote runner,
 submit.sh WORKTREE BUNDLE "python $TORCH_ROOT/test/inductor/test_schedule_tree_fuzz.py --cases 600 --seed 0 --out $OUT".
+
+Special values (SPECIAL, `--special CLASS`): the same graphs on inputs with a
+line that is all -inf along every dim (a fully masked row), one +inf or one
+NaN. Random normal inputs never reach a reduction's identity or a combine of
+two non-finite partials (an all -inf piece of a partitioned online softmax
+was NaN while every seed passed).
 """
 
 import argparse
@@ -75,6 +81,15 @@ FAMILIES = [
     "piece_readback",  # a partitioned (cat + sink) pointwise store read by a slice in the same kernel
     "dynamic",  # a dim marked dynamic on the input
 ]
+# asked for by name only: a seed's own pick stays over FAMILIES, so the
+# nightly's seeds keep their graphs
+EXTRA_FAMILIES = [
+    "sink_softmax",  # softmax / log_softmax over cat([scores, sink]), the sink column kept or dropped
+]
+# input classes of special values (poison)
+SPECIAL = ["ninf_lines", "pinf", "nan"]
+# (family, seed, special) -> the wrong-rows ledger row of a known failure
+SPECIAL_KNOWN: dict[tuple[str, int, str], str] = {}
 
 
 class Gen:
@@ -415,6 +430,29 @@ class Gen:
                 torch.float32,
             )
             self.emit(f"{y}[..., :-1] * {a}.float()", (B, H, S, S), torch.float32)
+        elif fam == "sink_softmax":
+            # the sink row through softmax / log_softmax: the peel reduces
+            # the scores piece on its own and folds the sink onto (max, sum).
+            # Rows of 256 / 1024 keep the scores piece in registers (the
+            # two-pass form), 2048 loops; the default mode takes the peel
+            # when the consumer drops the sink column
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            B, H, Q = r.choice([1, 2]), r.choice([2, 4]), r.choice([16, 64])
+            S = r.choice([256, 1024, 2048])
+            dtype = r.choice([torch.float32, torch.bfloat16])
+            a = self.new_input((B, H, Q, S), dtype)
+            sink = self.new_input((H,), dtype)
+            # the cat stays unnamed: as an output it is stored whole and
+            # nothing is peeled
+            c = f"torch.cat([{a}, {sink}.reshape(1, -1, 1, 1).expand({B}, -1, {Q}, 1)], dim=-1)"
+            op = r.choice(["softmax", "log_softmax"])
+            p = self.emit(
+                f"torch.{op}({c}.float(), dim=-1)", (B, H, Q, S + 1), torch.float32
+            )
+            if r.random() < 0.5:
+                self.emit(f"{p}[..., :-1].to({dtype})", (B, H, Q, S), dtype)
         elif fam == "dynamic":
             d = r.randrange(nd)
             if shape[d] >= 2:
@@ -450,7 +488,19 @@ class Gen:
         return f"def fn({args}):\n{body}\n    return ({', '.join(outs)},)\n"
 
 
-def make_inputs(gen, seed):
+def poison(t, special):
+    """One class of special values written into a float input: `ninf_lines`
+    makes index 0 along every dim -inf, so a reduction over any one dim sees a
+    line that is all -inf (a fully masked row) beside finite ones; `pinf` and
+    `nan` are one element."""
+    if special == "ninf_lines":
+        for d in range(t.ndim):
+            t.select(d, 0).fill_(float("-inf"))
+    else:
+        t[tuple(e // 2 for e in t.shape)] = float(special.replace("pinf", "inf"))
+
+
+def make_inputs(gen, seed, special=None):
     g = torch.Generator(device=DEV).manual_seed(seed)
     out = []
     for name, shape, dtype, layout in gen.inputs:
@@ -460,6 +510,8 @@ def make_inputs(gen, seed):
             out.append(torch.randint(0, bound, shape, device=DEV, generator=g))
             continue
         t = torch.randn(shape, device=DEV, dtype=torch.float32, generator=g).to(dtype)
+        if special is not None:
+            poison(t, special)
         if layout == "cl" and len(shape) == 4:
             t = t.to(memory_format=torch.channels_last)
         elif layout == "perm" and len(shape) >= 2:
@@ -542,9 +594,9 @@ def close(a, b):
     return torch.allclose(a, b, rtol=2e-2, atol=2e-2 * scale)
 
 
-def evaluate(src, gen, seed):
+def evaluate(src, gen, seed, special=None):
     """-> (classes: list[str], detail: dict)."""
-    inputs = make_inputs(gen, seed)
+    inputs = make_inputs(gen, seed, special)
     classes, detail = [], {"family": gen.family}
     ns = {"torch": torch}
     exec(src, ns)
@@ -593,14 +645,14 @@ def evaluate(src, gen, seed):
     return classes, detail
 
 
-def minimize(gen, seed, classes):
+def minimize(gen, seed, classes, special=None):
     """Drop statements while one of `classes` still shows."""
     lines = list(gen.lines)
     target = set(classes)
 
     def still(ls):
         try:
-            cl, _ = evaluate(gen.source(ls), gen, seed)
+            cl, _ = evaluate(gen.source(ls), gen, seed, special)
         except Exception:
             return False
         return bool(target & set(cl))
@@ -627,8 +679,11 @@ def main():
     )
     ap.add_argument("--no-minimize", action="store_true")
     ap.add_argument(
-        "--family", default=None, help="one of FAMILIES (default: the seed picks)"
+        "--family",
+        default=None,
+        help="one of FAMILIES or EXTRA_FAMILIES (default: the seed picks from FAMILIES)",
     )
+    ap.add_argument("--special", default=None, choices=SPECIAL)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     seeds = [a.repro] if a.repro is not None else range(a.seed, a.seed + a.cases)
@@ -641,16 +696,17 @@ def main():
         if a.repro is not None:
             print(src)
         t1 = time.time()
-        classes, detail = evaluate(src, gen, seed)
+        classes, detail = evaluate(src, gen, seed, a.special)
         rec = {
             "seed": seed,
+            "special": a.special,
             "classes": classes,
             "detail": detail,
             "secs": round(time.time() - t1, 1),
             "src": src,
         }
         if classes and not a.no_minimize:
-            rec["min_src"] = minimize(gen, seed, classes)
+            rec["min_src"] = minimize(gen, seed, classes, a.special)
         log.write(json.dumps(rec) + "\n")
         log.flush()
         for c in classes or ["ok"]:
@@ -716,6 +772,40 @@ class TestScheduleTreeFuzz(TestCase):
                 out = ref.clone()
                 out[i] = v
                 self.assertFalse(close(out, ref), f"{special}: [{i}] = {v}")
+
+    def test_fuzz_special_values(self):
+        """Every family (and the sink softmax) on one class of special values
+        each, the sink softmax on all three: SCHEDULE_TREE_FUZZ_SPECIAL=all
+        runs every family on every class. A case in SPECIAL_KNOWN is an open
+        row of the wrong-rows ledger: it must still fail with its classes."""
+        if not HAS_GPU:
+            self.skipTest("needs a GPU")
+        seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
+        fams = FAMILIES + EXTRA_FAMILIES
+        if os.environ.get("SCHEDULE_TREE_FUZZ_SPECIAL") == "all":
+            cases = [(fam, sp) for fam in fams for sp in SPECIAL]
+        else:
+            cases = [(fam, SPECIAL[i % len(SPECIAL)]) for i, fam in enumerate(fams)]
+            cases += [("sink_softmax", sp) for sp in SPECIAL]
+            cases += [("piece_readback", "ninf_lines")]
+        failures = {}
+        for fam, special in dict.fromkeys(cases):
+            gen = Gen(seed0, family=fam)
+            src = gen.build()
+            classes, detail = evaluate(src, gen, seed0, special)
+            if classes:
+                failures[(fam, seed0, special)] = (classes, detail, src)
+        known = {k: v for k, v in SPECIAL_KNOWN.items() if k[1] == seed0}
+        fixed = [k for k in known if k[::2] in cases and k not in failures]
+        self.assertFalse(fixed, f"pass now, drop from SPECIAL_KNOWN: {fixed}")
+        new = {k: v for k, v in failures.items() if k not in known}
+        self.assertFalse(
+            new,
+            "\n".join(
+                f"{fam} seed {sd} {sp}: {c} {d.get('error', '')[:300]}\n{src}"
+                for (fam, sd, sp), (c, d, src) in new.items()
+            ),
+        )
 
 
 if __name__ == "__main__":
