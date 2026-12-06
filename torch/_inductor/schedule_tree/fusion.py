@@ -10,6 +10,7 @@ the tree's own Triton emitter.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import gc
 import itertools
@@ -2131,6 +2132,8 @@ def _arbiter_state() -> dict[str, Any]:
             "wall_s": 0.0,
             "started": None,
             "records": 0,
+            "side_checked": 0,
+            "side_mismatch": 0,
         }
         V.graph._schedule_tree_arbiter = st
     return st
@@ -2623,16 +2626,33 @@ class FrozenConfig:
 
     def pin(self, src: str, name: str) -> str:
         """src with the config frozen in when src is the measured kernel;
-        otherwise src as it is (it autotunes), the miss recorded."""
-        if self.matches(src):
-            return pin_config(src, self.config)
+        otherwise src as it is (it autotunes). The comparison is recorded
+        either way (the measured side's text against the shipped one) and
+        counted in the compile's totals: report-only."""
+        import hashlib
+
+        hit = self.matches(src)
+        st = _arbiter_state()
+        st["side_checked"] += 1
+        st["side_mismatch"] += not hit
+        measured, shipped = (
+            hashlib.sha256(t.encode()).hexdigest()[:16]
+            for t in (self.text, kernel_text(src))
+        )
         record_disposition(
             "codegen",
             name,
-            "frozen config dropped: the emission is not the measured kernel",
+            "side hit: the codegen emission is the measured kernel"
+            if hit
+            else "frozen config dropped: the emission is not the measured kernel",
+            side_hit=hit,
+            measured_text=measured,
+            shipped_text=shipped,
+            side_checked=st["side_checked"],
+            side_mismatch=st["side_mismatch"],
             frozen=self.config,
         )
-        return src
+        return pin_config(src, self.config) if hit else src
 
 
 def frozen_of(
@@ -3407,8 +3427,49 @@ def _launch_of(kernel: Any, src: str, device: torch.device) -> Launch:
     )
 
 
+@contextlib.contextmanager
+def _loops_merged(scheduler: Scheduler, node: BaseSchedulerNode) -> Iterator[None]:
+    """node's members as codegen will see them: Scheduler.merge_loops runs
+    after the post-pass, and merged loops can change the kernel (a
+    reduction's deps turn contiguous, its hint INNER, the kernel
+    persistent). Scheduler.merge_loops itself, on this node alone, applied to
+    the nodes and undone on exit rather than to copies: a kernel's in-place
+    decisions compare a buffer's users with its nodes by identity. On exit
+    every attribute of the node, its members and their groups is the object
+    it was (loop state, deps, memos), so nothing computed from the merged
+    loops stays."""
+    members = [s for s in node.get_nodes() if isinstance(s, SchedulerNode)]
+    states = [s.snapshot_loop_state() for s in members]
+    # the group the scheduler has for a member holds the coalescing analysis
+    # the kernel build asks for (analyze_memory_coalescing_for_nodes)
+    groups = [scheduler.name_to_fused_node.get(s.get_name()) for s in members]
+    owners = {id(n): n for n in (node, *members, *groups) if n is not None}.values()
+    attrs = [dict(vars(n)) for n in owners]
+    nodes = scheduler.nodes
+    try:
+        scheduler.nodes = [node]
+        try:
+            scheduler.merge_loops()
+        finally:
+            scheduler.nodes = nodes
+        yield
+    finally:
+        merged = [
+            (s, state)
+            for s, state in zip(members, states)
+            if any(a is not b for a, b in zip(s.snapshot_loop_state(), state))
+        ]
+        for s, state in merged:
+            # also drops the tilings cached from the merged loops
+            s.restore_loop_state(state)
+        for n, had in zip(owners, attrs):
+            vars(n).clear()
+            vars(n).update(had)
+
+
 def _inductor_launch(scheduler: Scheduler, node: BaseSchedulerNode) -> Launch:
-    """A node as Inductor emits it (one kernel for a fused node)."""
+    """A node as Inductor emits it (one kernel for a fused node), from the
+    loop bodies codegen will have (`_loops_merged`)."""
     backend = _triton_backend(scheduler, node)
     nodes = node.get_nodes()
     if backend is None or any(n.is_template() for n in nodes):
@@ -3418,7 +3479,7 @@ def _inductor_launch(scheduler: Scheduler, node: BaseSchedulerNode) -> Launch:
         raise AssertionError(f"{node.get_name()}: no device")
     count = metrics.generated_kernel_count
     try:
-        with V.graph.set_current_device(device):
+        with V.graph.set_current_device(device), _loops_merged(scheduler, node):
             kernel, _, patches = backend.kernel_from_nodes(nodes)
             with config.patch(**patches), V.set_kernel_handler(kernel):
                 return _launch_of(kernel, kernel.codegen_kernel(), device)
