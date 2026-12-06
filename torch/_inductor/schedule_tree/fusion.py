@@ -294,6 +294,8 @@ def _shadow_tree_record(
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
         )
+        if ip.forced_form is not None:
+            fingerprint["forced_form"] = ip.forced_form
     args: dict[str, str] = {}
     k = plan.emitter.k
     for buf, arg in getattr(k.args, "input_buffers", {}).items():

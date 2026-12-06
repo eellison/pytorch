@@ -5976,6 +5976,101 @@ class TestScheduleTreeFusion(TestCase):
         for c in fp["inductor_configs"]:
             self.assertIn(c, listed)
 
+    @parametrize("shape,own", [((256, 64), "persistent"), ((64, 8192), "looped")])
+    def test_force_form_flips_a_reduction(self, shape, own):
+        # ST_FORCE_FORM builds the reduction form the realization did not
+        # choose: same numerics, the request in the plan record, and no trace
+        # of the switch in the record when it is unset
+        x = torch.randn(*shape, device=GPU_TYPE)
+
+        def fn(x):
+            return (x + 1).sum(-1)
+
+        other = "looped" if own == "persistent" else "persistent"
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            self._check(fn, (x,), 1, 1)
+            fp = fusion.shadow_log[0].fingerprint
+            self.assertEqual(fp["persistent"], own == "persistent")
+            self.assertNotIn("forced_form", fp)
+            for asked in ("flip", other, own):
+                torch._dynamo.reset()
+                with mock.patch.dict(os.environ, {"ST_FORCE_FORM": asked}):
+                    cfn = self._check(fn, (x,), 1, 1)
+                    _, codes = run_and_get_code(cfn, x)
+                fp = fusion.shadow_log[0].fingerprint
+                form = other if asked == "flip" else asked
+                self.assertEqual(fp["persistent"], form == "persistent")
+                want = {"asked": asked, "form": form, "default": own}
+                self.assertEqual(fp["forced_form"], want)
+                self.assertEqual("for r0_offset in" in codes[0], form == "looped")
+
+    def test_force_form_names_one_kernel(self):
+        # FORM:KERNEL forces the kernel whose record nodes are named, and a
+        # form that has no spelling declines by name: a dynamic extent has no
+        # persistent block
+        x = torch.randn(64, 96, device=GPU_TYPE)
+
+        def fn(x):
+            return (x + 1).sum(0)
+
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            with mock.patch.dict(os.environ, {"ST_FORCE_FORM": "looped:op1"}):
+                self._check(fn, (x,), 1, 1)
+            self.assertNotIn("forced_form", fusion.shadow_log[0].fingerprint)
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {"ST_FORCE_FORM": "looped:op0"}):
+                self._check(fn, (x,), 1, 1)
+            self.assertFalse(fusion.shadow_log[0].fingerprint["persistent"])
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {"ST_FORCE_FORM": "persistent"}):
+                self._check(fn, (x,), 0, 1, dynamic_dim0=True)
+            whys = [str(r.why) for r in fusion.shadow_log]
+            self.assertIn(
+                "forced form persistent: no static persistent RBLOCK", whys[0]
+            )
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @parametrize("C,hw,roles", [(48, 3, ("tile", "tile")), (640, 9, ("tile", "seq"))])
+    def test_force_form_generalized(self, C, hw, roles):
+        # a generalized kernel's levels all take the forced role; a tile that
+        # no persistent block holds declines by name and the sides stand
+        x = torch.randn(64, C, hw, hw, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(C, device=GPU_TYPE) for _ in range(2))
+        tol = dict(rtol=2e-2, atol=2e-2)
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (C,), w, b, 1e-6).to(torch.bfloat16)
+
+        own = "persistent" if "seq" not in roles else "looped"
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            with mock.patch.dict(os.environ, {"ST_FORCE_FORM": "looped"}):
+                cfn = self._check(fn, (x, w, b), 1, 1, tol)
+                _, codes = run_and_get_code(cfn, x, w, b)
+            fp = next(
+                r for r in fusion.shadow_log if r.status == "tree_fused"
+            ).fingerprint
+            self.assertFalse(fp["persistent"])
+            self.assertEqual(fp["tile_blocks"], {})
+            self.assertEqual(fp["forced_form"]["default"], own)
+            self.assertEqual(tuple(fp["forced_form"]["default_roles"].values()), roles)
+            for r in ("r0_", "r1_"):
+                self.assertIn(f"for {r}offset in", codes[0])
+            torch._dynamo.reset()
+            with (
+                mock.patch.dict(os.environ, {"ST_FORCE_FORM": "persistent"}),
+                self._declines() as declines,
+            ):
+                self._check(fn, (x, w, b), *((1, 1) if C == 48 else (2, 2)), tol)
+            fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            if C == 48:
+                self.assertTrue(fused[0].fingerprint["persistent"])
+            else:
+                self.assertFalse(fused)
+                why = "forced form persistent: a tile of 131072 elements"
+                self.assertTrue(any(why in d for d in declines), declines)
+
     @mock.patch.dict(
         os.environ,
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},

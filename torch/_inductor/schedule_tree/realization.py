@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 from typing import Any, TYPE_CHECKING
 
 import sympy
@@ -135,6 +136,9 @@ class InductorPlan:
     # a looped generalized kernel's tile trees: prefix -> the block, a body
     # constant the Adapter writes (a tile is reduced in one tl.sum)
     tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
+    # ST_FORCE_FORM applied to this kernel: what was asked, the form it got
+    # and the realization's own; None when the switch is unset
+    forced_form: dict[str, Any] | None = None
     # a generalized reduction kernel's config inputs (configs.candidates)
     configs: ConfigInputs | None = None
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
@@ -414,6 +418,41 @@ def _constant_mask(
     return constant_mask(numel, max_block, grid_dim, has_zdim)
 
 
+def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
+    """ST_FORCE_FORM=FORM[:KERNEL], a probe switch read only when set: the
+    reduction form asked of this kernel beside the realization's own
+    (`persistent`), or None when the switch is unset or names another kernel.
+    FORM is persistent, looped or flip (the form the realization did not
+    choose); KERNEL is a plan record's nodes joined by "+" in sorted order,
+    every kernel when absent. The forced form skips the register budget, not
+    legality: a form the kernel has no spelling for declines by name."""
+    spec = os.environ.get("ST_FORCE_FORM")
+    if not spec:
+        return None
+    asked, _, name = spec.partition(":")
+    if name and name != "+".join(sorted(s.get_name() for s in snodes)):
+        return None
+    if asked not in ("persistent", "looped", "flip"):
+        raise ValueError(f"ST_FORCE_FORM={spec}: persistent, looped or flip")
+    own = "persistent" if persistent else "looped"
+    form = asked if asked != "flip" else "looped" if persistent else "persistent"
+    return {"asked": asked, "form": form, "default": own}
+
+
+def _no_tile(sizes: dict[str, sympy.Expr], nests: list[Any]) -> str | None:
+    """Why the nests of a generalized kernel have no all-tile spelling, the
+    register budget aside; None when they have one."""
+    if not config.triton.persistent_reductions:
+        return "config.triton.persistent_reductions is off"
+    for path, _, _ in nests:
+        if dynamic := [a for a in path if not sizes[a].is_Integer]:
+            return f"{dynamic[0]} has no static extent to tile"
+        block = math.prod(next_power_of_2(int(sizes[a])) for a in path)
+        if block > TRITON_MAX_BLOCK["R0_"]:
+            return f"a tile of {block} elements is above TRITON_MAX_BLOCK"
+    return None
+
+
 def realize_inductor(
     kernel: Kernel,
     snodes: list[Any],
@@ -611,13 +650,22 @@ def _realize_inductor_shaped(
                 features.with_tiling_scores(scores), False
             )
         )
+    forced = _forced_form(snodes, persistent) if inside else None
+    tag = ""
+    if forced is not None and forced["form"] != forced["default"]:
+        tag = f"forced form {forced['form']}: "
+        persistent = forced["form"] == "persistent"
+        if persistent and not TritonKernel.has_persistent_RBLOCK(rnumel):
+            return None, f"{tag}no static persistent RBLOCK for {rnumel}"
+        if not persistent and features.contains_op("sort"):
+            return None, f"{tag}ops.sort reduces in one persistent block"
     scalar = False
     if inside and not persistent:
         # Inductor's strict loop carries sum / prod per step with a tree
         # order inside the step (Reduce.order=tree, reserved); the lowering
         # builds the full-tile carry only
         if strict_rblock is not None:
-            return None, "per-step carry (strict reduction loop)"
+            return None, f"{tag}per-step carry (strict reduction loop)"
         from ..codegen.triton import scalar_accumulators
 
         n_red = sum(prefix_is_reduction(p) for p in tiling)
@@ -679,6 +727,7 @@ def _realize_inductor_shaped(
         scalar_accumulators=scalar,
         combo=combo_mask is not None,
         store_lane=store_lane,
+        forced_form=forced,
         configs=configs,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
@@ -893,6 +942,9 @@ def _realize_chunked(
     # form or the sides stand
     if not TritonKernel.has_persistent_RBLOCK(rnumel):
         return None, "chunked rows: dynamic columns have no persistent RBLOCK"
+    forced = _forced_form(snodes, True)
+    if forced is not None and forced["form"] == "looped":
+        return None, "forced form looped: chunked rows are persistent by construction"
     kwargs: dict[str, Any] = {
         "features": features,
         "tiling_scores": None,
@@ -926,7 +978,7 @@ def _realize_chunked(
 
     indices.update(slots(rows))
     indices[k] = Index(k, r, 1, rnumel)
-    plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk))
+    plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk), forced_form=forced)
     grid, looped = [GridDim(x, chunk)], OrderedSet([x])
     index_dtype = features.select_index_dtype()
     args = ([x, r], indices, _hint(parts), tails, plan, grid, looped, index_dtype)
@@ -1231,6 +1283,17 @@ def _realize_generalized_levels(
         nests.append((path, nest_live, chunk))
 
     roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
+    own_tiles = all(r == "tile" for r in roles_atom.values())
+    forced = _forced_form(snodes, own_tiles) if levels else None
+    tag = ""
+    if forced is not None:
+        forced["default_roles"] = dict(roles_atom)
+        role = "tile" if forced["form"] == "persistent" else "seq"
+        if any(r != role for r in roles_atom.values()):
+            tag = f"forced form {forced['form']}: "
+            if role == "tile" and (why := _no_tile(kernel.sizes, nests)):
+                return None, tag + why
+            roles_atom = dict.fromkeys(roles_atom, role)
     nest_specs: list[
         tuple[list[str], int, int, int]
     ] = []  # (seq atoms, tiles, step live, nest live)
@@ -1281,7 +1344,7 @@ def _realize_generalized_levels(
             for b in inner[i + 1 :]:
                 if b in m.parallel and roles_atom.get(b) == "seq":
                     return None, (
-                        f"{m.name} reduces {a} across the nested loop {b} it iterates:"
+                        f"{tag}{m.name} reduces {a} across the nested loop {b} it iterates:"
                         f" {b} must be a tile for it, and its tile does not fit"
                     )
     # the lane tree is r0_ (the block the runtime's features index as the
@@ -1584,6 +1647,7 @@ def _realize_generalized_levels(
         lane_prefix=r_prefix.get(lane_atom) if lane_atom is not None else None,
         store_lane=store_lane,
         tile_blocks=tile_blocks,
+        forced_form=forced,
         configs=configs,
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
