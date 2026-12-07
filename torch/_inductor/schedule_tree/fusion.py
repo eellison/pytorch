@@ -105,6 +105,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 WINDOW = 4  # how far ahead in the schedule a partner may be
+# Interim: Inductor's mix-order node is a pair member of the post-pass, priced
+# as the kernel the planner emits for it. It goes when the pair is a candidate
+# of the post-pass like any other (st-astra/DESIGN_mixorder_order.md)
+OPEN_STOCK_PAIR = True
 
 
 @dataclasses.dataclass
@@ -1074,6 +1078,49 @@ def _eligible(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
     return _ineligible(scheduler, node) is None
 
 
+def _stock_pair_ineligible(
+    scheduler: Scheduler, node: FusedMixOrderReductions
+) -> str | None:
+    """Why the post-pass cannot take Inductor's mix-order node as a pair
+    member: the cases its own emission (policy.codegen_mix_order) leaves to
+    Inductor, a column side with a pointwise epilogue (it reads the column
+    sums the wrapper finalizes), and the arbiter (no launch of the node to
+    time against)."""
+    if config.triton.use_tensor_descriptor:
+        return "mix-order node: tensor descriptors"
+    if config.triton.schedule_tree_arbiter:
+        return "mix-order node: no launch to time under the arbiter"
+    if any(not s.is_reduction() for s in node.node2.get_nodes()):
+        return "mix-order node: the column side has an epilogue"
+    return _ineligible(scheduler, node.node1) or _ineligible(scheduler, node.node2)
+
+
+def _rows_chunk(rows_node: BaseSchedulerNode) -> int:
+    rows = MixOrderReduction.get_numel_rnumel(rows_node)[0]
+    hint = V.graph.sizevars.optimization_hint(rows)
+    return split_chunk(hint, rows_node.get_device())
+
+
+def _as_stock_pair(
+    scheduler: Scheduler, node: FusedMixOrderReductions, fn: Callable[..., Any]
+) -> Any:
+    """`fn` (realize_or_decline, plan_or_decline) on Inductor's mix-order
+    node as the planner emits it (policy._plan_pair): the chunked-rows plan
+    at Inductor's split size, the column side's lowering splits cancelled
+    for the call and restored after it."""
+    cols = list(node.node2.get_nodes())
+    is_split = MixOrderReduction.is_split_reduction
+    restores = [_cancel_split(c) for c in cols if is_split(c)]
+    try:
+        members = [Member.from_scheduler_node(c) for c in cols]
+        chunk = _rows_chunk(node.node1)
+        chunked = ({m.name: list(m.reduce_vars) for m in members}, chunk)
+        return fn(scheduler, _members(node), chunked=chunked, chunked_only=True)
+    finally:
+        for r in restores:
+            r()
+
+
 def _shares_data(a: BaseSchedulerNode, b: BaseSchedulerNode) -> bool:
     if (
         a.get_buffer_names() & b.used_buffer_names()
@@ -1434,12 +1481,17 @@ def _cost_alone(
     scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
 ) -> tuple[KernelCost | None, str]:
     """The estimate's inputs for a node as Inductor would emit it alone (a
-    tree node: its plan), or the reason the tree cannot realize it."""
+    tree node: its plan; Inductor's mix-order node: the planner's chunked
+    plan of the pair, never its two sides apart), or the reason the tree
+    cannot realize it."""
     if id(node) not in cache:
         if isinstance(node, ScheduleTreeFusedNode):
             k, r, why = node.plan.kernel, node.plan.real, ""
         else:
-            rz, why = realize_or_decline(scheduler, _members(node))
+            if isinstance(node, FusedMixOrderReductions):
+                rz, why = _as_stock_pair(scheduler, node, realize_or_decline)
+            else:
+                rz, why = realize_or_decline(scheduler, _members(node))
             if rz is None:
                 cache[id(node)] = (None, why)
                 return cache[id(node)]
@@ -1460,6 +1512,8 @@ def _program_alone(
         plan: Plan | None
         if isinstance(node, ScheduleTreeFusedNode):
             plan = node.plan
+        elif isinstance(node, FusedMixOrderReductions):
+            plan, _ = _as_stock_pair(scheduler, node, plan_or_decline)
         else:
             # as Inductor emits it: the generalized branch declined, an
             # Inductor-grouped node's Program is Inductor-shaped
@@ -1926,13 +1980,16 @@ def held_chunk(
 
 
 def realize_or_decline(
-    scheduler: Scheduler, snodes: list[BaseSchedulerNode], cand: Candidate | None = None
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    cand: Candidate | None = None,
+    **kwargs: Any,
 ) -> tuple[Realized | None, str]:
     """realize_candidate for a candidate, a Python error a named `internal`
     decline (as plan_or_decline)."""
     try:
         if cand is None:
-            return realize_candidate(scheduler, snodes)
+            return realize_candidate(scheduler, snodes, **kwargs)
         return realize_candidate(
             scheduler,
             snodes,
@@ -2003,15 +2060,26 @@ class Scored(NamedTuple):
 def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | None:
     """Rows per program of the mix-order kernel Inductor's own pass would
     launch for this pair (`realization.split_chunk`); None when that pass
-    would not fuse the pair."""
-    if any(type(n) not in (SchedulerNode, FusedSchedulerNode) for n in (a, b)):
-        return None
+    would not fuse the pair. Its node with a neighbor is asked as the pair
+    that pass meets when the fuser joined the neighbor to one side first."""
+    plain = (SchedulerNode, FusedSchedulerNode)
+    pairs = [(a, b)]
+    stock = [n for n in (a, b) if isinstance(n, FusedMixOrderReductions)]
+    if len(stock) == 1 and any(type(n) in plain for n in (a, b)):
+        n = stock[0]
+
+        def joined(side: BaseSchedulerNode) -> BaseSchedulerNode:
+            nodes = [s for x in (a, b) for s in (side if x is n else x).get_nodes()]
+            return FusedSchedulerNode(n.scheduler, nodes)
+
+        pairs = [(joined(n.node1), n.node2), (n.node1, joined(n.node2))]
     with config.patch({"triton.mix_order_reduction": True}):
-        if not MixOrderReduction.can_fuse(a, b):
-            return None
-    rows_node = a if MixOrderReduction.is_contiguous_node(a) else b
-    rows = MixOrderReduction.get_numel_rnumel(rows_node)[0]
-    return split_chunk(V.graph.sizevars.optimization_hint(rows), a.get_device())
+        for x, y in pairs:
+            if any(type(s) not in plain for s in (x, y)):
+                continue
+            if MixOrderReduction.can_fuse(x, y):
+                return _rows_chunk(x if MixOrderReduction.is_contiguous_node(x) else y)
+    return None
 
 
 def select(
@@ -2520,6 +2588,7 @@ def _arbiter_state() -> dict[str, Any]:
             "wall_s": 0.0,
             "started": None,
             "records": 0,
+            "passing": 0,
             "side_checked": 0,
             "side_mismatch": 0,
         }
@@ -4858,6 +4927,7 @@ def fuse_candidates(
         )
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
+    _arbiter_state()["passing"] += len(scored)
     if arbiter_on:
         return _arbitrated(
             scheduler,
@@ -5012,7 +5082,8 @@ def _pair_key(
     decide alike (TODO.md 5): the internal corpus repeats a tower's pair
     hundreds of times per graph, each re-planned to the same decline."""
     sides = [a, b] + [f for _, f in pending]
-    if any(isinstance(n, ScheduleTreeFusedNode) for n in sides):
+    unkeyed = (ScheduleTreeFusedNode, FusedMixOrderReductions)
+    if any(isinstance(n, unkeyed) for n in sides):
         return None
     snodes = [s for n in sides for s in _members(n)]
     bodies = []
@@ -5130,6 +5201,13 @@ def try_fuse(
             cache["last_why"] = "finalize"
             return None
         pending.append((s, f))
+    # Inductor's mix-order kernel sums its split columns in the wrapper: a
+    # take that left one split would make that sum a kernel nothing priced
+    unsplit = [s for s, _ in pending]
+    for s in _stock_pair_members(a, b):
+        if MixOrderReduction.is_split_reduction(s) and s not in unsplit:
+            cache["last_why"] = f"mix-order node: {s.get_name()} stays split"
+            return None
     # a pair whose saving bound (shared reads, intermediates, launches of
     # tiny sides) cannot reach the margin is not realized at all
     dev = cost.device_constants(a.get_device() or torch.device("cpu"))
@@ -5171,6 +5249,12 @@ def try_fuse(
 OFFSET_DECLINES = re.compile(r"past atom|negative offset")
 
 
+def _stock_pair_members(*nodes: BaseSchedulerNode) -> list[BaseSchedulerNode]:
+    """The members of the sides that are Inductor's mix-order nodes."""
+    stock = [n for n in nodes if isinstance(n, FusedMixOrderReductions)]
+    return [s for n in stock for s in n.get_nodes()]
+
+
 def _try_fuse(
     scheduler: Scheduler,
     a: BaseSchedulerNode,
@@ -5186,7 +5270,11 @@ def _try_fuse(
     # they are, then the finalizes the unsplit attempt would absorb
     base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
     stock_chunk = stock_mix_order_chunk(a, b)
-    for _, f in pending:
+    # the finalizes of Inductor's mix-order node are sums in its wrapper,
+    # not kernels of the base
+    own = _stock_pair_members(a, b)
+    kernels = [f for s, f in pending if s not in own]
+    for f in kernels:
         c, why = _cost_alone(scheduler, f, cache)
         if c is not None:
             # a consumer Inductor fuses into the finalize (a bf16 dw's cast)
@@ -5202,7 +5290,7 @@ def _try_fuse(
     costs = [c for c, _ in base if c is not None]
     sources = [
         (n.get_name(), *cache[("kr", id(n))])
-        for n in [a, b] + [f for _, f in pending]
+        for n in [a, b] + kernels
         if ("kr", id(n)) in cache
     ]
     if len(costs) < len(base):
@@ -5265,6 +5353,10 @@ def _try_fuse(
             return plan, absorbed + [f for s, f in pending if s.get_name() not in kept]
         for r in restores:
             r()
+        if len(kernels) < len(pending):
+            # left split, the node's wrapper sums would become kernels
+            cache["last_why"] = f"unsplit: {why}"
+            return None
         why = f"unsplit: {why}; split: "
     plan, why2 = fuse_candidates(
         scheduler,
@@ -5408,17 +5500,27 @@ def _fuse_post_pass(
         if stage:
             skip(a, b, stage, why)
 
+    def ineligible(n: BaseSchedulerNode) -> str | None:
+        if OPEN_STOCK_PAIR and isinstance(n, FusedMixOrderReductions):
+            return _stock_pair_ineligible(scheduler, n)
+        return _ineligible(scheduler, n)
+
+    # Inductor's mix-order node -> each partner tried with it and the tree
+    # forms of that pair the decision said yes to
+    stock_pairs: dict[BaseSchedulerNode, list[tuple[str, int]]] = {}
+    st = _arbiter_state()
+
     fused_any = False
     changed = True
     while changed:
         changed = False
         for i, a in enumerate(nodes):
-            why_a = _ineligible(scheduler, a)
+            why_a = ineligible(a)
             for j in range(i + 1, min(len(nodes), i + 1 + WINDOW)):
                 b = nodes[j]
                 if not _shares_data(a, b):
                     continue
-                why_b = _ineligible(scheduler, b)
+                why_b = ineligible(b)
                 if why_a:
                     note_ineligible(a, why_a, b)
                 if why_b:
@@ -5444,7 +5546,10 @@ def _fuse_post_pass(
                     all(s._sizes != m._sizes for s in o.get_nodes() for m in ms)
                     for ms, o in partials
                 )
-                if a.group == b.group and not take_all and not apart:
+                # nor did Inductor's fusion have its turn on a pair with its
+                # mix-order node as one iteration
+                stock = [n for n in (a, b) if isinstance(n, FusedMixOrderReductions)]
+                if a.group == b.group and not (take_all or apart or stock):
                     note_pair(a, b, "group")
                     continue
                 if a.get_device() != b.get_device():
@@ -5469,8 +5574,13 @@ def _fuse_post_pass(
                 if key in tried:
                     continue
                 marks = scan.marks() if scan is not None else (0, 0, 0)
+                passed = st["passing"]
                 result = try_fuse(scheduler, a, b, cache, finalizes, scan)
                 why = cache.pop("last_why", "")
+                passing = st["passing"] - passed
+                for n in stock:
+                    o = b if n is a else a
+                    stock_pairs.setdefault(n, []).append((o.get_name(), passing))
                 if _record_lowered(scan):
                     _lower_side(scheduler, a, cache)
                     _lower_side(scheduler, b, cache)
@@ -5517,6 +5627,12 @@ def _fuse_post_pass(
                 break
             if changed:
                 break
+    # a mix-order node no pair replaced ships as Inductor made it
+    for n, tries in stock_pairs.items():
+        if n in nodes:
+            why = f"passing tree forms: {sum(passing for _, passing in tries)}"
+            more = {"node_type": type(n).__name__, "partners": [o for o, _ in tries]}
+            record_disposition("baseline preserved", n.get_name(), why, **more)
     if fused_any:
         if forced_finalize == "node":
             nodes = _force_node_finalize(scheduler, nodes)

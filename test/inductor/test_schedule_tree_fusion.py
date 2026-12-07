@@ -1081,6 +1081,7 @@ class TestScheduleTreeFusion(TestCase):
             ("taken", ""),
             ("one_kernel", "one_kernel"),
             ("mix_order", "mix_order"),
+            ("mix_order_opened", "split_alone"),
             ("split_sum", "split_alone"),
             ("unbacked", "ineligible"),
             ("small", "ineligible"),
@@ -1105,7 +1106,7 @@ class TestScheduleTreeFusion(TestCase):
             def fn(x):
                 return x.sin() + 1
 
-        elif case == "mix_order":
+        elif case in ("mix_order", "mix_order_opened"):
 
             def fn(x):
                 return x.sum(0), x.sum(1)
@@ -1127,14 +1128,18 @@ class TestScheduleTreeFusion(TestCase):
             def fn(x):
                 return x.sum()
 
+        # the opened mix-order node passes the node check: the pairs left are
+        # the node with the finalizes of its own split columns
         fusion.scan_log.clear()
-        torch.compile(fn, fullgraph=True)(x)
+        with mock.patch.object(fusion, "OPEN_STOCK_PAIR", case != "mix_order"):
+            torch.compile(fn, fullgraph=True)(x)
         (scan,) = fusion.scan_log
         self.assertEqual(scan.no_decision, no_decision)
         reasons = {
             "taken": "",
             "one_kernel": r"1 Triton kernel of \d+ nodes",
             "mix_order": r"1 stock mix-order kernel of \d+ kernels; 1 x node: .*",
+            "mix_order_opened": r"\d+ x own_finalize: .*",
             "split_sum": r"\d+ x own_finalize: .*",
             "unbacked": r"\d+ x node: op\d+: unbacked symbols.*",
             "small": "1 x candidates: .*",
@@ -1146,6 +1151,7 @@ class TestScheduleTreeFusion(TestCase):
         stages = [r.stage for r in scan.skipped]
         expect = {"mix_order": ["node"], "unbacked": ["node"]}
         expect.update(split_sum=["own_finalize"], small=["candidates"])
+        expect["mix_order_opened"] = ["own_finalize"]
         self.assertEqual(stages, expect.get(case, []), scan.skipped)
         if case == "mix_order":
             self.assertIn("FusedMixOrderReductions", scan.skipped[0].why)
@@ -12627,9 +12633,12 @@ class TestScheduleTreeFusion(TestCase):
     )
     def test_post_pass_skipped_node_is_recorded(self):
         # Inductor's mix-order node beside the finalize of its split column
-        # sum: a node type the post-pass does not plan, so the pair is never
-        # tried. The skipped node is in the arbiter's records with its type
-        # and the partner (it was in no record and no log). Control: with
+        # sum. With the node closed to the post-pass (the order before it was
+        # opened) it is a node type the post-pass does not plan: the pair is
+        # never tried and the skipped node is in the arbiter's records with
+        # its type and the partner. Opened, the pair is tried and declined (a
+        # partial never fuses with its own finalize) and the node that ships
+        # as Inductor made it is a "baseline preserved" record. Control: with
         # Inductor's mix-order pass off there is no such node and no record
         import json
 
@@ -12637,8 +12646,8 @@ class TestScheduleTreeFusion(TestCase):
             return x.sum(dim=-1), x.sum(dim=0)
 
         x = torch.randn(32768, 768, device=GPU_TYPE)
-        skipped = {}
-        for mix_order in (True, False):
+        found = {}
+        for mix_order, opened in ((True, True), (True, False), (False, True)):
             torch._dynamo.reset()
             with tempfile.TemporaryDirectory() as d:
                 path = os.path.join(d, "arbiter.jsonl")
@@ -12646,24 +12655,237 @@ class TestScheduleTreeFusion(TestCase):
                     "triton.schedule_tree_arbiter_log": path,
                     "triton.mix_order_reduction": mix_order,
                 }
-                with inductor_config.patch(flags):
+                is_open = mock.patch.object(fusion, "OPEN_STOCK_PAIR", opened)
+                with inductor_config.patch(flags), is_open:
                     out = torch.compile(f, fullgraph=True)(x)
                 recs = []
                 if os.path.exists(path):
                     with open(path) as fh:
                         recs = [json.loads(ln) for ln in fh]
             self.assertEqual(out, f(x), rtol=1e-3, atol=1e-2)
-            skipped[mix_order] = [r for r in recs if r.get("disposition") == "skipped"]
-        self.assertEqual(skipped[False], [])
-        self.assertEqual(len(skipped[True]), 1, skipped[True])
-        rec = skipped[True][0]
+            kept = ("skipped", "baseline preserved")
+            found[mix_order, opened] = [r for r in recs if r.get("disposition") in kept]
+        self.assertEqual(found[False, True], [])
+        self.assertEqual(len(found[True, False]), 1, found[True, False])
+        rec = found[True, False][0]
         self.assertEqual(rec["kind"], "disposition")
+        self.assertEqual(rec["disposition"], "skipped")
         self.assertEqual(rec["node_type"], "FusedMixOrderReductions")
         self.assertEqual(rec["why"], "node type FusedMixOrderReductions")
         ops = rec["name"].split("_")
         self.assertEqual(len(ops), 2, rec["name"])
         self.assertRegex(rec["partner"], r"^op\d+$")
         self.assertNotIn(rec["partner"], ops)
+        self.assertEqual(len(found[True, True]), 1, found[True, True])
+        preserved = found[True, True][0]
+        self.assertEqual(preserved["disposition"], "baseline preserved")
+        self.assertEqual(preserved["node_type"], "FusedMixOrderReductions")
+        self.assertEqual(preserved["name"], rec["name"])
+        self.assertEqual(preserved["partners"], [rec["partner"]])
+        self.assertEqual(preserved["why"], "passing tree forms: 0")
+
+    def _mix_order_node_arms(self, f, step, forced_decline=False):
+        """`step(fn)` runs `f` or its compiled form. Compiled with Inductor's
+        mix-order node open to the post-pass and closed: per arm the last
+        graph's wrapper code, the kernel count, the shadow records and the
+        arbiter's dispositions. `forced_decline`: every plan the post-pass
+        lowers is refused."""
+        import json
+
+        ref = step(f)
+        refused = (None, fusion.Decline("forced", "policy"))
+        arms = {}
+        for opened in (True, False):
+            torch._dynamo.reset()
+            metrics.reset()
+            start = len(fusion.shadow_log)
+            with contextlib.ExitStack() as stack:
+                d = stack.enter_context(tempfile.TemporaryDirectory())
+                path = os.path.join(d, "arbiter.jsonl")
+                flags = {"triton.schedule_tree_arbiter_log": path}
+                stack.enter_context(inductor_config.patch(flags))
+                is_open = mock.patch.object(fusion, "OPEN_STOCK_PAIR", opened)
+                stack.enter_context(is_open)
+                if forced_decline:
+                    seam = mock.patch.object(fusion, "plan_or_decline")
+                    stack.enter_context(seam).return_value = refused
+                out, codes = run_and_get_code(step, torch.compile(f, fullgraph=True))
+                recs = []
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        recs = [json.loads(ln) for ln in fh]
+            for o, r in zip(out, ref):
+                tol = 2e-2 * float(r.abs().max())
+                self.assertEqual(o.float(), r.float(), rtol=2e-2, atol=tol)
+            code = [ln for ln in codes[-1].split("\n") if not ln.startswith("# AOT ID")]
+            arms[opened] = types.SimpleNamespace(
+                code="\n".join(code),
+                kernels=metrics.generated_kernel_count,
+                fused=[
+                    r for r in fusion.shadow_log[start:] if r.status == "tree_fused"
+                ],
+                recs=[r for r in recs if r.get("kind") == "disposition"],
+            )
+        return arms
+
+    def _swish_norm_backward(self, rows, forced_decline=False):
+        """`_mix_order_node_arms` of the forward and backward of
+        silu(layer_norm(x)) over rows x 256 bf16."""
+        torch.manual_seed(0)
+        leaves = [
+            torch.randn(rows, 256, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(256, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(256, device=GPU_TYPE, dtype=torch.bfloat16),
+        ]
+        for t in leaves:
+            t.requires_grad_(True)
+        dy = torch.randn(rows, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def f(x, w, b):
+            return F.silu(F.layer_norm(x, (256,), w, b))
+
+        def step(fn):
+            return torch.autograd.grad(fn(*leaves), leaves, dy)
+
+        return self._mix_order_node_arms(f, step, forced_decline)
+
+    def _assert_mix_order_node_opened(self, arms, rows):
+        new, old = arms[True], arms[False]
+        h = f"empty_strided_cuda(({rows}, 256), (256, 1), torch.float32)"
+        self.assertIn(h, old.code)
+        self.assertNotIn(h, new.code)
+        self.assertEqual(old.fused, [])
+        self.assertEqual(len(new.fused), 1, new.fused)
+        self.assertEqual(len(new.fused[0].nodes), 7)
+        self.assertIn("sides", new.fused[0].estimate)
+        self.assertIn(" in 2 kernels [", new.fused[0].estimate)
+        self.assertEqual(new.kernels, old.kernels - 1)
+        kinds = [r["disposition"] for r in new.recs]
+        self.assertNotIn("skipped", kinds)
+        self.assertNotIn("baseline preserved", kinds)
+        self.assertIn("skipped", [r["disposition"] for r in old.recs])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_opens_mix_order_node(self):
+        # y = silu(layer_norm(x) * w + b) backward. Inductor's fuser makes the
+        # mix-order pair (the row side with both column sums) first and its
+        # join rule keeps the pointwise producer h out (h feeds both sides),
+        # so h is a kernel of its own that stores rows x 256 fp32. The
+        # post-pass opens the node: h, the row side and both column sums are
+        # one kernel priced against [the pair as the planner emits it, h], and
+        # h has no buffer. Control: the node closed, where h is stored.
+        # Inductor's pass fuses h into neither side, so its chunk for the pair
+        # is not handed to the larger kernel: at that chunk the looped form
+        # stores h and reads it back
+        real, chunks = fusion.stock_mix_order_chunk, []
+
+        def spy(a, b):
+            chunks.append((type(a).__name__, type(b).__name__, real(a, b)))
+            return chunks[-1][2]
+
+        with mock.patch.object(fusion, "stock_mix_order_chunk", spy):
+            arms = self._swish_norm_backward(32768)
+        self._assert_mix_order_node_opened(arms, 32768)
+        opened = [c for *sides, c in chunks if "FusedMixOrderReductions" in sides]
+        self.assertTrue(opened)
+        self.assertEqual(set(opened), {None})
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_opened_mix_order_node_keeps_inductor_chunk(self):
+        # layer_norm backward of a broadcast dy: g.sum(-1) is a row sum only
+        # the row side reads, left a kernel of its own beside the mix-order
+        # node. Inductor's pass would fuse the pair with that sum inside the
+        # row side, so the larger kernel keeps that pass's rows per program
+        rows = 262144
+        s = torch.randn((), device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(256, device=GPU_TYPE)
+        x = torch.randn(rows, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        mean = torch.randn(rows, 1, device=GPU_TYPE)
+        rstd = torch.rand(rows, 1, device=GPU_TYPE) + 0.5
+
+        def f(s, w, x, mean, rstd):
+            dy = s.float().expand(rows, 256)
+            g = dy * w
+            xhat = (x.float() - mean) * rstd
+            inner = (g * xhat).sum(-1, keepdim=True)
+            dx = rstd / 256 * (256 * g - g.sum(-1, keepdim=True) - xhat * inner)
+            return dx.to(torch.bfloat16), (dy * xhat).sum(0)
+
+        real, chunks = fusion.stock_mix_order_chunk, []
+
+        def spy(a, b):
+            chunks.append((type(a).__name__, type(b).__name__, real(a, b)))
+            return chunks[-1][2]
+
+        with mock.patch.object(fusion, "stock_mix_order_chunk", spy):
+            arms = self._mix_order_node_arms(f, lambda fn: fn(s, w, x, mean, rstd))
+        new, old = arms[True], arms[False]
+        chunk = fusion.split_chunk(rows, x.device)
+        self.assertGreater(chunk, fusion.CHUNKS[0])
+        opened = [c for *sides, c in chunks if "FusedMixOrderReductions" in sides]
+        self.assertEqual(set(opened), {chunk})
+        self.assertEqual(old.fused, [])
+        self.assertEqual(len(new.fused), 1, new.fused)
+        self.assertEqual(len(new.fused[0].nodes), 4)
+        self.assertIn(f"(chunked {chunk})", new.fused[0].estimate)
+        row_sum = f"empty_strided_cuda(({rows}, 1)"
+        self.assertIn(row_sum, old.code)
+        self.assertNotIn(row_sum, new.code)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_opens_mix_order_node_wrapper_form(self):
+        # 32771 rows: no chunk divides them, so the kernel cannot be a node
+        # with finalize kernels and ships in the wrapper form (the wrapper
+        # sums the partials). The decision is forced, so the test does not
+        # depend on the price of that form at this size
+        env = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "chunked"}
+        with mock.patch.dict(os.environ, env):
+            arms = self._swish_norm_backward(32771)
+        self._assert_mix_order_node_opened(arms, 32771)
+        dropped = [r for r in arms[True].recs if r["disposition"] == "dropped"]
+        self.assertIn("node form", [r["step"] for r in dropped], arms[True].recs)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_opens_mix_order_node_producer_read_outside(self):
+        # h is also an output: the kernel computes it once, stores it for the
+        # outside reader and sums it by row and by column, where Inductor's
+        # pair read back the h its own kernel stored
+        x = torch.randn(32768, 256, device=GPU_TYPE)
+
+        def f(x):
+            h = torch.sin(x)
+            return h, h.sum(-1), h.sum(0)
+
+        arms = self._mix_order_node_arms(f, lambda fn: fn(x))
+        new, old = arms[True], arms[False]
+        h = "empty_strided_cuda((32768, 256), (256, 1), torch.float32)"
+        self.assertIn("triton_poi_fused_sin_0.run(", old.code)
+        self.assertNotIn("triton_poi_fused_sin_0.run(", new.code)
+        self.assertIn(h, new.code)
+        self.assertEqual(old.fused, [])
+        self.assertEqual(len(new.fused), 1, new.fused)
+        self.assertEqual(len(new.fused[0].nodes), 3)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_declined_mix_order_node_ships_as_inductor_made_it(self):
+        # the same pair with every lowered plan refused: the attempt cancels
+        # the column sums' lowering splits, re-splits them for the node form,
+        # and is dropped after the decision said yes. The node then ships exactly
+        # as with the post-pass closed to it (the same wrapper and kernels),
+        # recorded as preserved with the forms the decision had said yes to
+        arms = self._swish_norm_backward(32768, forced_decline=True)
+        new, old = arms[True], arms[False]
+        self.assertEqual(new.code, old.code)
+        self.assertEqual(new.kernels, old.kernels)
+        self.assertEqual(new.fused, [])
+        dropped = [r for r in new.recs if r["disposition"] == "dropped"]
+        self.assertIn("node form", [r["step"] for r in dropped], new.recs)
+        kept = [r for r in new.recs if r["disposition"] == "baseline preserved"]
+        self.assertEqual(len(kept), 1, new.recs)
+        self.assertEqual(kept[0]["node_type"], "FusedMixOrderReductions")
+        passing = int(kept[0]["why"].removeprefix("passing tree forms: "))
+        self.assertGreaterEqual(passing, 1)
+        self.assertEqual([r for r in old.recs if r["disposition"] == "dropped"], [])
 
     @inductor_config.patch(
         {
