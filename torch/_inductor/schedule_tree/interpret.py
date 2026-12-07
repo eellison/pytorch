@@ -21,6 +21,7 @@ cache's question, priced apart.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 import math
 from typing import Any
@@ -249,14 +250,31 @@ def _enumerate(
     domain = math.prod(exe.extents[d] for d in dims)
     if domain > ENUMERATE_CAP or _gathered(prog, expr):
         return None
-    slots = [ix for ix in prog.indices if ix.sym in expr.free_symbols]
-    fn = sympy.lambdify(
-        [ix.sym for ix in slots], _plain(expr), modules=_INDEX_FUNCTIONS
+    slots = tuple(
+        (ix.sym, ix.dim.name, ix.divisor, ix.length)
+        for ix in prog.indices
+        if ix.sym in expr.free_symbols
     )
+    return _distinct(expr, slots, tuple((d, exe.extents[d]) for d in dims))
+
+
+# the key is everything the count reads: a kernel's configs and the planner's
+# and the shadow record's summaries of one Program ask for the same counts
+# (pointwise_43588d3e9780: 804 enumerations of 180 distinct ones)
+@functools.lru_cache(maxsize=1 << 12)
+def _distinct(
+    expr: sympy.Expr,
+    slots: tuple[tuple[sympy.Symbol, str, Any, Any], ...],
+    spans: tuple[tuple[str, int], ...],
+) -> int:
+    fn = sympy.lambdify(
+        [sym for sym, _, _, _ in slots], _plain(expr), modules=_INDEX_FUNCTIONS
+    )
+    dims = [d for d, _ in spans]
     seen: OrderedSet[int] = OrderedSet()
-    for coords in itertools.product(*(range(exe.extents[d]) for d in dims)):
+    for coords in itertools.product(*(range(n) for _, n in spans)):
         at = dict(zip(dims, coords))
-        vals = [(at[ix.dim.name] // int(ix.divisor)) % int(ix.length) for ix in slots]
+        vals = [(at[d] // int(div)) % int(length) for _, d, div, length in slots]
         seen.add(int(fn(*vals)))
     return len(seen)
 
@@ -572,8 +590,6 @@ def requested_sectors(
     address is contiguous along that axis (the backend vectorizes on
     pointer contiguity); otherwise each is its own instruction. Symbols of
     dims outside the tensor axes are one value per instruction (0)."""
-    n = len(exe.axes)
-    spt, tpw, order = layout.size_per_thread, layout.threads_per_warp, layout.order
     by_axis: dict[int, list[Any]] = {}
     uniform = {}
     for ix in prog.indices:
@@ -586,15 +602,51 @@ def requested_sectors(
     gathered = _gathered(prog, access.index)
     for sym in prog.indirect:
         uniform[sym] = 0
-    expr = _plain(access.index).subs(uniform)
-    syms = [ix for axis in by_axis.values() for ix in axis]
-    fn = sympy.lambdify([ix.sym for ix in syms], expr, modules=_INDEX_FUNCTIONS)
+    per_instruction, vec = _warp_sectors(
+        access.index,
+        tuple(uniform),
+        tuple(
+            (ix.sym, a, ix.divisor, ix.length)
+            for a, axis in by_axis.items()
+            for ix in axis
+        ),
+        len(exe.axes),
+        tuple(layout.size_per_thread),
+        tuple(layout.threads_per_warp),
+        tuple(layout.order),
+        access.itemsize,
+    )
+    if gathered:
+        per_instruction = float(min(32 * vec, access.lanes))
+    # the instructions a program issues: its lanes over a warp's elements
+    # per instruction, over the trips
+    per_warp = 32 * vec
+    warps_needed = -(-access.lanes // per_warp)
+    return per_instruction, warps_needed * access.trips
+
+
+# keyed on everything the walk reads, as `_distinct` is: the index, the symbols
+# read as 0, the tensor axes' slots (sym, axis, divisor, length) and the layout
+@functools.lru_cache(maxsize=1 << 12)
+def _warp_sectors(
+    index: sympy.Expr,
+    uniform: tuple[sympy.Symbol, ...],
+    slots: tuple[tuple[sympy.Symbol, int, Any, Any], ...],
+    n: int,
+    spt: tuple[int, ...],
+    tpw: tuple[int, ...],
+    order: tuple[int, ...],
+    itemsize: int,
+) -> tuple[float, int]:
+    """`requested_sectors`' walk: a warp instruction's distinct sectors under
+    the layout, and the elements a thread's instruction holds."""
+    expr = _plain(index).subs(dict.fromkeys(uniform, 0))
+    fn = sympy.lambdify([sym for sym, _, _, _ in slots], expr, modules=_INDEX_FUNCTIONS)
 
     def address(point: dict[int, int]) -> int:
-        vals = []
-        for ix in syms:
-            e = point.get(exe.axes.index(ix.dim.name), 0)
-            vals.append((e // int(ix.divisor)) % int(ix.length))
+        vals = [
+            (point.get(a, 0) // int(div)) % int(length) for _, a, div, length in slots
+        ]
         return int(fn(*vals))
 
     fast = order[0]
@@ -618,17 +670,10 @@ def requested_sectors(
                     a: coord[a] * spt[a] + (v if (a == fast and vec > 1) else reg[a])
                     for a in range(n)
                 }
-                sectors.add(address(point) * access.itemsize // SECTOR)
+                sectors.add(address(point) * itemsize // SECTOR)
         sectors_total += len(sectors)
         instructions += 1
-    per_instruction = sectors_total / max(1, instructions)
-    if gathered:
-        per_instruction = float(min(32 * vec, access.lanes))
-    # the instructions a program issues: its lanes over a warp's elements
-    # per instruction, over the trips
-    per_warp = 32 * vec
-    warps_needed = -(-access.lanes // per_warp)
-    return per_instruction, warps_needed * access.trips
+    return sectors_total / max(1, instructions), vec
 
 
 def total_requested_sectors(
