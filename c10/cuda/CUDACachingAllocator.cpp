@@ -1615,8 +1615,7 @@ class DeviceCachingAllocator {
   // CUDA stream capture; for that, see capture_tracker_ below.
   // Most of the time it's empty, so malloc can short-circuit on the hot path.
   struct AllocationScope {
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    AllocationScope(std::function<bool(cudaStream_t)> filter)
+    explicit AllocationScope(std::function<bool(cudaStream_t)> filter)
         : filter(std::move(filter)) {}
     bool operator()(cudaStream_t stream) const {
       return filter(stream);
@@ -1945,6 +1944,7 @@ class DeviceCachingAllocator {
     cudaStream_t search_stream = block_reuse_stream;
     if (pool.owner_PrivatePool) [[unlikely]] {
       active_user_pool = pool.owner_PrivatePool->allocator() != nullptr;
+      TORCH_INTERNAL_ASSERT_DEBUG_ONLY(scope);
       if (scope->borrow_stream) {
         search_stream = *scope->borrow_stream;
         borrowed_no_grow = scope->borrow_no_grow;
@@ -3441,8 +3441,15 @@ class DeviceCachingAllocator {
     auto it = graph_pools.find(mempool_id);
     TORCH_CHECK(it != graph_pools.end(), "beginBorrowFromPool: unknown pool");
     TORCH_CHECK(
+        it->second->use_count > 0,
+        "beginBorrowFromPool: the pool has been released");
+    TORCH_CHECK(
         !it->second->allocator(),
         "beginBorrowFromPool: a pool with a custom allocator can't be borrowed");
+    // An OOM fallback to it would route to it a second time.
+    TORCH_CHECK(
+        !use_on_oom_pools.count(mempool_id),
+        "beginBorrowFromPool: a pool used on OOM can't be borrowed");
     for (const auto& [pool_id, scope] : allocation_scopes_) {
       TORCH_CHECK(
           pool_id != mempool_id,

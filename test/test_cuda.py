@@ -13421,16 +13421,22 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         nelem = 8 * 1024 * 1024 // 4
         with torch.cuda.stream(s1), torch.cuda.use_mem_pool(pool):
             ptr = torch.empty(nelem, device="cuda").data_ptr()
+            small_ptr = torch.empty(256, device="cuda").data_ptr()
         reserved = self._pool_reserved(pool)
+        use_count = pool.use_count()
 
         with torch.cuda.stream(s2):
             torch._C._cuda_beginBorrowFromPool(device, pool.id, s1.cuda_stream, True)
             try:
+                self.assertEqual(pool.use_count(), use_count + 1)
                 held = torch.empty(nelem, device="cuda")
+                small = torch.empty(256, device="cuda")
                 big = torch.empty(4 * nelem, device="cuda")
             finally:
                 torch._C._cuda_endBorrowFromPool(device, pool.id)
+        self.assertEqual(pool.use_count(), use_count)
         self.assertEqual(held.data_ptr(), ptr)
+        self.assertEqual(small.data_ptr(), small_ptr)
         self.assertFalse(self._in_pool(big, pool))
         self.assertEqual(self._pool_reserved(pool), reserved)
         self.assertEqual({seg["stream"] for seg in pool.snapshot()}, {s1.cuda_stream})
@@ -13478,12 +13484,30 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         finally:
             torch._C._cuda_endBorrowFromPool(device, pool.id)
         with torch.cuda.use_mem_pool(pool):
+            use_count = pool.use_count()
             with self.assertRaisesRegex(
                 RuntimeError, "already borrowed or allocated to"
             ):
                 torch._C._cuda_beginBorrowFromPool(device, pool.id, stream, True)
             with self.assertRaisesRegex(RuntimeError, "isn't borrowed"):
                 torch._C._cuda_endBorrowFromPool(device, pool.id)
+            self.assertEqual(pool.use_count(), use_count)
+
+        with self.assertRaisesRegex(RuntimeError, "unknown pool"):
+            torch._C._cuda_beginBorrowFromPool(device, (123456, 654321), stream, True)
+        oom_pool = torch.cuda.MemPool(use_on_oom=True)
+        with torch.cuda.use_mem_pool(oom_pool):
+            torch.empty(16, device="cuda")
+        with self.assertRaisesRegex(RuntimeError, "used on OOM"):
+            torch._C._cuda_beginBorrowFromPool(device, oom_pool.id, stream, True)
+        released = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(released):
+            keep = torch.empty(16, device="cuda")
+        released_id = released.id
+        del released
+        with self.assertRaisesRegex(RuntimeError, "has been released"):
+            torch._C._cuda_beginBorrowFromPool(device, released_id, stream, True)
+        del keep
 
         x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
