@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import itertools
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import sympy
 
@@ -33,6 +33,8 @@ from torch.utils._sympy.functions import FloorDiv
 
 from .device import SECTOR
 from .loopir import (
+    defs,
+    Fold,
     live_statements,
     Load,
     Loop,
@@ -40,9 +42,15 @@ from .loopir import (
     Program,
     reads,
     Reduce,
+    RTYPES,
     Store,
     Value,
+    values,
 )
+
+
+if TYPE_CHECKING:
+    import torch
 
 
 ENUMERATE_CAP = 1 << 16  # addresses enumerated exactly per access, else bounded
@@ -697,6 +705,76 @@ def total_requested_sectors(
     return out
 
 
+def sum_depth(prog: Program, exe: Execution) -> dict[str, int]:
+    """The accumulation depth of a Program's floating sums under an
+    execution, per accumulator dtype: the most additions one summand passes
+    through. A Fold adds one per trip of the loops that carry it; a Reduce
+    adds log2 of the lanes it folds and, over an axis the kernel loops
+    without a Loop statement (an Inductor-shaped reduce dim, a chunked grid
+    dim), the trips, since every lane adds once a trip. A sum's rounding
+    error grows with it. Per kernel: a kernel summing another's partials
+    adds its depth to theirs. A record; no decision reads it."""
+    acc_dtype = RTYPES["sum"].acc_dtypes
+    grid_dims = [g.dim.name for g in prog.grid]
+    stmts = _flatten(prog.body)
+    explicit = OrderedSet(s.dim.name for s in stmts if isinstance(s, Loop))
+
+    def trips_of(dim: str) -> int:
+        extent = exe.chunks.get(dim, exe.extents[dim])
+        return -(-extent // max(1, exe.blocks.get(dim, 1)))
+
+    def implicit(dim: str) -> bool:
+        if dim in explicit:
+            return False
+        if dim in grid_dims:
+            return dim in exe.chunks
+        return exe.blocks.get(dim, exe.extents[dim]) < exe.extents[dim]
+
+    def visit(body: list[Any], depth: dict[Value, int], dtype: torch.dtype) -> None:
+        for s in body:
+            if isinstance(s, Masked):
+                visit(s.body, depth, dtype)
+                continue
+            if isinstance(s, Loop):
+                for arg, init in zip(s.iter_args, s.inits):
+                    depth[arg] = depth.get(init, 0)
+                visit(s.body, depth, dtype)
+                first = [depth.get(y, 0) for y in s.yields]
+                # the second trip starts from the first's yields: a value
+                # joining the carry is counted once, the step once a trip
+                depth.update(zip(s.iter_args, first))
+                visit(s.body, depth, dtype)
+                steps = trips_of(s.dim.name) - 1
+                for res, y, d in zip(s.results, s.yields, first):
+                    depth[res] = d + steps * (depth.get(y, 0) - d)
+                continue
+            d = max((depth.get(v, 0) for v in reads(s)), default=0)
+            if (
+                isinstance(s, (Fold, Reduce))
+                and s.rtype == "sum"
+                and acc_dtype(values(s.value)[0].dtype) == dtype
+            ):
+                if isinstance(s, Fold):
+                    d += 1
+                else:
+                    axes = [a.name for a in s.axes]
+                    looped = [trips_of(a) for a in axes if implicit(a)]
+                    d += math.prod(looped) if looped else 0
+                    d += math.ceil(math.log2(exe.lanes(axes)))
+            for v in defs(s):
+                depth[v] = d
+
+    out: dict[str, int] = {}
+    sums = [s for s in stmts if isinstance(s, (Fold, Reduce)) and s.rtype == "sum"]
+    for dtype in OrderedSet(acc_dtype(values(s.value)[0].dtype) for s in sums):
+        if not dtype.is_floating_point:
+            continue
+        depth: dict[Value, int] = {}
+        visit(prog.body, depth, dtype)
+        out[str(dtype).removeprefix("torch.")] = max(depth.values())
+    return out
+
+
 def execution_of(
     prog: Program,
     real: Any,
@@ -798,6 +876,7 @@ def summary(
         "loops": [dataclasses.asdict(lp) for lp in facts.loops],
         "live_words": facts.live_words,
         "issue": facts.issue,
+        "sum_depth": sum_depth(prog, exe),
         "unknowns": facts.unknowns,
         "bytes": sum(d["bytes"] for d in per_buf.values()),
         "unique_bytes": sum(d["unique_bytes"] for d in per_buf.values()),
@@ -815,6 +894,7 @@ __all__ = [
     "execution_of",
     "interpret",
     "requested_sectors",
+    "sum_depth",
     "summary",
     "total_requested_sectors",
 ]

@@ -243,6 +243,81 @@ class TestScheduleTreeInterpret(TestCase):
             I.total_requested_sectors(prog, exe, facts)["A"] * 32, 32768 * 768 * 4
         )
 
+    def test_sum_depth_counts_steps_then_the_fold(self):
+        # a row sum, r[500] looped in blocks of 64: a lane adds once a trip
+        # (8), then the 64 lanes fold in 6 levels: 14. In blocks of 4: 125
+        # trips and 2 levels. The accumulator of a bf16 row is fp32; an
+        # integer sum does not round and has no depth.
+        def row_sum(src):
+            x, r = Dim("x", 128), Dim("r", 500)
+            prog = Program("k", [x, r], grid=[GridDim(x)])
+            ix, ir = Index("x0", x), Index("r0", r)
+            prog.indices = [ix, ir]
+            a = Param("A", "in", src, [128, 500])
+            b = Param("B", "out", src, [128])
+            acc_dtype = torch.float32 if src == torch.bfloat16 else src
+            init, acc, acc2, res = (_value(prog, acc_dtype, [r]) for _ in range(4))
+            v, out = _value(prog, src, [r]), _value(prog, src, [])
+            load = Load(a, 500 * ix.sym + ir.sym, None, 0.0, v)
+            body = [load, Fold("sum", acc, v, acc2)]
+            prog.body = [
+                Loop(r, [acc], [init], body, [acc2], [res]),
+                Reduce("sum", res, [r], out),
+                Store(b, ix.sym, out, None),
+            ]
+            return prog
+
+        def exe(block):
+            return I.Execution({"x": 1, "r": block}, ["r"], {"x": 128, "r": 500}, 128)
+
+        self.assertEqual(I.sum_depth(row_sum(torch.float32), exe(64)), {"float32": 14})
+        self.assertEqual(I.sum_depth(row_sum(torch.float32), exe(4)), {"float32": 127})
+        self.assertEqual(I.sum_depth(row_sum(torch.bfloat16), exe(64)), {"float32": 14})
+        self.assertEqual(I.sum_depth(row_sum(torch.int64), exe(64)), {})
+
+    def test_sum_depth_of_a_per_step_reduce_and_an_implicit_loop(self):
+        # the scalar-carry form: each step folds its 64 lanes (6 levels) and
+        # adds the result to one carry, 8 trips: 6 + 8, not 8 x 7
+        x, r = Dim("x", 128), Dim("r", 500)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [128, 500])
+        b = Param("B", "out", torch.float32, [128])
+        v = _value(prog, torch.float32, [r])
+        init, acc, step, acc2, res = (_value(prog, torch.float32, []) for _ in range(5))
+        body = [
+            Load(a, 500 * ix.sym + ir.sym, None, 0.0, v),
+            Reduce("sum", v, [r], step),
+            Fold("sum", acc, step, acc2),
+        ]
+        loop = Loop(r, [acc], [init], body, [acc2], [res])
+        prog.body = [loop, Store(b, ix.sym, res, None)]
+        exe = I.Execution({"x": 1, "r": 64}, ["r"], {"x": 128, "r": 500}, 128)
+        self.assertEqual(I.sum_depth(prog, exe), {"float32": 14})
+        summary = I.summary(prog, exe, {"A": 64000, "B": 128})
+        self.assertEqual(summary["sum_depth"], {"float32": 14})
+        # Inductor's own column sum, no Loop statement: r[32768] in blocks of
+        # 8 is 4096 additions a lane and 3 levels; the whole column in one
+        # tile is 15 levels and no step
+        x, r = Dim("x", 768), Dim("r", 32768)
+        prog = Program("k", [x, r], grid=[GridDim(x)])
+        ix, ir = Index("x0", x), Index("r0", r)
+        prog.indices = [ix, ir]
+        a = Param("A", "in", torch.float32, [32768, 768])
+        b = Param("B", "out", torch.float32, [768])
+        v, out = _value(prog, torch.float32, [x, r]), _value(prog, torch.float32, [x])
+        prog.body = [
+            Load(a, 768 * ir.sym + ix.sym, None, 0.0, v),
+            Reduce("sum", v, [r], out),
+            Store(b, ix.sym, out, None),
+        ]
+        ext = {"x": 768, "r": 32768}
+        looped = I.Execution({"x": 64, "r": 8}, ["x", "r"], ext, 12)
+        tile = I.Execution({"x": 1, "r": 32768}, ["x", "r"], ext, 768)
+        self.assertEqual(I.sum_depth(prog, looped), {"float32": 4099})
+        self.assertEqual(I.sum_depth(prog, tile), {"float32": 15})
+
     def test_dead_statements_do_not_issue(self):
         # a load and an op whose only consumer is a store the emission drops
         # (Q_nvfp4_block's dead full-tile encode) issue nothing; the live
