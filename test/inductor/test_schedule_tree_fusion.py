@@ -4,6 +4,7 @@ import ast
 import asyncio
 import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import gc
 import hashlib
@@ -7755,6 +7756,75 @@ class TestScheduleTreeFusion(TestCase):
         self.assertGreater(len(whole), 1)
         self.assertEqual(lists(take_all, whole[0])[1][0][0], whole[1])
 
+    @parametrize("dynamic", [False, True])
+    def test_emit_every_kernel_keeps_inductors_rblock_twin(self, dynamic):
+        # a re-emitted node compiles and times what Inductor's own kernel
+        # does, the reduce block the runtime halves after the compile
+        # included, and a launched twin reads origin "rblock". Control:
+        # take_all, where the kernel is the tree's own and as eligible, does
+        # not run the runtime's scaling
+        from torch._inductor.runtime import triton_heuristics as th
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x):
+            return x.sum(dim=1)
+
+        x = torch.randn(64, 4096, device=GPU_TYPE)
+        tune = th.CachingAutotuner.autotune_to_one_config
+        tree = launch.TreeAutotuner
+        step = tree._dynamic_scale_rblock
+
+        def cells(flags):
+            compiled, origins, eligible, scaled = [], [], [], []
+
+            def scaling(tuner):
+                configs = [r.config for r in tuner.compile_results]
+                twin = copy.deepcopy(min(configs, key=lambda c: c.kwargs["R0_BLOCK"]))
+                twin.kwargs["R0_BLOCK"] //= 2
+                scaled.append(twin.kwargs["R0_BLOCK"])
+                tuner._ensure_kernel_loaded()
+                yield twin
+
+            def post_compile(tuner):
+                eligible.append((tuner.reemit, tuner._could_rblock_scale))
+                return step(tuner)
+
+            def tuned(tuner, *a, **kw):
+                configs = [c.config for c in tuner.launchers]
+                compiled.extend((c.kwargs, c.num_warps) for c in configs)
+                for one in tuner.launchers if hasattr(tuner, "declared") else ():
+                    with mock.patch.object(tuner, "launchers", [one]):
+                        origins.append(launch.launch_origin(tuner, tuner.declared))
+                return tune(tuner, *a, **kw)
+
+            torch._dynamo.reset()
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+                torch._dynamo.mark_dynamic(x, 1)
+            flags = {**flags, "triton.persistent_reductions": False}
+            rblock = "_iter_rblock_scale_candidates"
+            with (
+                inductor_config.patch({**flags, "force_disable_caches": True}),
+                mock.patch.object(th.CachingAutotuner, rblock, scaling),
+                mock.patch.object(tree, "_dynamic_scale_rblock", post_compile),
+                mock.patch.object(th.CachingAutotuner, "autotune_to_one_config", tuned),
+            ):
+                out = torch.compile(fn)(x)
+            self._close(out, fn(x), dict(atol=1e-2, rtol=1e-2))
+            return compiled, origins, eligible, scaled
+
+        inductors, origins, eligible, (twin,) = cells({})
+        self.assertEqual((origins, eligible), ([], []))
+        self.assertEqual(inductors[-1][0]["R0_BLOCK"], twin)
+        self.assertGreater(twin, 0)
+        emit = cells({"triton.schedule_tree_emit_every_kernel": True})
+        declared = ["declared"] * (len(inductors) - 1)
+        expect = (inductors, [*declared, "rblock"], [(True, True)], [twin])
+        self.assertEqual(emit, expect)
+        _, origins, eligible, scaled = cells({"triton.schedule_tree_mode": "take_all"})
+        self.assertEqual((eligible, scaled), ([(False, True)], []))
+        self.assertNotIn("rblock", origins)
+
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
         # the row re-read) reads x and writes the cast contiguous along the
@@ -11540,7 +11610,8 @@ class TestScheduleTreeFusion(TestCase):
         # the default mode is pure: a FusedMixOrderReductions Inductor's own
         # fuser formed is emitted by Inductor's mix-order codegen, never
         # re-planned by the tree (policy.codegen_mix_order answers False);
-        # replace mode is where the tree spells the pair
+        # replace mode is where the tree spells the pair, and the pair keeps
+        # Inductor's rblock scaling (reemit=True) only under the emit switch
         from torch._inductor.schedule_tree import policy
 
         make = lambda: layer_norm_fwd_bwd(8192, 768, torch.float32, False)  # noqa: E731
@@ -11548,7 +11619,9 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             ref, codes0 = run_and_get_code(torch.compile(make()))
         orig = policy.codegen_mix_order
-        for mode, emits in (("additive", False), ("replace", True)):
+        emit = "triton.schedule_tree_emit_every_kernel"
+        arms = (("additive", False), ("replace", False), ("replace", True))
+        for mode, switch in arms:
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             torch.manual_seed(0)
@@ -11561,12 +11634,14 @@ class TestScheduleTreeFusion(TestCase):
             with (
                 mock.patch.object(policy, "codegen_mix_order", spy),
                 inductor_config.patch({"triton.schedule_tree_mode": mode}),
+                inductor_config.patch({emit: switch}),
             ):
                 out, codes1 = run_and_get_code(torch.compile(make()))
             self.assertTrue(took, mode)
-            self.assertEqual(any(took), emits, (mode, took))
+            self.assertEqual(any(took), mode == "replace", (mode, took))
             k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
             self.assertIsNotNone(k1, mode)
+            self.assertEqual("reemit=True" in k1, switch, mode)
             if mode == "additive":
                 self.assertEqual(k1, k0)
                 self.assertFalse(

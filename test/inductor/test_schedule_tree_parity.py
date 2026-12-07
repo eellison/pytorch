@@ -122,6 +122,9 @@ def launch_head(head: str) -> str:
     th, cfgs = triton_heuristics, None
     if "configs" in text:
         text["configs"] = repr(ast.literal_eval(text["configs"]))
+        # a re-emitted kernel's request for the runtime's rblock scaling,
+        # which Inductor's wrapper runs without being asked
+        text.pop("reemit", None)
     elif "triton_meta" in text and "config" not in text and call.func.attr in KINDS:
         scope = {"triton_heuristics": th, "__file__": "", **vars(runtime_hints)}
         args = {k: eval(v, scope) for k, v in text.items()}

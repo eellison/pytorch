@@ -869,7 +869,8 @@ class Adapter(TritonKernel):
         """Every tree kernel's decorator names its configs: `launch_configs`,
         the list the cost model prices. TritonKernel's decorator, which
         leaves the list to Inductor's runtime, is never reached; the runtime
-        keeps its floors, cache and tuning, not its rblock scaling (launch.py)."""
+        keeps its floors, cache and tuning, and its rblock scaling only for a
+        re-emitted node (launch.py)."""
         extra = self._implied_divisible(signature)
         if extra:
             triton_meta["configs"] = [
@@ -923,6 +924,8 @@ class Adapter(TritonKernel):
         if self.inside_reduction:
             hint = self.features.get_reduction_hint(self.tiling_scores)
             hint = f"reduction_hint={hint},"
+        if plan.reemit and config.triton.schedule_tree_emit_every_kernel:
+            hint += " reemit=True,"
         if not config.triton.schedule_tree_spill_adjust:
             # written only when off: a default build's text carries no key
             inductor_meta[SPILL_ADJUST_KEY] = False

@@ -5,7 +5,8 @@ no heuristic wrapper of Inductor's runtime runs on it. It goes to
 `cached_autotune` as declared, and the first launch checks that the config
 the autotuner settled on is one of the declared, or one a named tuning
 operation made of a declared one (st-astra/INHERITED.md lists them); the
-runtime's occupancy scaling of the reduce block is not one of them. The
+runtime's occupancy scaling of the reduce block is one of them only for a
+re-emitted kernel (realization.InductorPlan.reemit). The
 post-compile step runs the spill adjust (adjust.py) on a list whose compiled
 readings all spill, unless config.triton.schedule_tree_spill_adjust is off
 (the emitter then writes adjust.META_KEY False into the kernel's meta). With
@@ -83,8 +84,10 @@ def launched_binary(tuner: TreeAutotuner) -> bytes | None:
 
 def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
     """How the config `tuner` launches relates to the declared list:
-    "declared"; "stages" (a declared entry recompiled without pipelining
-    after a resource failure); "adjust" (a cell the spill adjust compiled of
+    "declared"; "rblock" (a re-emitted kernel only: the runtime halved
+    reduce blocks of a declared entry for occupancy); "stages" (a declared
+    entry recompiled without pipelining after a resource failure); "adjust"
+    (a cell the spill adjust compiled of
     a declared entry: in the tuner's rows, or read back from the autotune
     cache); a search the meta or the user's config turned on ("frozen",
     "coordesc", "lookup", "plugin"); "" when it is none of these."""
@@ -98,6 +101,7 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
     stage_keys = ("num_stages", "NUM_STAGES")
     launched = {**config.kwargs, "num_warps": config.num_warps}
     launched = {k: v for k, v in launched.items() if k not in stage_keys}
+    halved = False
     for entry in declared:
         stages = entry.get("num_stages", config.num_stages)
         entry = {k: v for k, v in entry.items() if k not in stage_keys}
@@ -105,6 +109,15 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
             entry.pop("XBLOCK")
         if entry == launched and config.num_stages in (stages, 1):
             return "declared" if config.num_stages == stages else "stages"
+        differ = [k for k in entry if entry[k] != launched.get(k)]
+        ratios = [entry[k] // max(launched.get(k, 0), 1) for k in differ]
+        halved = halved or (
+            OrderedSet(entry) == OrderedSet(launched)
+            and all(k.startswith("R") and k.endswith("BLOCK") for k in differ)
+            and all(r > 1 and r & (r - 1) == 0 for r in ratios)
+        )
+    if halved and tuner.reemit and tuner._could_rblock_scale:
+        return "rblock"
     hit = (tuner.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
     if hit and meta.get(adjust.META_KEY, True):
         # the survivor an earlier process cached: a move of a declared entry
@@ -127,9 +140,18 @@ class TreeAutotuner(th.CachingAutotuner):
     """The autotuner of a tree kernel: the declared list, the origin of the
     config its first launch settles on, and the spill adjust's rows."""
 
-    def __init__(self, *args: Any, declared: list[dict[str, Any]], **kwargs: Any):
+    def __init__(
+        self,
+        *args: Any,
+        declared: list[dict[str, Any]],
+        reemit: bool = False,
+        **kwargs: Any,
+    ):
         super().__init__(*args, **kwargs)
         self.declared = declared
+        # Inductor's kernel in Inductor's shape (InductorPlan.reemit): what
+        # it compiles and times is never less than what stock does
+        self.reemit = reemit
         # the lookup table's config for this kernel replaced the declared list
         self.looked_up = self.configs is not kwargs["configs"]
         self.origin: str | None = None  # launch_origin, once a launcher is chosen
@@ -156,8 +178,11 @@ class TreeAutotuner(th.CachingAutotuner):
     def _dynamic_scale_rblock(self) -> None:
         """The runtime's post-compile step, under precompile's lock: the spill
         adjust. Stock's step here (halved reduce blocks compiled beside the
-        list when the compiled registers cap the occupancy) does not run for
-        a tree kernel: the tuner times the declared list."""
+        list when the compiled registers cap the occupancy) runs first for a
+        re-emitted kernel, so its compiled set holds stock's; for a kernel the
+        planner formed the tuner times the declared list."""
+        if self.reemit:
+            super()._dynamic_scale_rblock()
         if self.adjust_rows is None and self._spill_adjustable():
             self.adjust_rows = self._spill_adjust()
             if self.adjust_rows:
@@ -204,7 +229,8 @@ class TreeAutotuner(th.CachingAutotuner):
         floors = th._block_minimums(self.inductor_meta)
         while (move := adjust.next_move(persistent, cells, floors)) is not None:
             name, entry = move
-            # a move that is itself a listed entry costs no compile
+            # a move that is itself a listed entry, or a twin stock's
+            # scaling compiled of a re-emitted kernel, costs no compile
             twins = (x for x in self.launchers if entry_of(x.config) == entry)
             made = next(twins, None) or self._compile_entry(listed[0], entry)
             if made is None:
@@ -316,6 +342,7 @@ def kernel(
     triton_meta: dict[str, Any],
     inductor_meta: dict[str, Any],
     reduction_hint: Any = None,
+    reemit: bool = False,
 ) -> Any:
     """The decorator of an emitted tree kernel: `configs` to `cached_autotune`
     with no generator or filter of triton_heuristics' wrappers in between."""
@@ -323,6 +350,7 @@ def kernel(
         inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
         size_hints["x"] = 1
+    tuner = functools.partial(TreeAutotuner, declared=configs, reemit=reemit)
     return th.cached_autotune(
         size_hints,
         th._explicit_configs(configs),
@@ -330,7 +358,7 @@ def kernel(
         inductor_meta=inductor_meta,
         heuristic_type=KINDS[kind],
         filename=filename,
-        caching_autotuner_cls=functools.partial(TreeAutotuner, declared=configs),  # type: ignore[arg-type]
+        caching_autotuner_cls=tuner,  # type: ignore[arg-type]
     )
 
 
