@@ -8422,7 +8422,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # NAME keeps the type it has without the switch (an operation on an
         # int64 size is int64): only narrow_index_str prints NAME_32
         wide = f"{entry.name}_32.to(tl.int64)"
-        looped = not entry.root.is_loop and any(t.is_loop for t in self.range_trees)
+        # a pointwise kernel of Inductor's has a one-element tree marked is_loop
+        loops = [t for t in self.range_trees if t.is_loop and t.numel != 1]
+        looped = bool(loops) and not entry.root.is_loop
         if looped and isinstance(entry.expr, ModularIndexing):
             # outside the loop, (idx // div) % length as
             # idx // div - (idx // (div * length)) * length with 32-bit

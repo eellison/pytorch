@@ -34,7 +34,11 @@ def middle(x, y):
     return (x[:, :, None] + y[None, :, :]).sum(1)
 
 
-CASES = {"transposed": transposed, "reduction": reduction, "middle": middle}
+def column(x, y):
+    return x + y[:, 0]
+
+
+CASES = {f.__name__: f for f in (transposed, reduction, middle, column)}
 DISPATCH_CASES = ["transposed", "reduction"]
 # (n, m) of x; the first is the hint, the fourth and sixth are outside the
 # bounds of "transposed" (a product of two sizes); the 32-bit sites of
@@ -219,6 +223,16 @@ class TestKs32(TestCase):
         # and the remainder it reads is a 64-bit difference of 32-bit quotients
         wide = "(xindex).to(tl.int64) - (xindex // ks0_32).to(tl.int64) * ks0"
         self.assertIn(f"x0_32 = (xindex % ks0_32)\n    x0 = {wide}\n", fast)
+        for out, expect in zip(outs, ref):
+            self.assertTrue(torch.equal(out, expect))
+
+    def test_pointwise_remainder(self):
+        ref, _, _, _ = self.run_sizes("column", SIZES[:3])
+        on = {"triton.ks32": True}
+        outs, _, (twin,), _ = self.run_sizes("column", SIZES[:3], **on)
+        # no loop to fold into: the remainder stays one 32-bit operation
+        narrow = "x0_32 = (xindex % ks0_32)\n    x0 = x0_32.to(tl.int64)\n"
+        self.assertIn(narrow, twin.fast.fn.src)
         for out, expect in zip(outs, ref):
             self.assertTrue(torch.equal(out, expect))
 
