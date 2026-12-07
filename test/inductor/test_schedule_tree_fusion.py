@@ -6148,6 +6148,39 @@ class TestScheduleTreeFusion(TestCase):
                 why = "forced form persistent: a tile of 131072 elements"
                 self.assertTrue(any(why in d for d in declines), declines)
 
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_FORCE_FORM": "persistent"}
+    )
+    @parametrize("grid,floor", [((4,), 4), ((1024,), 32), ((256, 4), 32)])
+    def test_force_form_persistent_counts_the_grid_floor(self, grid, floor):
+        # the forced tile's bound is on what Triton compiles: one program
+        # holds the 64 x 64 tile for each grid row of the floor min_blocks
+        # puts on XBLOCK (16K elements at 4 rows, 128K at 32). The floor is
+        # the flattened grid's: 256 x 4 floors at 32 although its lane is 4
+        x = torch.randn(*grid[:-1], 64, 64, grid[-1], device=GPU_TYPE)
+        w = torch.randn(grid[-1], device=GPU_TYPE)
+        fits = floor == 4
+
+        def fn(x, w):
+            m = x.mean(-2)
+            return ((m - m.mean(-2, keepdim=True)) ** 2).sum(-2) * w
+
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            self._declines() as declines,
+        ):
+            cfn = self._check(fn, (x, w), *((1, 1) if fits else (2, 2)))
+            _, codes = run_and_get_code(cfn, x, w)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        if fits:
+            self.assertIn(f"'min_blocks': {{'XBLOCK': {floor}", codes[0])
+            self.assertTrue(fused[0].fingerprint["persistent"])
+            self.assertEqual(fused[0].fingerprint["forced_form"]["default"], "looped")
+        else:
+            self.assertFalse(fused)
+            why = f"one program of 131072 elements (tile 4096 x grid floor {floor})"
+            self.assertTrue(any(why in d for d in declines), declines)
+
     def _force_finalize(self, fn, args, env, kernels, dynamic=False, prefer="(split"):
         """`fn` compiled with the grid-reduce candidate `prefer` names taken
         and `env` set: the wrapper code, the tree kernel's record and the

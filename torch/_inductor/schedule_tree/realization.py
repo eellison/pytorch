@@ -1676,6 +1676,13 @@ def _realize_generalized_levels(
             math.prod(next_power_of_2(int(kernel.sizes[a])) for a in path)
             for path in paths
         )
+        # a forced tile skipped the register budget; what Triton compiles is
+        # the tile for every row of the grid blocks' floors (min_blocks)
+        rows = math.prod(min_blocks.get(f"{p.upper()}BLOCK", 1) for p, _ in pw_trees)
+        if tag and (elems := persistent_hint * rows) > TRITON_MAX_BLOCK["R0_"]:
+            by = f"tile {persistent_hint} x grid floor {rows}"
+            why = f"one program of {elems} elements ({by})"
+            return None, f"{tag}{why} is above TRITON_MAX_BLOCK"
     programs = math.prod(
         _hint((n + pinned[p] - 1) // pinned[p]) if p in pinned else _hint(n)
         for p, n in pw_trees
