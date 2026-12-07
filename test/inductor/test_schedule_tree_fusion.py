@@ -6119,6 +6119,29 @@ class TestScheduleTreeFusion(TestCase):
                 "forced form persistent: no static persistent RBLOCK", whys[0]
             )
 
+    @parametrize("cols,builds", [(65536, True), (131072, False)])
+    def test_force_form_persistent_above_max_block(self, cols, builds):
+        # Inductor's persistent generator has no list for a block above
+        # TRITON_MAX_BLOCK, and its own rule never asks for one: the forced
+        # form declines by name and the kernel is today's
+        x = torch.randn(4, cols, device=GPU_TYPE)
+
+        def fn(x):
+            return (x + 1).sum(-1)
+
+        patch = {"triton.schedule_tree_mode": "take_all", "split_reductions": False}
+        with (
+            inductor_config.patch(patch),
+            mock.patch.dict(os.environ, {"ST_FORCE_FORM": "persistent"}),
+        ):
+            self._check(fn, (x,), 1 if builds else 0, 1)
+        rec = fusion.shadow_log[0]
+        if builds:
+            self.assertTrue(rec.fingerprint["persistent"])
+        else:
+            why = f"forced form persistent: a block of {cols} elements on r0_ is above"
+            self.assertIn(why, str(rec.why))
+
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("C,hw,roles", [(48, 3, ("tile", "tile")), (640, 9, ("tile", "seq"))])
     def test_force_form_generalized(self, C, hw, roles):

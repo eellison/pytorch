@@ -699,6 +699,15 @@ def _realize_inductor_shaped(
         persistent = forced["form"] == "persistent"
         if persistent and not TritonKernel.has_persistent_RBLOCK(rnumel):
             return None, f"{tag}no static persistent RBLOCK for {rnumel}"
+        # Inductor's persistent generator spells one block per reduce tree
+        # (_get_nd_reduction_numels); its own rule never asks for one this
+        # long, and a dynamic extent with a persistent block is within the bound
+        reds = [(p, n) for p, n in tiling.items() if prefix_is_reduction(p)]
+        for p, n in reds if persistent else ():
+            block = next_power_of_2(int(n)) if n.is_Integer else 0
+            if block > TRITON_MAX_BLOCK[p.upper()]:
+                why = f"a block of {block} elements on {p} is above TRITON_MAX_BLOCK"
+                return None, f"{tag}{why}"
         if not persistent and features.contains_op("sort"):
             return None, f"{tag}ops.sort reduces in one persistent block"
     scalar = False
