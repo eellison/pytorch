@@ -12140,6 +12140,52 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch(
         {
+            "triton.schedule_tree_mode": "additive",
+            "triton.cooperative_reductions": False,
+        }
+    )
+    def test_post_pass_skipped_node_is_recorded(self):
+        # Inductor's mix-order node beside the finalize of its split column
+        # sum: a node type the post-pass does not plan, so the pair is never
+        # tried. The skipped node is in the arbiter's records with its type
+        # and the partner (it was in no record and no log). Control: with
+        # Inductor's mix-order pass off there is no such node and no record
+        import json
+
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        skipped = {}
+        for mix_order in (True, False):
+            torch._dynamo.reset()
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "arbiter.jsonl")
+                flags = {
+                    "triton.schedule_tree_arbiter_log": path,
+                    "triton.mix_order_reduction": mix_order,
+                }
+                with inductor_config.patch(flags):
+                    out = torch.compile(f, fullgraph=True)(x)
+                recs = []
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        recs = [json.loads(ln) for ln in fh]
+            self.assertEqual(out, f(x), rtol=1e-3, atol=1e-2)
+            skipped[mix_order] = [r for r in recs if r.get("disposition") == "skipped"]
+        self.assertEqual(skipped[False], [])
+        self.assertEqual(len(skipped[True]), 1, skipped[True])
+        rec = skipped[True][0]
+        self.assertEqual(rec["kind"], "disposition")
+        self.assertEqual(rec["node_type"], "FusedMixOrderReductions")
+        self.assertEqual(rec["why"], "node type FusedMixOrderReductions")
+        ops = rec["name"].split("_")
+        self.assertEqual(len(ops), 2, rec["name"])
+        self.assertRegex(rec["partner"], r"^op\d+$")
+        self.assertNotIn(rec["partner"], ops)
+
+    @inductor_config.patch(
+        {
             "triton.schedule_tree_mode": "replace",
             "triton.mix_order_reduction": True,
             "triton.cooperative_reductions": False,

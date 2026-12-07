@@ -3712,7 +3712,8 @@ def _record_decision(
 def record_disposition(kind: str, name: str, why: str, **more: Any) -> None:
     """A candidate's fate outside a timing: pruned by the model's prefilter,
     shortlisted out, declined by the model (the gate), excluded as not
-    comparable; one line each, so the feedback is not survivor biased."""
+    comparable, or a node the post-pass skipped as not its to plan; one line
+    each, so the feedback is not survivor biased."""
     st = _arbiter_state()
     st["records"] += 1
     _write_record(
@@ -4986,22 +4987,26 @@ def _fuse_post_pass(
         return (id(a), id(b), pending)
 
     # a node the post-pass cannot plan (_ineligible) next to one it shares
-    # data with is a pair never tried: said once per node, in the log and the
-    # shadow log, never silent (B200 sum_36d65d977cea under dynamic shapes:
-    # an unbacked row count left the static plan's fusion unplanned and
-    # nothing recorded why)
+    # data with is a pair never tried: said once per node, never silent. Every
+    # such node is a "skipped" disposition with its type (Inductor's mix-order
+    # node and a concat's nop node sat between kernels the post-pass then
+    # never paired, and nothing recorded why). A Triton node it has no
+    # spelling for is in the log and the shadow log too (B200
+    # sum_36d65d977cea under dynamic shapes: an unbacked row count left the
+    # static plan's fusion unplanned)
     noted: OrderedSet[int] = OrderedSet()
 
-    def note_ineligible(n: BaseSchedulerNode, why: str) -> None:
-        # an extern kernel, template, nop or non-Triton node is not the
-        # post-pass's to plan: only a Triton node it has no spelling for is
-        if (
-            id(n) in noted
-            or why.startswith(("node type", "not a triton"))
-            or why.endswith("not a ComputedBuffer")
-        ):
+    def note_ineligible(n: BaseSchedulerNode, why: str, by: BaseSchedulerNode) -> None:
+        if id(n) in noted:
             return
         noted.add(id(n))
+        more = {"node_type": type(n).__name__, "partner": by.get_name()}
+        record_disposition("skipped", n.get_name(), why, **more)
+        # an extern kernel, template, nop or non-Triton node is not the
+        # post-pass's to plan: only a Triton node it has no spelling for is
+        foreign = why.startswith(("node type", "not a triton"))
+        if foreign or why.endswith("not a ComputedBuffer"):
+            return
         names = [s.get_name() for s in n.get_nodes()]
         log.debug("schedule_tree: %s is not planned by the post-pass: %s", names, why)
         record_shadow(
@@ -5027,9 +5032,12 @@ def _fuse_post_pass(
                 b = nodes[j]
                 if not _shares_data(a, b):
                     continue
-                why_b = None if why_a else _ineligible(scheduler, b)
+                why_b = _ineligible(scheduler, b)
+                if why_a:
+                    note_ineligible(a, why_a, b)
+                if why_b:
+                    note_ineligible(b, why_b, a)
                 if why_a or why_b:
-                    note_ineligible(a if why_a else b, why_a or why_b)
                     continue
                 # equal groups mean Inductor's own fusion had its turn on the
                 # pair as one iteration. A lowering-split partial's group is
