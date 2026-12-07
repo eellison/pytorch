@@ -1222,6 +1222,50 @@ class TestScheduleTreeFusion(TestCase):
             self.assertGreaterEqual(len(cands), 2)
             self.assertFalse(any(r.scored for r in cands))
 
+    @parametrize("case", ["lone", "declined"])
+    def test_stock_price_records_under_the_switch(self, case):
+        # ST_RECORD_STOCK_PRICE=1 in additive mode: every kernel left to
+        # Inductor gets a price record from the tree's realization of it
+        # alone (a side an earlier decision call priced included), joined to
+        # the emitted text by its Source Nodes (the two kernels of a split
+        # reduction share theirs). The switch moves no decision and no text,
+        # and unset it records nothing
+        x = torch.randn(1 << 20, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(x):
+            rows = x.float().sum(-1)
+            return rows if case == "lone" else (rows, (rows * rows).sum())
+
+        def build(switch):
+            fusion.scan_log.clear()
+            fusion.stock_price_log.clear()
+            torch._dynamo.reset()
+            env = mock.patch.dict(os.environ, {"ST_RECORD_STOCK_PRICE": switch})
+            with env, inductor_config.patch({"triton.schedule_tree_mode": "additive"}):
+                _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            codes = [re.sub(r"(?m)^# AOT ID: .*\n", "", c) for c in codes]
+            return codes, [dataclasses.asdict(r) for r in fusion.scan_log]
+
+        unset = build("0")
+        self.assertEqual(fusion.stock_price_log, [])
+        codes, scans = build("1")
+        self.assertEqual((codes, scans), unset)
+        self.assertEqual(scans[0]["priced"] > 0, case == "declined")
+        emitted = re.findall(r"Source Nodes: \[([^\]]*)\]", "\n".join(codes))
+        listed = {tuple(sorted(e.split(", "))) for e in emitted}
+        recs = fusion.stock_price_log
+        self.assertEqual(len(recs), 1 if case == "lone" else 3)
+        self.assertEqual({tuple(r.sources) for r in recs}, listed)
+        for r in recs:
+            self.assertTrue(r.base and r.configs and not r.why, r)
+            self.assertEqual(r.list_source, "tree list for the realization")
+            self.assertEqual(r.base["config"], r.configs[0])
+            launch = [c for c in r.cells if not c["guards"]] or r.cells
+            self.assertEqual(len(r.cells), len(r.configs))
+            best = min(c["time_us"] for c in launch)
+            self.assertEqual(r.cells[r.picked]["time_us"], best)
+            self.assertEqual((r.owner, r.earlier), ("inductor", case == "declined"))
+
     def test_unbacked_pair_is_recorded(self):
         # a row count without a hint (unbacked): the post-pass cannot plan
         # the reduction and its epilogue, and says so in the shadow log

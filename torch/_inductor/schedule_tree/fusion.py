@@ -47,7 +47,7 @@ from ..scheduler import (
     SchedulerNode,
     WeakDep,
 )
-from ..utils import Placeholder, sympy_product
+from ..utils import aggregate_origins, Placeholder, sympy_product
 from ..virtualized import V
 from . import cost, fallback, invariants
 from .configs import lane_floor, persistent_programs
@@ -372,6 +372,34 @@ lowered_log: list[LoweredRecord] = []
 
 def _record_lowered(scan: ScanRecord | None) -> bool:
     return scan is not None and os.environ.get("ST_RECORD_LOWERED") == "1"
+
+
+@dataclasses.dataclass
+class StockPriceRecord:
+    """Under ST_RECORD_STOCK_PRICE=1 in additive mode, a kernel the post-pass
+    left to Inductor, priced for the record alone (no decision reads it) from
+    the tree's realization of it alone. `sources` are the FX names of its
+    `Source Nodes` comment (the join to Inductor's emitted text), `earlier`
+    whether a decision call priced it as a side, `why` the reason there is no
+    price (not the post-pass's to plan, a realize decline, an error here).
+    `configs` is the list named by `list_source`, not the list Inductor's
+    autotuner launches: `base` is the KernelCost at its first config, `cells`
+    cost.price at each (what price_cell returns for that cell), `picked`
+    kernel_cost's pick (the fastest cell no guard refuses)."""
+
+    nodes: list[str]
+    sources: list[str]
+    owner: str = "inductor"
+    earlier: bool = False
+    why: str = ""
+    list_source: str = "tree list for the realization"
+    configs: list[dict[str, int]] = dataclasses.field(default_factory=list)
+    cells: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    picked: int = -1
+    base: dict[str, Any] | None = None
+
+
+stock_price_log: list[StockPriceRecord] = []
 
 
 def _scan_record(scheduler: Scheduler, nodes: list[BaseSchedulerNode]) -> ScanRecord:
@@ -4703,6 +4731,47 @@ def _lower_side(
         rec.why = f"record: {type(e).__name__}: {e}"
 
 
+def _record_stock_prices(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode], cache: dict[Any, Any]
+) -> None:
+    """ST_RECORD_STOCK_PRICE=1: a StockPriceRecord per kernel the post-pass
+    left to Inductor, a decline and an error here included."""
+    for n in nodes:
+        if isinstance(n, ScheduleTreeFusedNode):
+            continue
+        # the names of the kernel's Source Nodes comment (get_kernel_metadata)
+        origins = aggregate_origins(list(n.get_nodes()))
+        fx = [o for o in origins if o.op == "call_function"]
+        named = [o.meta["from_node"][0].name for o in fx if "from_node" in o.meta]
+        rest = [o for o in fx if "from_node" not in o.meta]
+        back = [o.name for o in rest if o.meta.get("partitioner_tag") == "is_backward"]
+        names = [s.get_name() for s in n.get_nodes()]
+        sources = sorted(OrderedSet(named + back))
+        rec = StockPriceRecord(names, sources, earlier=id(n) in cache)
+        stock_price_log.append(rec)
+        try:
+            why = _ineligible(scheduler, n)
+            if why is not None:
+                rec.why = f"post-pass: {why}"
+                continue
+            kr = cache.get(("kr", id(n)))
+            if kr is None:
+                rz, why = realize_candidate(scheduler, _members(n))
+                if rz is None:
+                    rec.why = str(why)
+                    continue
+                kr = (rz.kernel, rz.real)
+            costs = cost.kernel_costs(n.get_name(), kr[0], kr[1], scheduler)
+            dev = cost.device_constants(n.get_device() or torch.device("cpu"))
+            pick = min(cost.launched(costs, dev), key=lambda k: cost.time_bytes(k, dev))
+            rec.configs = [dict(k.config) for k in costs]
+            rec.cells = [cost.price(k, dev) for k in costs]
+            rec.picked = next(i for i, k in enumerate(costs) if k is pick)
+            rec.base = dataclasses.asdict(costs[0])
+        except Exception as e:
+            rec.why = f"record: {type(e).__name__}: {e}"
+
+
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -5457,6 +5526,9 @@ def _fuse_post_pass(
         for n in nodes:
             if _ineligible(scheduler, n) is None:
                 _lower_side(scheduler, n, cache)
+    stock_price = os.environ.get("ST_RECORD_STOCK_PRICE") == "1"
+    if stock_price and config.triton.schedule_tree_mode == "additive":
+        _record_stock_prices(scheduler, nodes, cache)
     return nodes
 
 
