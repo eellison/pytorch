@@ -8662,6 +8662,47 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(priced, stored)
         self.assertEqual(out, torch.softmax(x, -1))
 
+    def test_cost_at_prices_a_config_from_the_facts(self):
+        # kernel_costs is cost_at over the facts' list, price_cell is the
+        # cell's time_bytes and guards, and the same facts price a config the
+        # list does not hold. Control: twice the bandwidth moves a price
+        def fn(x, w):
+            var = x.pow(2).mean(-1, keepdim=True)
+            y = x * (var + 1e-6).rsqrt() * w
+            return y.view(4096, 128, 32).abs().amax(-1)
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE)
+        w = torch.randn(4096, device=GPU_TYPE)
+        seen = []
+        real_costs = cost.kernel_costs
+
+        def record(*args):
+            seen.append((cost.kernel_facts(*args), real_costs(*args)))
+            return seen[-1][1]
+
+        with mock.patch.object(cost, "kernel_costs", record):
+            self._decision(fn, (x, w))
+        tree = [r for r in fusion.shadow_log if r.status in ("tree", "tree_fused")]
+        self.assertTrue(tree and seen, [r.why for r in fusion.shadow_log])
+        moved = 0
+        for facts, costs in seen:
+            dev = facts.dev
+            fast = dataclasses.replace(dev.k, bandwidth=2 * dev.k.bandwidth)
+            fast_dev = dataclasses.replace(dev, k=fast)
+            self.assertTrue(costs == [cost.cost_at(facts, c) for c in facts.configs])
+            us = 1e6 / dev.k.bandwidth
+            for c, k in zip(facts.configs, costs):
+                p = cost.price_cell(facts, c)
+                self.assertTrue(p["time_us"] == cost.time_bytes(k, dev) * us)
+                self.assertEqual(p["guards"], cost.guards(k, dev))
+                moved += cost.price_cell(facts, c, fast_dev)["time_us"] != p["time_us"]
+            off = {**facts.configs[0], "num_warps": 3}
+            self.assertNotIn(off, facts.configs)
+            k = cost.cost_at(facts, off)
+            self.assertEqual((k.config, k.realized_warps), (off, 3))
+            self.assertGreater(cost.price_cell(facts, off)["time_us"], 0)
+        self.assertGreater(moved, 0)
+
     def test_kernel_costs_memo_is_the_fresh_pricing(self):
         # a kernel priced again on its realization (the shadows' re-pricing,
         # the record at codegen) is answered from the realization's memo:
