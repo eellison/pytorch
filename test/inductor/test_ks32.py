@@ -8,7 +8,11 @@ import sympy
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.triton import _ks32_interval, _Ks32NoFit
-from torch._inductor.runtime.triton_heuristics import CachingAutotuner, DivisibleTwin
+from torch._inductor.runtime.triton_heuristics import (
+    CachingAutotuner,
+    DivisibleTwin,
+    triton_config_to_hashable,
+)
 from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -91,9 +95,12 @@ class TestKs32Interval(TestCase):
 class TestKs32(TestCase):
     def run_sizes(self, case: str, **opts):
         """One torch.compile object called at SIZES. Returns the outputs, the
-        (kernel, args) pairs CachingAutotuner.run saw and the twins."""
-        calls, twins = [], []
+        (kernel, args) pairs CachingAutotuner.run saw, the twins and, for each
+        lazy build of a generic twin, the number of calls before it and the
+        number of configs it was compiled at."""
+        calls, twins, builds = [], [], []
         real_run, real_first = CachingAutotuner.run, DivisibleTwin._first_run
+        real_build = DivisibleTwin._build_generic
 
         def run(kernel, *args, **kwargs):
             calls.append((kernel, args))
@@ -103,12 +110,18 @@ class TestKs32(TestCase):
             twins.append(twin)
             return real_first(twin, *args)
 
+        def build_generic(twin):
+            generic = real_build(twin)
+            builds.append((len(calls), len(generic.launchers)))
+            return generic
+
         torch._dynamo.reset()
         outs = []
         with (
             config.patch({"autotune_local_cache": False, **opts}),
             patch.object(CachingAutotuner, "run", run),
             patch.object(DivisibleTwin, "_first_run", first_run),
+            patch.object(DivisibleTwin, "_build_generic", build_generic),
         ):
             compiled = torch.compile(CASES[case], dynamic=True)
             for n, m in SIZES:
@@ -116,15 +129,15 @@ class TestKs32(TestCase):
                 x = torch.randn(n, m, device=GPU_TYPE)
                 y = torch.randn(m, n, device=GPU_TYPE)
                 outs.append(compiled(x, y))
-        return outs, calls, twins
+        return outs, calls, twins, builds
 
     @parametrize("case", list(CASES))
     def test_dispatch(self, case):
-        ref, ref_calls, ref_twins = self.run_sizes(case)
+        ref, ref_calls, ref_twins, _ = self.run_sizes(case)
         self.assertEqual(ref_twins, [])
         self.assertEqual(len({id(k) for k, _ in ref_calls}), 1)
 
-        outs, calls, (twin,) = self.run_sizes(case, **{"triton.ks32": True})
+        outs, calls, (twin,), _ = self.run_sizes(case, **{"triton.ks32": True})
         self.assertEqual(twin.tests, ())
         self.assertGreater(len(twin.ranges), 1)
         kinds = []
@@ -136,9 +149,22 @@ class TestKs32(TestCase):
         for out, expect in zip(outs, ref):
             self.assertTrue(torch.equal(out, expect))
 
+    @parametrize("lazy", [True, False])
+    def test_lazy_generic(self, lazy):
+        opts = {"triton.ks32": True, "triton.ks32_lazy": lazy}
+        _, _, (twin,), builds = self.run_sizes("transposed", **opts)
+        # SIZES[3] is the first call outside the bounds; one config, so no tuning
+        self.assertEqual(builds, [(3, 1)] if lazy else [])
+        if lazy:
+            (fast,), (generic,) = twin.fast.launchers, twin.generic.launchers
+            self.assertEqual(
+                triton_config_to_hashable(generic.config),
+                triton_config_to_hashable(fast.config),
+            )
+
     @parametrize("case", list(CASES))
     def test_twin_text(self, case):
-        _, _, (twin,) = self.run_sizes(case, **{"triton.ks32": True})
+        _, _, (twin,), _ = self.run_sizes(case, **{"triton.ks32": True})
         fast, generic = twin.fast.fn.src, twin.generic.fn.src
         self.assertIn("ks0_32 = ks0.to(tl.int32)\n", fast)
         self.assertIn("ks0_32 = ks0\n", generic)

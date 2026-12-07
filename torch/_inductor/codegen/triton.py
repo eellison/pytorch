@@ -9049,9 +9049,17 @@ class TritonScheduling(SIMDScheduling):
         ):
             return  # External handler handled it
 
+        twin = kernel.divisible_twin if isinstance(kernel, TritonKernel) else None
+        if twin and not all(src_code.count(old) == 1 for old, _ in twin.subs):
+            twin = None
+        lazy = twin is not None and config.triton.ks32_lazy and not twin.tests
+        budget = config.triton.divisible_twin_budget
+        if not lazy and wrapper.divisible_twin_count >= budget:
+            twin = None
+
         compile_wrapper = IndentedBuffer()
 
-        if async_compile.use_process_pool():
+        if async_compile.use_process_pool() and not lazy:
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
@@ -9076,19 +9084,13 @@ class TritonScheduling(SIMDScheduling):
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
         body = compile_wrapper.getvalue()
-        twin = kernel.divisible_twin if isinstance(kernel, TritonKernel) else None
-        budget = config.triton.divisible_twin_budget
-        if (
-            twin is not None
-            and wrapper.divisible_twin_count < budget
-            and all(src_code.count(generic) == 1 for generic, _ in twin.subs)
-        ):
+        if twin is not None:
             # NAME_f has the facts of the twin (divisibility, int32 sizes),
             # NAME_g is the kernel without them; NAME tests the sizes on every
             # call. The test is here and not in one autotuner's launcher choice
             # because CachingAutotuner.run caches its launcher after the first
             # launch.
-            wrapper.divisible_twin_count += 1
+            wrapper.divisible_twin_count += not lazy
             fast_src, fast_body = src_code, body
             for generic, fast in twin.subs:
                 fast_src = fast_src.replace(generic, fast)
@@ -9096,10 +9098,15 @@ class TritonScheduling(SIMDScheduling):
             if async_compile.use_process_pool():
                 async_compile.triton(subs_name, fast_src)
             wrapper.define_kernel(f"{kernel_name}_f", fast_body, metadata_comment)
-            wrapper.define_kernel(f"{kernel_name}_g", body, metadata_comment)
+            generic = f"{kernel_name}_g"
+            if lazy:
+                load = "torch._inductor.codecache._load_triton_kernel_from_source"
+                generic = f"{load}({subs_name!r}, '''\n{src_code.strip()}\n''')"
+            else:
+                wrapper.define_kernel(generic, body, metadata_comment)
             cls = f"{triton_heuristics.__name__}.DivisibleTwin"
-            thunks = f"lambda: {kernel_name}_f, lambda: {kernel_name}_g"
-            body = f"{cls}({thunks}, {twin.tests!r}, {twin.ranges!r})\n"
+            thunks = f"lambda: {kernel_name}_f, lambda: {generic}"
+            body = f"{cls}({thunks}, {twin.tests!r}, {twin.ranges!r}, {lazy})\n"
         wrapper.define_kernel(kernel_name, body, metadata_comment)
 
     def define_kernel(self, src_code, node_schedule, kernel):

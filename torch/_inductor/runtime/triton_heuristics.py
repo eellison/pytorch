@@ -2770,7 +2770,8 @@ class DivisibleTwin:
     with tt.divisibility on them), and `ranges`, (position, lo, hi) triples
     (config.triton.ks32: built with int32 sizes); `generic` is right at any
     size. Every call tests the sizes and runs one of them, so no guard is
-    added and nothing recompiles."""
+    added and nothing recompiles. `lazy` (config.triton.ks32_lazy): generic
+    is compiled by the first call that needs it."""
 
     def __init__(
         self,
@@ -2778,26 +2779,46 @@ class DivisibleTwin:
         generic: Callable[[], CachingAutotuner],
         tests: tuple[tuple[int, int], ...],
         ranges: tuple[tuple[int, int, int], ...] = (),
+        lazy: bool = False,
     ) -> None:
         # thunks: the wrapper module's globals are compile futures until
         # async_compile.wait has run
         self.thunks = (fast, generic)
         self.tests = tests
         self.ranges = ranges
+        self.lazy = lazy
         self.fast: CachingAutotuner | None = None
         self.generic: CachingAutotuner | None = None
 
     def run(self, *args, stream, **kwargs):
         is_fast = all(args[i] % d == 0 for i, d in self.tests)
         is_fast = is_fast and all(lo <= args[i] <= hi for i, lo, hi in self.ranges)
-        if self.fast is None or self.generic is None:
+        if self.fast is None:
             return self._first_run(is_fast, args, stream, kwargs)
-        kernel = self.fast if is_fast else self.generic
+        kernel = self.fast if is_fast else self.generic or self._build_generic()
         return kernel.run(*args, stream=stream, **kwargs)
+
+    def _build_generic(self) -> CachingAutotuner:
+        """lazy, after fast has run: compile generic at fast's config only, so
+        that this call does not tune. Without that config in generic's list,
+        generic tunes on this call, which is right at any size."""
+        generic = self.thunks[1]()
+        won = [triton_config_to_hashable(x.config) for x in self.fast.launchers]
+        same = [c for c in generic.configs if triton_config_to_hashable(c) in won]
+        generic.configs = same or generic.configs
+        generic.precompile()
+        self.generic = generic
+        return generic
 
     def _first_run(self, is_fast: bool, args, stream, kwargs):
         """Both twins pick their config on the first call, so that neither
-        compiles or tunes later (for example inside a CUDA graph capture)."""
+        compiles or tunes later (for example inside a CUDA graph capture).
+        lazy trades that for one build when the first call is fast."""
+        if self.lazy and is_fast:
+            fast = self.fast = self.thunks[0]()
+            if len(fast.launchers) == 0:
+                fast.precompile()
+            return fast.run(*args, stream=stream, **kwargs)
         fast, generic = self.fast, self.generic = self.thunks[0](), self.thunks[1]()
         for kernel in (fast, generic):
             if len(kernel.launchers) == 0:

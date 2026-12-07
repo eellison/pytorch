@@ -2324,6 +2324,11 @@ class triton:
     # recompile). Outside the bounds the call runs the int64 build.
     ks32 = os.environ.get("TORCHINDUCTOR_KS32", "0") == "1"
 
+    # A ks32 kernel without a divisibility test compiles its int64 build on
+    # the first call outside the bounds instead of at load, at the config the
+    # int32 build runs with. Such a kernel does not count in the twin budget.
+    ks32_lazy = os.environ.get("TORCHINDUCTOR_KS32_LAZY", "1") == "1"
+
     # On AMD/HIP, annotate pointer args with tt.pointer_range=32 when the
     # tensor storage provably fits in 2 GB. This lets Triton emit efficient
     # buffer load/store ops. Disable if a Triton compiler bug is triggered.
