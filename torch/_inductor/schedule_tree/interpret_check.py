@@ -11,8 +11,9 @@ layout the distinct sectors of each warp instruction. The interpreter's
 bounds must bound them.
 
 No term, span, slot, digit or domain appears here: an Index is a function
-of a dim's coordinate, (coord // divisor) % length + offset, and a lane is a
-tuple of coordinates; that is all.
+of a dim's coordinate, (coord // divisor) % length (a piece's offset is in
+the address, where the lowering writes it), and a lane is a tuple of
+coordinates; that is all.
 """
 
 from __future__ import annotations
@@ -114,7 +115,7 @@ def run(
     ]
 
     def index_value(ix: Any, coord: int) -> int:
-        return (coord // int(ix.divisor)) % int(ix.length) + int(ix.offset)
+        return (coord // int(ix.divisor)) % int(ix.length)
 
     def address(expr: sympy.Expr, at: dict[str, int]) -> int:
         env = {}

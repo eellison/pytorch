@@ -374,10 +374,6 @@ class TestScheduleTreeInterpret(TestCase):
         self.assertEqual(len(live_statements(prog, OrderedSet(["other"]))), 3)
 
 
-if __name__ == "__main__":
-    run_tests()
-
-
 class TestScheduleTreeInterpretCheck(TestCase):
     """The interpreter against the small-domain checker (interpret_check:
     the IR executed lane by lane, nothing shared): executions, distinct
@@ -884,6 +880,25 @@ class TestScheduleTreeInterpretCheck(TestCase):
         facts, touched = self._agree(prog, exe, {"A": 256, "J": 256})
         self.assertEqual([t.sectors() for t in touched.values()], [8.0, 16.0])
 
+    def test_a_piece_offset_is_in_the_address_once(self):
+        # the main piece [3, 67) of a var cut over 70: the lowering writes
+        # the piece start into the address (Leaf.exprs) and the slot's symbol
+        # stays in [0, 64), so the checker must not add the start again
+        x = Dim("x", 64)
+        prog = Program("k", [x], grid=[GridDim(x)])
+        ix = Index("x0", x, offset=3)
+        prog.indices = [ix]
+        a = Param("A", "in", torch.float32, [70])
+        b = Param("B", "out", torch.float32, [70])
+        v = _value(prog, torch.float32, [x])
+        addr = ix.sym + ix.offset
+        prog.body = [Load(a, addr, None, 0.0, v), Store(b, addr, v, None)]
+        exe = I.Execution(blocks={"x": 32}, axes=["x"], extents={"x": 64}, programs=2)
+        _, touched = self._agree(prog, exe, {"A": 70, "B": 70})
+        self.assertEqual(len(touched), 2)
+        for t in touched.values():
+            self.assertEqual(sorted(t.addresses), list(range(3, 67)), t.buf)
+
     def test_gather_agrees_with_a_concrete_index(self):
         x = Dim("x", 128)
         prog = Program("k", [x], grid=[GridDim(x)])
@@ -908,3 +923,7 @@ class TestScheduleTreeInterpretCheck(TestCase):
         self.assertEqual(facts.accesses[0].executions, 128)
         self.assertGreaterEqual(facts.accesses[0].unique, 7)
         self.assertEqual(facts.accesses[0].provenance, "unknown")
+
+
+if __name__ == "__main__":
+    run_tests()
