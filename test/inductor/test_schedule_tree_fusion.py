@@ -8268,6 +8268,47 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(priced, stored)
         self.assertEqual(out, torch.softmax(x, -1))
 
+    def test_kernel_costs_memo_is_the_fresh_pricing(self):
+        # a kernel priced again on its realization (the shadows' re-pricing,
+        # the record at codegen) is answered from the realization's memo:
+        # every answer is the pricing made afresh under the caller's name,
+        # and a move the kernel takes after it was priced is priced again
+        def fn(x, m):
+            y = (x.view(-1, 768) * m).to(torch.bfloat16)
+            return y, y.sum(0)
+
+        priced = cost.kernel_costs
+        hits, after_move = [], []
+
+        def checked(name, kernel, real, scheduler):
+            n = len(real.priced)
+            got = priced(name, kernel, real, scheduler)
+            hits.append(n > 0 and len(real.priced) == n)
+            if hits[-1] and not after_move:
+                kernel.moves.append("a move")
+                priced(name, kernel, real, scheduler)
+                kernel.moves.pop()
+                after_move.append(len(real.priced) - n)
+            real.priced.clear()
+            self.assertEqual(got, priced(name, kernel, real, scheduler))
+            self.assertEqual([k.name for k in got], [name] * len(got))
+            return got
+
+        args = (
+            torch.randn(4, 2048, 768, device=GPU_TYPE),
+            torch.rand(8192, 768, device=GPU_TYPE) > 0.5,
+        )
+        torch._dynamo.reset()
+        patch = {"triton.schedule_tree_mode": "additive", "compile_threads": 1}
+        with (
+            inductor_config.patch({**patch, "triton.nested_reduction": False}),
+            mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}),
+            mock.patch.object(cost, "kernel_costs", checked),
+        ):
+            run_and_get_code(torch.compile(fn), *args)
+        self.assertTrue(any(hits))
+        self.assertEqual(after_move, [1])
+
     def test_eager_finalize_is_priced_with_the_device_table(self):
         # a wrapper candidate's partials are written at the stream's rate and
         # read back by the eager finalize at the device's measured rate, with

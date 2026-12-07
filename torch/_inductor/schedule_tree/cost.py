@@ -40,6 +40,7 @@ import logging
 import math
 import os
 import re
+import sys
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -1220,6 +1221,23 @@ def kernel_costs(
         log.warning(
             "schedule_tree: %s is priced without its config list: %s", name, unlisted
         )
+    # `select` prices one kernel under the live terms and under each shadow's,
+    # and the sides again per candidate: the same costs, a function of the
+    # kernel and the realization (which owns the memo), the device, the list,
+    # the kernel's moves and which of its buffers have no reader outside it
+    memo_key = (
+        dev,
+        tuple(kernel.moves),
+        tuple(dead(b) for b in written),
+        tuple(tuple(c.items()) for c in configs),
+        unlisted,
+    )
+    # a debug print or a trace function (a recorder reading `cost_under`'s
+    # locals) watches the pricing itself: it gets the real run
+    watched = os.environ.get("ST_COST_DEBUG") or sys.gettrace() is not None
+    hit = real.priced.get(memo_key)
+    if hit is not None and hit[0] is kernel and not watched:
+        return [dataclasses.replace(k, name=name) for k in hit[1]]
 
     # the blocked rows: the chunked dim's extent, or the lane spelling's
     # grid-reduced lanes (one partial slot per program along them)
@@ -1230,6 +1248,9 @@ def kernel_costs(
         rows = extents[chunked.dim.name]
     else:
         rows = math.prod(extents[d] for d in lane_dims) if lane_dims else 0
+
+    # id(access) -> its index as text, printed once for every config
+    index_text: dict[int, str] = {}
 
     def cost_under(cfg: dict[str, int]) -> KernelCost:
         def block(prefix: str) -> int:
@@ -1497,10 +1518,12 @@ def kernel_costs(
                         f" looped={sorted(looped)}"
                     )
                 key = (buf, acc.is_write)
+                if (spelling := index_text.get(id(acc))) is None:
+                    spelling = index_text[id(acc)] = str(acc.index)
                 spelled = domains.setdefault(key, {})
-                spelled[str(acc.index)] = max(spelled.get(str(acc.index), 0), elems)
+                spelled[spelling] = max(spelled.get(spelling, 0), elems)
                 if touch is not None:
-                    touches.setdefault(key, {})[str(acc.index)] = touch
+                    touches.setdefault(key, {})[spelling] = touch
                 if not acc.is_write and looped_general and m.name in nest_of:
                     per_nest = touched.setdefault(buf, {})
                     nest = nest_of[m.name]
@@ -1704,6 +1727,7 @@ def kernel_costs(
             f"cost {name}: candidates by time (MB): "
             f"{[(round(time_bytes(k, dev) / 2**20, 1), k.programs, k.config) for k in ranked]}"
         )
+    real.priced[memo_key] = (kernel, [dataclasses.replace(k) for k in costs])
     return costs
 
 
