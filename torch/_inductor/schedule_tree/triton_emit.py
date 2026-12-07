@@ -793,6 +793,9 @@ class Adapter(TritonKernel):
             and cmp.divides(16, arg.expr)
         )
 
+    def ks32_enabled(self) -> bool:
+        return config.triton.ks32 or config.triton.schedule_tree_ks32
+
     def codegen_static_numels(self, code: IndentedBuffer) -> None:
         super().codegen_static_numels(code)
         for name, block in self._tile_constants().items():

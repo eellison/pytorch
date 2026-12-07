@@ -189,6 +189,21 @@ class TestKs32(TestCase):
             signature = kernel.triton_meta["signature"]
             self.assertEqual(signature["ks0"], "i64")
 
+    def test_tree_default(self):
+        # on for the kernels the tree emits, off for Inductor's own
+        mode = "triton.schedule_tree_mode"
+        tree = {"triton.schedule_tree_fusion": True, mode: "take_all"}
+        ref, _, ref_twins, _ = self.run_sizes("reduction", SIZES[:3])
+        self.assertEqual(ref_twins, [])
+        outs, _, twins, _ = self.run_sizes("reduction", SIZES[:3], **tree)
+        self.assertGreater(len(twins), 0)
+        for twin in twins:
+            self.assertIn("ks0_32 = ks0.to(tl.int32)\n", twin.fast.fn.src)
+        for out, expect in zip(outs, ref):
+            self.assertEqual(out, expect)
+        off = {**tree, "triton.schedule_tree_ks32": False}
+        self.assertEqual(self.run_sizes("reduction", SIZES[:3], **off)[2], [])
+
     def test_loop_term(self):
         ref, _, _, _ = self.run_sizes("middle", SIZES[:3])
         on = {"triton.ks32": True}

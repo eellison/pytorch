@@ -2496,6 +2496,11 @@ class triton:
     schedule_tree_strict: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_STRICT", "0") == "1"
     )
+    # config.triton.ks32 for the kernels the tree emits; Inductor's own
+    # kernels follow config.triton.ks32 alone.
+    schedule_tree_ks32: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_KS32", "1") == "1"
+    )
     # Shadow-evaluation modes. "additive": the post-pass only fuses pairs the
     # regular fuser kept apart. "replace": no post-pass; the regular fuser's
     # grouping is kept and every eligible Triton pointwise/reduction kernel is

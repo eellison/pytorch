@@ -8414,7 +8414,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def entry_def_lines(self, entry: IterationRangesEntry) -> list[str]:
         narrow = self.narrow_index_str(entry.expr)
         expr = self.ks32_sites[-1] if narrow else self.rename_indexing(entry.expr)
-        if config.triton.ks32:
+        if self.ks32_enabled():
             self.ks32_defs[entry.name] = expr
         if narrow is None:
             return [f"{entry.name} = {self.kexpr(expr)}"]
@@ -8425,6 +8425,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             f"{entry.name}_32 = {narrow}",
             f"{entry.name} = {entry.name}_32.to(tl.int64)",
         ]
+
+    def ks32_enabled(self) -> bool:
+        return config.triton.ks32
 
     def _twin_declined(self) -> bool:
         return bool(
@@ -8448,7 +8451,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         without the switch: LLVM hoists the rest of a 64-bit sum out of the
         loop, and cannot split a 32-bit sum under its sign extension."""
         if (
-            not config.triton.ks32
+            not self.ks32_enabled()
             or self.index_dtype != "tl.int32"
             or self._twin_declined()
         ):

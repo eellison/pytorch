@@ -10492,7 +10492,9 @@ class TestScheduleTreeFusion(TestCase):
         torch._dynamo.reset()
         fusion.shadow_log.clear()
         torch.manual_seed(0)
-        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+        # the text is pinned against the planner's, which does not narrow
+        tree = {"triton.schedule_tree_mode": mode, "triton.schedule_tree_ks32": False}
+        with inductor_config.patch(tree):
             out, codes1 = run_and_get_code(torch.compile(make()))
         k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
         self.assertIsNotNone(k0)
