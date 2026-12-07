@@ -448,20 +448,20 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
                 out.append({**out[0], "num_warps": w})
     out = _powers_of_two(_unique(out))
 
-    def under_budget(c: dict[str, int]) -> bool:
+    def under_budget(c: dict[str, int], live: int | None = None) -> bool:
         g = math.prod(
             v
             for k, v in c.items()
             if k.endswith("BLOCK") and k[:-5].lower() not in inp.hints
         )
         blocks = {k[:-5].lower(): v for k, v in c.items() if k.endswith("BLOCK")}
-        # at the config's own warps: the contract every offered config meets
-        # (invariants.tile_within_budget reads each the same way), so a
-        # warps-axis alternate that would hold more a thread than the budget
-        # at its fewer warps is not offered
+        # at the config's own warps, so a warps-axis alternate that would
+        # hold more a thread than the budget at its fewer warps is not
+        # offered; each nest at its own live count, or every nest at `live`
         threads = 32 * int(c.get("num_warps", 4))
         return all(
-            _nest_state(g, n, blocks, inp) <= LOOP_STATE_BUDGET_PER_THREAD * threads
+            _nest_state(g, dataclasses.replace(n, live=live or n.live), blocks, inp)
+            <= LOOP_STATE_BUDGET_PER_THREAD * threads
             for n in inp.nests
         )
 
@@ -474,6 +474,13 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
     # band's lane by its store rows): then the primary alone stands, as the
     # realizer floored it, and the hard limit on the tile is the invariant's
     out = [c for c in out if under_budget(c)] or out[:1]
+    # invariants.tile_within_budget refuses the whole kernel by any listed
+    # entry, and pairs the widest step with the largest live count of any
+    # nest (a 2048-element tile at 1 live beside a 16-wide loop at 7 live is
+    # 2048 x 7 to it). An alternate over the budget by that pairing is not
+    # offered; the primary is the priced entry and stays the invariant's
+    top_live = max((n.live for n in inp.nests), default=1)
+    out = out[:1] + [c for c in out[1:] if under_budget(c, top_live)]
     cap = 16 if inp.max_autotune else 8
     return out[:cap]
 

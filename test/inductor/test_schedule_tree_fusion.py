@@ -8727,6 +8727,49 @@ class TestScheduleTreeFusion(TestCase):
                 [],
             )
 
+    def test_candidates_alternates_meet_invariant_pairing(self):
+        # tile_within_budget pairs the widest step with the largest live
+        # count of any nest and refuses the kernel by any listed entry: a
+        # 2048-element tile at 1 live beside a 16-wide loop at 7 live read the
+        # sixteenth-block alternate at 2 warps as 2048 x 7 / 64 = 224 words a
+        # thread, and a 4096-element tile at 4 live beside a 128-wide loop at
+        # 1 live read the 4-warp alternate as 16384 x 4 / 128 = 512
+        def cands(nests, hints):
+            inp = configs.ConfigInputs(
+                grid=[("x", 256, None)],
+                nests=[configs.Nest(*n) for n in nests],
+                hints=hints,
+                lane=None,
+                persistent=False,
+                no_x_dim=True,
+                programs=256,
+                sms=148,
+            )
+            out = configs.candidates(inp)
+            live = max(n.live for n in inp.nests)
+            for c in out[1:]:
+                step = max(
+                    n.tile * math.prod(c.get(f"{p.upper()}BLOCK", 1) for p in n.loops)
+                    for n in inp.nests
+                )
+                budget = configs.LOOP_STATE_BUDGET_PER_THREAD * 32 * c["num_warps"]
+                self.assertLessEqual(step * live, budget, c)
+            key = next(iter(hints)).upper() + "BLOCK"
+            return [(c[key], c["num_warps"]) for c in out]
+
+        self.assertEqual(
+            cands([(2048, (), 1), (16, ("r3_",), 7)], {"r3_": 128}),
+            [(128, 16), (128, 16), (64, 8), (32, 4), (128, 4)],
+        )
+        self.assertEqual(
+            cands([(4096, (), 4), (128, ("r2_",), 1)], {"r2_": 128}),
+            [(128, 16), (128, 16), (64, 16), (32, 16), (8, 8)],
+        )
+        # the primary is the priced entry: over the pairing it stands alone,
+        # and the refusal is the invariant's
+        alone = cands([(8192, (), 1), (1, ("r0_",), 9)], {"r0_": 64})
+        self.assertEqual(alone, [(64, 2)])
+
     def test_cost_read_back_slab_times_resident_programs(self):
         # the on-chip credit for a buffer stored and read back in one kernel
         # is decided on the program's slab times the programs resident at
