@@ -210,6 +210,35 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
+  // Lends the free blocks of a private pool, whose blocks were allocated on
+  // `pool_stream`, to allocations matching `filter` (as in beginAllocateToPool)
+  // until endBorrowFromPool: they take a free block of the pool if one fits,
+  // searched under `pool_stream`. One that finds none grows the pool, or with
+  // `no_grow` is allocated as if no pool were routed. Borrowed blocks keep
+  // `pool_stream` as their stream: the caller orders the borrowing streams and
+  // `pool_stream`. Not allowed during a capture or for a pool with a custom
+  // allocator.
+  virtual void beginBorrowFromPool(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      cudaStream_t pool_stream,
+      std::function<bool(cudaStream_t)> filter,
+      bool no_grow) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support beginBorrowFromPool. "
+        "If you need it, please file an issue describing your use case.");
+  }
+  virtual void endBorrowFromPool(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support endBorrowFromPool. "
+        "If you need it, please file an issue describing your use case.");
+  }
 
   // returns true if the allocated blocks are equal to expected live allocations
   virtual bool checkPoolLiveAllocations(
@@ -571,6 +600,18 @@ inline void setUseOnOOM(
 }
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
+}
+inline void beginBorrowFromPool(
+    c10::DeviceIndex device,
+    MempoolId_t mempool_id,
+    cudaStream_t pool_stream,
+    std::function<bool(cudaStream_t)> filter,
+    bool no_grow) {
+  get()->beginBorrowFromPool(
+      device, mempool_id, pool_stream, std::move(filter), no_grow);
+}
+inline void endBorrowFromPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
+  get()->endBorrowFromPool(device, mempool_id);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);
