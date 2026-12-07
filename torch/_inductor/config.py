@@ -2533,6 +2533,14 @@ class triton:
     schedule_tree_spill_adjust: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_SPILL_ADJUST", "1") == "1"
     )
+    # Accumulate forwarding (schedule_tree.accumulate): buf = init;
+    # scatter_add(buf, v); out = buf + h becomes out = init + h;
+    # scatter_add(out, v). It reassociates the sum (rounding, and special
+    # values where an update lands), so it is its own switch; off, the
+    # regions are only recorded.
+    schedule_tree_accumulate_forwarding: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ACCUMULATE_FORWARDING", "0") == "1"
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the

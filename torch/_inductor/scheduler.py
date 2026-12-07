@@ -5837,9 +5837,11 @@ class Scheduler:
             ]
         )
         if config.triton.schedule_tree_fusion:
+            from .schedule_tree.accumulate import forward_accumulates
             from .schedule_tree.unsplit import unsplit_view
 
             unsplit_view(nodes)
+            forward_accumulates(nodes)
         self.nodes = [self.create_scheduler_node(n) for n in nodes]
         self.previous_node: BaseSchedulerNode | None = None
         self.current_node: BaseSchedulerNode | None = None

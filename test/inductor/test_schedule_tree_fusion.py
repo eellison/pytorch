@@ -40,6 +40,7 @@ from torch._inductor.codecache import _load_triton_kernel_from_source, code_hash
 from torch._inductor.graph import GraphLowering
 from torch._inductor.output_code import MockFXGraphCacheOutput
 from torch._inductor.schedule_tree import (
+    accumulate,
     configs,
     cost,
     fallback,
@@ -79,6 +80,7 @@ from torch._inductor.utils import (
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     instantiate_parametrized_tests,
     parametrize,
 )
@@ -18082,6 +18084,357 @@ class TestScheduleTreeFallback(TestCase):
                 self.skipTest(f"the built package does not load on this host: {e}")
             out = loaded(x)
         self.assertEqual(out, model(x), rtol=1e-3, atol=1e-3)
+
+
+def _acc(n=1000, e=64, init=None):
+    """g = init (zeros when None); the accumulate tests scatter-add into it"""
+    return torch.zeros(n, e, device=GPU_TYPE) if init is None else init
+
+
+def _acc_plain(h, i, v):
+    return h + _acc().index_put((i,), v, accumulate=True)
+
+
+def _acc_swapped(h, i, v):
+    return _acc().index_put((i,), v, accumulate=True) + h
+
+
+def _acc_masked(h, i, v):
+    mask = (i > 5).unsqueeze(-1)
+    g = torch.ops.aten._unsafe_masked_index_put_accumulate(_acc(), mask, [i], v)
+    return h + g
+
+
+def _acc_two_scatters(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return h + g.index_put((i + 1,), v * 2, accumulate=True)
+
+
+def _acc_computed_init(h, i, v):
+    return h + (h * 3).index_put((i,), v, accumulate=True)
+
+
+def _acc_cloned_input(h, i, v):
+    return h + torch.ops.aten._unsafe_index_put(h, [i], v, True)
+
+
+def _acc_converted_h(h, i, v):
+    return h.to(torch.int32).float() + _acc().index_put((i,), v, accumulate=True)
+
+
+_ACC_FORMS = {
+    f.__name__[5:]: f
+    for f in (
+        _acc_plain,
+        _acc_swapped,
+        _acc_masked,
+        _acc_two_scatters,
+        _acc_computed_init,
+        _acc_cloned_input,
+        _acc_converted_h,
+    )
+}
+# one scatter into zeros: an element takes h + v either way, the same bits
+_ACC_EXACT = ("plain", "swapped", "masked", "converted_h")
+
+
+def _dec_two_readers(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return h + g, g.sum()
+
+
+def _dec_graph_output(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return h + g, g
+
+
+def _dec_view_output(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return h + g, g[:10]
+
+
+def _dec_extern_reader(h, i, v):
+    return _acc().index_put((i,), v, accumulate=True) @ h.t()
+
+
+def _dec_narrowing(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return (h + g).to(torch.bfloat16)
+
+
+def _dec_not_add(h, i, v):
+    return h * _acc().index_put((i,), v, accumulate=True)
+
+
+def _dec_h_reads_buf(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return g * 2 + g
+
+
+def _dec_other_element(h, i, v):
+    return h + _acc().index_put((i,), v, accumulate=True).flip(0)
+
+
+def _dec_broadcast(h, i, v):
+    return h + _acc(e=1).index_put((i,), v[:, :1], accumulate=True)
+
+
+def _dec_plain_write(h, i, v):
+    g = _acc().index_put((i,), v, accumulate=True)
+    return h + g.index_put((torch.arange(4, device=i.device),), v[:4])
+
+
+_ACC_DECLINES = {
+    "two_readers": (_dec_two_readers, "is read by"),
+    "graph_output": (_dec_graph_output, "is a graph output"),
+    "view_output": (_dec_view_output, "is a graph output"),
+    "extern_reader": (_dec_extern_reader, "is not pointwise"),
+    "narrowing": (_dec_narrowing, "post-add narrowing"),
+    "not_add": (_dec_not_add, "is not buf"),
+    "h_reads_buf": (_dec_h_reads_buf, "h reads buf"),
+    "other_element": (_dec_other_element, "at another element"),
+    "broadcast": (_dec_broadcast, "has another layout"),
+    "plain_write": (_dec_plain_write, "not atomic_add"),
+}
+
+
+@instantiate_parametrized_tests
+class TestAccumulateForwarding(TestCase):
+    """schedule_tree/accumulate.py: buf = init; scatter_add(buf, v);
+    out = buf + h becomes out = init + h; scatter_add(out, v) under
+    config.triton.schedule_tree_accumulate_forwarding; with the switch off
+    the region is only recorded."""
+
+    def setUp(self):
+        super().setUp()
+        torch.manual_seed(0)
+        self.h = torch.randn(1000, 64, device=GPU_TYPE)
+        self.v = torch.randn(300, 64, device=GPU_TYPE)
+        self.unique = torch.randperm(999, device=GPU_TYPE)[:300]
+        self.duplicate = torch.randint(0, 40, (300,), device=GPU_TYPE)
+
+    def _compile(self, fn, *args, on, dynamic=False, **patch):
+        """(output, kernel names, the accumulate records)"""
+        flags = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_strict": True,
+            "triton.schedule_tree_shadow_log": True,
+            "triton.schedule_tree_accumulate_forwarding": on,
+            "force_disable_caches": True,
+            **patch,
+        }
+        accumulate.accumulate_log.clear()
+        torch._dynamo.reset()
+        with inductor_config.patch(flags):
+            compiled = torch.compile(fn, dynamic=dynamic)
+            out, codes = run_and_get_code(compiled, *args)
+        return out, kernel_names(codes), list(accumulate.accumulate_log)
+
+    @parametrize("form", list(_ACC_FORMS))
+    def test_forwards(self, form):
+        fn = _ACC_FORMS[form]
+        args = (self.h, self.unique, self.v)
+        off, off_kernels, (rec,) = self._compile(fn, *args, on=False)
+        self.assertEqual((rec.decline, rec.forwarded), ("", False))
+        self.assertEqual(rec.nbytes, 1000 * 64 * 4)
+        on, on_kernels, (rec,) = self._compile(fn, *args, on=True)
+        self.assertEqual((rec.decline, rec.forwarded), ("", True))
+        # the init's launch is gone
+        self.assertEqual(len(on_kernels), len(off_kernels) - 1)
+        self.assertEqual(off, fn(*args))
+        if form in _ACC_EXACT:
+            self.assertEqual(on, off, rtol=0, atol=0)
+        else:
+            self.assertEqual(on, off, rtol=1e-5, atol=1e-5)
+        # duplicates: the sum is reassociated, rounding only at these values
+        args = (self.h, self.duplicate, self.v)
+        on, _, (rec,) = self._compile(fn, *args, on=True)
+        self.assertTrue(rec.forwarded)
+        self.assertEqual(on, fn(*args), rtol=1e-4, atol=1e-4)
+        self.assertNotEqual(on, self.h + 0, rtol=1e-4, atol=1e-4)
+
+    def test_recognizer_alone_changes_no_text(self):
+        args = (self.h, self.duplicate, self.v)
+
+        def codes(on, recognizer=True):
+            torch._dynamo.reset()
+            flags = {
+                "triton.schedule_tree_fusion": True,
+                "triton.schedule_tree_strict": True,
+                "triton.schedule_tree_accumulate_forwarding": on,
+                "force_disable_caches": True,
+            }
+            if recognizer:
+                target = accumulate.forward_accumulates
+            else:
+                target = mock.Mock(return_value=None)
+            with (
+                inductor_config.patch(flags),
+                mock.patch.object(accumulate, "forward_accumulates", target),
+            ):
+                _, text = run_and_get_code(torch.compile(_acc_plain), *args)
+            return [re.sub(r"(?m)^# AOT ID: .*\n", "", c) for c in text]
+
+        without = codes(False, recognizer=False)
+        self.assertEqual(codes(False), without)
+        self.assertNotEqual(codes(True), without)
+
+    def test_untouched_element_keeps_stock_sign_of_zero(self):
+        # stock adds h to a zero buffer: -0.0 + 0.0 is +0.0, and forwarding
+        # computes that same sum rather than h alone
+        h = torch.full((1000, 64), -0.0, device=GPU_TYPE)
+        v = torch.full((300, 64), -0.0, device=GPU_TYPE)
+        args = (h, self.unique, v)
+        self.assertTrue(torch.signbit(h).all())
+        for fn in (_acc_plain, _acc_swapped):
+            off, _, _ = self._compile(fn, *args, on=False)
+            on, _, (rec,) = self._compile(fn, *args, on=True)
+            self.assertTrue(rec.forwarded)
+            self.assertFalse(torch.signbit(off).any())
+            self.assertFalse(torch.signbit(on).any())
+
+    def test_special_values_differ_where_an_update_lands(self):
+        # the expected differences of the reassociation: stock overflows the
+        # zero buffer before h is added; forwarded, h is added first
+        inf = float("inf")
+        h = torch.zeros(1000, 64, device=GPU_TYPE)
+        h[0], h[1], h[2], h[3] = -3e38, -inf, -inf, 1.5
+        i = torch.tensor([0, 0, 1, 1, 2], device=GPU_TYPE)
+        v = torch.full((5, 64), 3e38, device=GPU_TYPE)
+        off, _, _ = self._compile(_acc_plain, h, i, v, on=False)
+        on, _, (rec,) = self._compile(_acc_plain, h, i, v, on=True)
+        self.assertTrue(rec.forwarded)
+        self.assertEqual(off, _acc_plain(h, i, v))
+        self.assertEqual(off[:4, 0].tolist(), [inf, float("nan"), -inf, 1.5])
+        self.assertEqual(on[0], torch.full((64,), 3e38, device=GPU_TYPE))
+        self.assertEqual(on[1:4, 0].tolist(), [-inf, -inf, 1.5])
+        self.assertEqual(on[2:], off[2:], rtol=0, atol=0)
+
+    def test_readers_of_out_see_the_scattered_values(self):
+        def fn(h, i, v):
+            out = h + _acc().index_put((i,), v, accumulate=True)
+            return out * 2, out.sum(0), out
+
+        args = (self.h, self.duplicate, self.v)
+        on, _, (rec,) = self._compile(fn, *args, on=True)
+        self.assertTrue(rec.forwarded)
+        ref = fn(*args)
+        self.assertEqual(on, ref, rtol=1e-4, atol=1e-4)
+        # non-vacuous: without the updates every output is far off
+        for got, unscattered in zip(on, (self.h * 2, self.h.sum(0), self.h)):
+            self.assertNotEqual(got, unscattered, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_shapes(self):
+        def fn(h, i, v):
+            return h + torch.zeros_like(h).index_put((i,), v, accumulate=True)
+
+        args = (self.h, self.duplicate, self.v)
+        on, _, (rec,) = self._compile(fn, *args, on=True, dynamic=True)
+        self.assertEqual((rec.decline, rec.forwarded), ("", True))
+        self.assertEqual(on, fn(*args), rtol=1e-4, atol=1e-4)
+
+    @parametrize("case", list(_ACC_DECLINES))
+    def test_declines(self, case):
+        fn, words = _ACC_DECLINES[case]
+        # unique indices: atomic adds onto one element land in any order
+        args = (self.h, self.unique, self.v)
+        off, off_kernels, _ = self._compile(fn, *args, on=False)
+        on, on_kernels, records = self._compile(fn, *args, on=True)
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0].forwarded)
+        self.assertIn(words, records[0].decline)
+        self.assertEqual(len(on_kernels), len(off_kernels))
+        self.assertEqual(on, off, rtol=0, atol=0)
+        self.assertEqual(on, fn(*args), rtol=1e-4, atol=1e-4)
+
+    @parametrize(
+        "patch,words",
+        [
+            ({"batch_invariant": True}, "batch-invariant mode"),
+            ({"numerics": "strict"}, "numerics mode strict"),
+        ],
+    )
+    def test_declines_numerics_modes(self, patch, words):
+        args = (self.h, self.duplicate, self.v)
+        on, _, records = self._compile(_acc_plain, *args, on=True, **patch)
+        self.assertEqual([r.forwarded for r in records], [False])
+        self.assertIn(words, records[0].decline)
+        self.assertEqual(on, _acc_plain(*args), rtol=1e-4, atol=1e-4)
+
+    def test_declines_input_mutation(self):
+        # the scatter mutates the graph input itself: no init to move
+        def fn(h, i, v):
+            h.index_put_((i,), v, accumulate=True)
+
+        outs = []
+        for on in (False, True):
+            h = self.h.clone()
+            _, _, records = self._compile(fn, h, self.unique, self.v, on=on)
+            self.assertEqual([r.forwarded for r in records], [False])
+            self.assertIn("is not written by a pointwise init", records[0].decline)
+            outs.append(h)
+        ref = self.h.clone()
+        fn(ref, self.unique, self.v)
+        self.assertEqual(outs[0], ref, rtol=1e-4, atol=1e-4)
+        self.assertEqual(outs[1], outs[0], rtol=0, atol=0)
+
+    def test_inductor_deterministic_is_recorded_not_a_decline(self):
+        args = (self.h, self.unique, self.v)
+        off, _, (rec,) = self._compile(_acc_plain, *args, on=False)
+        self.assertFalse(rec.deterministic)
+        on, _, (rec,) = self._compile(_acc_plain, *args, on=True, deterministic=True)
+        self.assertEqual((rec.forwarded, rec.deterministic), (True, True))
+        self.assertEqual(on, off, rtol=0, atol=0)
+
+    def test_cpu_region_is_recorded_not_rewritten(self):
+        def fn(h, i, v):
+            return h + torch.zeros(1000, 64).index_put((i,), v, accumulate=True)
+
+        args = (self.h.cpu(), self.unique.cpu(), self.v.cpu())
+        on, _, (rec,) = self._compile(fn, *args, on=True)
+        self.assertEqual((rec.forwarded, rec.consumer != ""), (False, True))
+        self.assertIn("is on cpu, not on a GPU", rec.decline)
+        self.assertEqual(on, fn(*args), rtol=1e-5, atol=1e-5)
+
+    def test_deterministic_algorithms_never_forward(self):
+        args = (self.h, self.duplicate, self.v)
+        with DeterministicGuard(True):
+            on, _, records = self._compile(_acc_plain, *args, on=True)
+            ref = _acc_plain(*args)
+        self.assertFalse(any(r.forwarded for r in records))
+        self.assertEqual(on, ref, rtol=1e-4, atol=1e-4)
+
+    def test_full_coverage(self):
+        from torch._inductor import ir
+
+        device = torch.device("cpu")
+
+        def fixed(size, stride, offset=0):
+            return ir.FixedLayout(
+                device, torch.float32, size, stride, sympy.Integer(offset)
+            )
+
+        self.assertTrue(accumulate.full_coverage(fixed([4, 8], [8, 1])))
+        self.assertTrue(accumulate.full_coverage(fixed([4, 8], [1, 4])))
+        # gapped, broadcast, offset: storage the write does not cover once
+        self.assertFalse(accumulate.full_coverage(fixed([4, 8], [16, 1])))
+        self.assertFalse(accumulate.full_coverage(fixed([4, 8], [8, 2])))
+        self.assertFalse(accumulate.full_coverage(fixed([4, 8], [0, 1])))
+        self.assertFalse(accumulate.full_coverage(fixed([4, 8], [8, 1], 8)))
+        with V.set_graph_handler(_FakeGraph()):
+            base = ir.Buffer(name="base", layout=fixed([32], [1]))
+            view = ir.ReinterpretView(data=base, layout=fixed([4, 8], [8, 1]))
+            self.assertFalse(accumulate.full_coverage(ir.NonOwningLayout(view)))
+            self.assertFalse(
+                accumulate.full_coverage(
+                    ir.FlexibleLayout(device, torch.float32, [4, 8])
+                )
+            )
+            # a mutation's destination: the buffer itself, never through a view
+            box = ir.TensorBox(ir.StorageBox(base))
+            self.assertIs(accumulate.storage_of(box), base)
+            self.assertIsNone(accumulate.storage_of(ir.TensorBox(view)))
+            self.assertIsNone(accumulate.storage_of(None))
 
 
 if __name__ == "__main__":
