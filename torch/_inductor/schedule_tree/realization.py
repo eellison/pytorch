@@ -434,9 +434,10 @@ def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
     The forced form skips the register budget, not legality: a form the
     kernel has no spelling for declines by name.
 
-    ST_ATOM_LOOP=BOUND[:STEP] (`atom_loop`): every generalized kernel takes
-    the atom-loop form (structure.AtomLoop) where it applies and its own
-    form where it does not."""
+    ST_ATOM_LOOP=BOUND[:STEP[:ORDER]] (`atom_loop`): every generalized kernel
+    takes the atom-loop form (structure.AtomLoop) where it applies and its
+    own form where it does not. ORDER (tree, outer or inner) is a placement:
+    plan_kernel builds the kernel with the form when it is not tree."""
     spec, atom = os.environ.get("ST_FORCE_FORM"), os.environ.get("ST_ATOM_LOOP")
     own = "persistent" if persistent else "looped"
     forced: dict[str, Any] = {"asked": None, "form": own, "default": own}
@@ -447,10 +448,14 @@ def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
         flip = "looped" if persistent else "persistent"
         forced.update(asked=asked, form=flip if asked == "flip" else asked)
     if atom:
-        bound, _, step = atom.partition(":")
-        forced["atom_loop"] = form = AtomLoop(int(bound), int(step or 0))
+        bound, step, order = (atom.split(":") + ["", ""])[:3]
+        forced["atom_loop"] = form = AtomLoop(
+            int(bound), int(step or 0), order or "tree"
+        )
         if form.step & (form.step - 1):
             raise ValueError(f"ST_ATOM_LOOP={atom}: the step is a power of two")
+        if form.order not in ("tree", "outer", "inner"):
+            raise ValueError(f"ST_ATOM_LOOP={atom}: the order is tree, outer or inner")
     return forced if forced["asked"] or atom else None
 
 
@@ -1143,24 +1148,22 @@ def _canonical_levels(
 def _atom_loop_steps(
     form: AtomLoop,
     levels: list[str],
-    roles: dict[str, str],
     placed: list[tuple[Member, list[str]]],
     lo_atoms: OrderedSet[str],
     sizes: dict[str, sympy.Expr],
 ) -> dict[str, int]:
-    """level -> the step the atom-loop form walks it in: a tile level whose
-    constant extent n is not a power of two (its tile has padded lanes) and
-    is at most `form.bound`. The step is `form.step` where it is below n, or
-    the largest power of two dividing n (every trip full; another step masks
-    its last trip). A level some member stores along inside a level it
-    reduces stays a tile: as a loop it declines ("must be a tile for it")."""
+    """level -> the step the atom-loop form walks it in: a level whose
+    constant extent n is not a power of two (as a tile it has padded lanes)
+    and is at most `form.bound`, a tile or a loop of config blocks (the walk
+    pins its block). The step is `form.step` where it is below n, or the
+    largest power of two dividing n (every trip full; another step masks its
+    last trip). A level some member stores along inside a level it reduces
+    keeps its role: as a loop it declines ("must be a tile for it")."""
     steps: dict[str, int] = {}
     for a in levels:
-        if roles[a] != "tile" or not sizes[a].is_Integer:
+        if not form.walks(sizes[a]):
             continue
         n = int(sizes[a])
-        if n > form.bound or n & (n - 1) == 0:
-            continue
         carried_across = False
         for m, mpath in placed:
             inner = [b for b in mpath if b not in lo_atoms]
@@ -1363,10 +1366,9 @@ def _realize_generalized_levels(
     form = kernel.atom_loop or (forced or {}).get("atom_loop")
     steps_atom: dict[str, int] = {}
     if form is not None:
-        steps_atom = _atom_loop_steps(
-            form, levels, roles_atom, placed, lo_atoms, kernel.sizes
-        )
-        if kernel.atom_loop is not None and not steps_atom:
+        steps_atom = _atom_loop_steps(form, levels, placed, lo_atoms, kernel.sizes)
+        probe = (forced or {}).get("atom_loop")
+        if kernel.atom_loop not in (None, probe) and not steps_atom:
             return None, "atom loop: no padded tile level it can walk"
         roles_atom.update(dict.fromkeys(steps_atom, "seq"))
     nest_specs: list[
@@ -1450,7 +1452,8 @@ def _realize_generalized_levels(
     roles = {r_prefix[a]: r for a, r in roles_atom.items()}
     steps = {r_prefix[a]: b for a, b in steps_atom.items()}
     for p, b in steps.items():
-        kernel.moves.append(f"atom_loop:{p}:{numels[p]}/{b}")
+        order = "" if form is None or form.order == "tree" else f":{form.order}"
+        kernel.moves.append(f"atom_loop:{p}:{numels[p]}/{b}{order}")
     persistent = n_r > 0 and all(r == "tile" for r in roles.values())
     any_tile = any(r == "tile" for r in roles.values())
     # Inductor's 2-D reduction tiling of a nest: a boundary inside a level

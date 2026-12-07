@@ -68,6 +68,7 @@ from .loopir import (
 from .lower import lower, RANDOM_OPS
 from .realization import (
     _forced_finalize,
+    _forced_form,
     _lane_accesses,
     _lane_atom,
     _lane_group,
@@ -960,6 +961,10 @@ def realize_candidate(
     split = dict(split or {})
     refined = OrderedSet(refined or ())
     args = (members, split, grid_reduced, refined, chunked, held)
+    # the probe's loop order is a placement: the kernel is built with it
+    probe = (_forced_form(snodes, True) or {}).get("atom_loop")
+    if atom_loop is None and probe is not None and probe.order != "tree":
+        atom_loop = probe
     kernel = Kernel(*args, x_kept, atom_loop)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)

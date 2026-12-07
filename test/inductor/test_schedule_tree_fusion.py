@@ -5386,6 +5386,40 @@ class TestScheduleTreeFusion(TestCase):
             walked = [m for m in rec.moves if m.startswith("atom_loop:")]
             self.assertEqual(len(walked), form == "loop", rec.moves)
 
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_atom_loop_order(self):
+        # ST_ATOM_LOOP=<bound>:<step>:<order> places the level the form walks
+        # outside or inside a member's own loops: 12 heads reduce 64 columns
+        # of a stored mask and scale them. In the tree's order the 12 is
+        # inside the reduced level and stays a padded tile; outside, one walk
+        # holds the reduce and its consumer and each trip reduces its own
+        # lanes; inside moves only the consumer's nest (the tile stays)
+        def heads(x, t):
+            m = t.sin()
+            s = (x * m[:, None, :]).sum(-1)
+            return m, x * s[..., None]
+
+        x = torch.randn(4096, 12, 64, device=GPU_TYPE)
+        t = torch.randn(4096, 64, device=GPU_TYPE)
+        cases = [
+            ("26", [], "pad", 16),
+            ("26::outer", ["atom_order:op1.{l2}:outer"], "loop", 4),
+            ("26:2:outer", ["atom_order:op1.{l2}:outer"], "loop", 2),
+            ("26::inner", ["atom_order:op2.{l2}:inner"], "pad", 16),
+        ]
+        for spec, placed, form, lanes in cases:
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": spec}):
+                self._check(heads, (x, t), 1, 1)
+            (rec,) = [r for r in fusion.shadow_log if r.atoms]
+            order = [m for m in rec.moves if m.startswith("atom_order:")]
+            self.assertEqual(order, placed, spec)
+            (atom,) = rec.atoms
+            self.assertEqual((atom["form"], atom["lanes"]), (form, lanes), spec)
+            self.assertFalse(atom["carried"])
+            walked = [m for m in rec.moves if m.startswith("atom_loop:")]
+            self.assertEqual(len(walked), form == "loop", rec.moves)
+
     @parametrize("row", ["rms", "var"])
     def test_grid_reduced_x_kept_is_a_measured_form(self, row):
         # x kept is a second form of a chunkless grid_reduce candidate, not
@@ -11802,6 +11836,55 @@ class TestScheduleTreeLegality(TestCase):
     def _kernel(self, members):
         return Kernel(members)
 
+    def test_atom_loop_order(self):
+        # the atom-loop form's order places the levels it can walk outside or
+        # inside a member's own loops; no placed loop moves. Outside, a member
+        # does not enter a producer's loop over another level: it joins the
+        # last nest over a walked level when they share a read, or opens its
+        # own. Two reduced levels folded in another order: declined by name
+        # for a reduce that cannot be split
+        def both(rtype):
+            x = 96 * (12 * d0 + d1) + d2
+            pw, rd = [(d0, 128)], [(d1, 12), (d2, 96)]
+            return [_node("op0", pw, rd, [("x", x)], [("out", d0)], rtype)]
+
+        def heads():
+            m, x, o = 128 * d0 + d2, 128 * (12 * d0 + d1) + d2, 12 * d0 + d1
+            rows, cols, hd = (d0, 2048), (d2, 128), (d1, 12)
+            reads = [("x", x), ("buf0", m)]
+            used = reads + [("buf1", o), ("buf2", o)]
+            return [
+                _node("op0", [rows, cols], [], [("m", m)], [("buf0", m)]),
+                _node("op1", [rows, hd], [cols], reads, [("buf1", o)], "max"),
+                _node("op2", [rows, hd], [cols], reads, [("buf2", o)], "sum"),
+                _node("op3", [rows, hd, cols], [], used, [("out", x)]),
+            ]
+
+        def placed(members, order):
+            k = Kernel(members, atom_loop=structure.AtomLoop(26, 0, order))
+            self.assertIsNone(k.error, k.error)
+            paths = [[int(k.sizes[a]) for a in p] for _, p in k.paths()]
+            return paths, [m for m in k.moves if m.startswith("atom_order:")]
+
+        self.assertEqual(placed(both("sum"), "tree"), ([[12, 96]], []))
+        self.assertEqual(placed(both("sum"), "outer"), ([[12, 96]], []))
+        moved = ["atom_order:op0.{l1}:inner"]
+        self.assertEqual(placed(both("sum"), "inner"), ([[96, 12]], moved))
+        self.assertEqual(placed(both("argmax"), "outer"), ([[12, 96]], []))
+        k = Kernel(both("argmax"), atom_loop=structure.AtomLoop(26, 0, "inner"))
+        self.assertIn("op0 is argmax across the interchanged levels", k.error)
+        tree = [[128], [128, 12], [128, 12], [12, 128]]
+        self.assertEqual(placed(heads(), "tree"), (tree, []))
+        inner = [*tree[:3], [128, 12]]
+        self.assertEqual(
+            placed(heads(), "inner"), (inner, ["atom_order:op3.{l2}:inner"])
+        )
+        moved = ["atom_order:op1.{l2}:outer", "atom_order:op2.{l2}:outer"]
+        outer = [[128], [12, 128], [12, 128], [12, 128]]
+        self.assertEqual(placed(heads(), "outer"), (outer, moved))
+        k = Kernel(heads(), atom_loop=structure.AtomLoop(26, 0, "outer"))
+        self.assertEqual(len(k.root), 2)
+
     def test_neighbour_read_rejected(self):
         k = self._kernel(
             [
@@ -15605,21 +15688,20 @@ class TestLevelRoles(TestCase):
             self.assertEqual(one, two)
 
     def test_atom_loop_steps(self):
-        # the atom-loop form walks a tile level whose small extent is not a
-        # power of two, in steps of the largest power of two dividing it
-        # unless the form names the step. A level a member stores along
-        # inside a level it reduces stays a tile: the reduce would have to
-        # carry across the walk
+        # the atom-loop form walks a level whose small extent is not a power
+        # of two, a tile or a loop, in steps of the largest power of two
+        # dividing it unless the form names the step. A level a member stores
+        # along inside a level it reduces keeps its role: the reduce would
+        # have to carry across the walk
         AtomLoop = structure.AtomLoop
         extents = (("l0", 12), ("l1", 16), ("l2", 3), ("l3", 100), ("l4", 3))
         sizes = {a: sympy.Integer(n) for a, n in extents}
-        roles = dict.fromkeys(sizes, "tile") | {"l3": "seq"}
         nested = types.SimpleNamespace(parallel=["l2"], reduced=["l0", "l1"])
         flat = types.SimpleNamespace(parallel=["l4"], reduced=["l3"])
         placed = [(nested, ["l0", "l1", "l2"]), (flat, ["l4", "l3"])]
 
         def steps(form):
-            args = (list(sizes), roles, placed, OrderedSet(), sizes)
+            args = (list(sizes), placed, OrderedSet(), sizes)
             return realization._atom_loop_steps(form, *args)
 
         self.assertEqual(steps(AtomLoop(26)), {"l0": 4, "l4": 1})
@@ -15630,6 +15712,12 @@ class TestLevelRoles(TestCase):
             forced = realization._forced_form([], True)
             self.assertEqual(forced["atom_loop"], AtomLoop(26, 8))
             self.assertIsNone(forced["asked"])
+        with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": "26::inner"}):
+            forced = realization._forced_form([], True)
+            self.assertEqual(forced["atom_loop"], AtomLoop(26, 0, "inner"))
+        with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": "26:4:middle"}):
+            with self.assertRaisesRegex(ValueError, "tree, outer or inner"):
+                realization._forced_form([], True)
         with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": ""}):
             self.assertIsNone(realization._forced_form([], True))
 

@@ -1608,13 +1608,27 @@ class AtomLoop(NamedTuple):
     small constant extent that is not a power of two is walked in-thread in
     steps instead of held as a tile of padded lanes. `bound`: the largest
     extent walked; `step`: lanes per trip (a power of two), 0 for the largest
-    power of two dividing the extent."""
+    power of two dividing the extent; `order`: where a member's own loops
+    hold the levels it can walk, "tree" (the placement's order), "outer" or
+    "inner" (outside or inside the member's other own loops)."""
 
     bound: int
     step: int = 0
+    order: str = "tree"
 
     def __str__(self) -> str:
-        return f"atom loop {self.bound}" + (f" step {self.step}" if self.step else "")
+        step = f" step {self.step}" if self.step else ""
+        return f"atom loop {self.bound}{step}" + (
+            "" if self.order == "tree" else f" {self.order}"
+        )
+
+    def walks(self, size: sympy.Expr) -> bool:
+        """A constant extent with padded lanes as a tile, at most `bound`."""
+        return (
+            bool(size.is_Integer)
+            and size <= self.bound
+            and int(size) & (int(size) - 1) != 0
+        )
 
 
 class Kernel:
@@ -1658,7 +1672,8 @@ class Kernel:
         across (a program holds XBLOCK lanes of partials), where its rule
         makes the grid scalar; it declines where that rule keeps x itself.
         `atom_loop`: the realization walks its small padded tile levels in
-        steps (AtomLoop); it declines where no level is one."""
+        steps (AtomLoop); it declines where no level is one. Its order is
+        the placement's (_insert)."""
         self.cmp = Cmp()
         self.x_kept = x_kept
         self.atom_loop = atom_loop
@@ -2014,6 +2029,19 @@ class Kernel:
 
     def _insert(self, c: Member) -> str | None:
         prods = OrderedSet(self.producers(c))
+        # the atom-loop form's order: the levels it can walk go outside or
+        # inside the member's other loops. Outside, the member does not enter
+        # a producer's loop over another level first: it joins the last nest
+        # over a level it walks when they share a read, or opens its own. No
+        # placed loop is moved
+        form = self.atom_loop
+        order = "tree" if form is None else form.order
+        small: list[str] = []
+        if form is not None and order != "tree":
+            small = [a for a in c.loop_atoms if form.walks(self.sizes[a])]
+            small = [a for a in small if a not in self.grid]
+        outer = bool(small) and order == "outer"
+        left = False  # of a producer's loop the tree order shares
         children, enclosing = self.root, []
         while True:
             idx = [
@@ -2030,6 +2058,18 @@ class Kernel:
             if k is None or (k != len(children) - 1 and not idx):
                 break
             ch = children[k]
+            if (
+                outer
+                and isinstance(ch, Loop)
+                and ch.atom in c.loop_atoms
+                and ch.atom not in small
+                and not all(a in enclosing for a in small)
+            ):
+                left, ch = True, children[-1]
+                if k == len(children) - 1 or len(children) - 1 not in share:
+                    break
+                if not (isinstance(ch, Loop) and ch.atom in small):
+                    break
             inside = [n for n in leaves(ch) if n.name in prods]
             if (
                 isinstance(ch, Loop)
@@ -2041,6 +2081,14 @@ class Kernel:
             else:
                 break
         rest = [a for a in c.loop_atoms if a not in enclosing and a not in self.grid]
+        mine = [a for a in rest if a in small]
+        others = [a for a in rest if a not in small]
+        if left or rest != (mine + others if outer else others + mine):
+            # the order two reduced levels are folded in changes with it
+            if len(c.reduced) > 1 and not splittable(c.rtype):
+                return f"{form}: {c.name} is {c.rtype} across the interchanged levels"
+            rest = mine + others if outer else others + mine
+            self.moves.append(f"atom_order:{c.name}.{{{', '.join(small)}}}:{order}")
         tail = children
         for a in rest:
             lp = Loop(a)
