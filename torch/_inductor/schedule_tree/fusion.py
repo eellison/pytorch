@@ -136,6 +136,13 @@ class Plan:
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    # the node form's finalizes where its price is lower with them as ONE
+    # kernel over the partials, and that price: the post pass plans the
+    # kernel after its pairs (`_plan_finisher`). None: a kernel per finalize
+    finisher: tuple[list[SchedulerNode], str] | None = None
+    # this plan is such a finisher: a kernel of the node form's take, recorded
+    # "tree_finisher" (no fusion take of its own)
+    is_finisher: bool = False
     # the members' partitions the plan was made with (structure.Partition),
     # re-applied by the codegen and autotune re-plans
     partition: dict[str, dict[Any, Any]] = dataclasses.field(default_factory=dict)
@@ -175,7 +182,8 @@ class ShadowRecord:
     """One codegen decision in replace/take_all mode, for offline analysis."""
 
     nodes: list[str]
-    status: str  # "tree" | "tree_fused" (post-pass fusion) | "fallback"
+    # "tree" | "tree_fused" (post-pass fusion) | "tree_finisher" | "fallback"
+    status: str
     why: str = ""
     # a fallback's kind: "unsupported" (the tree has no spelling yet) or
     # "illegal" (it could not prove the fusion); "unclassified" names a
@@ -2478,7 +2486,8 @@ def _take_node_form(
     if rz2 is not None:
         device = snodes[0].get_device()
         kc = cost.kernel_cost(str(node_cand), rz2.kernel, rz2.real, scheduler)
-        d = cost.fusion_decision(base, kc, cost.device_constants(device))  # type: ignore[arg-type]
+        dev = cost.device_constants(device)  # type: ignore[arg-type]
+        d = cost.fusion_decision(base, kc, dev)
         if (
             not gate
             or d.profitable
@@ -2497,11 +2506,62 @@ def _take_node_form(
             if plan is not None:
                 plan.estimate = f"node form: {d.text}"
                 plan.node_finalized = OrderedSet(cand.group)
+                # the same form with its finalizes as one kernel, at the same
+                # price with one finalize launch: asked for where that is the
+                # lower price, else a kernel each
+                one_kc = dataclasses.replace(kc, finalize_launches=1, member_shares=())
+                one = cost.fusion_decision(base, one_kc, dev)
+                if gate and len(pairs) > 1 and one.net > d.net:
+                    plan.finisher = ([f for _, f in pairs], one.text)  # type: ignore[misc]
                 return plan, "", undo
         else:
             why = d.text
     undo()
     return None, f"node form: {why}", none
+
+
+def _plan_finisher(
+    scheduler: Scheduler, finalizes: list[SchedulerNode], price: str
+) -> tuple[list[BaseSchedulerNode], Plan] | None:
+    """The node form's finalizes as ONE kernel: second stages over partials
+    of one shape (`[parts, cols]`), each in the kernel the regular fuser left
+    it in (alone, or with the consumers Inductor fused into it); they share
+    no buffer, so no fuser pairs them. Planned together as a plain fuse.
+    None, said in the log, keeps a kernel per finalize: so does a finalize a
+    later pair took. Called once the post pass has no pair left, so every
+    pair met the kernel per finalize; the arbiter's attempts (which time
+    each finalize's own kernel) do not come here, nor does a lone finalize."""
+    by = scheduler.name_to_fused_node
+    kernels = list(OrderedSet(by[f.get_name()] for f in finalizes))
+    pairs = [(a, b) for a in kernels for b in kernels if a is not b]
+    why = ""
+    if len(kernels) < 2:
+        why = "one kernel already"
+    elif bad := [w for k in kernels if (w := _ineligible(scheduler, k))]:
+        why = bad[0]
+    elif any(isinstance(k, ScheduleTreeFusedNode) for k in kernels):
+        why = "a finalize is in a kernel the planner took"
+    elif len(OrderedSet(k.group for k in kernels)) != 1:
+        why = f"groups differ: {[k.group for k in kernels]}"
+    elif len(OrderedSet(scheduler.get_node_stream(k) for k in kernels)) != 1:
+        why = "stream"
+    elif len(OrderedSet(scheduler.node_to_mempool.get(k) for k in kernels)) != 1:
+        why = "mempool"
+    elif any(scheduler.will_fusion_create_cycle(a, b) for a, b in pairs):
+        why = "cycle"
+    elif any(_has_intermediate(scheduler, a, b, OrderedSet()) for a, b in pairs):
+        why = "intermediate"
+    plan = None
+    if not why:
+        members = [s for k in kernels for s in k.get_nodes()]
+        plan, why = plan_or_decline(scheduler, members)
+    if plan is None:
+        names = [k.get_name() for k in kernels]
+        log.debug("schedule_tree: finisher %s: a kernel each: %s", names, why)
+        return None
+    plan.estimate = f"the node form's finisher: {price}"
+    plan.is_finisher = True
+    return kernels, plan
 
 
 # ---------------------------------------------------------------- the arbiter (MIXORDER_FP_PLAN.md 4b')
@@ -5824,6 +5884,8 @@ def _fuse_post_pass(
     # Inductor's mix-order node -> each partner tried with it and the tree
     # forms of that pair the decision said yes to
     stock_pairs: dict[BaseSchedulerNode, list[tuple[str, int]]] = {}
+    # the taken node forms' `Plan.finisher`, planned after the pairs
+    finishers: list[tuple[list[SchedulerNode], str]] = []
     st = _arbiter_state()
 
     fused_any = False
@@ -5939,10 +6001,26 @@ def _fuse_post_pass(
                 scheduler.node_to_stream[node3] = scheduler.get_node_stream(a)
                 scheduler.node_to_mempool[node3] = scheduler.node_to_mempool.get(a)
                 nodes.insert(i, node3)
+                if plan.finisher is not None:
+                    finishers.append(plan.finisher)
                 fused_any = changed = True
                 break
             if changed:
                 break
+    for finalizes_of, price in finishers:
+        made = _plan_finisher(scheduler, finalizes_of, price)
+        if made is None:
+            continue
+        # the final sort places it
+        ks, fplan = made
+        ms = [s for k in ks for s in k.get_nodes()]
+        node4 = ScheduleTreeFusedNode(scheduler, ms, [], fplan)
+        log.debug("schedule_tree: finisher %s: %s", node4.get_name(), fplan.estimate)
+        nodes = [n for n in nodes if all(n is not k for k in ks)]
+        scheduler.name_to_fused_node.update({s.get_name(): node4 for s in ms})
+        scheduler.node_to_stream[node4] = scheduler.get_node_stream(ks[0])
+        scheduler.node_to_mempool[node4] = scheduler.node_to_mempool.get(ks[0])
+        nodes.append(node4)
     # a mix-order node no pair replaced ships as Inductor made it
     for n, tries in stock_pairs.items():
         if n in nodes:
@@ -6195,9 +6273,11 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         record_disposition("codegen", snodes[0].get_name(), "; ".join(said))
     if config.triton.schedule_tree_shadow_log:
         plan.planned_text = text_hash(node.plan.src)
+    plan.is_finisher = node.plan.is_finisher
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
-    _emit(snodes, plan, backend, "tree_fused", idempotent=same)
+    status = "tree_finisher" if plan.is_finisher else "tree_fused"
+    _emit(snodes, plan, backend, status, idempotent=same)
 
 
 # Provisional (st-astra/INHERITED.md): the bound the walk was timed against the

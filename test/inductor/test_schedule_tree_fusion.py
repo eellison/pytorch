@@ -11798,7 +11798,7 @@ class TestScheduleTreeFusion(TestCase):
         soft = tuple(g for g in cost.GUARDS if g != "latency")
         with unittest.mock.patch.object(cost, "GUARDS", soft):
             names, rec, code = run({"ST_WRAPPER_FINALIZE": "0"})
-        self.assertEqual(len(names), 4, names)
+        self.assertEqual(len(names), 3, names)
         self.assertIn("finalize {'chunk': 'node'}", rec.tree)
         self.assertIn("2 finalize kernels", rec.estimate)
         self.assertEqual(
@@ -11813,6 +11813,31 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertNotIn("ws_ptr", code)
         self.assertNotIn(".sum(dim=0)", code)
+        # the finisher: dw's and db's finalizes share no buffer (Inductor
+        # leaves a kernel each). The node form is priced with one finalize
+        # launch too and the lower price is taken: one kernel over both
+        # partials (32768 x 768 fp32 on H100: 16.0 us against 2 x 9.8),
+        # planned once the pairs are done. Controls: the finisher does not
+        # plan, or its price is the dearer: a kernel per finalize
+        finisher = [r for r in fusion.shadow_log if r.status == "tree_finisher"]
+        self.assertEqual(len(finisher), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("the node form's finisher: saved ", finisher[0].estimate)
+        self.assertRegex(code, r"\.run\((buf\d+, ){4}768, 512, ")
+        decide = cost.fusion_decision
+
+        def dearer(base, cand, dev):
+            d = decide(base, cand, dev)
+            if cand.finalize_launches != 1:
+                return d
+            return dataclasses.replace(d, added=d.added + 2**30)
+
+        unplanned = mock.patch.object(fusion, "_plan_finisher", lambda *a: None)
+        for control in (unplanned, mock.patch.object(cost, "fusion_decision", dearer)):
+            with unittest.mock.patch.object(cost, "GUARDS", soft), control:
+                names, rec, code = run({"ST_WRAPPER_FINALIZE": "0"})
+            self.assertEqual(len(names), 4, names)
+            statuses = [r.status for r in fusion.shadow_log]
+            self.assertNotIn("tree_finisher", statuses)
         with unittest.mock.patch.object(cost, "GUARDS", soft):
             names, _, code = run({"ST_WRAPPER_FINALIZE": "1"}, takes=0)
         self.assertNotIn("ws_ptr", code)
@@ -14634,7 +14659,7 @@ class TestScheduleTreeFusion(TestCase):
 
         return self._mix_order_node_arms(f, step, forced_decline)
 
-    def _assert_mix_order_node_opened(self, arms, rows):
+    def _assert_mix_order_node_opened(self, arms, rows, saved=1):
         new, old = arms[True], arms[False]
         h = f"empty_strided_cuda(({rows}, 256), (256, 1), torch.float32)"
         self.assertIn(h, old.code)
@@ -14644,7 +14669,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(new.fused[0].nodes), 7)
         self.assertIn("sides", new.fused[0].estimate)
         self.assertIn(" in 2 kernels [", new.fused[0].estimate)
-        self.assertEqual(new.kernels, old.kernels - 1)
+        self.assertEqual(new.kernels, old.kernels - saved)
         kinds = [r["disposition"] for r in new.recs]
         self.assertNotIn("skipped", kinds)
         self.assertNotIn("baseline preserved", kinds)
@@ -14670,7 +14695,8 @@ class TestScheduleTreeFusion(TestCase):
 
         with mock.patch.object(fusion, "stock_mix_order_chunk", spy):
             arms = self._swish_norm_backward(32768)
-        self._assert_mix_order_node_opened(arms, 32768)
+        # h's kernel, and the node form's two finalizes are one finisher kernel
+        self._assert_mix_order_node_opened(arms, 32768, saved=2)
         opened = [c for *sides, c in chunks if "FusedMixOrderReductions" in sides]
         self.assertTrue(opened)
         self.assertEqual(set(opened), {None})
