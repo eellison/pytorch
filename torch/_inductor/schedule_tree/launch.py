@@ -5,9 +5,10 @@ no heuristic wrapper of Inductor's runtime runs on it. It goes to
 `cached_autotune` as declared, and the first launch checks that the config
 the autotuner settled on is one of the declared, or one a named tuning
 operation made of a declared one (st-astra/INHERITED.md lists them); the
-runtime's occupancy scaling of the reduce block is not one of them. With
-config.triton.schedule_tree_spill_adjust the post-compile step also runs the
-spill adjust (adjust.py) on a list whose compiled readings all spill."""
+runtime's occupancy scaling of the reduce block is not one of them. The
+post-compile step runs the spill adjust (adjust.py) on a list whose compiled
+readings all spill, unless config.triton.schedule_tree_spill_adjust is off
+(the emitter then writes adjust.META_KEY False into the kernel's meta)."""
 
 from __future__ import annotations
 
@@ -79,7 +80,7 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
         if entry == launched and config.num_stages in (stages, 1):
             return "declared" if config.num_stages == stages else "stages"
     hit = (tuner.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
-    if hit and meta.get(adjust.META_KEY):
+    if hit and meta.get(adjust.META_KEY, True):
         # the survivor an earlier process cached: a move of a declared entry
         persistent = tuner.heuristic_type == th.HeuristicType.PERSISTENT_REDUCTION
         floors, kept = th._block_minimums(meta), (*config.kwargs, *CONFIG_ATTRS)
@@ -112,7 +113,7 @@ class TreeAutotuner(th.CachingAutotuner):
         # does not reach; the adjust's survivor is kept there all the same
         meta, name = self.inductor_meta, self.filename
         owned = self.looked_up or any(meta.get(k) for k in SEARCHED)
-        if meta.get(adjust.META_KEY) and not owned and not self.save_cache_hook:
+        if meta.get(adjust.META_KEY, True) and not owned and not self.save_cache_hook:
             cached = th.check_autotune_cache(self.configs, name, meta, True)
             self.configs, cache, info = cached
             self.autotune_cache_info = info
@@ -139,7 +140,7 @@ class TreeAutotuner(th.CachingAutotuner):
         hit = (self.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
         keyed = any(k in e for e in self.declared for k in adjust.TEXT_KEYS)
         return bool(
-            meta.get(adjust.META_KEY)
+            meta.get(adjust.META_KEY, True)
             and (self.heuristic_type != th.HeuristicType.POINTWISE or keyed)
             and not (hit or self.looked_up or self._plugins or self.triton_interpret)
             and not any(meta.get(k) for k in SEARCHED)

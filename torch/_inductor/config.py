@@ -2528,10 +2528,10 @@ class triton:
     schedule_tree_invariants: bool = True
     # The post-compile spill adjust (schedule_tree.adjust): a tree kernel
     # none of whose launch configs compiles at or under the spill line
-    # compiles at most two replacements named by a fixed move table and
-    # launches the first that does (else the fewest spills).
+    # compiles at most two cells named by a fixed move table; the tuner times
+    # them beside the entry (else the fewest spills launches).
     schedule_tree_spill_adjust: bool = (
-        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_SPILL_ADJUST", "0") == "1"
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_SPILL_ADJUST", "1") == "1"
     )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing

@@ -8230,7 +8230,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertFalse(kept({**meta, "deterministic": True}, cfgs), cfgs)
 
     def test_spill_adjust_replaces_a_list_whose_readings_all_spill(self):
-        # switch on and every listed config of a looped kernel reading 40
+        # by default every listed config of a looped kernel reading 40
         # spills at the ceiling (set on the launchers, so the tuner's own
         # spill line reads it too): the adjust compiles moves of the first
         # entry, the cell under the line launches with origin "adjust" and
@@ -8244,7 +8244,7 @@ class TestScheduleTreeFusion(TestCase):
 
         origin, read = launch.launch_origin, launch.reading
         real, lists = launch.TreeAutotuner._spill_adjust, triton_emit.launch_configs
-        states, timed = [], []
+        states, timed, metas = [], [], []
 
         def launched(fn, args, spills=40, entries=None, regs=255, **extra):
             seen, listed = [], []
@@ -8257,6 +8257,7 @@ class TestScheduleTreeFusion(TestCase):
                 config = launch.entry_of(tuner.launchers[0].config)
                 seen.append((origin(tuner, declared), tuner.adjust_rows, config))
                 states.append(tuner.autotune_cache_info["autotune_cache_state"])
+                metas.append(tuner.inductor_meta.get(adjust.META_KEY))
                 return seen[-1][0]
 
             def adjusted(tuner):
@@ -8286,10 +8287,11 @@ class TestScheduleTreeFusion(TestCase):
             return only
 
         on = {"triton.schedule_tree_spill_adjust": True}
+        off = {"triton.schedule_tree_spill_adjust": False}
         looped = {"triton.persistent_reductions": False, "entries": 1}
         row = (torch.randn(4096, 1025, device=GPU_TYPE),)
         softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
-        how, rows, config = launched(softmax, row, **looped, **on)
+        how, rows, config = launched(softmax, row, **looped)
         self.assertEqual(how, "adjust", str(rows))
         self.assertEqual((rows[0]["move"], rows[0]["spills"]), ("entry", 40))
         [kept] = [r for r in rows if r["survivor"]]
@@ -8301,8 +8303,10 @@ class TestScheduleTreeFusion(TestCase):
 
         how, rows, config = launched(softmax, row, spills=16, **looped, **on)
         self.assertEqual((rows, how), ([], "declared"))
-        how, rows, config = launched(softmax, row, **looped)
+        how, rows, config = launched(softmax, row, **looped, **off)
         self.assertEqual((rows, how), (None, "declared"))
+        # on by default with no key in the meta; off writes the key
+        self.assertEqual((metas[0], metas[-1]), (None, False))
 
         rms = (
             torch.randn(32768, 768, device=GPU_TYPE),

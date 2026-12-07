@@ -915,8 +915,9 @@ class Adapter(TritonKernel):
         if self.inside_reduction:
             hint = self.features.get_reduction_hint(self.tiling_scores)
             hint = f"reduction_hint={hint},"
-        if config.triton.schedule_tree_spill_adjust:
-            inductor_meta[SPILL_ADJUST_KEY] = True
+        if not config.triton.schedule_tree_spill_adjust:
+            # written only when off: a default build's text carries no key
+            inductor_meta[SPILL_ADJUST_KEY] = False
         return f"""
             from torch._inductor.schedule_tree import launch as tree_launch
             @tree_launch.{heuristic}(
