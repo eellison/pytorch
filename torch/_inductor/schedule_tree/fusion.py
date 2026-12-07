@@ -1531,10 +1531,10 @@ def _held_candidates(
     grown to about a wave of programs), then the suffix holds behind it for
     the members whose tile the realizer refuses. Candidates are structural
     guesses: Kernel and the realization decide their legality; the hook
-    ranks them, and the tile wins a tie (it is proposed first)."""
+    ranks them, and the tile wins a tie (it is proposed first). The members
+    are the ones `propose` unified."""
     out: list[dict[tuple[str, int], int]] = []
     sv = V.graph.sizevars
-    Kernel(members)  # unify, so atoms are comparable across members
     # a kernel drawing random values (in any member: Inductor realizes a
     # rand_like as its own node beside the cast that reads it) keeps the
     # layout the stream is drawn on: Inductor's four-per-round draw (rand4x)
