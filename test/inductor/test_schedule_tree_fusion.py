@@ -5244,7 +5244,7 @@ class TestScheduleTreeFusion(TestCase):
         def lanes(members):
             cands = [c for c in propose(members) if c.kind == "grid_reduce"]
             cands = [c for c in cands if c.split is None and c.chunked is None]
-            return [dataclasses.replace(c, x_kept=x_kept) for c in cands]
+            return [c for c in cands if c.x_kept == x_kept]
 
         def listed(real, *a):
             own, theirs, emitted = lists(real, *a)
@@ -5433,11 +5433,11 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(len(walked), form == "loop", rec.moves)
 
     @parametrize("row", ["rms", "var"])
-    def test_grid_reduced_x_kept_is_a_measured_form(self, row):
+    def test_grid_reduced_x_kept_is_a_second_form(self, row):
         # x kept is a second form of a chunkless grid_reduce candidate, not
-        # the realization's rule: proposed only for the arbiter's measurement,
-        # beside the default form (no x: a program is one row), and declined
-        # where the default form keeps x itself
+        # the realization's rule: proposed beside the default form (no x: a
+        # program is one row) with or without the arbiter, and declined where
+        # the default form keeps x itself
         fn, args = self._lanes_row(row)
         realize, propose = fusion.realize_or_decline, fusion.propose
         seen, scored = [], []
@@ -5470,8 +5470,7 @@ class TestScheduleTreeFusion(TestCase):
             return codes[0]
 
         run(False)
-        self.assertTrue(seen)
-        self.assertEqual([n for n, kept, _, _ in seen if kept], [])
+        self.assertTrue([n for n, kept, ok, _ in seen if kept and ok])
         run(True)
         (ranked,) = scored
         kept = [n for n, x, ok, _ in seen if x and ok]

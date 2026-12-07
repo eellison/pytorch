@@ -1377,8 +1377,8 @@ class Candidate:
     # PARTITION_PROPOSER): None, the members whole
     partition: dict[str, dict[Any, Partition]] | None = None
     # the realization keeps x on the single grid atom the group is reduced
-    # across (Kernel.x_kept); proposed beside the default form for the
-    # arbiter's measurement only
+    # across (Kernel.x_kept); proposed beside the default form and ranked
+    # by the price like any other form
     x_kept: bool = False
     # the realization walks the tree's small padded tile levels in steps
     # (Kernel.atom_loop): a second form of the same tree
@@ -1463,6 +1463,14 @@ def propose(members: list[Member]) -> list[Candidate]:
                     )
                 out.append(cand)
     out += _lane_candidates(members)
+    # the x-kept form beside each chunkless grid_reduce candidate: the
+    # reduced side's own kernel as Inductor emits it (its text, its X block
+    # list) with the partials stored per lane
+    out += [
+        dataclasses.replace(c, x_kept=True)
+        for c in out
+        if c.kind == "grid_reduce" and c.chunked is None
+    ]
     out += [Candidate("held", held=h) for h in _held_candidates(members)]
     return out
 
@@ -4471,16 +4479,7 @@ def fuse_candidates(
     proposals.append((None, members))
     arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
     for part, ms in proposals:
-        cands = propose(ms)
-        if arbiter_on:
-            # the x-kept form beside each chunkless grid_reduce candidate: a
-            # form the measurement picks; the estimate alone never ships it
-            cands += [
-                dataclasses.replace(c, x_kept=True)
-                for c in cands
-                if c.kind == "grid_reduce" and c.chunked is None and not c.x_kept
-            ]
-        for cand in cands:
+        for cand in propose(ms):
             cand = dataclasses.replace(cand, partition=part)
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
