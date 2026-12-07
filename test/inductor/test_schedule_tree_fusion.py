@@ -6816,6 +6816,44 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(o.float(), r.float(), rtol=0, atol=atol)
         self._close(out, fn(*args), dict(rtol=2e-2, atol=0.1))  # eager: bf16 ops
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_masked_gathered_load_lanes_under_two_reduction_dims(self):
+        # one cat arm gathers a table through a per-row index, so the gathered
+        # address is the index temporary alone and TritonKernel keeps the load
+        # invariant along both reduction dims: its masks are the ones the
+        # temporary carries (xmask from the index load along the per-program
+        # grid dim, and the cat predicate), not the mask of the reduction dim
+        # the predicate spans. The price declines this fuse, hence the bypass
+        B, L, D, V = 37, 9, 48, 301
+
+        def fn(tab, idx, y):
+            t = torch.cat([tab[idx][:, None, None].expand(B, 3, D), y], 1)
+            s = t.sum(-1)
+            return s, s.sum(-1)
+
+        args = (
+            torch.randn(V, device=GPU_TYPE),
+            torch.randint(0, V, (B,), device=GPU_TYPE),
+            torch.randn(B, L, D, device=GPU_TYPE),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.nodes, str(r.why)) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        gathered = re.findall(
+            r"tl\.load\(in_ptr0 \+ \(tl\.broadcast_to\(\w+, \[1, R0_BLOCK\]\)\), (.+?), eviction_policy",
+            src,
+        )
+        self.assertEqual(len(gathered), 1, src)
+        self.assertRegex(gathered[0], r"^(xmask & \w+|\w+ & xmask)$")
+        self.assertNotIn("r0_mask", gathered[0])
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
+        self._close(out, fn(*args), dict(rtol=1e-4, atol=1e-3))
+
     # ---- the hook: named terms per candidate (MIXORDER_FP_PLAN.md section 3);
     # every constant has a negative control that flips a known decision
 

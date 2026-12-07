@@ -718,7 +718,7 @@ class _Recorder(DefaultHandler):
             defined = (None, None, defined_here[-1][2])
         if defined is None:
             buf = lw.param(name, "in")
-            dims = self.index_dims(index)
+            dims = lanes = self.index_dims(index)
             if self.pred is not None and not index.is_number:
                 # TritonKernel.indexing's need_dense: under a load mask an index
                 # whose own symbols (a gathered value's symbol is not one) do
@@ -738,10 +738,13 @@ class _Recorder(DefaultHandler):
                     if not lw.is_loop(d) or d in open_loops
                 ]
                 direct = lw.prog.index_dims(index, indirect=False)
-                if any(d not in direct for d in active) and not self.invariant(dims):
-                    dims = active
+                if any(d not in direct for d in active):
+                    if self.invariant(dims):
+                        lanes = lw.lanes_of(index)
+                    else:
+                        dims = lanes = active
             # the range-tree masks only: the predicate is the region's
-            mask = self.mask_for(dims)
+            mask = self.mask_for(lanes)
             span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
             region, before = self.anchor(index, span)
 
@@ -761,7 +764,7 @@ class _Recorder(DefaultHandler):
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
-                return lw.define(out, span, buf.dtype, region)
+                return lw.define(out, span, buf.dtype, region, lw.span_of(mask))
 
             # keyed on the canonical address, mask and the spelled `other` (a
             # where-path body's default-other load hits an earlier direct-path
@@ -1686,6 +1689,9 @@ class Lowering:
         self.defs: dict[str, list[tuple[Any, sympy.Expr, Region]]] = {}
         self.region_of: dict[Any, Region] = {}  # Value -> region defining it
         self.span: dict[Any, OrderedSet[Dim]] = {}  # dims a Value varies along
+        # dims whose range-tree masks a Value carries (TritonKernel's
+        # mask_vars): a load's own mask, an op's operands' lanes
+        self.lanes: dict[Any, OrderedSet[Dim]] = {}
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
         # index expressions and constants by Value, for a partition's
         # predicate folding (only a partitioned member's replays read it)
@@ -1731,11 +1737,18 @@ class Lowering:
         self.looped = real.looped
 
     def define(
-        self, v: Value, span: OrderedSet[Dim], dtype: Any, region: Region
+        self,
+        v: Value,
+        span: OrderedSet[Dim],
+        dtype: Any,
+        region: Region,
+        lanes: OrderedSet[Dim] | None = None,
     ) -> Value:
         """Type a Value: the dims it varies along (`span`, scalar grid dims
-        included), its tile axes (`dims`), dtype and defining region."""
+        included), its tile axes (`dims`), dtype, defining region, and the
+        dims whose masks it carries (`lanes`, its span unless given)."""
         self.span[v] = span
+        self.lanes[v] = span if lanes is None else lanes
         v.dims, v.dtype = self.ordered(span), dtype
         self.region_of[v] = region
         return v
@@ -1745,6 +1758,20 @@ class Lowering:
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
+
+    def lanes_of(self, index: sympy.Expr) -> list[Dim]:
+        """TritonKernel.indexing's masks of an address it does not broadcast:
+        the range trees of its own index symbols and the masks the values it
+        gathers through carry (a gathered index loaded under a predicate
+        spans the predicate's dims as data and carries none of their masks;
+        one loaded along a per-program grid dim carries that dim's mask and
+        has no tile axis for it), in program dim order."""
+        lanes = OrderedSet(self.prog.index_dims(index, indirect=False))
+        for sym in index.free_symbols:
+            v = self.prog.indirect.get(sym)
+            if v is not None:
+                lanes |= self.lanes[v]
+        return [d for d in self.prog.dims if d in lanes]
 
     def ordered(self, span: OrderedSet[Dim]) -> tuple[Dim, ...]:
         """A span as a Value's dims: the tile axes it varies along, in program
@@ -1807,12 +1834,16 @@ class Lowering:
         if key is not None:
             self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
         span: OrderedSet[Dim] = OrderedSet()
+        lanes: OrderedSet[Dim] = OrderedSet()
         for a in args:
             if isinstance(a, sympy.Expr):
                 span |= OrderedSet(self.prog.index_dims(a))
+                lanes |= OrderedSet(self.lanes_of(a))
             else:
                 span |= self.span_of(a)
-        return self.define(out, span, self.op_dtype(name, args, kwargs or {}), region)
+                lanes |= self.lanes.get(a, OrderedSet())
+        dtype = self.op_dtype(name, args, kwargs or {})
+        return self.define(out, span, dtype, region, lanes)
 
     def op_dtype(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
         """The op's result dtype by Inductor's propagation rules; the IR's
