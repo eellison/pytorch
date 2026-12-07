@@ -5328,8 +5328,8 @@ class TestScheduleTreeFusion(TestCase):
         # are 1.5x to 2.2x slower on mean_sum_60b7c9e320b2 there). It is not
         # the generator's: default_list appends Inductor's persistent-reduction
         # pick for these hints after the primary and its warps variant, so it
-        # is third; the register-full entries at one and two warps follow it
-        # (short_list). It has to survive the floors, the pin filter and the
+        # is third; the generator's entries at one warp follow it
+        # (config_lists). It has to survive the floors, the pin filter and the
         # dedup, nothing may freeze the kernel to another entry, the default
         # autotune has to time it, and what launches is the fastest timed
         fn, args = self._lanes_row(row)
@@ -5340,9 +5340,7 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
         emitted = self._lanes_list(codes[0])
         self.assertEqual(emitted[2], {"XBLOCK": 2, "num_warps": 1, "num_stages": 1})
-        full = [(4, 1), (8, 2)]
-        tail = [{**emitted[0], "XBLOCK": x, "num_warps": w} for x, w in full]
-        self.assertEqual(emitted[3:], tail)
+        self.assertEqual(emitted[3:], [{**emitted[0], "num_warps": 1}])
         self.assertNotIn("frozen_config", codes[0])
         self.assertEqual([c for c, _, _ in seen["timed"]], emitted)
         self.assertEqual(seen["launched"], min(seen["timed"], key=lambda e: e[1])[0])
@@ -8335,12 +8333,13 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertEqual(again, ("adjust", None, config))
                 self.assertEqual(states[-2:], ["miss", "hit"])
 
-    def test_persistent_list_is_the_short_list(self):
-        # outside max_autotune a persistent kernel launches `short_list` of
-        # `default_list` and a looped one `looped_list`; under the switch
-        # (l1) a persistent kernel's list is `default_list` plus each of the
-        # generator's entries again at one warp, and (step_a) a looped
-        # kernel's is `default_list` too. The list is what launches
+    def test_persistent_list_holds_each_planner_entry_at_one_warp(self):
+        # warps are an axis of their own on a persistent kernel: outside
+        # max_autotune its list is `default_list` plus each of the generator's
+        # entries again at one warp, and a looped kernel's is `looped_list`.
+        # Under the switch a persistent kernel launches `short_list` of
+        # `default_list` (short) and a looped one `default_list` (step_a).
+        # The list is what launches
         from torch._inductor.schedule_tree import triton_emit
 
         lists, made = triton_emit.launch_configs, triton_emit.config_lists
@@ -8372,7 +8371,7 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 512, device=GPU_TYPE)
         y = torch.randn(8192, 24, device=GPU_TYPE)
         patch = {"triton.schedule_tree_mode": "take_all", "force_disable_caches": True}
-        for rule in ("", "l1", "step_a"):
+        for rule in ("", "short", "step_a"):
             seen.clear()
             shorts.clear()
             sizes.clear()
@@ -8391,7 +8390,7 @@ class TestScheduleTreeFusion(TestCase):
             for kind, own, theirs, emitted, out in seen:
                 want = triton_emit.default_list(own, theirs)
                 n = len(want)
-                if kind == "persistent_reduction" and not rule:
+                if kind == "persistent_reduction" and rule == "short":
                     base, _, want = next(s for s in shorts if s[2] == emitted)
                     self.assertEqual(base, triton_emit.default_list(own, theirs))
                     keys = [{**c, "num_stages": 1} for c in base]
@@ -8409,11 +8408,11 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertEqual(emitted, want)
                 self.assertEqual(out, emitted)
             # the rule reads the emitted kernel's own size_hints
-            self.assertEqual(bool(sizes), not rule)
+            self.assertEqual(bool(sizes), rule == "short")
             for size_hints, hints in sizes:
                 self.assertEqual(size_hints, hints)
-            self.assertEqual(full > 0, not rule)
-            self.assertEqual(added > 0, bool(rule))
+            self.assertEqual(full > 0, rule == "short")
+            self.assertEqual(added > 0, rule != "short")
             self.assertEqual(looped > 0, rule != "step_a")
 
     def test_a_guard_refuses_a_cell_not_the_kernel(self):
@@ -8429,7 +8428,7 @@ class TestScheduleTreeFusion(TestCase):
             return (x * 3).sum(dim=1), (x + 1).sum(dim=1)
 
         args = (torch.randn(4096, 512, device=GPU_TYPE),)
-        stock, priced = cost.guards, []
+        priced = []
         real_costs = cost.kernel_costs
 
         def kernel_costs(*a):
@@ -8438,7 +8437,7 @@ class TestScheduleTreeFusion(TestCase):
 
         def lists(refuse):
             def guards(k, dev):
-                return ["refused"] if refuse(k.config) else stock(k, dev)
+                return ["refused"] if refuse(k.config) else []
 
             torch._dynamo.reset()
             fusion.shadow_log.clear()

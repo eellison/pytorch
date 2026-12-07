@@ -324,12 +324,12 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune, then on a persistent kernel each of
-    the generator's entries again at one warp; otherwise `short_list` of
-    `default_list` on a persistent kernel and `looped_list` on a looped one.
-    ST_LIST_RULE is a probe switch: `l1` emits a persistent kernel's list as
-    under max_autotune's tail (`default_list` plus the one-warp entries),
-    `step_a` also puts looped kernels back on `default_list`.
+    list is the union under max_autotune; otherwise `default_list` on a
+    persistent kernel and `looped_list` on a looped one. On a persistent
+    kernel each of the generator's entries follows again at one warp.
+    ST_LIST_RULE is a probe switch: `short` emits a persistent kernel's list
+    as `short_list` of `default_list`, `step_a` puts looped kernels back on
+    `default_list`.
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
@@ -350,7 +350,7 @@ def config_lists(
     own = pinned(floored_candidates(plan))
     full_list = plan.configs is None or plan.configs.max_autotune
     rule = os.environ.get("ST_LIST_RULE")
-    short = not full_list and plan.persistent and rule not in ("l1", "step_a")
+    short = not full_list and plan.persistent and rule == "short"
     sv = V.graph.sizevars
     hints = {
         d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
@@ -417,7 +417,7 @@ def config_lists(
 def short_list(
     out: list[dict[str, int]], hints: dict[str, int], inp: ConfigInputs
 ) -> list[dict[str, int]]:
-    """The list a persistent kernel is launched with outside max_autotune:
+    """A persistent kernel's list under ST_LIST_RULE=short:
     `out`'s first three block and warps settings, then the first entry's
     blocks at the register-full X block at one warp and at two. Register-full:
     the largest power-of-two X block, from the X floor up to the x hint, whose
