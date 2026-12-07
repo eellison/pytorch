@@ -236,6 +236,15 @@ def layer_norm_fwd_bwd(rows, cols, dtype, dynamic=False):
     return fwd_bwd
 
 
+def layer_norm_grads(f, rows, cols):
+    """The gradients of `f` (a layernorm forward, eager or compiled) at `rows`."""
+    g = torch.Generator(device=GPU_TYPE).manual_seed(rows)
+    randn = lambda *shape: torch.randn(*shape, device=GPU_TYPE, generator=g)  # noqa: E731
+    x, w, b, dy = randn(rows, cols), randn(cols), randn(cols), randn(rows, cols)
+    leaves = [t.requires_grad_() for t in (x, w, b)]
+    return torch.autograd.grad(f(*leaves), leaves, dy)
+
+
 def layer_norm_rows_fwd_bwd(shape, cols, consumer, dynamic=()):
     """LayerNorm forward + backward over rows `shape` (several row dims that
     do not merge, CHUNKED_ROWS.md). `consumer="scale"`: the output is
@@ -10806,6 +10815,28 @@ class TestScheduleTreeFusion(TestCase):
         self._chunked_against_planner(
             lambda: layer_norm_fwd_bwd(rows, cols, dtype, dynamic), mode=mode
         )
+
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.mix_order_reduction": False})
+    def test_one_pass_dynamic_rows_under_the_partial_rows(self):
+        # the tree's one-pass kernel with dynamic rows: the partial-row count
+        # is the runtime ceil(rows / chunk) in the wrapper, so every program
+        # has a row and stores its partial row; no partial row is read
+        # unwritten when the rows fall under the 512 partial rows of the
+        # compile (8192 rows), under one chunk, or off the chunk
+        fwd = lambda x, w, b: F.layer_norm(x, (768,), w, b, 1e-5)  # noqa: E731
+        sizes = (8192, 5000, 513, 100, 17, 15, 2)
+        run = lambda cfn: [layer_norm_grads(cfn, rows, 768) for rows in sizes]  # noqa: E731
+        outs, codes = run_and_get_code(run, torch.compile(fwd, dynamic=True))
+        bwd = [c for c in codes if "native_layer_norm_backward" in c]
+        self.assertTrue(bwd)
+        for code in bwd:
+            kernel = mix_order_kernel([code])
+            self.assertIsNotNone(kernel)
+            self.assertIn("tree_launch", kernel)
+        for rows, out in zip(sizes, outs):
+            ref = layer_norm_grads(fwd, rows, 768)
+            self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
     def test_additive_leaves_inductor_mix_order_pair_on_inductor_codegen(self):
         # the default mode is pure: a FusedMixOrderReductions Inductor's own
