@@ -23,6 +23,7 @@ import contextlib
 import copy
 import dataclasses
 import logging
+import os
 from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
 import sympy
@@ -321,8 +322,10 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune and `default_list` otherwise, then
-    on a persistent kernel each of the generator's entries again at one warp.
+    list is the union under max_autotune; otherwise `default_list` on a
+    persistent kernel, then each of the generator's entries again at one
+    warp, and `looped_list` on a looped one (ST_LIST_RULE=step_a: the
+    control, `default_list` on both).
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
@@ -388,7 +391,8 @@ def config_lists(
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
     out = union
     if plan.configs is not None and not plan.configs.max_autotune:
-        out = default_list(own, theirs)
+        looped = not plan.persistent and os.environ.get("ST_LIST_RULE") != "step_a"
+        out = looped_list(own, theirs) if looped else default_list(own, theirs)
     if plan.persistent:
         # warps are an axis of their own on a persistent kernel: every
         # block setting the planner lists is offered again at one warp
@@ -450,6 +454,27 @@ def default_list(
             seen.add(key)
             out.append(c)
     return out
+
+
+def looped_list(
+    own: list[dict[str, int]], theirs: list[dict[str, int]]
+) -> list[dict[str, int]]:
+    """A looped kernel's autotune list without max_autotune: the generator's
+    entries, one per block and warps setting, then Inductor's picks not yet
+    listed, six in all. `default_list` keeps of the generator's entries only
+    one-field neighbours of the primary, and a looped kernel's best cell is
+    often a deeper cut of the reduction block at other warps (BB
+    sum_281f473c7326 on H100: R0_BLOCK 64 at 8 warps 55 us against 71 us at
+    the best entry `default_list` names; scored on the stored cells of the
+    core looped kernels in st-cfg2 agent_space/t07/looplist)."""
+    out: list[dict[str, int]] = []
+    seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
+    for c in own + theirs:
+        key = tuple(sorted((k, v) for k, v in c.items() if k != "num_stages"))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out[:6]
 
 
 def rides_inductor(real: Realization) -> bool:

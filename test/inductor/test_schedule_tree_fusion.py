@@ -7982,8 +7982,8 @@ class TestScheduleTreeFusion(TestCase):
     def test_persistent_list_holds_each_planner_entry_at_one_warp(self):
         # warps are an axis of their own on a persistent kernel: the list
         # `config_lists` emits is `default_list` plus each of the generator's
-        # entries again at one warp, and that list is what launches. Control:
-        # the looped kernels of the same compile gain nothing
+        # entries again at one warp, and that list is what launches. A looped
+        # kernel's is `looped_list`, and `default_list` under the switch
         from torch._inductor.schedule_tree import triton_emit
 
         lists, made = triton_emit.launch_configs, triton_emit.config_lists
@@ -8002,25 +8002,31 @@ class TestScheduleTreeFusion(TestCase):
 
         x = torch.randn(4096, 512, device=GPU_TYPE)
         patch = {"triton.schedule_tree_mode": "take_all", "force_disable_caches": True}
-        with (
-            inductor_config.patch(patch),
-            mock.patch.object(triton_emit, "config_lists", recorded),
-            mock.patch.object(triton_emit, "launch_configs", listed),
-        ):
-            torch.compile(lambda x: (x.sum(0), x.sum(1)))(x)
-        added = looped = 0
-        for kind, own, theirs, emitted, out in seen:
-            want = triton_emit.default_list(own, theirs)
-            n = len(want)
-            if kind == "persistent_reduction":
-                want += [{**c, "num_warps": 1} for c in own]
-                want = [c for i, c in enumerate(want) if c not in want[:i]]
-            self.assertEqual(emitted, want)
-            self.assertEqual(out, emitted)
-            added += len(out) - n
-            looped += kind == "reduction"
-        self.assertGreater(added, 0)
-        self.assertGreater(looped, 0)
+        for rule in ("", "step_a"):
+            seen.clear()
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch(patch),
+                mock.patch.dict(os.environ, {"ST_LIST_RULE": rule}),
+                mock.patch.object(triton_emit, "config_lists", recorded),
+                mock.patch.object(triton_emit, "launch_configs", listed),
+            ):
+                torch.compile(lambda x: (x.sum(0), x.sum(1)))(x)
+            added = looped = 0
+            for kind, own, theirs, emitted, out in seen:
+                want = triton_emit.default_list(own, theirs)
+                n = len(want)
+                if kind == "persistent_reduction":
+                    want += [{**c, "num_warps": 1} for c in own]
+                    want = [c for i, c in enumerate(want) if c not in want[:i]]
+                    added += len(want) - n
+                elif not rule:
+                    want = triton_emit.looped_list(own, theirs)
+                    looped += want != triton_emit.default_list(own, theirs)
+                self.assertEqual(emitted, want)
+                self.assertEqual(out, emitted)
+            self.assertGreater(added, 0)
+            self.assertEqual(looped > 0, not rule)
 
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and
@@ -15816,6 +15822,34 @@ class TestConfigLists(TestCase):
         theirs = [{"XBLOCK": 64, "R0_BLOCK": 8, "num_warps": 16, "num_stages": 1}]
         self.assertEqual(self._list([p], theirs), [p, *theirs])
         self.assertEqual(self._list([], [*theirs, dict(theirs[0])]), theirs)
+
+    def test_looped_list_holds_the_generators_entries(self):
+        # a looped kernel's list is the generator's entries, one per block and
+        # warps setting, then Inductor's, six in all: the deeper cut at fewer
+        # warps is listed, which `default_list` (one-field neighbours of the
+        # primary) leaves out
+        from torch._inductor.schedule_tree.triton_emit import looped_list
+
+        p = dict(R0_BLOCK=1024, XBLOCK=16, YBLOCK=1, num_warps=16, num_stages=1)
+        deep = {**p, "R0_BLOCK": 64, "num_warps": 8}
+        own = [
+            p,
+            {**p, "num_stages": 2},
+            {**p, "R0_BLOCK": 512},
+            {**p, "R0_BLOCK": 256},
+            deep,
+        ]
+        t = {"XBLOCK": 16, "num_stages": 1}
+        theirs = [
+            {**t, "R0_BLOCK": 32, "YBLOCK": 8, "num_warps": 8},
+            {**t, "R0_BLOCK": 64, "YBLOCK": 1, "num_warps": 8},
+            {**t, "R0_BLOCK": 4, "YBLOCK": 2, "num_warps": 2},
+            {**t, "R0_BLOCK": 16, "YBLOCK": 8, "num_warps": 8},
+        ]
+        want = [own[0], own[2], own[3], deep, theirs[0], theirs[2]]
+        self.assertEqual(looped_list(own, theirs), want)
+        self.assertNotIn(deep, self._list(own, theirs[:1]))
+        self.assertEqual(looped_list([], theirs), theirs)
 
     def test_block_pins_checked(self):
         from torch._inductor.schedule_tree.triton_emit import check_block_pins
