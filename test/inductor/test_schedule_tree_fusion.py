@@ -8574,13 +8574,17 @@ class TestScheduleTreeFusion(TestCase):
         # key: of a list the tuner would time none of, the first entry
         # launches, marked for an alternate text. Controls: a listed config
         # at the line, or the switch off, and the adjust compiles nothing
-        from torch._inductor.schedule_tree import adjust, launch, triton_emit
+        from torch._inductor.schedule_tree import adjust, cost, launch, triton_emit
 
         origin, read = launch.launch_origin, launch.reading
         real, lists = launch.TreeAutotuner._spill_adjust, triton_emit.launch_configs
-        states, timed, metas = [], [], []
+        states, timed, metas, tails, refuse = [], [], [], [], []
+        guards = cost.guards
 
-        def launched(fn, args, spills=40, entries=None, regs=255, **extra):
+        def guarded(k, dev):
+            return ["refused"] if k.config in refuse else guards(k, dev)
+
+        def launched(fn, args, spills=40, entries=None, regs=255, clean=0, **extra):
             seen, listed = [], []
 
             def cut(*a, **kw):
@@ -8591,11 +8595,15 @@ class TestScheduleTreeFusion(TestCase):
                 config = launch.entry_of(tuner.launchers[0].config)
                 seen.append((origin(tuner, declared), tuner.adjust_rows, config))
                 states.append(tuner.autotune_cache_info["autotune_cache_state"])
-                metas.append(tuner.inductor_meta.get(adjust.META_KEY))
+                meta = tuner.inductor_meta
+                metas.append(meta.get(adjust.META_KEY))
+                tails.append((declared[-1], meta.get(adjust.REFUSED_KEY)))
                 return seen[-1][0]
 
             def adjusted(tuner):
-                listed.extend(x.config for x in tuner.launchers)
+                # the last `clean` launchers keep their own compiled readings
+                faked_n = len(tuner.launchers) - clean
+                listed.extend(x.config for x in tuner.launchers[:faked_n])
                 rows = real(tuner)
                 timed.append([launch.entry_of(x.config) for x in tuner.launchers])
                 return rows
@@ -8614,6 +8622,7 @@ class TestScheduleTreeFusion(TestCase):
                 mock.patch.object(launch, "launch_origin", checked),
                 mock.patch.object(launch.TreeAutotuner, "_spill_adjust", adjusted),
                 mock.patch.object(launch, "reading", faked),
+                mock.patch.object(cost, "guards", guarded),
             ):
                 out = torch.compile(fn)(*args)
             self._close(out, fn(*args), dict(atol=1e-2, rtol=1e-2))
@@ -8641,6 +8650,20 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((rows, how), (None, "declared"))
         # on by default with no key in the meta; off writes the key
         self.assertEqual((metas[0], metas[-1]), (None, False))
+
+        # a clean second cell holds the adjust off when the guards pass it.
+        # Refused by a cost guard it is the list's tail (adjust.REFUSED_KEY),
+        # an estimate's refusal: still listed, but the adjust runs on the
+        # first cell as if the tail were not there
+        two = {"triton.persistent_reductions": False, "entries": 2, "clean": 1}
+        how, rows, config = launched(softmax, row, **two)
+        self.assertEqual((rows, how, tails[-1][1]), ([], "declared", None))
+        refuse.append(tails[-1][0])
+        how, rows, config = launched(softmax, row, **two)
+        refuse.clear()
+        self.assertEqual(tails[-1], (tails[-2][0], 1))
+        self.assertEqual((rows[0]["move"], rows[0]["listed"]), ("entry", False))
+        self.assertIn(tails[-1][0], timed[-1])
 
         rms = (
             torch.randn(32768, 768, device=GPU_TYPE),

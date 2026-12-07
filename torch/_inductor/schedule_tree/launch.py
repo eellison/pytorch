@@ -140,9 +140,12 @@ class TreeAutotuner(th.CachingAutotuner):
         # Triton's cache directory at the kernel's compile: with caches off a
         # temporary one, no longer the current one at the first launch
         self.compiled_in = triton_cache_dir(self.triton_meta.get("device", 0))
+        meta, name = self.inductor_meta, self.filename
+        # the cells a cost guard refuses: the tail of the list as declared
+        listed, tail = kwargs["configs"], meta.get(adjust.REFUSED_KEY, 0)
+        self.refused: list[Any] = listed[len(listed) - tail :]
         # stock keeps no autotune cache for a one-entry list its own scaling
         # does not reach; the adjust's survivor is kept there all the same
-        meta, name = self.inductor_meta, self.filename
         owned = self.looked_up or any(meta.get(k) for k in SEARCHED)
         if meta.get(adjust.META_KEY, True) and not owned and not self.save_cache_hook:
             cached = th.check_autotune_cache(self.configs, name, meta, True)
@@ -187,10 +190,14 @@ class TreeAutotuner(th.CachingAutotuner):
         under the line: at most adjust.ATTEMPTS compiles, listed after the
         first launcher and timed with it (adjust.listed: a cell leaves on its
         own compiled spills, and a list the tuner would time none of keeps its
-        fewest). Returns the record rows."""
+        fewest). A guard's refusal is an estimate: a clean cell of the refused
+        tail stays listed and does not hold the adjust off. Returns the record
+        rows."""
         persistent = self.heuristic_type == th.HeuristicType.PERSISTENT_REDUCTION
         line, cell = adjust.line(persistent), self._cell
-        if any(cell(x).spills <= line for x in self.launchers):
+        tail = [id(c) for c in self.refused]
+        passed = [x for x in self.launchers if id(x.config) not in tail]
+        if any(cell(x).spills <= line for x in passed or self.launchers):
             return []
         listed = [x.config for x in self.launchers]
         tried, cells, note = [listed[0]], [cell(self.launchers[0])], ""
