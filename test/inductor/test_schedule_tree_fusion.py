@@ -9001,12 +9001,13 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
         # and the device's table, its name included: a band fitted on an
         # H100's ledger is not a B200's where the B200 table copies H100's
-        # (all but the eager finalize, measured on both, and the datasheet's
-        # bandwidth)
+        # (all but the eager finalize and the L2 share of a re-read, measured
+        # on both, and the datasheet's bandwidth)
         own = dict(
             finalize_seconds=cost.H100.finalize_seconds,
             finalize_bandwidth=cost.H100.finalize_bandwidth,
             datasheet_bandwidth=cost.H100.datasheet_bandwidth,
+            l2_fraction=cost.H100.l2_fraction,
         )
         names = dict(name="H100", device="H100")
         copied = dataclasses.replace(cost.B200, **names, **own)
@@ -9047,6 +9048,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIs(tables.constants("H100"), cost.H100)
         self.assertIs(tables.constants("B200"), cost.B200)
         self.assertEqual(tables.SETS["B200"].source("bandwidth"), "BORROWED")
+        self.assertEqual(tables.SETS["B200"].source("l2_fraction"), "MICRO")
         self.assertEqual(tables.SETS["B200_MICRO"].source("bandwidth"), "MICRO")
         micro = tables.SETS["B200_MICRO"].k
         self.assertEqual(micro.device, "B200")
@@ -9130,6 +9132,14 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.reread_cost(k, dev), (64 * mb / dev.k.l2_reread, 1))
         dram = dataclasses.replace(k, reread_footprint=0.0)
         self.assertEqual(cost.reread_cost(dram, dev), (64 * mb, 3))
+        # the L2 share is the device's own: 64 MiB resident is past a B200's
+        # plateau (0.38 of 126 MiB) and inside H100's share of the same L2
+        b200 = cost.Device(148, 126 * mb, k=cost.B200)
+        wide = dataclasses.replace(k, programs=148, reread_footprint=64 * mb)
+        self.assertEqual(cost.reread_cost(wide, b200), (64 * mb, 3))
+        h100_share = dataclasses.replace(cost.B200, l2_fraction=cost.H100.l2_fraction)
+        borrowed = dataclasses.replace(b200, k=h100_share)
+        self.assertEqual(cost.reread_cost(wide, borrowed)[1], 1)
 
     def test_coalescing_reads_the_slot_divisor(self):
         # BB sum_30fd5c612a69 (dm_nfnet_f0: a cropped channels-last product

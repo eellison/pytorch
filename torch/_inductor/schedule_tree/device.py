@@ -193,8 +193,12 @@ H100 = DeviceConstants(
 # |residual| 5.5 us at p50, 14.2 at p90); every other field is H100's value
 _B200_FINALIZE = {"finalize_seconds": 12.5e-6, "finalize_bandwidth": 0.68e12}
 _B200_DATASHEET = {"datasheet_bandwidth": 7700 * 2**30}
+# the capacity of an in-kernel re-read is a share of the device's own L2:
+# l2_rate_bench.py on a B200 (126.5 MiB L2) holds its plateau to 48 MiB, where
+# H100's 40 / 60 would credit a working set of 84 MiB
+_B200_L2 = {"l2_fraction": 0.38}
 B200 = dataclasses.replace(
-    H100, name="B200", device="B200", **_B200_FINALIZE, **_B200_DATASHEET
+    H100, name="B200", device="B200", **_B200_FINALIZE, **_B200_DATASHEET, **_B200_L2
 )
 
 # the fields a B200 was measured for by H100's own scripts
@@ -208,7 +212,7 @@ _B200_MICRO = {
     "stream_round_seconds": 0.48e-6,
     "warp_outstanding_bytes": 768,
     "l2_reread": 4.35,
-    "l2_fraction": 0.38,
+    **_B200_L2,
 }
 B200_MICRO = dataclasses.replace(B200, name="B200_MICRO", **_B200_MICRO)
 
@@ -238,7 +242,11 @@ _FITTED = dict.fromkeys(
 )
 _DATASHEET = dict.fromkeys(("datasheet_bandwidth", "sector_bytes"), NOMINAL)
 _ISSUE = dict.fromkeys(("issue_lanes_per_sm", "issue_clock_hz"), NOMINAL)
-_B200_OWN = {**dict.fromkeys(_B200_FINALIZE, CORPUS), **_DATASHEET}
+_B200_OWN = {
+    **dict.fromkeys(_B200_FINALIZE, CORPUS),
+    **dict.fromkeys(_B200_L2, MICRO),
+    **_DATASHEET,
+}
 
 _SETS = (
     ConstantSet(H100, MICRO, {**_FITTED, **_ISSUE, **_DATASHEET}),
