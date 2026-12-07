@@ -7357,6 +7357,49 @@ class TestScheduleTreeFusion(TestCase):
         d = cost.fusion_decision([k], dataclasses.replace(k, issue=1e-6), dev)
         self.assertAlmostEqual(d.added, dev.bytes_of(1e-6) / (9 / 16), delta=1)
 
+    def test_cost_chunk_rung_launches_the_other_grid_dims_programs(self):
+        # a split kernel's chunk ladder (KernelCost.with_chunk) moves the
+        # chunked dim's program count only: an 8192 x 768 column sum split
+        # 16 launches 512 chunks x 12 programs along the row, and a rung
+        # priced as 512 programs alone pays the occupancy wave and the
+        # latency guard of a kernel that is not launched (the H100 core
+        # census priced bb:sum_42c6's 1536 programs as 8: 189 us for 6)
+        seen: dict = {"cands": [], "kernels": []}
+        decide, priced = cost.fusion_decision, cost.kernel_cost
+
+        def decided(base, cand, dev, *args, **kwargs):
+            seen["cands"].append(cand)
+            return decide(base, cand, dev, *args, **kwargs)
+
+        def kernel_cost(*args, **kwargs):
+            seen["kernels"].append(priced(*args, **kwargs))
+            return seen["kernels"][-1]
+
+        x = torch.randn(8192, 768, device=GPU_TYPE)
+        with (
+            inductor_config.patch({"force_disable_caches": True}),
+            mock.patch.object(cost, "fusion_decision", decided),
+            mock.patch.object(cost, "kernel_cost", kernel_cost),
+        ):
+            torch.compile(lambda x: (x * 2, x.sum(0)))(x)
+
+        # a rung is its realized kernel's cost at another chunk
+        def key(k):
+            return k.name, k.rows, tuple(sorted(k.config.items()))
+
+        whole = {key(k): k for k in seen["kernels"] if k.chunk and k.rows}
+        rungs = [c for c in seen["cands"] if c.chunk and c.rows and key(c) in whole]
+        self.assertGreater(len({c.chunk for c in rungs}), 1)
+        for c in rungs:
+            k = whole[key(c)]
+            across = k.programs // -(-k.rows // k.chunk)
+            self.assertGreater(across, 1)
+            self.assertEqual(c.programs, -(-c.rows // c.chunk) * across)
+        # one grid dim: the chunk count is the program count, as before
+        one = cost.KernelCost("k", {"x": (2**20, 1.0)}, {}, 8, rows=128, chunk=16)
+        self.assertEqual(one.with_chunk(32).programs, 4)
+        self.assertEqual(dataclasses.replace(one, chunk=0).with_chunk(32).programs, 4)
+
     def test_cost_live_components(self):
         # Astra #5: the fp32 values a reduction holds per element are its
         # accumulator's components: a welford's three, an argreduce's two,

@@ -284,7 +284,10 @@ class KernelCost:
         return self.realized_warps or max(1, min(8, self.realized_tile // 256))
 
     def with_chunk(self, k: int) -> KernelCost:
-        programs = max(1, -(-self.rows // k))
+        # only the chunked dim's count moves with the chunk: the programs
+        # along the kernel's other grid dims are launched at every rung
+        was = max(1, -(-self.rows // self.chunk)) if self.chunk else self.programs
+        programs = max(1, -(-self.rows // k)) * max(1, self.programs // was)
         return dataclasses.replace(self, programs=programs, chunk=k)
 
     def node_form(self) -> KernelCost:
