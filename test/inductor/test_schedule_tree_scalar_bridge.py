@@ -538,6 +538,62 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertLessEqual(m.st_shared, 16)
         self.assertEqual(m.hits(), [])
 
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_constant_stays_a_splat(self):
+        # a cat fused into the column sum over it (bb:sum_e936): its range
+        # masks compare the column index with constants. Triton does not fold
+        # .item() of a constant, so through the bridge no mask was provably
+        # constant along a thread's elements and the three loads went scalar
+        def fn(a, b, c):
+            y = torch.cat([a, b, c], 1)
+            return y, y.sum(0)
+
+        cache = tempfile.mkdtemp(prefix="st_const_splat_")
+        torch.manual_seed(0)
+        a, b, c = (torch.randn(4096, 256, device="cuda") for _ in range(3))
+        ref = fn(a, b, c)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        patch = {
+            "triton.schedule_tree_fusion": True,
+            "triton.schedule_tree_mode": "additive",
+            "triton.schedule_tree_shadow_log": True,
+        }
+        env = unittest.mock.patch.dict(os.environ, {"TRITON_CACHE_DIR": cache})
+        with env, config.patch(patch):
+            out, (code,) = run_and_get_code(torch.compile(fn), a, b, c)
+        log = [(s.status, s.moves) for s in fusion.shadow_log]
+        fused = [s for s in fusion.shadow_log if s.status == "tree_fused"]
+        self.assertEqual(len(fused), 1, log)
+        name = fused[0].kernel_name
+        self.assertIn(f"{name}.run(", code)
+        for o, r in zip(out, ref):
+            self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
+        src = code[code.find(f"def {name}(") :]
+        src = src[: src.find("''', device_str")]
+        const_re = r"^\s+(\w+) = tl\.full\(\[[1, ]*\], \d+, tl\.int64\)$"
+        consts = re.findall(const_re, src, re.MULTILINE)
+        self.assertGreaterEqual(len(consts), 2, src[:2000])
+        for var in consts:
+            self.assertNotIn(f"{var}.item()", src)
+        mask_re = rf"^\s+(\w+) = \w+ <=? (?:{'|'.join(consts)})$"
+        masks = re.findall(mask_re, src, re.MULTILINE)
+        loads = re.findall(r"tl\.load\(in_ptr\d+ \+ [^\n]*?\), ([^,\n]*),", src)
+        self.assertEqual(len(loads), 3, src[:2000])
+        self.assertTrue(set(loads[0].split(" & ")) & set(masks), loads)
+        from torch._inductor.codecache import PyCodeCache
+
+        launchers = triton_audit.launchers_of([PyCodeCache.load(code)])
+        self.assertIn(name, launchers)
+        path = triton_audit._artifact(cache, name, ".ptx", launchers[name][1])
+        self.assertIsNotNone(path, "no artifact of the winning compile")
+        with open(path) as f:
+            ptx = f.read()
+        loads = re.findall(r"ld\.global\S*", ptx)
+        self.assertTrue(loads)
+        for ld in loads:
+            self.assertRegex(ld, r"\.v[24]\.", loads)
+
 
 if __name__ == "__main__":
     run_tests()

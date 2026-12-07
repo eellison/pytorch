@@ -1764,7 +1764,11 @@ class Emitter:
             # it: a gathered store's or a bounds check's mask)
             self.val[s.out].mask_vars.discard(args[0])
             self.val[s.out].mask_vars.discard(str(args[0]))
-        self._scalarize(self.k.compute, s.out, self.val[s.out])
+        if s.name != "constant":
+            # a constant stays a splat: Triton does not fold .item() of one,
+            # so a mask compared against it is no longer provably constant
+            # along a thread's elements and the loads under it go scalar
+            self._scalarize(self.k.compute, s.out, self.val[s.out])
 
     def rand_tile(self, s: Op) -> tuple[str, str, bool, int] | None:
         """A random op's tile as (rows, lane, dense, lane_axis): rows and lane
