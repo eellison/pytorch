@@ -38,6 +38,7 @@ from ..runtime.hints import DeviceProperties
 from ..runtime.runtime_utils import next_power_of_2
 from ..scheduler import (
     BaseSchedulerNode,
+    FusedMixOrderReductions,
     FusedSchedulerNode,
     init_group_node,
     MixOrderReduction,
@@ -142,6 +143,8 @@ class Plan:
     # on a second text: how its call takes the first's arguments, the source
     # of a launch.Takes ("" where it takes them as they are)
     takes: str = ""
+    # text_hash of the post-pass plan a codegen re-plan stands for (shadow)
+    planned_text: str = ""
 
 
 @dataclasses.dataclass
@@ -213,6 +216,10 @@ class ShadowRecord:
     # allocates and fills, what is reduced or stored along it; no decision
     # reads it
     atoms: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # text_hash of the emitted kernel (`kernel_name`) and of the post-pass
+    # plan it was fused as: a taken LoweredRecord's `text` is `planned_text`
+    text: str = ""
+    planned_text: str = ""
 
     def __post_init__(self) -> None:
         if self.status == "fallback" and not self.kind:
@@ -243,6 +250,155 @@ def kind_of(why: Any) -> str:
 
 
 shadow_log: list[ShadowRecord] = []
+
+
+@dataclasses.dataclass
+class SkippedRegion:
+    """A pair of the post-pass's scan that shares data and was dropped before
+    a candidate was priced (no fusion_decision call), with where: `node` (a
+    side the post-pass does not plan: why names it), `scan` (the pair checks:
+    group, device, stream, mempool, cycle, intermediate), `pair` (try_fuse
+    before a candidate: finalize, saving bound, a side with no realization
+    alone), `own_finalize` (a split partial with its own finalize) or
+    `candidates` (none realized or configured)."""
+
+    nodes: list[str]
+    stage: str
+    why: str
+
+
+@dataclasses.dataclass
+class ScanRecord:
+    """One post-pass scan, kept under the shadow log; no decision reads it.
+    A scan that prices nothing says why in `no_decision`: `mix_order` (a
+    stock mix-order kernel holds the region and no pair got past the node
+    check), `one_kernel` (at most one Triton kernel: nothing to pair),
+    `split_alone` (the only pairs sharing data are split partials with their
+    own finalizes), `ineligible` (every pair sharing data was dropped for a
+    named reason) or `other` (no pair within WINDOW shares data). `reason`
+    counts the skipped pairs by stage and why."""
+
+    nodes: int  # scheduler nodes at entry
+    kernels: int  # of them Triton kernels
+    mix_order: int  # of them stock mix-order kernels
+    near: int  # pairs sharing data within WINDOW at entry
+    far: int | None  # pairs sharing data beyond it, never tried (None: not counted)
+    proposed: int = 0  # fuse_candidates calls
+    priced: int = 0  # of them with a candidate select prices
+    fused: int = 0
+    # a pair declined as a pair of its structure was -> that pair: skipped
+    # too when that pair is in `skipped`, a priced decline otherwise
+    reused: dict[str, str] = dataclasses.field(default_factory=dict)
+    skipped: list[SkippedRegion] = dataclasses.field(default_factory=list)
+    no_decision: str = ""
+    reason: str = ""
+
+    def marks(self) -> tuple[int, int, int]:
+        return (self.proposed, self.priced, len(self.reused))
+
+    def unpriced(self, marks: tuple[int, int, int]) -> str:
+        """The stage a pair declined since `marks` stopped at; "" when a
+        candidate of it was priced or it reused a decline."""
+        if marks[1:] != self.marks()[1:]:
+            return ""
+        return "candidates" if self.proposed > marks[0] else "pair"
+
+    def close(self) -> None:
+        if self.priced:
+            return
+        whys: dict[str, int] = {}
+        for r in self.skipped:
+            key = f"{r.stage}: {r.why}"
+            whys[key] = whys.get(key, 0) + 1
+        dropped = "; ".join(f"{n} x {w}" for w, n in whys.items())
+        if self.mix_order and all(r.stage == "node" for r in self.skipped):
+            head = f"{self.mix_order} stock mix-order kernel of {self.kernels} kernels"
+            self.no_decision = "mix_order"
+            self.reason = f"{head}; {dropped}" if dropped else head
+        elif self.kernels <= 1:
+            self.no_decision = "one_kernel"
+            self.reason = f"{self.kernels} Triton kernel of {self.nodes} nodes"
+        elif not self.skipped:
+            self.no_decision = "other"
+            self.reason = f"no pair within {WINDOW} nodes shares data"
+        else:
+            alone = all(r.stage == "own_finalize" for r in self.skipped)
+            self.no_decision = "split_alone" if alone else "ineligible"
+            self.reason = dropped
+
+
+scan_log: list[ScanRecord] = []
+FAR_NODES = 64  # the pairs beyond WINDOW are counted up to this many nodes
+
+
+@dataclasses.dataclass
+class LoweredRecord:
+    """Under ST_RECORD_LOWERED=1 and the shadow log, a kernel program the
+    post-pass priced, lowered for the record alone (no decision reads it): a
+    `candidate` of a fuse_candidates call, taken or not (`cand` is the name
+    its decision calls carry, `chosen` the chunk select scored it at), or a
+    `side` (a node as stock emits it, in the tree's own lowering). `text` is
+    text_hash of the lowering, `prior` the register prior at `config`."""
+
+    nodes: list[str]
+    role: str  # "candidate" | "side"
+    cand: str
+    chosen: str = ""
+    unsplit: bool = False  # the attempt with the lowering-split members unsplit
+    scored: bool = False
+    taken: bool = False
+    text: str = ""
+    why: str = ""  # why there is no text or no prior
+    config: dict[str, int] = dataclasses.field(default_factory=dict)
+    prior: dict[str, Any] | None = None
+
+    def lowered(self, plan: Plan, real: Realization, kc: KernelCost) -> None:
+        from . import interpret as _interpret, regs as _regs
+
+        if plan.emitter is None:
+            raise AssertionError("schedule_tree: plan was not emitted")
+        self.text = text_hash(plan.src)
+        self.config = dict(kc.config)
+        prog = plan.emitter.p
+        exe = _interpret.execution_of(prog, real, kc.config, _emitted_stores(plan))
+        self.prior = _regs.prior(prog, exe, kc.config).as_dict()
+
+    def take(self, plan: Plan) -> None:
+        self.taken, self.text = True, text_hash(plan.src)
+
+
+lowered_log: list[LoweredRecord] = []
+
+
+def _record_lowered(scan: ScanRecord | None) -> bool:
+    return scan is not None and os.environ.get("ST_RECORD_LOWERED") == "1"
+
+
+def _scan_record(scheduler: Scheduler, nodes: list[BaseSchedulerNode]) -> ScanRecord:
+    kernels = [
+        n
+        for n in nodes
+        if isinstance(n, (SchedulerNode, FusedSchedulerNode))
+        and _triton_backend(scheduler, n) is not None
+    ]
+    counted = len(nodes) <= FAR_NODES
+    reach = len(nodes) if counted else WINDOW
+    shared = [
+        j - i
+        for i, a in enumerate(nodes)
+        for j in range(i + 1, min(len(nodes), i + 1 + reach))
+        if _shares_data(a, nodes[j])
+    ]
+    near = sum(d <= WINDOW for d in shared)
+    rec = ScanRecord(
+        len(nodes),
+        len(kernels),
+        sum(isinstance(n, FusedMixOrderReductions) for n in kernels),
+        near,
+        len(shared) - near if counted else None,
+    )
+    scan_log.append(rec)
+    return rec
 
 
 def _register_key(snodes: list[BaseSchedulerNode], src: str) -> tuple[Any, ...]:
@@ -515,6 +671,8 @@ def _shadow_tree_record(
         register=plan.register
         or _register_census_table().get(_register_key(snodes, plan.src)),
         interp_sides=list(plan.interp_sides),
+        text=text_hash(plan.src),
+        planned_text=plan.planned_text,
         args=args,
         atoms=_atom_facts(plan, plan.emitter.p),
         tree=plan.kernel.show(),
@@ -3039,6 +3197,14 @@ def kernel_text(src: str) -> str:
     return src[i:] if i >= 0 else src
 
 
+def text_hash(src: str) -> str:
+    """The hash of a kernel's function text, its name still the placeholder:
+    what joins a planned kernel to the one emitted."""
+    from ..codecache import code_hash
+
+    return code_hash(kernel_text(src))
+
+
 def _replay_ms(
     mod: Any,
     args: list[Any],
@@ -4457,6 +4623,86 @@ def _pin_check(chosen: Alternative, plan: Plan, frozen: FrozenConfig | None) -> 
         )
 
 
+def _lower_candidates(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    renames: dict[str, str],
+    realized: list[tuple[Candidate, Realized]],
+    scored: list[Scored],
+    unsplit: bool,
+) -> dict[int, LoweredRecord]:
+    """ST_RECORD_LOWERED=1: every realized candidate of a fuse_candidates
+    call lowered as the take path lowers one (the wrapper form, at the chunk
+    select scored it at), after the decision is made. The records by the
+    candidate's id, for the take to mark its own."""
+    chosen = {id(sc.realized_as): sc.cand for sc in scored}
+    names = [s.get_name() for s in snodes]
+    recs: dict[int, LoweredRecord] = {}
+    for cand, rz in realized:
+        c = chosen.get(id(cand), cand)
+        took = id(cand) in chosen
+        at_chunk = str(c) if took else ""
+        rec = LoweredRecord(names, "candidate", str(cand), at_chunk, unsplit, took)
+        recs[id(cand)] = rec
+        lowered_log.append(rec)
+        try:
+            if (gap := unconfigured(rz.real)) is not None:
+                rec.why = f"unconfigured: {gap}"
+                continue
+            at = rz
+            if c.chunk != cand.chunk:
+                again, why = realize_or_decline(scheduler, snodes, c)
+                if again is None:
+                    rec.why = str(why)
+                    continue
+                at = again
+            plan, why = plan_or_decline(
+                scheduler,
+                snodes,
+                c.split,
+                c.grid_reduced,
+                renames=renames,
+                chunked=c.chunked,
+                realized=at,
+                partition=c.partition,
+                window=True,
+            )
+            if plan is None:
+                rec.why = str(why)
+                continue
+            kc = cost.kernel_cost(str(c), at.kernel, at.real, scheduler)
+            if c.kind == "grid_reduce" and c.chunk and kc.rows:
+                kc = kc.with_chunk(c.chunk)
+            rec.lowered(plan, at.real, kc)
+        except Exception as e:
+            rec.why = f"record: {type(e).__name__}: {e}"
+    return recs
+
+
+def _lower_side(
+    scheduler: Scheduler, node: BaseSchedulerNode, cache: dict[Any, Any]
+) -> None:
+    """ST_RECORD_LOWERED=1: a node as stock emits it alone, once per node:
+    the tree's lowering of it (_program_alone) at the cost's config."""
+    key = ("lowered", id(node))
+    if key in cache or isinstance(node, ScheduleTreeFusedNode):
+        return
+    cache[key] = True
+    names = [s.get_name() for s in node.get_nodes()]
+    rec = LoweredRecord(names, "side", node.get_name())
+    lowered_log.append(rec)
+    try:
+        kc, why = _cost_alone(scheduler, node, cache)
+        _program_alone(scheduler, node, cache)
+        plan = cache.get(("plan", id(node)))
+        if kc is None or plan is None:
+            rec.why = str(why) or "no program alone"
+            return
+        rec.lowered(plan, cache[("real", id(node))], kc)
+    except Exception as e:
+        rec.why = f"record: {type(e).__name__}: {e}"
+
+
 def fuse_candidates(
     scheduler: Scheduler,
     snodes: list[BaseSchedulerNode],
@@ -4467,6 +4713,7 @@ def fuse_candidates(
     sides: Sides | None = None,
     base_sources: list[tuple[str, Any, Any]] | None = None,
     stock_chunk: int | None = None,
+    scan: ScanRecord | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -4475,6 +4722,8 @@ def fuse_candidates(
     node form (`_take_node_form`); the wrapper form otherwise. With `sides`
     (Inductor's kernels for the pair) under the arbiter, the measurement
     decides among every candidate that plans (`_arbitrated`)."""
+    if scan is not None:
+        scan.proposed += 1
     members = [Member.from_scheduler_node(s, window=True) for s in snodes]
     for m in members:
         if m.bad:
@@ -4516,6 +4765,8 @@ def fuse_candidates(
             realized.append((cand, rz))
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
+    if scan is not None and any(unconfigured(rz.real) is None for _, rz in realized):
+        scan.priced += 1
     scored, text = select(
         scheduler,
         base,
@@ -4527,6 +4778,11 @@ def fuse_candidates(
         realize=lambda c: realize_or_decline(scheduler, snodes, c)[0],
         stock_chunk=stock_chunk,
     )
+    recs: dict[int, LoweredRecord] = {}
+    if _record_lowered(scan) and not arbiter_on:
+        recs = _lower_candidates(
+            scheduler, snodes, renames, realized, scored, bool(pending)
+        )
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
     if arbiter_on:
@@ -4571,6 +4827,8 @@ def fuse_candidates(
             )
             if plan is not None:
                 plan.estimate = f"{text}; {plan.estimate}"
+                if recs:
+                    recs[id(realized_as)].take(plan)
                 return plan, ""
         if why:
             whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
@@ -4610,6 +4868,8 @@ def fuse_candidates(
             continue
         _register_census(scheduler, snodes, base, cand, rz, plan, device)
         plan.estimate = estimate
+        if recs:
+            recs[id(realized_as)].take(plan)
         if whys:
             log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))
         return plan, ""
@@ -4760,6 +5020,7 @@ def try_fuse(
     b: BaseSchedulerNode,
     cache: dict[Any, Any],
     finalizes: dict[BaseSchedulerNode, SchedulerNode] | None = None,
+    scan: ScanRecord | None = None,
 ) -> tuple[Plan, list[SchedulerNode]] | None:
     """Plan a + b against the estimate of a and b as they are. Members that
     lowering split are first tried as their original unsplit reductions
@@ -4820,8 +5081,12 @@ def try_fuse(
             why,
         )
         cache["last_why"] = why
+        if scan is not None:
+            scan.reused[f"{a.get_name()} + {b.get_name()}"] = first
         return None
-    result = _try_fuse(scheduler, a, b, cache, finalizes, members, absorbed, pending)
+    result = _try_fuse(
+        scheduler, a, b, cache, finalizes, members, absorbed, pending, scan
+    )
     why = cache.get("last_why", "")
     # a decline that reads an access's absolute offset (a read past an
     # atom's extent, a negative offset) is the pair's own, not its shape's
@@ -4842,6 +5107,7 @@ def _try_fuse(
     members: list[BaseSchedulerNode],
     absorbed: list[SchedulerNode],
     pending: list[tuple[BaseSchedulerNode, SchedulerNode]],
+    scan: ScanRecord | None = None,
 ) -> tuple[Plan, list[SchedulerNode]] | None:
     # Inductor's choice, costed before any body changes: the two sides as
     # they are, then the finalizes the unsplit attempt would absorb
@@ -4914,6 +5180,7 @@ def _try_fuse(
             sides=sides,
             base_sources=sources,
             stock_chunk=stock_chunk,
+            scan=scan,
         )
         if plan is not None:
             # a node-form member's finalize stays a graph node, and the pair
@@ -4935,6 +5202,7 @@ def _try_fuse(
         sides=Sides(scheduler, [a, b]),
         base_sources=sources[:2],
         stock_chunk=stock_chunk,
+        scan=scan,
     )
     if plan is None:
         log.debug(
@@ -5047,10 +5315,25 @@ def _fuse_post_pass(
     # arbiter's records: the debug log alone left nothing to count
     said: OrderedSet[tuple[int, int, str]] = OrderedSet()
 
-    def note_pair(a: BaseSchedulerNode, b: BaseSchedulerNode, why: str) -> None:
+    scan = None
+    if config.triton.schedule_tree_shadow_log:
+        scan = _scan_record(scheduler, nodes)
+    skips: OrderedSet[tuple[str, str, str]] = OrderedSet()
+
+    def skip(a: BaseSchedulerNode, b: BaseSchedulerNode, stage: str, why: str) -> None:
+        key = (a.get_name(), b.get_name(), why)
+        if scan is not None and key not in skips:
+            skips.add(key)
+            scan.skipped.append(SkippedRegion(list(key[:2]), stage, str(why)))
+
+    def note_pair(
+        a: BaseSchedulerNode, b: BaseSchedulerNode, why: str, stage: str = "scan"
+    ) -> None:
         if (id(a), id(b), why) not in said:
             said.add((id(a), id(b), why))
             record_disposition("declined", f"{a.get_name()} + {b.get_name()}", why)
+        if stage:
+            skip(a, b, stage, why)
 
     fused_any = False
     changed = True
@@ -5067,7 +5350,11 @@ def _fuse_post_pass(
                     note_ineligible(a, why_a, b)
                 if why_b:
                     note_ineligible(b, why_b, a)
-                if why_a or why_b:
+                if why_n := why_a or why_b:
+                    bad = a if why_a else b
+                    if not why_n.startswith(bad.get_name()):
+                        why_n = f"{bad.get_name()}: {why_n}"
+                    skip(a, b, "node", why_n)
                     continue
                 # equal groups mean Inductor's own fusion had its turn on the
                 # pair as one iteration. A lowering-split partial's group is
@@ -5108,12 +5395,22 @@ def _fuse_post_pass(
                 key = pair_id(a, b)
                 if key in tried:
                     continue
-                result = try_fuse(scheduler, a, b, cache, finalizes)
+                marks = scan.marks() if scan is not None else (0, 0, 0)
+                result = try_fuse(scheduler, a, b, cache, finalizes, scan)
                 why = cache.pop("last_why", "")
+                if _record_lowered(scan):
+                    _lower_side(scheduler, a, cache)
+                    _lower_side(scheduler, b, cache)
                 if result is None:
                     tried.add(key)
-                    note_pair(a, b, why)
+                    stage = scan.unpriced(marks) if scan else ""
+                    ms = _members(a) + _members(b)
+                    if why == "finalize" and any(finalizes.get(s) in ms for s in ms):
+                        stage = "own_finalize"
+                    note_pair(a, b, why, stage)
                     continue
+                if scan is not None:
+                    scan.fused += 1
                 plan, absorbed = result
                 # the sides' facts from their own Programs, read by the shadow
                 # record only (plan 3w): None for a side with no Program
@@ -5153,6 +5450,13 @@ def _fuse_post_pass(
         nodes = sorted(nodes, key=lambda x: x.min_order)
         nodes = scheduler.topological_sort_schedule(nodes)
         scheduler.prune_redundant_deps(nodes)
+    if scan is not None:
+        scan.close()
+    if _record_lowered(scan) and len(nodes) <= FAR_NODES:
+        # the kernels no pair tried, a lone stock kernel among them
+        for n in nodes:
+            if _ineligible(scheduler, n) is None:
+                _lower_side(scheduler, n, cache)
     return nodes
 
 
@@ -5310,6 +5614,8 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
             plan, ws_start, lambda: plan_or_decline(*args, **kwargs, flip_form=True)
         )
         record_disposition("codegen", snodes[0].get_name(), why or "second text")
+    if config.triton.schedule_tree_shadow_log:
+        plan.planned_text = text_hash(node.plan.src)
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)

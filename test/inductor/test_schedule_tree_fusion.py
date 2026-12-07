@@ -1075,6 +1075,153 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertEqual(sides, [])
                 self.assertEqual(summary.call_count, 0)
 
+    @parametrize(
+        "case,no_decision",
+        [
+            ("taken", ""),
+            ("one_kernel", "one_kernel"),
+            ("mix_order", "mix_order"),
+            ("split_sum", "split_alone"),
+            ("unbacked", "ineligible"),
+            ("small", "ineligible"),
+            ("apart", "other"),
+        ],
+    )
+    def test_scan_record_says_why_nothing_was_priced(self, case, no_decision):
+        # a post-pass scan that prices no candidate names its class and every
+        # pair it dropped; the taken pair is the control: no class, none dropped
+        x = torch.randn(4096, 2048, device=GPU_TYPE)
+        if case in ("taken", "small"):
+            shape = (32, 960, 7, 7) if case == "taken" else (4, 64, 16, 16)
+            x = torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
+
+            def fn(x):
+                var, mean = torch.var_mean(x.float(), (0, 2, 3), keepdim=True)
+                y = ((x.float() - mean) * torch.rsqrt(var + 1e-5)).to(torch.bfloat16)
+                return y.float().clamp(0, 6).mean((2, 3)), var.flatten()
+
+        elif case == "one_kernel":
+
+            def fn(x):
+                return x.sin() + 1
+
+        elif case == "mix_order":
+
+            def fn(x):
+                return x.sum(0), x.sum(1)
+
+        elif case == "unbacked":
+            x = torch.randn(256, 32, device=GPU_TYPE)
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+
+            def fn(x):
+                return x.sum(1, keepdim=True) * 2 + x
+
+        elif case == "apart":
+
+            def fn(x):
+                return x.sin(), torch.arange(4096, device=x.device).float().cos()
+
+        else:
+
+            def fn(x):
+                return x.sum()
+
+        fusion.scan_log.clear()
+        torch.compile(fn, fullgraph=True)(x)
+        (scan,) = fusion.scan_log
+        self.assertEqual(scan.no_decision, no_decision)
+        reasons = {
+            "taken": "",
+            "one_kernel": r"1 Triton kernel of \d+ nodes",
+            "mix_order": r"1 stock mix-order kernel of \d+ kernels; 1 x node: .*",
+            "split_sum": r"\d+ x own_finalize: .*",
+            "unbacked": r"\d+ x node: op\d+: unbacked symbols.*",
+            "small": "1 x candidates: .*",
+            "apart": r"no pair within \d+ nodes shares data",
+        }
+        self.assertRegex(scan.reason, f"^{reasons[case]}$")
+        self.assertEqual(scan.priced > 0, case == "taken")
+        self.assertEqual(scan.fused, case == "taken")
+        stages = [r.stage for r in scan.skipped]
+        expect = {"mix_order": ["node"], "unbacked": ["node"]}
+        expect.update(split_sum=["own_finalize"], small=["candidates"])
+        self.assertEqual(stages, expect.get(case, []), scan.skipped)
+        if case == "mix_order":
+            self.assertIn("FusedMixOrderReductions", scan.skipped[0].why)
+        fusion.scan_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_shadow_log": False}):
+            torch._dynamo.reset()
+            torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(fusion.scan_log, [])
+
+    @parametrize(
+        "stages,no_decision",
+        [
+            (["node"], "mix_order"),
+            (["node", "candidates"], "ineligible"),
+            (["node", "own_finalize"], "ineligible"),
+            (["own_finalize"], "split_alone"),
+        ],
+    )
+    def test_scan_record_class_beside_a_mix_order_kernel(self, stages, no_decision):
+        # a pair refused past the node check outranks the stock mix-order kernel
+        sk = [fusion.SkippedRegion(["op0", "op1"], s, f"why {s}") for s in stages]
+        scan = fusion.ScanRecord(4, kernels=4, mix_order=1, near=2, far=0, skipped=sk)
+        scan.close()
+        self.assertEqual(scan.no_decision, no_decision)
+        self.assertIn(f"1 x {stages[-1]}: why {stages[-1]}", scan.reason)
+
+    @parametrize("case", ["taken", "declined"])
+    def test_lowered_records_under_the_switch(self, case):
+        # ST_RECORD_LOWERED=1: every priced candidate and every side is
+        # lowered for its text hash and register prior, a declined candidate
+        # included; the taken one's hash is the emitted kernel's planned_text.
+        # The switch moves no decision, and unset it records nothing
+        if case == "taken":
+            x = torch.randn(32, 960, 7, 7, device=GPU_TYPE, dtype=torch.bfloat16)
+
+            def fn(x):
+                var, mean = torch.var_mean(x.float(), (0, 2, 3), keepdim=True)
+                y = ((x.float() - mean) * torch.rsqrt(var + 1e-5)).to(torch.bfloat16)
+                return y.float().clamp(0, 6).mean((2, 3)), var.flatten()
+
+        else:
+            x = torch.randn(1 << 20, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+
+            def fn(x):
+                rows = x.float().sum(-1)
+                return rows, (rows * rows).sum()
+
+        def decisions(switch):
+            fusion.shadow_log.clear()
+            fusion.scan_log.clear()
+            fusion.lowered_log.clear()
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {"ST_RECORD_LOWERED": switch}):
+                torch.compile(fn, fullgraph=True)(x)
+            shadow = [
+                (r.nodes, r.status, r.estimate, r.text) for r in fusion.shadow_log
+            ]
+            return shadow, [dataclasses.asdict(r) for r in fusion.scan_log]
+
+        unset = decisions("0")
+        self.assertEqual(fusion.lowered_log, [])
+        self.assertEqual(decisions("1"), unset)
+        cands = [r for r in fusion.lowered_log if r.role == "candidate"]
+        sides = [r for r in fusion.lowered_log if r.role == "side"]
+        self.assertGreaterEqual(len(sides), 2)
+        for r in cands + sides:
+            self.assertTrue(r.text and r.prior and r.prior["regs"] > 0 and r.config, r)
+        self.assertEqual(len({r.text for r in cands + sides}), len(cands + sides))
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        taken = [r.text for r in cands if r.taken]
+        self.assertEqual(taken, [r.planned_text for r in fused])
+        self.assertEqual(len(taken), case == "taken")
+        if case == "declined":
+            self.assertGreaterEqual(len(cands), 2)
+            self.assertFalse(any(r.scored for r in cands))
+
     def test_unbacked_pair_is_recorded(self):
         # a row count without a hint (unbacked): the post-pass cannot plan
         # the reduction and its epilogue, and says so in the shadow log
