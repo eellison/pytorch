@@ -31,6 +31,8 @@ KINDS = {
     "persistent_reduction": th.HeuristicType.PERSISTENT_REDUCTION,
 }
 CONFIG_ATTRS = ("num_warps", "num_stages")
+# meta keys of a search or a pin that owns the config: no spill adjust
+SEARCHED = ("frozen_config", "coordinate_descent_tuning", "deterministic")
 
 
 def entry_of(config: Any) -> dict[str, Any]:
@@ -52,9 +54,9 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
     "declared"; "rblock" (the runtime halved reduce blocks of a declared
     entry for occupancy); "stages" (a declared entry recompiled without
     pipelining after a resource failure); "adjust" (a cell the spill adjust
-    compiled of a declared entry, in the tuner's rows); a search the meta or the
-    user's config turned on ("frozen", "coordesc", "lookup", "plugin"); ""
-    when it is none of these."""
+    compiled of a declared entry: in the tuner's rows, or read back from the
+    autotune cache); a search the meta or the user's config turned on
+    ("frozen", "coordesc", "lookup", "plugin"); "" when it is none of these."""
     meta = tuner.inductor_meta
     if meta.get("frozen_config"):
         return "frozen"
@@ -82,6 +84,16 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
         )
     if halved and tuner._could_rblock_scale:
         return "rblock"
+    hit = (tuner.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
+    if hit and meta.get(adjust.META_KEY):
+        # the survivor an earlier process cached: a move of a declared entry
+        # (a half_r cell is also stock's halving, and reads "rblock" above)
+        persistent = tuner.heuristic_type == th.HeuristicType.PERSISTENT_REDUCTION
+        floors, kept = th._block_minimums(meta), (*config.kwargs, *CONFIG_ATTRS)
+        for c in th._explicit_configs(declared):
+            entry = {k: v for k, v in entry_of(c).items() if k in kept}
+            if entry_of(config) in adjust.moves(persistent, entry, floors).values():
+                return "adjust"
     if meta.get("coordinate_descent_tuning"):
         return "coordesc"
     if tuner.looked_up:
@@ -103,6 +115,15 @@ class TreeAutotuner(th.CachingAutotuner):
         self.origin: str | None = None  # launch_origin, once a launcher is chosen
         # one row per compiled cell of the spill adjust; None until it has run
         self.adjust_rows: list[dict[str, Any]] | None = None
+        # stock keeps no autotune cache for a one-entry list its own scaling
+        # does not reach; the adjust's survivor is kept there all the same
+        meta, name = self.inductor_meta, self.filename
+        owned = self.looked_up or any(meta.get(k) for k in SEARCHED)
+        if meta.get(adjust.META_KEY) and not owned and not self.save_cache_hook:
+            cached = th.check_autotune_cache(self.configs, name, meta, True)
+            self.configs, cache, info = cached
+            self.autotune_cache_info = info
+            self.save_cache_hook = cache and cache.save
 
     def _dynamic_scale_rblock(self) -> None:
         """The runtime's post-compile step, under precompile's lock: stock's
@@ -122,13 +143,12 @@ class TreeAutotuner(th.CachingAutotuner):
     def _spill_adjustable(self) -> bool:
         meta, props = self.inductor_meta, self.device_props
         hit = (self.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
-        searched = ("frozen_config", "coordinate_descent_tuning", "deterministic")
         keyed = any(k in e for e in self.declared for k in adjust.TEXT_KEYS)
         return bool(
             meta.get(adjust.META_KEY)
             and (self.heuristic_type != th.HeuristicType.POINTWISE or keyed)
             and not (hit or self.looked_up or self._plugins or self.triton_interpret)
-            and not any(meta.get(k) for k in searched)
+            and not any(meta.get(k) for k in SEARCHED)
             and "strict_reduction_rblock" not in meta
             and props.type == "cuda"
             and props.regs_per_multiprocessor
@@ -176,6 +196,11 @@ class TreeAutotuner(th.CachingAutotuner):
             self.launchers = out
             results = self.compile_results
             self.compile_results = [r for r in results if id(r.config) in kept]
+        if len(self.launchers) == 1 and self.save_cache_hook:
+            # no tuner run saves a lone launcher; cached, a later process
+            # compiles it alone and the adjust does not run again
+            only = self.launchers[0]
+            self.save_cache_hook(only.config, 0, triton_cache_hash=only.cache_hash)
         head = {"text": self.kernel_hash, "name": self.fn.__name__}
         rows = [
             {**head, **dataclasses.asdict(c), "survivor": i == keep, "note": ""}

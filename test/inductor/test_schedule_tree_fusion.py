@@ -71,6 +71,7 @@ from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.triton_bundler import TritonBundler
 from torch._inductor.utils import (
+    clear_caches,
     fresh_cache,
     Placeholder,
     run_and_get_code as _run_and_get_code,
@@ -7994,6 +7995,7 @@ class TestScheduleTreeFusion(TestCase):
 
         origin, read = launch.launch_origin, launch.reading
         real, lists = launch.TreeAutotuner._spill_adjust, triton_emit.launch_configs
+        states = []
 
         def launched(fn, args, spills=40, entries=None, regs=255, **extra):
             seen, listed = [], []
@@ -8005,6 +8007,7 @@ class TestScheduleTreeFusion(TestCase):
             def checked(tuner, declared):
                 config = launch.entry_of(tuner.launchers[0].config)
                 seen.append((origin(tuner, declared), tuner.adjust_rows, config))
+                states.append(tuner.autotune_cache_info["autotune_cache_state"])
                 return seen[-1][0]
 
             def adjusted(tuner):
@@ -8059,6 +8062,27 @@ class TestScheduleTreeFusion(TestCase):
         got = [(r["move"], r["note"], r["config"], r["survivor"]) for r in rows]
         self.assertEqual(got, [("entry", "needs alternate text", config, True)])
         self.assertEqual(how, "declared")
+
+        # caches on: the lone launcher the adjust leaves is saved in the
+        # autotune cache (opened for a one-entry persistent list, which stock
+        # keeps none for), and the same text compiled as by a later process
+        # reads it and runs no adjust. Neither survivor is a config stock's
+        # scaling makes (looped far under its ceiling: the net cell;
+        # persistent at it: twice the warps), so its origin is "adjust" again
+        cached = {"force_disable_caches": False, "fx_graph_cache": False, **on}
+        forced = torch.compiler.config._config["force_disable_caches"]
+        runs = (
+            (softmax, row, {**looped, "regs": 100}, "net"),
+            (t6_rms_col, rms, {**additive, "entries": 1}, "warps_up"),
+        )
+        with fresh_cache(), mock.patch.object(forced, "env_value_force", False):
+            for fn, args, kind, move in runs:
+                how, rows, config = launched(fn, args, **kind, **cached)
+                self.assertEqual(rows[-1]["survivor"] and rows[-1]["move"], move)
+                clear_caches()
+                again = launched(fn, args, **kind, **cached)
+                self.assertEqual(again, ("adjust", None, config))
+                self.assertEqual(states[-2:], ["miss", "hit"])
 
     def test_persistent_list_holds_each_planner_entry_at_one_warp(self):
         # warps are an axis of their own on a persistent kernel: the list
