@@ -12,7 +12,7 @@ import dataclasses
 from typing import Any
 
 
-POLICY = "spill-adjust-v0"
+POLICY = "spill-adjust-v1"
 META_KEY = "schedule_tree_spill_adjust"
 ATTEMPTS = 2
 # BORROWED (st-astra/INHERITED.md): the spill count over which stock's tuner
@@ -22,8 +22,6 @@ SPILL_LINE = 16
 # a reading under this share of its ceiling spills for a reason one halving
 # does not reach: the one-step move is skipped
 FAR = 0.85
-# dropping to 8 warps clears a spill count up to this, rarely a larger one
-WARP_SPILLS = 32
 # constexpr keys of a text with an alternate form (0 in the list, 1 the form
 # that holds less): the accumulator updates above the row store; row-wide
 # values re-loaded instead of held. Flipped one at a time, in this order.
@@ -69,10 +67,13 @@ def moves(
     table's order but for the reading's part (`next_move`)."""
     out: dict[str, dict[str, Any]]
     out = {k.lower(): {**config, k: 1} for k in TEXT_KEYS if config.get(k) == 0}
+    warps = config["num_warps"]
+    if ceiling(2 * warps) == ceiling(warps):
+        # the per-thread cap binds, not the SM's share: twice the threads
+        # hold the same block under the same ceiling
+        out["warps_up"] = {**config, "num_warps": 2 * warps}
     if persistent or not any(k.startswith("R") and k.endswith("BLOCK") for k in config):
         return out
-    if config["num_warps"] > 8:
-        out["warps8"] = {**config, "num_warps": 8}
     out["half_r"] = _cut(config, 2, floors)
     out["net"] = {**_cut(config, 4, floors), "num_warps": 8, "num_stages": 1}
     if "NUM_STAGES" in config:
@@ -85,23 +86,23 @@ def next_move(
 ) -> tuple[str, dict[str, Any]] | None:
     """(move name, config) to compile next, or None. `cells`: the entry, then
     the adjust's own compiles in order. A text key the entry carries is
-    flipped first. Looped, at the ceiling: 8 warps when the entry is over 8
-    and its spills are few, else half the largest reduce block; then (or at
-    once, far under the ceiling) the relative net, the entry's blocks with
-    the largest reduce block at a quarter, 8 warps, one stage. A persistent
-    kernel has the key flips only: no block or warps of its list repairs it."""
+    flipped first. At the ceiling, one step: twice the warps at the same
+    block where the ceiling is the same there, else (looped) half the largest
+    reduce block. Then, looped (or at once, far under the ceiling), the
+    relative net: the entry's blocks with the largest reduce block at a
+    quarter, 8 warps, one stage. No step halves the warps: at the ceiling an
+    SM's register file is full at either count, and half the warps is half
+    the threads on it. A persistent kernel has no block move."""
     entry = cells[0]
     if cells[-1].spills <= line(persistent) or len(cells) > ATTEMPTS:
         return None
     table = moves(persistent, entry.config, floors)
-    step = "warps8" if "warps8" in table and entry.spills <= WARP_SPILLS else "half_r"
-    skip = ("warps8", "half_r") if entry.registers < FAR * entry.ceiling else ()
+    step = "warps_up" if "warps_up" in table else "half_r"
+    if entry.registers < FAR * entry.ceiling:
+        step = ""
     order = [m for m in table if m in (step, "net") or m.upper() in TEXT_KEYS]
-    order = [m for m in order if m not in skip]
     seen = [c.config for c in cells]
-    return next(
-        ((m, table[m]) for m in order if m in table and table[m] not in seen), None
-    )
+    return next(((m, table[m]) for m in order if table[m] not in seen), None)
 
 
 def survivor(persistent: bool, cells: list[Cell]) -> int:

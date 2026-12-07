@@ -7986,16 +7986,16 @@ class TestScheduleTreeFusion(TestCase):
         # entry, the cell under the line launches with origin "adjust" and
         # the rows record each cell. The looped list is cut to its first
         # entry: the full one holds the moves' configs already. A persistent
-        # kernel has no move without a text key: of a list the tuner would
-        # time none of, the first entry launches, marked for an alternate
-        # text. Controls: a listed config at the line, or the switch off, and
-        # the adjust compiles nothing
+        # kernel reading far under its ceiling has no move without a text
+        # key: of a list the tuner would time none of, the first entry
+        # launches, marked for an alternate text. Controls: a listed config
+        # at the line, or the switch off, and the adjust compiles nothing
         from torch._inductor.schedule_tree import adjust, launch, triton_emit
 
         origin, read = launch.launch_origin, launch.reading
         real, lists = launch.TreeAutotuner._spill_adjust, triton_emit.launch_configs
 
-        def launched(fn, args, spills=40, entries=None, **extra):
+        def launched(fn, args, spills=40, entries=None, regs=255, **extra):
             seen, listed = [], []
 
             def cut(*a, **kw):
@@ -8013,14 +8013,14 @@ class TestScheduleTreeFusion(TestCase):
 
             def faked(launcher):
                 if any(launcher.config is c for c in listed):
-                    launcher.n_regs, launcher.n_spills = 255, spills
+                    launcher.n_regs, launcher.n_spills = regs, spills
                 return read(launcher)
 
             torch._dynamo.reset()
             patch = {"triton.schedule_tree_mode": "take_all", "compile_threads": 1}
             patch.update(extra)
             with (
-                inductor_config.patch({**patch, "force_disable_caches": True}),
+                inductor_config.patch({"force_disable_caches": True, **patch}),
                 mock.patch.object(triton_emit, "launch_configs", cut),
                 mock.patch.object(launch, "launch_origin", checked),
                 mock.patch.object(launch.TreeAutotuner, "_spill_adjust", adjusted),
@@ -8055,7 +8055,7 @@ class TestScheduleTreeFusion(TestCase):
             torch.randn(768, device=GPU_TYPE),
         )
         additive = {"triton.schedule_tree_mode": "additive"}
-        how, rows, config = launched(t6_rms_col, rms, **additive, **on)
+        how, rows, config = launched(t6_rms_col, rms, regs=100, **additive, **on)
         got = [(r["move"], r["note"], r["config"], r["survivor"]) for r in rows]
         self.assertEqual(got, [("entry", "needs alternate text", config, True)])
         self.assertEqual(how, "declared")
@@ -16155,12 +16155,32 @@ class TestSpillAdjust(TestCase):
         for kept in ((255, 16), (255, 0), (120, 3)):
             self.assertEqual(self._run(False, self.looped, [kept]), ([], "entry"))
 
-    def test_looped_over_eight_warps_drops_to_eight_on_few_spills(self):
+    def test_no_step_halves_the_warps(self):
+        # 16 warps at their ceiling of 128: half the reduce block, never 8
+        # warps of the same block (255 registers each, half the threads)
         wide = {**self.looped, "num_warps": 16}
-        made, _ = self._run(False, wide, [(128, 32), (200, 0)])
-        self.assertEqual(made, [("warps8", {**wide, "num_warps": 8})])
-        made, _ = self._run(False, wide, [(128, 33), (128, 0)])
-        self.assertEqual(made, [("half_r", {**wide, "R0_BLOCK": 64})])
+        for spills in (20, 40):
+            made, _ = self._run(False, wide, [(128, spills), (110, 0)])
+            self.assertEqual(made, [("half_r", {**wide, "R0_BLOCK": 64})])
+
+    def test_under_eight_warps_the_step_is_twice_the_warps_at_the_same_block(self):
+        # up to 8 warps the ceiling is the per-thread cap of 255: twice the
+        # threads hold the same block under the same ceiling. Looped, the
+        # net follows; a persistent kernel has that step and no block move
+        thin = {**self.looped, "num_warps": 2}
+        up = {**thin, "num_warps": 4}
+        net = {**thin, "R0_BLOCK": 32, "num_warps": 8, "num_stages": 1}
+        made, keep = self._run(False, thin, [(255, 26), (168, 0)])
+        self.assertEqual((made, keep), ([("warps_up", up)], "warps_up"))
+        made, keep = self._run(False, thin, [(255, 26), (255, 20), (120, 0)])
+        self.assertEqual((made, keep), ([("warps_up", up), ("net", net)], "net"))
+        made, _ = self._run(False, thin, [(150, 40), (120, 0)])
+        self.assertEqual(made, [("net", net)])
+        rows = {**self.persistent, "num_warps": 4}
+        up = {**rows, "num_warps": 8}
+        made, keep = self._run(True, rows, [(255, 26), (168, 0)])
+        self.assertEqual((made, keep), ([("warps_up", up)], "warps_up"))
+        self.assertEqual(self._run(True, rows, [(150, 26)]), ([], "entry"))
 
     def test_looped_far_under_the_ceiling_goes_to_the_net_at_once(self):
         net = {**self.looped, "R0_BLOCK": 32, "num_stages": 1}
@@ -16177,9 +16197,9 @@ class TestSpillAdjust(TestCase):
             made, [("half_r", {**self.looped, "R0_BLOCK": 64}), ("net", net)]
         )
 
-    def test_persistent_moves_are_the_text_keys_only(self):
-        # any spill is over a persistent kernel's line; no block or warps of
-        # the list repairs it
+    def test_persistent_at_eight_warps_has_the_text_keys_only(self):
+        # any spill is over a persistent kernel's line; at 8 warps twice the
+        # warps halves the ceiling, and no block move repairs it
         self.assertEqual(self._run(True, self.persistent, [(255, 3)]), ([], "entry"))
         keyed = {**self.persistent, "ACC_FIRST": 0, "REREAD": 0}
         first, second = {**keyed, "ACC_FIRST": 1}, {**keyed, "REREAD": 1}
