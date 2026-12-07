@@ -4555,7 +4555,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 return options
         expand_str = None
         expand_shape: BlockShapeType = None
-        index_str = self.narrow_index_str(index) or self.index_to_str(index)
+        narrow_str = self.narrow_index_str(index, address=True)
+        index_str = narrow_str or self.index_to_str(index)
 
         def _get_expand_str():
             if copy_shape:
@@ -8428,13 +8429,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or self.hint_override is not None
         )
 
-    def narrow_index_str(self, index: sympy.Expr) -> str | None:
+    def narrow_index_str(self, index: sympy.Expr, address: bool = False) -> str | None:
         """config.triton.ks32: an address or an entry definition printed with
         the 32-bit names of its size args and of the entries defined from
         them. None when it has neither, or when it is not integer arithmetic
         over the iteration that _ks32_interval can bound (it then prints as it
         does without the switch). Whether the 32-bit names are int32 is
-        decided per kernel in _ks32_ranges, over every expression seen here."""
+        decided per kernel in _ks32_ranges, over every expression seen here.
+        An address keeps its terms linear in a loop's index as they print
+        without the switch: LLVM hoists the rest of a 64-bit sum out of the
+        loop, and cannot split a 32-bit sum under its sign extension."""
         if (
             not config.triton.ks32
             or self.index_dtype != "tl.int32"
@@ -8451,12 +8455,25 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 subs[sym] = sympy.Symbol(f"{name}_32", **sym.assumptions0)
             elif name not in self.ks32_defs and name not in roots:
                 return None
-        kinds = (sympy.Integer, sympy.Symbol, sympy.Add, sympy.Mul, FloorDiv)
+        div = (FloorDiv, ModularIndexing)
+        kinds = (sympy.Integer, sympy.Symbol, sympy.Add, sympy.Mul, *div)
         nodes = sympy.preorder_traversal(expr)
-        if not subs or not all(isinstance(e, (*kinds, ModularIndexing)) for e in nodes):
+        if not subs or not all(isinstance(e, kinds) for e in nodes):
             return None
+        names = OrderedSet(f"{t.prefix}index" for t in self.range_trees if t.is_loop)
+        names.update(e.name for e in self.range_tree_nodes.values() if e.root.is_loop)
+        loop = [s for s in expr.free_symbols if s.name in names]  # type: ignore[attr-defined]
+        terms = sympy.Add.make_args(expr) if address and loop else ()
+        wide = [t for t in terms if t.has(*loop) and not t.has(*div)]
+        if wide:
+            expr = sympy.Add(*(t for t in terms if t not in wide))
+            if not expr.free_symbols.intersection(subs):
+                return None
         self.ks32_sites.append(expr)
-        return self.kexpr(expr.xreplace(subs))
+        narrow = self.kexpr(expr.xreplace(subs))
+        if not wide:
+            return narrow
+        return f"{self.kexpr(sympy.Add(*wide))} + ({narrow}).to(tl.int64)"
 
     def _ks32_ranges(self, signature: list[Any]) -> dict[str, tuple[int, int]]:
         """Bounds on the size and numel arguments, by name, inside which no

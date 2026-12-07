@@ -30,7 +30,12 @@ def reduction(x, y):
     return (x + y.t()).sum(-1)
 
 
-CASES = {"transposed": transposed, "reduction": reduction}
+def middle(x, y):
+    return (x[:, :, None] + y[None, :, :]).sum(1)
+
+
+CASES = {"transposed": transposed, "reduction": reduction, "middle": middle}
+DISPATCH_CASES = ["transposed", "reduction"]
 # (n, m) of x; the first is the hint, the fourth and sixth are outside the bounds
 SIZES = [(64, 48), (37, 129), (64, 48), (40, 100000), (5, 7), (100000, 40), (64, 48)]
 
@@ -93,8 +98,8 @@ class TestKs32Interval(TestCase):
 
 @skipUnless(HAS_GPU_AND_TRITON, "requires a GPU and Triton")
 class TestKs32(TestCase):
-    def run_sizes(self, case: str, **opts):
-        """One torch.compile object called at SIZES. Returns the outputs, the
+    def run_sizes(self, case: str, sizes=SIZES, **opts):
+        """One torch.compile object called at `sizes`. Returns the outputs, the
         (kernel, args) pairs CachingAutotuner.run saw, the twins and, for each
         lazy build of a generic twin, the number of calls before it and the
         number of configs it was compiled at."""
@@ -124,14 +129,14 @@ class TestKs32(TestCase):
             patch.object(DivisibleTwin, "_build_generic", build_generic),
         ):
             compiled = torch.compile(CASES[case], dynamic=True)
-            for n, m in SIZES:
+            for n, m in sizes:
                 torch.manual_seed(n)
                 x = torch.randn(n, m, device=GPU_TYPE)
                 y = torch.randn(m, n, device=GPU_TYPE)
                 outs.append(compiled(x, y))
         return outs, calls, twins, builds
 
-    @parametrize("case", list(CASES))
+    @parametrize("case", DISPATCH_CASES)
     def test_dispatch(self, case):
         ref, ref_calls, ref_twins, _ = self.run_sizes(case)
         self.assertEqual(ref_twins, [])
@@ -162,7 +167,7 @@ class TestKs32(TestCase):
                 triton_config_to_hashable(fast.config),
             )
 
-    @parametrize("case", list(CASES))
+    @parametrize("case", DISPATCH_CASES)
     def test_twin_text(self, case):
         _, _, (twin,), _ = self.run_sizes(case, **{"triton.ks32": True})
         fast, generic = twin.fast.fn.src, twin.generic.fn.src
@@ -173,6 +178,18 @@ class TestKs32(TestCase):
         for kernel in (twin.fast, twin.generic):
             signature = kernel.triton_meta["signature"]
             self.assertEqual(signature["ks0"], "i64")
+
+    def test_loop_term(self):
+        ref, _, _, _ = self.run_sizes("middle", SIZES[:3])
+        on = {"triton.ks32": True}
+        outs, _, (twin,), _ = self.run_sizes("middle", SIZES[:3], **on)
+        fast = twin.fast.fn.src
+        # the term in the loop's index prints as it does without the switch
+        wide = r"\.to\(tl\.int64\)\)"
+        self.assertRegex(fast, rf"in_ptr\d \+ \(ks\d\*r0_2 \+ \(x0_32\){wide}")
+        self.assertRegex(fast, rf"in_ptr\d \+ \(r0_2 \+ \(ks\d_32\*x1_32\){wide}")
+        for out, expect in zip(outs, ref):
+            self.assertTrue(torch.equal(out, expect))
 
 
 instantiate_parametrized_tests(TestKs32)
