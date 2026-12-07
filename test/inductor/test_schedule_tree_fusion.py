@@ -6151,6 +6151,156 @@ class TestScheduleTreeFusion(TestCase):
                 why = "forced form persistent: a tile of 131072 elements"
                 self.assertTrue(any(why in d for d in declines), declines)
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @parametrize("launched", ["timed", "first", "other"])
+    def test_multi_text_node_times_both_forms(self, launched):
+        # ST_MULTI_TEXT: a fused node's call runs a launch.TextChoice over the
+        # plan's text and the ST_FORCE_FORM=flip text, each its own kernel;
+        # the first call tunes and cross-checks both and launches one. The
+        # numerics hold whichever launches
+        from torch._inductor.schedule_tree import launch
+
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(48, device=GPU_TYPE) for _ in range(2))
+        define = r"(?:torch\._inductor\.schedule_tree\.launch\.alternate\(lambda: )?"
+        kernels = rf"(?m)^triton_\w+ = {define}async_compile\.triton\('(\w+)', '''([\s\S]*?)'''"
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (48,), w, b, 1e-6).to(torch.bfloat16)
+
+        def texts(env):
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, env):
+                out, codes = run_and_get_code(
+                    torch.compile(fn, fullgraph=True), x, w, b
+                )
+            found = re.findall(kernels, codes[0])
+            return out, codes[0], [body.replace(sub, "NAME") for sub, body in found]
+
+        choices, choose = [], launch.TextChoice._choose
+
+        def spy(self, args, kwargs):
+            chosen = choose(self, args, kwargs)
+            choices.append(self)
+            return {"timed": chosen, "first": 0, "other": 1}[launched]
+
+        ref = fn(x, w, b)
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            _, _, (own,) = texts({})
+            _, _, (flipped,) = texts({"ST_FORCE_FORM": "flip"})
+            self.assertNotEqual(own, flipped)
+            with mock.patch.object(launch.TextChoice, "_choose", spy):
+                out, code, both = texts({"ST_MULTI_TEXT": "check"})
+        self.assertEqual(both, [own, flipped])
+        self.assertEqual(
+            code.count("launch.alternate(lambda: async_compile.triton("), 1
+        )
+        self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
+        (name,) = kernel_names([code])
+        self.assertTrue(name.endswith("_texts"), name)
+        (choice,) = choices
+        self.assertTrue(choice.check)
+        self.assertEqual(choice.origin, "tuner")
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        self.assertIn(choice.choice, choice.texts)
+        for text in choice.texts:
+            rec = choice.record[text]
+            self.assertEqual(len(rec["ms"]), 2, rec)
+            self.assertIn("num_warps", rec["config"])
+            self.assertIn(
+                {k: rec[k] for k in ("n_regs", "n_spills")} | rec["config"],
+                rec["cells"],
+            )
+
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
+    )
+    @parametrize("threads", [1, 4])
+    def test_multi_text_node_other_text_does_not_compile(self, threads):
+        # no config of the other text compiles, where its definition runs
+        # (one compile thread) or where async_compile.wait resolves it: the
+        # module loads, the node launches its first text and the launch
+        # record says why
+        from torch._inductor.runtime import triton_heuristics as th
+        from torch._inductor.schedule_tree import launch
+
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(48, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (48,), w, b, 1e-6).to(torch.bfloat16)
+
+        choices, choose = [], launch.TextChoice._choose
+        precompile, broken = th.CachingAutotuner.precompile, []
+
+        def spy(self, args, kwargs):
+            choices.append(self)
+            return choose(self, args, kwargs)
+
+        def no_configs(self, *args, **kwargs):
+            if self.inductor_meta["kernel_name"] in broken:
+                raise th.NoTritonConfigsError("No valid triton configs. OutOfResources")
+            return precompile(self, *args, **kwargs)
+
+        def run():
+            torch._dynamo.reset()
+            return run_and_get_code(torch.compile(fn, fullgraph=True), x, w, b)
+
+        with (
+            inductor_config.patch(
+                {"triton.schedule_tree_mode": "take_all", "compile_threads": threads}
+            ),
+            mock.patch.object(launch.TextChoice, "_choose", spy),
+            mock.patch.object(th.CachingAutotuner, "precompile", no_configs),
+        ):
+            alternates = r"(\w+) = \S+launch\.alternate\("
+            _, (code,) = run()
+            (other,) = re.findall(alternates, code)
+            broken.append(other)
+            out, (code,) = run()
+        self.assertEqual(re.findall(alternates, code), [other])
+        self.assertEqual(out, fn(x, w, b), rtol=2e-2, atol=2e-2)
+        built, dropped = choices
+        self.assertEqual((built.origin, len(built.texts)), ("tuner", 2))
+        self.assertEqual((dropped.origin, len(dropped.texts)), ("alt_failed", 1))
+        (why,) = (r["dropped"] for r in dropped.record.values() if "dropped" in r)
+        self.assertIn("No valid triton configs", why)
+
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
+    )
+    def test_multi_text_node_keeps_one_text(self):
+        # a node whose other form has no spelling keeps its one kernel and
+        # its call, and says why
+        C = 640
+        x = torch.randn(64, C, 9, 9, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(C, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (C,), w, b, 1e-6).to(torch.bfloat16)
+
+        whys = []
+
+        def record(kind, name, why, **more):
+            whys.append(why)
+
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "record_disposition", record),
+        ):
+            cfn = self._check(fn, (x, w, b), 1, 1, dict(rtol=2e-2, atol=2e-2))
+            _, codes = run_and_get_code(cfn, x, w, b)
+        self.assertNotIn("TextChoice", codes[0])
+        self.assertTrue(
+            any(w.startswith("one text: ") and "tile of" in w for w in whys), whys
+        )
+
     @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_FORCE_FORM": "persistent"}
     )
@@ -16040,6 +16190,213 @@ program ema grid [a0[64]] dims [a0[64], a1[128], a2[256]]
         n = loopir.uses(prog.body)
         self.assertEqual((n[v[0]], n[v[1]], n[v[5]], n[v[6]]), (1, 1, 1, 1))
         self.assertEqual(n[v[7]], 1)
+
+
+class _FakeLauncher:
+    def __init__(self, block, spills, ms, fill):
+        self.config = types.SimpleNamespace(
+            kwargs={"XBLOCK": block}, num_warps=4, num_stages=1
+        )
+        self.n_regs, self.n_spills, self.ms, self.fill = 32, spills, ms, fill
+
+    def __call__(self, *args, stream):
+        if isinstance(self.fill, Exception):
+            raise self.fill
+        args[-1].fill_(self.fill)
+
+
+class _FakeText:
+    """What launch.TextChoice asks of a text's tuner: `cells` are (blocks,
+    spills, ms) per config, an ms that is an exception is one bench raises;
+    precompile raises `broken`; a launch fills the last argument with `fill`
+    or raises it."""
+
+    triton_interpret = False
+    _plugins = ()
+
+    def __init__(self, name, cells, broken=None, fill=0.0, descent=None):
+        self.kernel_hash, self.cells, self.broken, self.fill = name, cells, broken, fill
+        # descent: the (block, spills, ms) cell coordinate descent finds
+        self.inductor_meta = {"coordinate_descent_tuning": descent is not None}
+        self.descent = descent
+        self.fn = types.SimpleNamespace(
+            __name__=f"triton_{name}", arg_names=["in_ptr0", "out_ptr0"]
+        )
+        self.launchers, self.runs, self.tunes, self.args = [], 0, 0, None
+
+    def precompile(self):
+        if self.broken is not None:
+            raise self.broken
+        self.launchers = [_FakeLauncher(*cell, self.fill) for cell in self.cells]
+
+    def reset_to_zero_args(self, *args):
+        pass
+
+    def get_device_interface(self):
+        return types.SimpleNamespace(
+            get_raw_stream=lambda device: 0, current_device=lambda: 0
+        )
+
+    def autotune_to_one_config(self, *args, **kwargs):
+        self.tunes += 1
+        self.launchers = [min(self.launchers, key=lambda x: x.ms)]
+
+    def coordinate_descent_tuning(self, launcher, *args, **kwargs):
+        found = _FakeLauncher(*self.descent, self.fill)
+        found.config.found_by_coordesc = True
+        return found
+
+    def bench(self, launcher, *args, **kwargs):
+        self.args = args
+        if isinstance(launcher.ms, Exception):
+            raise launcher.ms
+        return launcher.ms
+
+    def run(self, *args, stream, **kwargs):
+        self.runs += 1
+        self.args = args
+        return self.kernel_hash
+
+
+@instantiate_parametrized_tests
+class TestTextChoice(TestCase):
+    """launch.TextChoice: the first call tunes every text and times them
+    against each other; another text launches only when each of its timings
+    beats each of the first's."""
+
+    def _choice(self, *texts, **kwargs):
+        from torch._inductor.schedule_tree.launch import TextChoice
+
+        return TextChoice(*(lambda t=t: t for t in texts), **kwargs)
+
+    def test_texts_are_compared_after_coordinate_descent(self):
+        # the other text is behind on its listed cells and ahead once each
+        # text has descended: descent runs on both before they are compared
+        a = _FakeText("a", [(64, 0, 5.0), (32, 0, 2.0)], descent=(16, 0, 1.8))
+        b = _FakeText("b", [(64, 0, 3.0)], descent=(8, 0, 1.0))
+        choice = self._choice(a, b)
+        self.assertEqual(choice.run(1, stream=0), "b")
+        self.assertEqual(choice.record["a"]["config"]["XBLOCK"], 16)
+        self.assertEqual(choice.record["b"]["ms"], [1.0, 1.0])
+
+    @parametrize("other_ms,chosen", [(1.0, "b"), (2.0, "a"), (3.0, "a")])
+    def test_other_text_wins_only_when_faster(self, other_ms, chosen):
+        a = _FakeText("a", [(64, 0, 5.0), (32, 0, 2.0)])
+        b = _FakeText("b", [(64, 3, other_ms)])
+        choice = self._choice(a, b)
+        self.assertEqual([choice.run(1, stream=0) for _ in range(3)], [chosen] * 3)
+        self.assertEqual((choice.texts, choice.choice), (("a", "b"), chosen))
+        self.assertEqual(choice.origin, "tuner")
+        self.assertEqual((a.tunes, b.tunes), (1, 0))
+        self.assertEqual(a.runs + b.runs, 3)
+        config = {"XBLOCK": 32, "num_warps": 4, "num_stages": 1}
+        self.assertEqual(choice.record["a"]["config"], config)
+        self.assertEqual(choice.record["a"]["ms"], [2.0, 2.0])
+        self.assertEqual([c["XBLOCK"] for c in choice.record["a"]["cells"]], [64, 32])
+        self.assertEqual(choice.record["b"]["n_spills"], 3)
+
+    def test_other_text_takes_its_own_arguments(self):
+        # the second text's call: the first's buffers it reads or writes, a
+        # buffer only it stores (allocated per call) and its own numels
+        a, b = _FakeText("a", [(64, 0, 5.0)]), _FakeText("b", [(64, 0, 1.0)])
+        made = []
+        take = ((1, lambda: made.append("buf") or len(made), 0), (7, 9))
+        choice = self._choice(a, b, takes=[take])
+        self.assertEqual(choice.run("x", "y", 3, stream=0), "b")
+        self.assertEqual((a.args, b.args), (("x", "y", 3), ("y", 2, "x", 7, 9)))
+        choice.run("x", "y", 3, stream=0)
+        self.assertEqual((a.runs, b.args), (0, ("y", 3, "x", 7, 9)))
+
+    @parametrize("fill", [1.0, 2.0])
+    def test_check_raises_where_the_texts_differ(self, fill):
+        # `check` launches each text on a clone of the output and compares
+        a = _FakeText("a", [(64, 0, 5.0)], fill=1.0)
+        b = _FakeText("b", [(64, 0, 1.0)], fill=fill)
+        choice = self._choice(a, b, check=True)
+        x, out = torch.ones(4), torch.zeros(4)
+        if fill == 1.0:
+            self.assertEqual(choice.run(x, out, stream=0), "b")
+        else:
+            with self.assertRaisesRegex(
+                AssertionError, "triton_b .b. differs from triton_a"
+            ):
+                choice.run(x, out, stream=0)
+        self.assertEqual(out, torch.zeros(4))
+
+    def test_other_text_that_does_not_build_is_dropped(self):
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [], broken=RuntimeError("out of resources"))
+        choice = self._choice(a, b)
+        self.assertEqual(choice.run(1, stream=0), "a")
+        self.assertEqual((choice.origin, choice.choice), ("alt_failed", "a"))
+        self.assertIn("out of resources", choice.record["b"]["dropped"])
+        self.assertNotIn("ms", choice.record["b"])
+
+    def test_first_text_that_does_not_build_raises(self):
+        a = _FakeText("a", [], broken=RuntimeError("out of resources"))
+        choice = self._choice(a, _FakeText("b", [(64, 0, 1.0)]))
+        with self.assertRaisesRegex(RuntimeError, "out of resources"):
+            choice.run(1, stream=0)
+
+    @parametrize("where", ["bench", "check"])
+    def test_other_text_that_does_not_launch_is_dropped(self, where):
+        # one config, so the other text's first launch is the cross-check's
+        # or the head-to-head's: its failure there drops it too
+        error = RuntimeError("out of resources")
+        a = _FakeText("a", [(64, 0, 5.0)])
+        if where == "bench":
+            b = _FakeText("b", [(64, 0, error)])
+        else:
+            b = _FakeText("b", [(64, 0, 1.0)], fill=error)
+        choice = self._choice(a, b, check=where == "check")
+        x, out = torch.ones(4), torch.zeros(4)
+        self.assertEqual(choice.run(x, out, stream=0), "a")
+        self.assertEqual((choice.origin, choice.choice), ("alt_failed", "a"))
+        self.assertIn("out of resources", choice.record["b"]["dropped"])
+
+    @parametrize("where", ["bench", "check"])
+    def test_first_text_that_does_not_launch_raises(self, where):
+        error = RuntimeError("out of resources")
+        b = _FakeText("b", [(64, 0, 1.0)])
+        if where == "bench":
+            a = _FakeText("a", [(64, 0, error)])
+        else:
+            a = _FakeText("a", [(64, 0, 5.0)], fill=error)
+        choice = self._choice(a, b, check=where == "check")
+        with self.assertRaisesRegex(RuntimeError, "out of resources"):
+            choice.run(torch.ones(4), torch.zeros(4), stream=0)
+
+    @parametrize("when", ["definition", "wait"])
+    def test_other_text_that_does_not_compile_is_not_built(self, when):
+        # launch.alternate, what the wrapper binds the other text to: a
+        # compile that fails where the definition runs or in the future
+        # async_compile.wait resolves leaves a NotBuilt, and the first text
+        # launches
+        from concurrent.futures import Future
+
+        from torch._inductor.schedule_tree import launch
+
+        error = RuntimeError("No valid triton configs")
+        if when == "definition":
+            b = launch.alternate(lambda: (_ for _ in ()).throw(error))
+        else:
+            future = Future()
+            future.set_exception(error)
+            b = launch.alternate(lambda: future)
+            self.assertIsInstance(b, Future)
+            b = b.result(timeout=None)
+        self.assertIsInstance(b, launch.NotBuilt)
+        a = _FakeText("a", [(64, 0, 5.0)])
+        choice = self._choice(a, b)
+        self.assertEqual(choice.run(1, stream=0), "a")
+        self.assertEqual((choice.origin, choice.texts), ("alt_failed", ("a",)))
+        (dropped,) = (r["dropped"] for r in choice.record.values() if "dropped" in r)
+        self.assertIn("No valid triton configs", dropped)
+        # where a later node's first text is this text, the error is its own
+        with self.assertRaisesRegex(RuntimeError, "No valid triton configs"):
+            self._choice(b, a).run(1, stream=0)
+        with self.assertRaisesRegex(RuntimeError, "No valid triton configs"):
+            b.run(1, stream=0)
 
 
 class TestConfigLists(TestCase):

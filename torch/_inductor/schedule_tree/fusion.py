@@ -135,6 +135,12 @@ class Plan:
     # ST_FORCE_FINALIZE=node on a kernel with a wrapper finalize: the form
     # asked, the form built and, when it is not the node form, why
     forced_finalize: dict[str, str] | None = None
+    # a second text of the same computation, made at codegen (_other_text):
+    # the launch times it against this plan's (launch.TextChoice)
+    other: Plan | None = None
+    # on a second text: how its call takes the first's arguments, the source
+    # of a launch.Takes ("" where it takes them as they are)
+    takes: str = ""
 
 
 @dataclasses.dataclass
@@ -933,6 +939,7 @@ def realize_candidate(
     baseline_programs: int | None = None,
     x_kept: bool = False,
     atom_loop: AtomLoop | None = None,
+    flip_form: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -965,7 +972,7 @@ def realize_candidate(
     probe = (_forced_form(snodes, True) or {}).get("atom_loop")
     if atom_loop is None and probe is not None and probe.order != "tree":
         atom_loop = probe
-    kernel = Kernel(*args, x_kept, atom_loop)
+    kernel = Kernel(*args, x_kept, atom_loop, flip_form)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -973,7 +980,7 @@ def realize_candidate(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(*args, x_kept, atom_loop)
+        kernel = Kernel(*args, x_kept, atom_loop, flip_form)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     if backend is None:
@@ -1011,7 +1018,7 @@ def realize_candidate(
                     real = res
                     break
                 split.update(res)
-                kernel = Kernel(*args, x_kept, atom_loop)
+                kernel = Kernel(*args, x_kept, atom_loop, flip_form)
                 if kernel.error:
                     return None, _why(kernel.error, members, "illegal")
             else:
@@ -1074,6 +1081,7 @@ def plan_kernel(
     recompute_reloads: bool = False,
     x_kept: bool = False,
     atom_loop: AtomLoop | None = None,
+    flip_form: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -1102,6 +1110,7 @@ def plan_kernel(
             baseline_programs=baseline_programs,
             x_kept=x_kept,
             atom_loop=atom_loop,
+            flip_form=flip_form,
         )
         if realized is None:
             return None, why
@@ -5167,12 +5176,14 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         # the planner's codegen count: one per emitted mix-order kernel
         metrics.codegen_mix_order_reduction += 1
     # realization is a pure function of the tree; recompute it on the current bodies
-    plan, why = plan_kernel(
+    args = (
         node.scheduler,
         snodes,
         node.plan.kernel.split,
         _grid_reduced_vars(node.plan),
         node.plan.renames,
+    )
+    kwargs: dict[str, Any] = dict(
         codegen=True,
         refined=node.plan.kernel.refined,
         window=node.plan.window,
@@ -5183,14 +5194,118 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         x_kept=node.plan.kernel.x_kept,
         atom_loop=node.plan.kernel.atom_loop,
     )
+    ws_start = next(V.graph.workspace_id)
+    V.graph.workspace_id = itertools.count(ws_start)
+    plan, why = plan_kernel(*args, **kwargs)
     if plan is None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
     plan.estimate = node.plan.estimate
     plan.interp_sides = list(node.plan.interp_sides)
     plan.forced_finalize = node.plan.forced_finalize
+    if os.environ.get("ST_MULTI_TEXT"):
+        plan.other, why = _other_text(
+            plan, ws_start, lambda: plan_or_decline(*args, **kwargs, flip_form=True)
+        )
+        record_disposition("codegen", snodes[0].get_name(), why or "second text")
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)
+
+
+def _other_text(
+    plan: Plan, ws_start: int, replan: Callable[[], tuple[Plan | None, str]]
+) -> tuple[Plan | None, str]:
+    """ST_MULTI_TEXT (st-astra/DESIGN_multi_text.md): a fused node's second
+    text, `replan`'s (the codegen plan with the other reduction form), or
+    why the node keeps one. The launch times the second against `plan`'s on
+    the first call, so it is made only where a first call tunes and the
+    wrapper is Python's, and only where it can take the first's place at
+    the call: static sizes, the same workspaces (`ws_start`: the first id
+    the codegen plan took) and finalizes, no in-place update in either text
+    (a text may read an input after another text's store to the buffer that
+    reuses it), and buffers the first's call has or the launch can allocate
+    (`Plan.takes`): a buffer the first text removed, so one no other kernel
+    reads, that the second stores and reads back."""
+    from ..codegen.common import WorkspaceArg
+
+    graph = V.graph
+    if graph.cpp_wrapper or graph.fx_wrapper or graph.aot_mode:
+        return None, "one text: not the Python wrapper"
+    if config.triton.autotune_at_compile_time or config.deterministic:
+        return None, "one text: the first call does not tune"
+    if plan.frozen is not None or os.environ.get("ST_FORCE_FORM"):
+        return None, "one text: the config or the form is fixed"
+    ws_end = next(graph.workspace_id)
+    graph.workspace_id = itertools.count(ws_start)
+    try:
+        other, why = replan()
+        ws_other = next(graph.workspace_id)
+    finally:
+        graph.workspace_id = itertools.count(ws_end)
+    if other is None:
+        return None, f"one text: {why}"
+    if other.src == plan.src:
+        return None, "one text: the kernel has one reduction form"
+    if ws_other != ws_end:
+        return None, "one text: the forms take different workspaces"
+    calls = []
+    for emitter in (plan.emitter, other.emitter):
+        if emitter is None:
+            raise AssertionError("schedule_tree: plan was not emitted")
+        k = emitter.k
+        sizes = [*k.args.sizevars, *(t.numel for t in k.range_trees)]
+        if k.divisible_twin is not None or any(
+            sympy.sympify(x).free_symbols for x in sizes
+        ):
+            return None, "one text: dynamic sizes"
+        if k.args.inplace_buffers or k.inplaced_to_remove:
+            return None, "one text: an in-place update"
+        _, call_args, signature, arg_types = k.args.python_argdefs()
+        # an argument is a buffer in a role: a mutated input is passed
+        # twice, as what is read and as what is written
+        inner = [
+            a.inner_name if isinstance(a, WorkspaceArg) else a.name for a in signature
+        ]
+        roles = [
+            (re.sub(r"\d+$", "", n), getattr(a, "dtype", None))
+            for n, a in zip(inner, signature)
+        ]
+        numels: list[Any] = []
+        k.add_numel_to_call_args("", numels, [])
+        calls.append(
+            {
+                "buffers": list(zip(call_args, roles, arg_types)),
+                "numels": numels,
+                "removed": k.removed_buffers,
+                "workspaces": k.args.workspace_args,
+                "finalizes": [
+                    (q.buf, r, v) for q, r, v in emitter.partial_reduces(str)
+                ],
+            }
+        )
+    own, alt = calls
+    for what in ("workspaces", "finalizes"):
+        if own[what] != alt[what]:
+            return None, f"one text: the forms' {what} differ"
+    names, buffers = [[a[0] for a in c["buffers"]] for c in calls], []
+    for arg in alt["buffers"]:
+        name = arg[0]
+        scratch = name in own["removed"] and name in graph.name_to_buffer
+        if arg in own["buffers"]:
+            buffers.append(str(own["buffers"].index(arg)))
+        elif scratch and names[1].count(name) == 1:
+            alloc = graph.wrapper_code.make_buffer_allocation(
+                graph.name_to_buffer[name]
+            )
+            buffers.append("lambda: " + alloc.split(" = ", 1)[1])
+        else:
+            return None, "one text: the forms' arguments differ"
+    if any(n not in names[1] and n not in alt["removed"] for n in names[0]):
+        return None, "one text: the forms' arguments differ"
+    if alt["buffers"] != own["buffers"] or alt["numels"] != own["numels"]:
+        tuples = ("".join(f"{x}, " for x in xs) for xs in (buffers, alt["numels"]))
+        other.takes = "(({}), ({}))".format(*tuples)
+    return other, ""
 
 
 def _tune_chunk(
@@ -5547,6 +5662,9 @@ def _emit(
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
     fallback.note_tree_kernel(kernel_name, plan.src, [s.get_name() for s in snodes])
+    call_name = kernel_name
+    if plan.other is not None and plan.other.emitter is not None:
+        call_name = _define_text_choice(snodes, kernel_name, plan.other, backend)
     record_shadow(
         lambda: _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
     )
@@ -5560,7 +5678,7 @@ def _emit(
                 snode.mark_run()
     backend.codegen_comment(snodes, kernel_name)
     with V.graph.wrapper_code.kernel_profile_scope(kernel_name, snodes):
-        emitter.call_kernel(kernel_name)
+        emitter.call_kernel(call_name)
     if config.nan_asserts:
         kernel.codegen_nan_check()
     if config.warn_mix_layout:
@@ -5569,6 +5687,41 @@ def _emit(
     V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
     if free:
         backend.free_buffers_in_scheduler()
+
+
+def _define_text_choice(
+    snodes: list[BaseSchedulerNode], first: str, other: Plan, backend: Any
+) -> str:
+    """Define `other`'s kernel beside the kernel `first` and, under the name
+    returned, the launch.TextChoice the node's call runs: each text is its
+    own module, compile, autotune cache entry and tuner, as a text emitted
+    alone is."""
+    from ..codegen.wrapper import KernelDefinitionLine
+    from . import launch
+
+    wrapper = V.graph.wrapper_code
+    if not wrapper.imports.contains(f"import {launch.__name__}"):
+        wrapper.imports.writeline(f"import {launch.__name__}")
+    known = other.src in wrapper.src_to_kernel
+    name = backend.define_kernel(other.src, snodes, other.emitter.k)
+    other.emitter.k.kernel_name = name
+    if not known:
+        # a text only a TextChoice names: where its definition does not
+        # compile it is dropped (launch.alternate), the module still loads
+        line = wrapper.lines[-1]
+        if not isinstance(line, KernelDefinitionLine) or line.kernel_name != name:
+            raise AssertionError(f"schedule_tree: {name} is not the last definition")
+        define = line.kernel_body.strip()
+        line.kernel_body = f"{launch.__name__}.alternate(lambda: {define})\n"
+    fallback.note_tree_kernel(name, other.src, [s.get_name() for s in snodes])
+    check = os.environ.get("ST_MULTI_TEXT") == "check"
+    cls = f"{launch.__name__}.{launch.TextChoice.__name__}"
+    takes = other.takes or None
+    body = f"{cls}(lambda: {first}, lambda: {name}, takes=[{takes}], check={check})\n"
+    if body not in wrapper.src_to_kernel:
+        wrapper.src_to_kernel[body] = f"{first}_texts"
+        wrapper.define_kernel(f"{first}_texts", body)
+    return wrapper.src_to_kernel[body]
 
 
 def _grid_reduced_vars(plan: Plan) -> dict[str, Any]:

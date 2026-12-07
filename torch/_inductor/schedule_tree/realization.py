@@ -427,9 +427,12 @@ def _constant_mask(
     return constant_mask(numel, max_block, grid_dim, has_zdim)
 
 
-def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
+def _forced_form(
+    snodes: list[Any], persistent: bool, flip: bool = False
+) -> dict[str, Any] | None:
     """The probe switches, read only here and only when set; None when
-    neither applies to this kernel.
+    neither applies to this kernel. `flip` (Kernel.flip_form) asks this
+    kernel what ST_FORCE_FORM=flip asks every kernel.
 
     ST_FORCE_FORM=FORM[:KERNEL]: the reduction form asked of this kernel
     beside the realization's own (`persistent`). FORM is persistent, looped
@@ -443,14 +446,15 @@ def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
     own form where it does not. ORDER (tree, outer or inner) is a placement:
     plan_kernel builds the kernel with the form when it is not tree."""
     spec, atom = os.environ.get("ST_FORCE_FORM"), os.environ.get("ST_ATOM_LOOP")
-    own = "persistent" if persistent else "looped"
+    own, other = ("persistent", "looped") if persistent else ("looped", "persistent")
     forced: dict[str, Any] = {"asked": None, "form": own, "default": own}
     asked, _, name = (spec or "").partition(":")
     if spec and name in ("", "+".join(sorted(s.get_name() for s in snodes))):
         if asked not in ("persistent", "looped", "flip"):
             raise ValueError(f"ST_FORCE_FORM={spec}: persistent, looped or flip")
-        flip = "looped" if persistent else "persistent"
-        forced.update(asked=asked, form=flip if asked == "flip" else asked)
+        forced.update(asked=asked, form=other if asked == "flip" else asked)
+    if flip:
+        forced.update(asked="flip", form=other)
     if atom:
         bound, step, order = (atom.split(":") + ["", ""])[:3]
         forced["atom_loop"] = form = AtomLoop(
@@ -688,7 +692,7 @@ def _realize_inductor_shaped(
                 features.with_tiling_scores(scores), False
             )
         )
-    forced = _forced_form(snodes, persistent) if inside else None
+    forced = _forced_form(snodes, persistent, kernel.flip_form) if inside else None
     tag = ""
     if forced is not None and forced["form"] != forced["default"]:
         tag = f"forced form {forced['form']}: "
@@ -983,7 +987,7 @@ def _realize_chunked(
     # form or the sides stand
     if not TritonKernel.has_persistent_RBLOCK(rnumel):
         return None, "chunked rows: dynamic columns have no persistent RBLOCK"
-    forced = _forced_form(snodes, True)
+    forced = _forced_form(snodes, True, kernel.flip_form)
     if forced is not None and forced["form"] == "looped":
         return None, "forced form looped: chunked rows are persistent by construction"
     kwargs: dict[str, Any] = {
@@ -1355,7 +1359,7 @@ def _realize_generalized_levels(
 
     roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
     own_tiles = all(r == "tile" for r in roles_atom.values())
-    forced = _forced_form(snodes, own_tiles) if levels else None
+    forced = _forced_form(snodes, own_tiles, kernel.flip_form) if levels else None
     tag = ""
     if forced is not None:
         forced["default_roles"] = dict(roles_atom)

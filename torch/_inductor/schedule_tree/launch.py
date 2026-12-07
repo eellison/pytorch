@@ -14,8 +14,12 @@ import copy
 import dataclasses
 import functools
 import logging
+import threading
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from typing import Any
 
+import torch
 from torch._logging import trace_structured
 from torch.utils._ordered_set import OrderedSet
 
@@ -277,6 +281,259 @@ def kernel(
         filename=filename,
         caching_autotuner_cls=functools.partial(TreeAutotuner, declared=configs),  # type: ignore[arg-type]
     )
+
+
+class TextChoice:
+    """More than one text of one computation (st-astra/DESIGN_multi_text.md),
+    launched under one name. `texts` are the kernels of the node's texts, the
+    first the plan's priced pick (thunks: the wrapper module's globals are
+    compile futures until async_compile.wait has run). The first call tunes
+    each text on its own declared list as it is tuned alone (coordinate
+    descent included where it is on), then times the
+    texts' configs against each other with the tuner's own bench, first /
+    other / other / first: another text replaces the first only when each of
+    its timings beats each of the first's, so an unresolved pair launches
+    what one text would. A text other than the first that does not build or
+    tune is dropped by name. `takes`: how a text after the first makes its
+    arguments from the call's (the first text's): its buffers, each an index
+    into the call's or an allocation of a buffer only it stores (one the
+    first keeps in registers and no other kernel reads), then its numels;
+    None where it takes the call's as they are. Everything is decided on the
+    first call, in every process (no choice is stored: a warm autotune cache
+    skips each text's tuning, not the comparison), so no later call compiles
+    or tunes.
+    `check`: the first call also launches every text on clones of what it
+    writes and raises where they differ."""
+
+    # `check`'s tolerance, the fusion suite's default (_check)
+    TOL = {"rtol": 1e-3, "atol": 1e-2}
+
+    def __init__(
+        self,
+        *texts: Callable[[], TreeAutotuner],
+        takes: Sequence[Takes | None] = (),
+        check: bool = False,
+    ):
+        self.thunks = texts
+        self.takes = [None, *takes, *[None] * (len(texts) - 1 - len(takes))]
+        self.check = check
+        self.lock = threading.Lock()
+        self.chosen: TreeAutotuner | None = None
+        self.take: Takes | None = None
+        # the texts' hashes (CachingAutotuner.kernel_hash) in order: with
+        # `choice`, the chosen text's hash, what a stored choice is keyed by
+        self.texts: tuple[str, ...] = ()
+        self.choice: str | None = None
+        # "tuner": the texts were timed against each other; "alt_failed": no
+        # other text built and tuned; "first": the first text's own launch
+        # (the interpreter, a launch plugin) was not to be timed
+        self.origin: str | None = None
+        # text hash -> its kernel's name and its tuned config (block kwargs,
+        # warps, stages), registers, spills and timings (ms), or why it was
+        # dropped; `cells`: the registers and spills of every config tuned
+        self.record: dict[str, dict[str, Any]] = {}
+
+    def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:
+        if self.chosen is None:
+            with self.lock:
+                if self.chosen is None:
+                    i = self._choose(args, kwargs)
+                    self.take, self.chosen = self.takes[i], self.thunks[i]()
+        if self.take is not None:
+            args = _taken(self.take, args)
+        return self.chosen.run(*args, stream=stream, **kwargs)
+
+    def _choose(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> int:
+        """The index of the text to launch."""
+        texts = [text() for text in self.thunks]
+        first = texts[0]
+        if isinstance(first, NotBuilt):
+            raise first.error
+        self.texts = tuple(t.kernel_hash for t in texts if not isinstance(t, NotBuilt))
+        self.choice, self.origin = first.kernel_hash, "first"
+        if first.triton_interpret or first._plugins:
+            return 0
+        tuned, own = [], {}
+        for i, (text, take) in enumerate(zip(texts, self.takes)):
+            if isinstance(text, NotBuilt):
+                self.record[f"text {i}, not built"] = {"dropped": text.why}
+                continue
+            rec = self.record[text.kernel_hash] = {"kernel": text.fn.__name__}
+            try:
+                own[id(text)] = args if take is None else _taken(take, args)
+                if len(text.launchers) == 0:
+                    text.precompile()
+                rec["cells"] = [
+                    {
+                        **_config_dict(x.config),
+                        "n_regs": x.n_regs,
+                        "n_spills": x.n_spills,
+                    }
+                    for x in text.launchers
+                ]
+                if len(text.launchers) > 1:
+                    text.autotune_to_one_config(*own[id(text)], **kwargs)
+                (launcher,) = text.launchers
+                # as CachingAutotuner.run descends: the texts are compared at
+                # the configs they would launch
+                if text.inductor_meta.get("coordinate_descent_tuning") and not getattr(
+                    launcher.config, "found_by_coordesc", False
+                ):
+                    text.launchers = [
+                        text.coordinate_descent_tuning(
+                            launcher, *own[id(text)], **kwargs
+                        )
+                    ]
+            except Exception as e:
+                if text is first:
+                    raise
+                self._drop(text, e)
+                continue
+            (launcher,) = text.launchers
+            rec.update(
+                config=_config_dict(launcher.config),
+                n_regs=launcher.n_regs,
+                n_spills=launcher.n_spills,
+                ms=[],
+            )
+            tuned.append(text)
+        if self.check and len(tuned) > 1:
+            tuned = self._check(tuned, dict(zip(map(id, texts), self.takes)), args)
+        for text in tuned + tuned[::-1] if len(tuned) > 1 else []:
+            rec = self.record[text.kernel_hash]
+            if "dropped" in rec:
+                continue
+            try:
+                ms = text.bench(text.launchers[0], *own[id(text)], **kwargs)
+            except Exception as e:
+                if text is first:
+                    raise
+                self._drop(text, e)
+                continue
+            rec["ms"].append(ms)
+        tuned = [t for t in tuned if "dropped" not in self.record[t.kernel_hash]]
+        if len(tuned) == 1:
+            self.origin = "alt_failed"
+            return 0
+        worst = {id(t): max(self.record[t.kernel_hash]["ms"]) for t in tuned}
+        bar = min(self.record[first.kernel_hash]["ms"])
+        faster = [t for t in tuned[1:] if worst[id(t)] < bar]
+        chosen = min(faster, key=lambda t: worst[id(t)], default=first)
+        self.choice, self.origin = chosen.kernel_hash, "tuner"
+        log.debug("tree launch %s of %s: %s", self.choice, self.texts, self.record)
+        return texts.index(chosen)
+
+    def _drop(self, text: TreeAutotuner, e: Exception) -> None:
+        rec = self.record[text.kernel_hash]
+        log.warning("tree launch: text %s dropped", rec["kernel"], exc_info=e)
+        rec["dropped"] = f"{type(e).__name__}: {e}"[:300]
+
+    def _check(
+        self,
+        tuned: list[TreeAutotuner],
+        takes: dict[int, Takes | None],
+        args: tuple[Any, ...],
+    ) -> list[TreeAutotuner]:
+        """Every text's tuned config on clones of the call's buffers the
+        first text writes (its outputs and workspaces, by argument name),
+        each compared with the first text's where the text stores it too.
+        Returns `tuned` less the texts, other than the first, that did not
+        launch (dropped)."""
+        from ..compile_fx import clone_preserve_strides
+
+        first = tuned[0]
+        device = first.get_device_interface()
+        stream = device.get_raw_stream(device.current_device())
+        names = first.fn.arg_names[: len(args)]
+        written = [n.startswith(("out_ptr", "in_out_ptr", "ws_ptr")) for n in names]
+        outs: list[list[Any]] = []
+        for text in tuned:
+            take = takes[id(text)]
+            clones = [
+                clone_preserve_strides(a) if w else a for a, w in zip(args, written)
+            ]
+            try:
+                own = clones if take is None else _taken(take, clones)
+                text.reset_to_zero_args(*own)
+                text.launchers[0](*own, stream=stream)
+            except Exception as e:
+                if text is first:
+                    raise
+                self._drop(text, e)
+                clones = [None] * len(args)
+            kept = range(len(args)) if take is None else take[0]
+            outs.append([c if i in kept else None for i, c in enumerate(clones)])
+        for text, out in zip(tuned[1:], outs[1:]):
+            pairs = [
+                (o, f) for o, f, w in zip(out, outs[0], written) if w and o is not None
+            ]
+            try:
+                for o, f in pairs:
+                    # assert_close compares one-byte floats (fp8) bitwise only
+                    tol = (
+                        self.TOL if o.dtype.itemsize > 1 else {"rtol": 0.0, "atol": 0.0}
+                    )
+                    torch.testing.assert_close(o, f, equal_nan=True, **tol)
+            except AssertionError as e:
+                raise AssertionError(
+                    f"schedule_tree: text {text.fn.__name__} ({text.kernel_hash}) differs "
+                    f"from {first.fn.__name__} ({first.kernel_hash}): {e}"
+                ) from e
+        return [t for t in tuned if "dropped" not in self.record[t.kernel_hash]]
+
+
+class NotBuilt:
+    """Stands in the wrapper module for a text other than a node's first
+    whose kernel did not compile (alternate)."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+        self.why = f"{type(error).__name__}: {error}"[:300]
+        log.warning(
+            "tree launch: a text other than the first did not build: %s", self.why
+        )
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        raise self.error
+
+
+class _AlternateFuture(Future):
+    def __init__(self, future: Any):
+        super().__init__()
+        self.future = future
+
+    def result(self, timeout: float | None = None) -> Any:
+        try:
+            return self.future.result(timeout=timeout)
+        except Exception as e:
+            return NotBuilt(e)
+
+
+def alternate(define: Callable[[], Any]) -> Any:
+    """What the wrapper module binds a text only a TextChoice names to:
+    `define`'s kernel (async_compile.triton's: the kernel, or its future
+    while compile workers run), or a NotBuilt where the compile fails, here
+    or in async_compile.wait, so the node's first text still launches."""
+    try:
+        text = define()
+    except Exception as e:
+        return NotBuilt(e)
+    return text if isinstance(text, th.CachingAutotuner) else _AlternateFuture(text)
+
+
+# TextChoice.takes: (buffers: an index into the call's arguments or an
+# allocation, numels)
+Takes = tuple[Sequence[int | Callable[[], Any]], Sequence[int]]
+
+
+def _taken(take: Takes, args: Sequence[Any]) -> tuple[Any, ...]:
+    buffers, numels = take
+    return (*(args[b] if isinstance(b, int) else b() for b in buffers), *numels)
+
+
+def _config_dict(config: Any) -> dict[str, int]:
+    kwargs = {k: int(v) for k, v in config.kwargs.items()}
+    return {**kwargs, "num_warps": config.num_warps, "num_stages": config.num_stages}
 
 
 pointwise = functools.partial(kernel, "pointwise")

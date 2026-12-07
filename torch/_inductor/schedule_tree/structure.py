@@ -1644,6 +1644,7 @@ class Kernel:
         held: dict[tuple[str, int], int] | None = None,
         x_kept: bool = False,
         atom_loop: AtomLoop | None = None,
+        flip_form: bool = False,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -1673,10 +1674,13 @@ class Kernel:
         makes the grid scalar; it declines where that rule keeps x itself.
         `atom_loop`: the realization walks its small padded tile levels in
         steps (AtomLoop); it declines where no level is one. Its order is
-        the placement's (_insert)."""
+        the placement's (_insert). `flip_form`: the realization takes the
+        reduction form it does not choose (a node's second text,
+        launch.TextChoice), as ST_FORCE_FORM=flip asks it."""
         self.cmp = Cmp()
         self.x_kept = x_kept
         self.atom_loop = atom_loop
+        self.flip_form = flip_form
         self.error: str | None = None
         # the held move: a split whose inner atoms stay inside the program as
         # loops; the outer atom joins the grid and members that do not
