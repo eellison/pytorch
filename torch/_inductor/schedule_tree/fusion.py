@@ -5022,14 +5022,19 @@ def _fuse_post_pass(
                     note_ineligible(a if why_a else b, why_a or why_b)
                     continue
                 # equal groups mean Inductor's own fusion had its turn on the
-                # pair as one iteration. A lone lowering-split partial's group
-                # is the split's (chunks x columns, rows per chunk): it can
-                # equal the group of a node that walks none of its ranges (a
-                # row reduction's (rows, columns)), a pair Inductor never had
-                partials = [(p, o) for p, o in ((a, b), (b, a)) if p in finalizes]
+                # pair as one iteration. A lowering-split partial's group is
+                # the split's (chunks x columns, rows per chunk): it can equal
+                # the group of a node that walks none of its ranges (a row
+                # reduction's (rows, columns)), a pair Inductor never had. So
+                # can the group of partials Inductor fused with each other
+                partials = [
+                    (_members(p), o)
+                    for p, o in ((a, b), (b, a))
+                    if all(m in finalizes for m in _members(p))
+                ]
                 apart = any(
-                    all(s._sizes != p._sizes for s in o.get_nodes())
-                    for p, o in partials
+                    all(s._sizes != m._sizes for s in o.get_nodes() for m in ms)
+                    for ms, o in partials
                 )
                 if a.group == b.group and not take_all and not apart:
                     note_pair(a, b, "group")

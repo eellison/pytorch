@@ -6714,12 +6714,15 @@ class TestScheduleTreeFusion(TestCase):
         args = (torch.rand(32768, 768, device=GPU_TYPE) + 0.5,)
         self._check(fn, args, 0, 3)
 
+    @parametrize("bias", [False, True])
     @inductor_config.patch({"triton.mix_order_reduction": False})
-    def test_split_partial_beside_a_row_reduction_of_equal_group(self):
+    def test_split_partial_beside_a_row_reduction_of_equal_group(self, bias):
         # rmsnorm backward at 131072 x 1024 on H100: lowering split the weight
         # gradient's column sum into 128 chunks of 1024 rows, so the partial's
         # group (128 * 1024, 1024) equalled the row reduction's (131072, 1024)
-        # and the post-pass skipped the pair as one Inductor had already seen
+        # and the post-pass skipped the pair as one Inductor had already seen.
+        # With a bias (layernorm backward at 131072 x 512) there are two split
+        # column sums, and Inductor fuses their partials with each other first
         from torch._inductor.choices import InductorChoices
 
         M, N, splits = 32768, 256, 128
@@ -6729,10 +6732,13 @@ class TestScheduleTreeFusion(TestCase):
 
         def fn(x, w, gy):
             rms = torch.sqrt(torch.mean(x.square(), dim=-1, keepdim=True) + 1e-6)
-            return torch.autograd.grad(x / rms * w, (x, w), gy)
+            y = x / rms * w
+            return torch.autograd.grad(y + b if bias else y, leaves, gy)
 
         x = torch.randn(M, N, device=GPU_TYPE, requires_grad=True)
         w = torch.randn(N, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(N, device=GPU_TYPE, requires_grad=True)
+        leaves = (x, w, b) if bias else (x, w)
         gy = torch.randn(M, N, device=GPU_TYPE)
         ref = fn(x, w, gy)
         said = []
