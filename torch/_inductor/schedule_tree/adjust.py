@@ -12,7 +12,7 @@ import dataclasses
 from typing import Any
 
 
-POLICY = "spill-adjust-v1"
+POLICY = "spill-adjust-v2"
 META_KEY = "schedule_tree_spill_adjust"
 ATTEMPTS = 2
 # BORROWED (st-astra/INHERITED.md): the spill count over which stock's tuner
@@ -106,8 +106,18 @@ def next_move(
 
 
 def survivor(persistent: bool, cells: list[Cell]) -> int:
-    """The index of the cell to launch: the first at or under the line, else
-    the fewest spills, the earlier of equals (the list is in price order).
-    Never the fewest registers."""
+    """The index of the cell the spill count names (the record's; the tuner
+    times every `listed` cell): the first at or under the line, else the
+    fewest spills, the earlier of equals (the list is in price order). Never
+    the fewest registers."""
     under = [i for i, c in enumerate(cells) if c.spills <= line(persistent)]
     return under[0] if under else min(range(len(cells)), key=lambda i: cells[i].spills)
+
+
+def listed(cells: list[Cell], tuner_line: int = SPILL_LINE) -> list[int]:
+    """The indices of the cells that stay on the launch list: every cell at
+    or under the tuner's line, so an entry and the cells made of it are timed
+    side by side and a cell leaves on its own compiled spills alone. The
+    fewest spills (the earlier of equals) when the tuner would time none."""
+    timed = [i for i, c in enumerate(cells) if c.spills <= tuner_line]
+    return timed or sorted(range(len(cells)), key=lambda i: cells[i].spills)[:1]

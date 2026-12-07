@@ -8244,7 +8244,7 @@ class TestScheduleTreeFusion(TestCase):
 
         origin, read = launch.launch_origin, launch.reading
         real, lists = launch.TreeAutotuner._spill_adjust, triton_emit.launch_configs
-        states = []
+        states, timed = [], []
 
         def launched(fn, args, spills=40, entries=None, regs=255, **extra):
             seen, listed = [], []
@@ -8261,7 +8261,9 @@ class TestScheduleTreeFusion(TestCase):
 
             def adjusted(tuner):
                 listed.extend(x.config for x in tuner.launchers)
-                return real(tuner)
+                rows = real(tuner)
+                timed.append([launch.entry_of(x.config) for x in tuner.launchers])
+                return rows
 
             def faked(launcher):
                 if any(launcher.config is c for c in listed):
@@ -8312,6 +8314,19 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(got, [("entry", "needs alternate text", config, True)])
         self.assertEqual(how, "declared")
 
+        # a persistent entry spilling under the tuner's line (8 of 16) is not
+        # replaced by the cell made of it: both go to the tuner, and the one
+        # its timing picks launches
+        both = {**additive, "entries": 1, "spills": 8}
+        how, rows, config = launched(t6_rms_col, rms, **both, **on)
+        cells = [r["config"] for r in rows]
+        self.assertEqual([r["move"] for r in rows], ["entry", "warps_up"])
+        self.assertEqual(
+            ([r["listed"] for r in rows], timed[-1]), ([True, True], cells)
+        )
+        self.assertEqual(how, "adjust" if config == cells[1] else "declared")
+        self.assertIn(config, cells)
+
         # caches on: the lone launcher the adjust leaves is saved in the
         # autotune cache (opened for a one-entry persistent list, which stock
         # keeps none for), and the same text compiled as by a later process
@@ -8332,6 +8347,15 @@ class TestScheduleTreeFusion(TestCase):
                 again = launched(fn, args, **kind, **cached)
                 self.assertEqual(again, ("adjust", None, config))
                 self.assertEqual(states[-2:], ["miss", "hit"])
+        # two cells timed: the tuner saves its winner as any autotune's, and
+        # the later process launches that cell and runs no adjust
+        with fresh_cache(), mock.patch.object(forced, "env_value_force", False):
+            how, rows, config = launched(t6_rms_col, rms, **both, **cached)
+            self.assertEqual([r["listed"] for r in rows], [True, True])
+            clear_caches()
+            again = launched(t6_rms_col, rms, **both, **cached)
+            self.assertEqual(again, (how, None, config))
+            self.assertEqual(states[-2:], ["miss", "hit"])
 
     def test_persistent_list_holds_each_planner_entry_at_one_warp(self):
         # warps are an axis of their own on a persistent kernel: outside
@@ -17043,6 +17067,22 @@ class TestSpillAdjust(TestCase):
         made, keep = self._run(True, rows, [(255, 26), (168, 0)])
         self.assertEqual((made, keep), ([("warps_up", up)], "warps_up"))
         self.assertEqual(self._run(True, rows, [(150, 26)]), ([], "entry"))
+
+    def test_every_cell_the_tuner_would_time_stays_listed(self):
+        # an entry spilling under the tuner's line and the cells made of it
+        # are listed together, whichever spills less: the timing picks. A
+        # cell over the line leaves; with none under it, the fewest spills
+        from torch._inductor.schedule_tree import adjust
+
+        def listed(*spills):
+            cells = [adjust.Cell(self.persistent, 255, s, 255) for s in spills]
+            return adjust.listed(cells)
+
+        self.assertEqual(listed(8, 0), [0, 1])
+        self.assertEqual(listed(8, 12), [0, 1])
+        self.assertEqual(listed(40, 0, 16), [1, 2])
+        self.assertEqual(listed(40, 30, 30), [1])
+        self.assertEqual(listed(), [])
 
     def test_looped_far_under_the_ceiling_goes_to_the_net_at_once(self):
         net = {**self.looped, "R0_BLOCK": 32, "num_stages": 1}

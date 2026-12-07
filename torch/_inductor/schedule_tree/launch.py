@@ -152,9 +152,10 @@ class TreeAutotuner(th.CachingAutotuner):
 
     def _spill_adjust(self) -> list[dict[str, Any]]:
         """adjust.next_move on the first launcher when no launcher is at or
-        under the line: at most adjust.ATTEMPTS compiles, the survivor takes
-        the first launcher's place, and a list the tuner would time none of
-        keeps its fewest spills. Returns the record rows."""
+        under the line: at most adjust.ATTEMPTS compiles, listed after the
+        first launcher and timed with it (adjust.listed: a cell leaves on its
+        own compiled spills, and a list the tuner would time none of keeps its
+        fewest). Returns the record rows."""
         persistent = self.heuristic_type == th.HeuristicType.PERSISTENT_REDUCTION
         line, cell = adjust.line(persistent), self._cell
         if any(cell(x).spills <= line for x in self.launchers):
@@ -177,16 +178,15 @@ class TreeAutotuner(th.CachingAutotuner):
             note = "needs alternate text"
         # launchers are rebuilt by every compile: a config names its launcher
         by = {id(x.config): x for x in self.launchers}
-        ids = [id(tried[keep] if c is listed[0] else c) for c in listed]
+        ids = [id(c) for c in (*tried, *listed[1:])]
         out = list(OrderedSet(by[i] for i in ids if i in by))
         tuner_line = self.inductor_meta.get("spill_threshold", adjust.SPILL_LINE)
-        if out and all(cell(x).spills > tuner_line for x in out):
-            out = [min(out, key=lambda x: cell(x).spills)]
+        out = [out[i] for i in adjust.listed([cell(x) for x in out], tuner_line)]
+        kept = [id(x.config) for x in out]
         if out and out != self.launchers:
             for x in self.launchers:
                 if x not in out:
                     self._close_static_launcher(x)
-            kept = [id(x.config) for x in out]
             self.launchers = out
             results = self.compile_results
             self.compile_results = [r for r in results if id(r.config) in kept]
@@ -201,8 +201,8 @@ class TreeAutotuner(th.CachingAutotuner):
             for i, c in enumerate(cells)
         ]
         rows[0]["note"] = note
-        for row in rows:
-            row["policy"] = adjust.POLICY
+        for row, config in zip(rows, tried):
+            row.update(listed=id(config) in kept, policy=adjust.POLICY)
         log.debug("tree spill adjust %s: %s", self.fn.__name__, rows)
         return rows
 
