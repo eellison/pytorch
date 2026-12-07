@@ -191,9 +191,10 @@ class ShadowRecord:
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
     estimate: str = ""  # the fusion decision's decision text, when the post-pass chose
-    # the cost model's inputs per autotune candidate of this kernel (config,
-    # programs, allocated tile, warps, step bytes): what modelcheck compares
-    # with the compiled kernel's winning config and launch
+    # the cost model's inputs per autotune candidate of this kernel, in launch
+    # order (config, the guards it fails, programs, allocated tile, warps,
+    # step bytes): what modelcheck compares with the compiled kernel's winning
+    # config and launch
     model: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     # the LoopIR interpreter's facts per autotune candidate, in `model`'s
     # order (interpret.summary): bytes executed, unique bytes, requested
@@ -618,10 +619,13 @@ def _shadow_tree_record(
         try:
             dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
             costs = cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
-            # the cells that launch: a guard-refused cell is not in the record
+            kept = cost.launched(costs, dev, ip.reemit)
+            # every launched cell in launch order: the refused ones last
+            tail = [k for k in costs if all(k is not x for x in kept)]
             model = [
                 {
                     "config": dict(k.config),
+                    "guards": cost.guards(k, dev),
                     "programs": k.programs,
                     "realized_tile": k.realized_tile,
                     "realized_warps": k.realized_warps,
@@ -638,7 +642,7 @@ def _shadow_tree_record(
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
                     "domains": domains,
                 }
-                for k in cost.launched(costs, dev, ip.reemit)
+                for k in kept + tail[: cost.REFUSED_TAIL]
             ]
         except Exception:
             log.debug(

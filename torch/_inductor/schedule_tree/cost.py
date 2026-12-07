@@ -1936,16 +1936,24 @@ def kernel_cost(
     return min(cells, key=lambda k: time_bytes(k, dev))
 
 
+# how many of the cells a guard refuses the emitter still lists, behind the
+# priced ones: the first in listed order
+REFUSED_TAIL = 1
+
+
 def launched(
     costs: list[KernelCost], dev: Device, reemit: bool = False
 ) -> list[KernelCost]:
-    """The listed cells that launch: the ones no guard refuses. A guard
-    refuses a cell, not the kernel: the refused cell is neither priced nor
-    launched while another listed cell passes. When every cell is refused
-    the list stands and `fusion_decision` refuses the form on its fastest
-    cell. The occupancy guard is relative to the sides and reads the cell
-    this picks. A re-emitted node (InductorPlan.reemit) is Inductor's kernel
-    with Inductor's list: every listed cell launches there."""
+    """The listed cells the kernel is priced on: the ones no guard refuses.
+    A guard refuses a cell, not the kernel, and it is an estimate: while
+    another listed cell passes the refused cell is not priced, and the
+    emitter lists the first REFUSED_TAIL refused cells behind these, where
+    they are still compiled and timed.
+    When every cell is refused the list stands and `fusion_decision` refuses
+    the form on its fastest cell. The occupancy guard is relative to the
+    sides and reads the cell this picks. A re-emitted node
+    (InductorPlan.reemit) is Inductor's kernel with Inductor's list: every
+    listed cell is priced there and the list keeps Inductor's order."""
     if reemit:
         return costs
     passing = [k for k in costs if not guards(k, dev)]
@@ -1955,8 +1963,8 @@ def launched(
 def refused_configs(
     name: str, kernel: Kernel, real: Realization, scheduler: Any
 ) -> list[dict[str, int]]:
-    """The configs of the kernel's list that do not launch (`launched`): the
-    emitter drops them from the decorator's list."""
+    """The configs of the kernel's list a guard refuses (not in `launched`):
+    the emitter lists the first REFUSED_TAIL of them behind the others."""
     costs = kernel_costs(name, kernel, real, scheduler)
     kept = launched(costs, device_constants(_device_of(kernel)), real.inductor.reemit)
     return [k.config for k in costs if not any(k is x for x in kept)]

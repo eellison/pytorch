@@ -69,8 +69,9 @@ from ..utils import (
     triton_type,
 )
 from ..virtualized import V
-from .adjust import META_KEY as SPILL_ADJUST_KEY
+from .adjust import META_KEY as SPILL_ADJUST_KEY, REFUSED_KEY
 from .configs import candidates, ConfigInputs, REGS_PER_THREAD
+from .cost import REFUSED_TAIL
 from .loopir import (
     active_dims,
     Barrier,
@@ -708,7 +709,7 @@ class Adapter(TritonKernel):
         self.tree_configs: list[dict[str, int]] | None = None
         self.inductor_configs: list[dict[str, int]] | None = None
         self.launch_list: list[dict[str, Any]] | None = None
-        # the listed configs a guard refuses (cost.refused_configs): not launched
+        # the listed configs a guard refuses (cost.refused_configs): listed last
         self.refused: list[dict[str, int]] = []
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
@@ -893,7 +894,14 @@ class Adapter(TritonKernel):
         heuristic, configs, why = launch_configs(
             self.real, device, len(loads), n_red, buffers, body
         )
-        configs = [c for c in configs if c not in self.refused] or configs
+        refused = [c for c in configs if c in self.refused]
+        if 0 < len(refused) < len(configs):
+            # a guard is an estimate: the first cells it refuses follow the
+            # feasible ones and are still compiled and timed
+            tail = refused[:REFUSED_TAIL]
+            configs = [c for c in configs if c not in refused] + tail
+            if tail:
+                inductor_meta[REFUSED_KEY] = len(tail)
         if heuristic != self._get_heuristic() or not configs:
             raise AssertionError(
                 f"schedule_tree: no launch list for a {self._get_heuristic()} "

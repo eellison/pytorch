@@ -7697,9 +7697,9 @@ class TestScheduleTreeFusion(TestCase):
         # the list path of a re-emitted node, static and dynamic: the cells
         # the autotuner compiles are the ones of Inductor's own kernel
         # (additive without the switch), whatever cell a guard refuses.
-        # Control: take_all, where the kernel is the tree's to change, drops
-        # the refused cell. A site that shapes a re-emitted kernel's list by
-        # the mode instead of InductorPlan.reemit fails here
+        # Control: take_all, where the kernel is the tree's to change, moves
+        # the refused cell behind the others. A site that shapes a re-emitted
+        # kernel's list by the mode instead of InductorPlan.reemit fails here
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
         from torch._inductor.schedule_tree import cost
 
@@ -7744,10 +7744,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertGreater(len(inductors[0]), 1)
         compiled, (listed,), statuses = lists(emit)
         self.assertEqual((compiled, statuses), (inductors, ["tree"]))
-        self.assertEqual(lists(emit, listed[-1]), (inductors, [listed], ["tree"]))
+        self.assertEqual(lists(emit, listed[0]), (inductors, [listed], ["tree"]))
         _, (whole,), _ = lists(take_all)
         self.assertGreater(len(whole), 1)
-        self.assertEqual(lists(take_all, whole[-1])[1], [whole[:-1]])
+        self.assertEqual(lists(take_all, whole[0])[1][0][0], whole[1])
 
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
@@ -8778,12 +8778,14 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(looped > 0, rule != "step_a")
 
     def test_a_guard_refuses_a_cell_not_the_kernel(self):
-        # the guards read every listed cell: a refused cell is neither priced
-        # nor launched while another listed cell passes, and the kernel is
-        # still the tree's. Controls: with no cell refused the list is whole,
-        # with every cell refused the list stands (the decision then refuses
-        # the form on its fastest cell), and a re-emitted node (replace mode;
-        # additive under emit_every_kernel) keeps Inductor's list whole
+        # the guards read every listed cell: while another listed cell passes
+        # a refused cell is not priced and the first REFUSED_TAIL of them are
+        # listed last, counted in the text's meta, and the kernel is still
+        # the tree's. Controls: with no cell refused the list is whole and
+        # the text has no count, with every cell refused the list stands (the
+        # decision then refuses the form on its fastest cell), and a
+        # re-emitted node (replace mode; additive under emit_every_kernel) is
+        # priced on Inductor's list whole
         from torch._inductor.schedule_tree import cost
 
         def fn(x):
@@ -8813,16 +8815,22 @@ class TestScheduleTreeFusion(TestCase):
             self._close(out, fn(*args), dict(atol=1e-2, rtol=1e-2))
             tree = ("tree", "tree_fused")
             recs = {r.kernel_name: r for r in fusion.shadow_log if r.status in tree}
-            pat = r"configs=(\[.*?\]),\n[^@]*@triton\.jit\ndef (\w+)\("
+            pat = r"configs=(\[.*?\]),\n([^@]*)@triton\.jit\ndef (\w+)\("
             heads = re.findall(pat, "\n".join(codes), re.DOTALL)
-            emitted = {n: ast.literal_eval(c) for c, n in heads if n in recs}
-            # the record carries the list the decorator names
+            emitted = {n: ast.literal_eval(c) for c, _, n in heads if n in recs}
+            # the record carries the list the decorator names, and the model's
+            # inputs of every cell on it with the guards the cell fails
             for n, cfgs in emitted.items():
                 self.assertEqual(recs[n].fingerprint["launch_configs"], cfgs, n)
-            return emitted
+                marks = [bool(m["guards"]) for m in recs[n].model]
+                self.assertEqual(marks, [refuse(c) for c in cfgs], n)
+            tail = r"'schedule_tree_refused': (\d+)"
+            tails = {n: re.findall(tail, meta) for _, meta, n in heads if n in recs}
+            return emitted, {n: int(t[0]) for n, t in tails.items() if t}
 
-        whole = lists(lambda cfg: False)
-        name, listed = next((n, c) for n, c in whole.items() if len(c) > 1)
+        whole, tails = lists(lambda cfg: False)
+        self.assertEqual(tails, {})
+        name, listed = next((n, c) for n, c in whole.items() if len(c) > 2)
         costs = next(k for k in priced if [x.config for x in k] == listed)
         dev = cost.device_constants(args[0].device)
         fastest = min(costs, key=lambda k: cost.time_bytes(k, dev))
@@ -8851,15 +8859,22 @@ class TestScheduleTreeFusion(TestCase):
             under(lambda k: k is fastest), ([k.config for k in others], second)
         )
         self.assertEqual(under(lambda k: True), (listed, fastest))
-        self.assertEqual(lists(lambda cfg: cfg == drop)[name], rest)
+        emitted, tails = lists(lambda cfg: cfg == drop)
+        self.assertEqual((emitted[name], tails[name]), (rest + [drop], 1))
         self.assertEqual(under(lambda k: k.config == drop, True), (listed, fastest))
+        # of two refused cells the first in listed order is the one listed
+        cut = [k.config for k in others][:2]
+        emitted, tails = lists(lambda cfg: cfg in cut)
+        kept = [c for c in listed if c not in cut]
+        self.assertEqual(cost.REFUSED_TAIL, 1)
+        self.assertEqual((emitted[name], tails[name]), (kept + cut[:1], 1))
 
     def test_symbolic_reduction_list_does_not_count_size_symbols(self):
         # reduction() counts the "ks" names of a signature and, when there are
         # any, returns the one config of its num_dynamic branch. A tree
         # kernel's list is made with no names, so a kernel with symbolic sizes
-        # launches the list the model priced (the static rule's) less the
-        # cells a guard refuses. The branch only acts on an outer reduction
+        # launches the list the model priced (the static rule's), the cells
+        # a guard refuses last. The branch only acts on an outer reduction
         # over more than 8 * 4096 outputs.
         # Control: the kernel has a ks argument, and the same call with one
         # name gives another list
@@ -8914,7 +8929,11 @@ class TestScheduleTreeFusion(TestCase):
         emitted = unstaged(ast.literal_eval(head.group(1)))
         priced = [listed(th.unique_configs(call[-1])) for call in calls]
         refused = unstaged([c for r in refusals for c in r])
-        self.assertIn(emitted, [[c for c in p if c not in refused] for p in priced])
+
+        def last(p):
+            return [c for c in p if c not in refused] + [c for c in p if c in refused]
+
+        self.assertIn(emitted, [last(p) for p in priced])
 
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and

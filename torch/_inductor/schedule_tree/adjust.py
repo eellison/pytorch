@@ -26,6 +26,10 @@ FAR = 0.85
 # that holds less): the accumulator updates above the row store; row-wide
 # values re-loaded instead of held. Flipped one at a time, in this order.
 TEXT_KEYS = ("ACC_FIRST", "REREAD")
+# inductor_meta: how many entries at the end of the decorator's list a guard
+# of the cost model refuses (an estimate; cost.REFUSED_TAIL of them are
+# listed, behind the rest)
+REFUSED_KEY = "schedule_tree_refused"
 
 
 @dataclasses.dataclass(frozen=True)
