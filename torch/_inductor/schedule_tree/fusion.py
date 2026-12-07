@@ -951,6 +951,7 @@ def realize_candidate(
     x_kept: bool = False,
     atom_loop: AtomLoop | None = None,
     flip_form: bool = False,
+    reemit: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -1024,6 +1025,7 @@ def realize_candidate(
                     combo_mask,
                     retile,
                     generalized,
+                    reemit,
                 )
                 if not isinstance(res, dict):
                     real = res
@@ -1093,6 +1095,7 @@ def plan_kernel(
     x_kept: bool = False,
     atom_loop: AtomLoop | None = None,
     flip_form: bool = False,
+    reemit: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -1122,6 +1125,7 @@ def plan_kernel(
             x_kept=x_kept,
             atom_loop=atom_loop,
             flip_form=flip_form,
+            reemit=reemit,
         )
         if realized is None:
             return None, why
@@ -5453,13 +5457,26 @@ def _tune_chunk(
     return CoordescTuner.autotune_single_field(bench, chunk, 8)
 
 
+def reemits() -> bool:
+    """Whether the tree emits a node no decision took (codegen_node_via_tree,
+    the fuser's mix-order pair, a ComboKernel's sub-kernels) or leaves it to
+    Inductor's codegen: always in replace and take_all, in additive under
+    config.triton.schedule_tree_emit_every_kernel."""
+    return (
+        config.triton.schedule_tree_mode != "additive"
+        or config.triton.schedule_tree_emit_every_kernel
+    )
+
+
 def codegen_node_via_tree(
     scheduler: Scheduler, node: BaseSchedulerNode, backend: Any
 ) -> bool:
-    """replace/take_all: emit a regular (fused) node through the tree, keeping
-    its grouping. False means the caller falls back to the regular codegen."""
+    """Emit a regular (fused) node through the tree, keeping its grouping.
+    False means the caller falls back to the regular codegen."""
     from ..codegen.cuda_combined_scheduling import CUDACombinedScheduling
 
+    if not reemits():
+        return False
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
     # ops the mix-order reduction codegen already folded into another kernel
@@ -5502,9 +5519,8 @@ def codegen_node_via_tree(
                 )
     if why is None and plan is None:
         # the retile and the lane group change the kernel from Inductor's
-        # text, which only take_all may do; replace mode keeps the lone kernel
-        # Inductor-shaped (parity: realizer "inductor")
-        take_all = config.triton.schedule_tree_mode == "take_all"
+        # text, which only take_all may do; otherwise the lone kernel is
+        # re-emitted Inductor-shaped (parity: realizer "inductor")
         plan, why = plan_or_decline(
             scheduler,
             snodes,
@@ -5512,6 +5528,7 @@ def codegen_node_via_tree(
             inductor_only=True,
             retile=take_all,
             frozen=frozen_for_nodes(snodes),
+            reemit=not take_all,
         )
         if (
             take_all
@@ -5886,7 +5903,7 @@ def combo_via_tree(
     shared args and the assembler takes the bodies. All or nothing per
     ComboKernel: any decline returns None under one fallback record and
     Inductor builds its own."""
-    if config.triton.schedule_tree_mode == "additive":
+    if not reemits():
         return None
     scheduler = fusion_pns[0].scheduler
     removed = getattr(scheduler, "removed_ops", ())
@@ -5921,7 +5938,12 @@ def combo_via_tree(
         why = _ineligible(scheduler, pn)
         if why is None:
             plan, why = plan_or_decline(
-                scheduler, snodes, codegen=True, inductor_only=True, combo=seam
+                scheduler,
+                snodes,
+                codegen=True,
+                inductor_only=True,
+                combo=seam,
+                reemit=config.triton.schedule_tree_mode != "take_all",
             )
         else:
             plan = None

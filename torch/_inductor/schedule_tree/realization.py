@@ -504,6 +504,7 @@ def realize_inductor(
     combo_mask: bool | None = None,
     retile: bool = False,
     generalized: bool = False,
+    reemit: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -522,7 +523,7 @@ def realize_inductor(
             kernel, snodes, chunked_only, lane_inputs=generalized
         )
     res, why = _realize_inductor_shaped(
-        kernel, shape, snodes, backend, chunked_only, combo_mask, retile
+        kernel, shape, snodes, backend, chunked_only, combo_mask, retile, reemit
     )
     if res is None and not inductor_only:
         return _realize_generalized(kernel, snodes, chunked_only)
@@ -554,11 +555,14 @@ def _realize_inductor_shaped(
     chunked_only: bool,
     combo_mask: bool | None = None,
     retile: bool = False,
+    reemit: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """`combo_mask`: a ComboKernel sub-kernel, with the optimize_mask Inductor
     gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise.
     `retile`: a lone node may take a 2-D tiling its own accesses pay for
-    (retile.py) where Inductor's heuristic tiled it 1-D."""
+    (retile.py) where Inductor's heuristic tiled it 1-D. `reemit`: a node no
+    decision took, emitted as Inductor's kernel: Inductor's config list
+    alone."""
     from ..codegen.simd import range_tree_layout
     from ..codegen.triton import TritonKernel
 
@@ -763,7 +767,7 @@ def _realize_inductor_shaped(
         override_cooperative_reduction=False,
     )
     configs, store_lane = None, None
-    if inside and red and config.triton.schedule_tree_mode != "replace":
+    if inside and red and not reemit:
         shaped = _inductor_shaped_configs(
             kernel, grid, red, pw_trees, r_trees, slots, persistent, programs
         )
@@ -805,9 +809,9 @@ def _inductor_shaped_configs(
     the floors make the [128 x 64] band). One nest over Inductor's reduce
     trees (a tile when persistent, a loop otherwise), the lane's floor on its
     tree. None when no store needs the floor: Inductor's own list stands,
-    nothing to autotune over. Replace mode keeps Inductor's generator alone
-    (the caller's gate); in additive and take_all the decorator adds these to
-    Inductor's list."""
+    nothing to autotune over. A re-emitted node keeps Inductor's generator
+    alone (the caller's `reemit` gate); for a decision's take, and any kernel
+    in take_all, the decorator adds these to Inductor's list."""
     members = kernel.members
     lane = _lane_atom(members)
     lane_atom, lane_elem, _ = lane if lane is not None else (None, 0, True)

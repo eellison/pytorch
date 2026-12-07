@@ -7466,6 +7466,41 @@ class TestScheduleTreeFusion(TestCase):
                     held = all(block(c, p) == 1 for c in cands)
                     self.assertFalse(held and step / threads < 8, (inp, cands))
 
+    def test_emit_every_kernel_reemits_with_inductors_list(self):
+        # additive leaves a node no decision took to Inductor's codegen; under
+        # the switch the tree re-emits it as Inductor's kernel, so its
+        # realization does not ask for the tree's own config candidates, which
+        # take_all (every node is the tree's to change) does
+        def fn(x):
+            return x.sum(dim=1)
+
+        x = torch.randn(64, 4096, device=GPU_TYPE)
+        modes = {
+            "additive": {},
+            "emit": {"triton.schedule_tree_emit_every_kernel": True},
+            "take_all": {"triton.schedule_tree_mode": "take_all"},
+        }
+        calls, statuses = {}, {}
+        for mode, flags in modes.items():
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            orig = realization._inductor_shaped_configs
+            with (
+                mock.patch.object(
+                    realization, "_inductor_shaped_configs", wraps=orig
+                ) as shaped,
+                inductor_config.patch(flags),
+            ):
+                out = torch.compile(fn, fullgraph=True)(x)
+            self._close(out, fn(x), dict(rtol=1e-4, atol=1e-4))
+            calls[mode] = shaped.call_count
+            statuses[mode] = [r.status for r in fusion.shadow_log]
+        self.assertEqual(
+            statuses, {"additive": [], "emit": ["tree"], "take_all": ["tree"]}
+        )
+        self.assertEqual((calls["additive"], calls["emit"]), (0, 0))
+        self.assertGreater(calls["take_all"], 0)
+
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
         # the row re-read) reads x and writes the cast contiguous along the
@@ -11207,7 +11242,7 @@ class TestScheduleTreeFusion(TestCase):
     def test_additive_leaves_inductor_mix_order_pair_on_inductor_codegen(self):
         # the default mode is pure: a FusedMixOrderReductions Inductor's own
         # fuser formed is emitted by Inductor's mix-order codegen, never
-        # re-planned by the tree (scheduler._codegen_mix_order_via_tree);
+        # re-planned by the tree (policy.codegen_mix_order answers False);
         # replace mode is where the tree spells the pair
         from torch._inductor.schedule_tree import policy
 
@@ -11215,18 +11250,24 @@ class TestScheduleTreeFusion(TestCase):
         torch.manual_seed(0)
         with inductor_config.patch({"triton.schedule_tree_fusion": False}):
             ref, codes0 = run_and_get_code(torch.compile(make()))
-        for mode, calls in (("additive", 0), ("replace", 1)):
+        orig = policy.codegen_mix_order
+        for mode, emits in (("additive", False), ("replace", True)):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             torch.manual_seed(0)
+            took = []
+
+            def spy(*args):
+                took.append(orig(*args))
+                return took[-1]
+
             with (
-                mock.patch.object(
-                    policy, "codegen_mix_order", wraps=policy.codegen_mix_order
-                ) as spy,
+                mock.patch.object(policy, "codegen_mix_order", spy),
                 inductor_config.patch({"triton.schedule_tree_mode": mode}),
             ):
                 out, codes1 = run_and_get_code(torch.compile(make()))
-            self.assertEqual(bool(spy.call_count), bool(calls), (mode, spy.call_count))
+            self.assertTrue(took, mode)
+            self.assertEqual(any(took), emits, (mode, took))
             k0, k1 = mix_order_kernel(codes0), mix_order_kernel(codes1)
             self.assertIsNotNone(k1, mode)
             if mode == "additive":

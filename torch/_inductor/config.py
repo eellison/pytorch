@@ -2510,6 +2510,14 @@ class triton:
     schedule_tree_mode: Literal["additive", "replace", "take_all"] = os.environ.get(  # type: ignore[assignment]
         "TORCHINDUCTOR_SCHEDULE_TREE_MODE", "additive"
     )
+    # The Loop IR emits every kernel of the compile: in "additive", a node no
+    # fusion decision took is emitted through the tree as "replace" emits it
+    # (Inductor's grouping, tiling and config list; a kernel the tree declines
+    # keeps Inductor's codegen), so one builder writes the taken and the
+    # untaken kernels.
+    schedule_tree_emit_every_kernel: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_EMIT_EVERY_KERNEL", "0") == "1"
+    )
     # Lone re-plan (schedule_tree.replan): a kernel the fuser left as it is,
     # re-planned by the tree when its Inductor-shaped program makes more than
     # one pass over a dim or reads back a buffer it stored in an earlier loop.

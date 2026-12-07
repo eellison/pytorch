@@ -30,6 +30,7 @@ from .fusion import (
     Decline,
     plan_or_decline,
     record_shadow,
+    reemits,
     ShadowRecord,
     split_finalize,
 )
@@ -108,7 +109,7 @@ def codegen_mix_order(scheduler: Scheduler, node: Any, backend: Any) -> bool:
     from ..codegen.cuda_combined_scheduling import CUDACombinedScheduling
     from ..scheduler import MixOrderReduction
 
-    if config.triton.use_tensor_descriptor:
+    if not reemits() or config.triton.use_tensor_descriptor:
         return False
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling

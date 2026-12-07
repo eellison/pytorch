@@ -1081,6 +1081,11 @@ class TestParityClassifier(TestCase):
 # Load per address per region chain (phase 3), Inductor's text CSE keys on
 # the printed line (spelling and eviction clause included)
 _MERGED_LOADS = {"bn_bwd_epilogue": 1}
+REPLACE = {"triton.schedule_tree_mode": "replace"}
+EMIT_EVERY_KERNEL = {
+    "triton.schedule_tree_mode": "additive",
+    "triton.schedule_tree_emit_every_kernel": True,
+}
 # fixtures where a member's spelling and the program address disagree under
 # Inductor's text rule; the tree's hint is the IR's, one per address
 # (two_spellings: the flat member's reads gain evict_last; tiling_overwrite:
@@ -1223,7 +1228,7 @@ class TestScheduleTreeParity(TestCase):
         with unittest.mock.patch.object(triton_emit, "ranges", capture):
             yield seen
 
-    def _run(self, fn, args, on, dynamic=False):
+    def _run(self, fn, args, on, dynamic=False, flags=REPLACE):
         KERNELS.clear()
         fusion.shadow_log.clear()
         torch._dynamo.reset()
@@ -1235,7 +1240,7 @@ class TestScheduleTreeParity(TestCase):
                 "triton.unique_kernel_names": True,
                 "triton.schedule_tree_fusion": on,
                 "triton.schedule_tree_strict": True,
-                "triton.schedule_tree_mode": "replace",
+                **flags,
             }
         ):
             torch.manual_seed(0)  # the rng fixtures draw their seeds at run time
@@ -1260,9 +1265,10 @@ class TestScheduleTreeParity(TestCase):
         merged_loads=0,
         permuted_sizes=False,
         eviction_by_ir=False,
+        flags=REPLACE,
     ):
-        out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
-        out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
+        out0, k0, codes0, _ = self._run(fn, args, False, dynamic, flags)
+        out1, k1, codes1, shadow = self._run(fn, args, True, dynamic, flags)
         # bitwise: every output, or the listed ones (a looped reduction's
         # order follows the autotuned block, so its outputs compare close)
         leaves0 = torch.utils._pytree.tree_leaves(out0)
@@ -1396,6 +1402,20 @@ class TestScheduleTreeParity(TestCase):
             merged_loads=_MERGED_LOADS.get(name, 0),
             eviction_by_ir=name in _EVICTION_BY_IR,
         )
+
+    @parametrize(
+        "name",
+        ["pw2d_transpose", "red_looped", "red_persistent", "softmax", "argmax_looped"],
+    )
+    def test_additive_emit_every_kernel(self, name):
+        # under the switch additive re-emits a node no decision took, as
+        # replace does; without it the node is Inductor's (no tree record)
+        fn, args = _fixtures()[name]
+        self._parity(fn, args, flags=EMIT_EVERY_KERNEL)
+        self.assertIn("tree", [s.status for s in fusion.shadow_log])
+        additive = {"triton.schedule_tree_mode": "additive"}
+        _, _, _, shadow = self._run(fn, args, True, flags=additive)
+        self.assertEqual(shadow, [])
 
     @parametrize("name", list(_fixtures()))
     @parametrize("special", ["ninf_lines", "pinf", "nan"])
