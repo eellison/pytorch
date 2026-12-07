@@ -30,13 +30,17 @@ Branches below are on github.com/eellison/pytorch; side branches start from
 1. Phase 3: delete parity-forced code (branch `eellison/schedule-tree`).
    Done: G0, G1a, G4, G1c, G2b, G2a (eviction hint from the IR, Inductor's
    rule), G1b (addresses print in the program's slots), G2c-1 (the body in
-   program order, one buffer per env); full milestone at eb1507309772 clean
-   (0 oracle mismatches on 56k kernels, fallbacks unchanged, timing tail
-   re-measured at 1.00x). Known: a dynamic-shape kernel's canonical address
-   spends more i64 divisions than Inductor's spelling (r2a train_dyn
-   `..._full_mul_slice_29`: 1.17x, spills 34 -> 82); simplify symbolic
-   divisors in the lowering. Next: G2c-2 (values named from the IR), G3
-   (delete lowering emulation).
+   program order, one buffer per env; full milestone at eb1507309772 clean:
+   0 oracle mismatches on 56k kernels, fallbacks unchanged, timing tail
+   re-measured at 1.00x), its fix ac7db9166664 (a segment's index entries at
+   its head; the milestone's one slowdown, r2a train_dyn
+   `..._full_mul_slice_29` 1.17x with spills 34 -> 82, back to 1.007x with
+   Inductor's registers), G3a (one ops.masked spelling, where(pred, body,
+   other), folded by one identity when the body is a load whose `other` is
+   the masked `other`; the direct-load shortcut and its body-graph
+   inspection are gone).
+   Next: G2c-2 (values named from the IR), G3 remainder (op_cache,
+   need_dense, in_reduction emulation).
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to

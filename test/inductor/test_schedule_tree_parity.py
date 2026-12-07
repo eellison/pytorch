@@ -6,6 +6,7 @@ paired by node set, canonicalized and diffed, and every diff hunk must match a
 named perf-neutral rewrite rule. The wrapper's call body is diffed too.
 `classify` is importable by the corpus analysis."""
 
+import ast
 import collections
 import contextlib
 import difflib
@@ -1197,6 +1198,9 @@ _MERGED_LOADS = {"bn_bwd_epilogue": 1}
 # softmax_bwd_tiled_grid: `(x + 512*y) % 8` spelled over a composite is unit
 # stride in y on the program address, evict_first)
 _EVICTION_BY_IR = {"two_spellings", "tiling_overwrite", "softmax_bwd_tiled_grid"}
+# fixtures with ops.masked bodies Inductor spells through its shortcut (the
+# load carries `other`); the tree's one spelling adds a tl.where per body
+_MASKED_WHERE: dict[str, int] = {}
 
 
 def _size_bindings(src: str, code: str, name: str) -> dict[str, str]:
@@ -1354,6 +1358,8 @@ class TestScheduleTreeParity(TestCase):
         merged_loads=0,
         permuted_sizes=False,
         eviction_by_ir=False,
+        masked_where=0,
+        masked_merged=0,
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
@@ -1384,6 +1390,7 @@ class TestScheduleTreeParity(TestCase):
         merged = 0
         permuted = 0
         hinted = 0
+        wheres = 0
         for nodes, (name0, _, s0) in k0.items():
             name1, _, s1 = k1[nodes]
             if permuted_sizes:
@@ -1421,12 +1428,49 @@ class TestScheduleTreeParity(TestCase):
                 # gave the member spellings of one address different hints
                 hinted += self._eviction_only_class(res, msg)
                 continue
+            if masked_where and res["semantic"]:
+                # one ops.masked spelling (G3a): where Inductor's shortcut put
+                # the body's `other` on the load, the tree selects it after
+                # the region, one more tl.where per body, unless the load's
+                # `other` is the body's and the where folds (one fewer where
+                # Inductor's where path kept one). Loads unchanged, as every
+                # op but the where and its tile.
+                # Bodies that loaded one address under different `other`s
+                # now share the load (masked_merged counts those)
+                ops = [re.search(r"# ops (\[.*\])", t) for t in (s0, s1)]
+                counts = [dict(ast.literal_eval(m.group(1))) if m else {} for m in ops]
+                for c in counts:
+                    c.pop("tl.where", None)
+                    c.pop("tl.full", None)
+                self.assertEqual(counts[0], counts[1], msg)
+                n = s0.count("tl.load(") - s1.count("tl.load(")
+                if n:
+                    self.assertTrue(masked_merged, msg)
+                    counts = r"'num_load': \d+|\('tl\.load', \d+\)"
+                    h0, h1 = canonicalize_kernel(s0)[0], canonicalize_kernel(s1)[0]
+                    self.assertEqual(
+                        re.sub(counts, "", h0), re.sub(counts, "", h1), msg
+                    )
+                    self.assertFalse(
+                        any("tl.load(" in l for _, p in res["semantic"] for l in p), msg
+                    )
+                    merged += n
+                else:
+                    self.assertTrue(res["head"], msg)
+                wheres += s1.count("tl.where(") - s0.count("tl.where(")
+                continue
             self.assertTrue(res["head"] and not res["semantic"], msg)
-        self.assertEqual(merged, merged_loads)
+        self.assertEqual(merged, merged_loads + masked_merged)
         if permuted_sizes:
             self.assertGreater(permuted, 0, "no size argument was permuted")
         if eviction_by_ir:
             self.assertGreater(hinted, 0, "no eviction hint differed")
+        if masked_where:
+            self.assertEqual(
+                wheres,
+                masked_where,
+                "tl.where lines added by the single masked spelling",
+            )
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
         if permuted_sizes:
@@ -1489,6 +1533,7 @@ class TestScheduleTreeParity(TestCase):
             allowed,
             merged_loads=_MERGED_LOADS.get(name, 0),
             eviction_by_ir=name in _EVICTION_BY_IR,
+            masked_where=_MASKED_WHERE.get(name, 0),
         )
 
     def test_basis_reuse_merges_the_flat_spelling(self):
@@ -1614,6 +1659,20 @@ class TestScheduleTreeParity(TestCase):
         x = x.to(memory_format=torch.channels_last)
         m = torch.randn(1, 192, 1, 1, device=GPU_TYPE)
         self._parity(fn, (g, x, m))
+
+    @parametrize("name", ["avg_pool", "max_pool", "pad_value"])
+    def test_masked_where_fold(self, name):
+        # the masked where folds when the body is a load whose `other` is
+        # the masked `other` (avg pool taps, a pad's load region): Inductor's
+        # shortcut text; a max pool's -inf taps keep one where each
+        x = torch.randn(2, 8, 16, 16, device=GPU_TYPE)
+        fns = {
+            "avg_pool": (lambda x: F.avg_pool2d(x, 3, 1, 1), 0),
+            "max_pool": (lambda x: F.max_pool2d(x, 3, 1, 1), 9),
+            "pad_value": (lambda x: F.pad(x, (0, 2), value=3.0), 0),
+        }
+        fn, wheres = fns[name]
+        self._parity(fn, (x,), masked_where=wheres)
 
     def test_static_split_reduction_wrapped_read(self):
         # Inductor's split reduction of a numel its chunk does not divide reads
@@ -1831,7 +1890,24 @@ class TestScheduleTreeParity(TestCase):
             "two_views_dim0": two_views_dim0,
             "two_views_dim0_dyn": two_views_dim0,
         }
-        self._parity(fns[name], (a, b, b1), dynamic=name.endswith("dyn"))
+        wheres = {
+            "pair": 9,
+            "sibling_pw": 9,
+            "dyn": 9,
+            "two_views": 9,
+            "two_views_dyn": 9,
+        }
+        # the max pool's -inf taps keep a where each; two_views: max and avg
+        # pool load the same window, with one spelling the 9 loads are one set
+        merged = 9 if name.startswith("two_views") and "dim0" not in name else 0
+        dyn = name.endswith("dyn")
+        self._parity(
+            fns[name],
+            (a, b, b1),
+            dynamic=dyn,
+            masked_where=wheres.get(name, 0),
+            masked_merged=merged,
+        )
 
     @parametrize(
         "name", ["plain", "plain_dyn", "sorter", "sorter_dyn", "red", "red_dyn"]
@@ -2067,7 +2143,10 @@ class TestScheduleTreeParity(TestCase):
             ),
         }
         fn, args, exact = cases[name]
-        self._parity(fn, args, dynamic=name == "dyn", bitwise=exact)
+        wheres = 8 if name == "maxpool_bwd" else 0
+        self._parity(
+            fn, args, dynamic=name == "dyn", bitwise=exact, masked_where=wheres
+        )
 
     def test_bert_layer_norm_std(self):
         # BERT_pytorch's manual LayerNorm: x.mean() and x.std() (its own mean
@@ -2229,7 +2308,9 @@ class TestScheduleTreeParity(TestCase):
             "recompute_inside": (recompute_inside, (x,)),
         }
         fn, args = cases[name]
-        self._parity(fn, args)
+        # Inductor's where path wraps a load the identity folds: one fewer
+        wheres = {"pad_cat_bf16": -1, "nested_pads": -1}
+        self._parity(fn, args, masked_where=wheres.get(name, 0))
 
     def test_gather_under_cat_predicate_is_dense(self):
         # pytorch_unet's cat of a channels-last input with a gathered
