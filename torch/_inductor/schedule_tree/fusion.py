@@ -43,6 +43,7 @@ from ..scheduler import (
     NodeUser,
     Scheduler,
     SchedulerNode,
+    WeakDep,
 )
 from ..utils import Placeholder, sympy_product
 from ..virtualized import V
@@ -64,6 +65,7 @@ from .loopir import (
 )
 from .lower import lower, RANDOM_OPS
 from .realization import (
+    _forced_finalize,
     _lane_atom,
     _lane_group,
     access_bytes,
@@ -125,6 +127,9 @@ class Plan:
     # the register prior's verdict-sensitivity record (regs.census) of the
     # taken candidate, collection mode (ST_REGISTER_CENSUS); shadow only
     register: dict[str, Any] | None = None
+    # ST_FORCE_FINALIZE=node on a kernel with a wrapper finalize: the form
+    # asked, the form built and, when it is not the node form, why
+    forced_finalize: dict[str, str] | None = None
 
 
 @dataclasses.dataclass
@@ -296,6 +301,8 @@ def _shadow_tree_record(
         )
         if ip.forced_form is not None:
             fingerprint["forced_form"] = ip.forced_form
+    if plan.forced_finalize is not None:
+        fingerprint["forced_finalize"] = plan.forced_finalize
     args: dict[str, str] = {}
     k = plan.emitter.k
     for buf, arg in getattr(k.args, "input_buffers", {}).items():
@@ -1897,7 +1904,7 @@ def finalize_form(
     form can still decline on what only its own realization shows (the
     re-split members do not realize or plan, its price fails): the wrapper
     form then stands, re-screened at its own price."""
-    wrapper = os.environ.get("ST_WRAPPER_FINALIZE") == "1"  # the gate's control
+    wrapper = _forced_finalize() == "wrapper"  # the gate's control
     if cand.kind != "grid_reduce" or not pending or wrapper:
         return "wrapper", ""
     chunked = next((g for g in rz.real.grid if g.chunk is not None), None)
@@ -4809,6 +4816,7 @@ def _fuse_post_pass(
 ) -> list[BaseSchedulerNode]:
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
+    forced_finalize = _forced_finalize()
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     # a pair declined in one scan is declined in the next while both nodes
     # are the same objects and their members' pending finalizes the same:
@@ -4933,10 +4941,124 @@ def _fuse_post_pass(
             if changed:
                 break
     if fused_any:
+        if forced_finalize == "node":
+            nodes = _force_node_finalize(scheduler, nodes)
         nodes = sorted(nodes, key=lambda x: x.min_order)
         nodes = scheduler.topological_sort_schedule(nodes)
         scheduler.prune_redundant_deps(nodes)
     return nodes
+
+
+def _node_form_split(node: ScheduleTreeFusedNode) -> tuple[SchedulerNode, int] | str:
+    """The member whose wrapper finalize ST_FORCE_FINALIZE=node rebuilds as a
+    graph node and the parts its reduction is split into, or why the kernel
+    has no such form yet. Covered: the split spelling of one plain reduction
+    over one static range the chunk divides (the partial's loader has no
+    tail), the member whole and not itself a lowering-split partial."""
+    plan, kernel = node.plan, node.plan.kernel
+    if kernel.chunked is not None:
+        return "the chunked spelling (finalize_form chooses its node form)"
+    if node.absorbed or plan.renames:
+        return "the finalize of a lowering-split pair is absorbed"
+    reduced = [m for m in kernel.members if m.grid_reduced]
+    if len(reduced) != 1:
+        return f"{len(reduced)} grid-reduced members"
+    m = reduced[0]
+    if kernel.held or kernel.refined or plan.partition or len(kernel.split) != 1:
+        return f"not one split level alone (split {dict(kernel.split)})"
+    (name, pos), chunk = next(iter(kernel.split.items()))
+    if name != m.name or len(m.grid_reduced) != 1:
+        return f"{m.name} is grid-reduced along {m.grid_reduced}, not a split's chunk level"
+    s = next(n for n in node.members if n.get_name() == m.name)
+    buf = s.node
+    if (
+        not isinstance(s, SchedulerNode)
+        or not isinstance(buf, ir.ComputedBuffer)
+        or not isinstance(buf.data, ir.Reduction)
+        or buf._split_size is not None
+        or len(s.get_outputs()) != 1
+    ):
+        return f"{m.name} is not one whole reduction"
+    if any(isinstance(d, WeakDep) for d in s.read_writes.reads):
+        return f"{m.name} has an ordering dependency the re-made body would drop"
+    # the scheduler's split is of the flat reduction: the split var is all of it
+    rows = V.graph.sizevars.simplify(sympy_product(buf.data.reduction_ranges))
+    if len(m.reduce_vars) != 1 or rows != m.ranges[m.vars[pos]]:
+        return f"{m.name} reduces {list(buf.data.reduction_ranges)}, not the split var alone"
+    if not rows.is_Integer or int(rows) % int(chunk):
+        return f"{rows} rows are not a static multiple of the chunk {chunk}"
+    return s, int(rows) // int(chunk)
+
+
+def _force_node_finalize(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+) -> list[BaseSchedulerNode]:
+    """ST_FORCE_FINALIZE=node, a probe switch: every kernel the post-pass
+    took with a wrapper finalize is rebuilt in the node form, the
+    grid-reduced member split in the scheduler into a partial the kernel
+    keeps (a store to its own [parts] buffer) and the second stage, an
+    ordinary graph node after the kernel. It runs once, after the plans are
+    committed: no price, guard or decision reads the form, and there is no
+    undo. A kernel the form does not cover keeps its wrapper finalize and
+    says why in its plan record and in a disposition; one whose members no
+    longer plan after the split stands unfused, by name."""
+    out: list[BaseSchedulerNode] = []
+    for node in nodes:
+        if (
+            not isinstance(node, ScheduleTreeFusedNode)
+            or "wrapper" not in node.plan.kernel.finalize.values()
+        ):
+            out.append(node)
+            continue
+        names = "+".join(sorted(s.get_name() for s in node.members))
+        found = _node_form_split(node)
+        if isinstance(found, str):
+            why = f"forced finalize node: {found}"
+            node.plan.forced_finalize = {"asked": "node", "form": "wrapper", "why": why}
+            record_disposition("declined", f"{names} node form", why)
+            out.append(node)
+            continue
+        s, parts = found
+        read = [
+            scheduler.name_to_buf[d.name]
+            for d in s.read_writes.reads
+            if d.name in scheduler.name_to_buf
+        ]
+        pnode = split_reduction_in_scheduler(scheduler, s, parts)
+        # the partial reads what the member read; the member reads the partial
+        for b in read:
+            b.users = [
+                NodeUser(pnode, u.can_inplace, u.is_weak) if u.node is s else u
+                for u in b.users
+            ]
+        for n in nodes:
+            if s.get_name() in n.ancestors:
+                n.ancestors.add(pnode.get_name())
+        members = [pnode if n is s else n for n in node.members]
+        plan, why = plan_or_decline(scheduler, members, window=node.plan.window)
+        if plan is None:
+            why = (
+                f"forced finalize node: after the split the members do not plan: {why}"
+            )
+            record_disposition("declined", f"{names} node form", why)
+            for n in [*members, s]:
+                scheduler.name_to_fused_node[n.get_name()] = n
+                scheduler.node_to_stream[n] = scheduler.get_node_stream(node)
+                scheduler.node_to_mempool[n] = scheduler.node_to_mempool.get(node)
+            out += [*members, s]
+            continue
+        plan.estimate = node.plan.estimate
+        plan.forced_finalize = {"asked": "node", "form": "node"}
+        node2 = ScheduleTreeFusedNode(scheduler, members, [], plan)
+        scheduler.name_to_fused_node.update(
+            {n.get_name(): node2 for n in node2.get_nodes()}
+        )
+        scheduler.name_to_fused_node[s.get_name()] = s
+        for n in (node2, s):
+            scheduler.node_to_stream[n] = scheduler.get_node_stream(node)
+            scheduler.node_to_mempool[n] = scheduler.node_to_mempool.get(node)
+        out += [node2, s]
+    return out
 
 
 def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
@@ -4969,6 +5091,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         raise AssertionError(f"schedule_tree: plan no longer valid at codegen: {why}")
     plan.estimate = node.plan.estimate
     plan.interp_sides = list(node.plan.interp_sides)
+    plan.forced_finalize = node.plan.forced_finalize
     before, after = node.plan.emitter, plan.emitter
     same = before is not None and after is not None and str(before.p) == str(after.p)
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)

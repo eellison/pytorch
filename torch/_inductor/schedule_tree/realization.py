@@ -439,6 +439,20 @@ def _forced_form(snodes: list[Any], persistent: bool) -> dict[str, Any] | None:
     return {"asked": asked, "form": form, "default": own}
 
 
+def _forced_finalize() -> str | None:
+    """ST_FORCE_FINALIZE=node|wrapper, a probe switch read only when set: the
+    form the compile's grid-reduced finalizes are built in, None when unset.
+    ST_WRAPPER_FINALIZE=1 is the old spelling of wrapper. `wrapper` is read
+    where a candidate's form is chosen (fusion.finalize_form); `node` after
+    the post-pass has committed its plans (fusion._force_node_finalize)."""
+    asked = os.environ.get("ST_FORCE_FINALIZE")
+    if not asked:
+        return "wrapper" if os.environ.get("ST_WRAPPER_FINALIZE") == "1" else None
+    if asked not in ("node", "wrapper"):
+        raise ValueError(f"ST_FORCE_FINALIZE={asked}: node or wrapper")
+    return asked
+
+
 def _no_tile(sizes: dict[str, sympy.Expr], nests: list[Any]) -> str | None:
     """Why the nests of a generalized kernel have no all-tile spelling, the
     register budget aside; None when they have one."""

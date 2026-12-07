@@ -6071,6 +6071,143 @@ class TestScheduleTreeFusion(TestCase):
                 why = "forced form persistent: a tile of 131072 elements"
                 self.assertTrue(any(why in d for d in declines), declines)
 
+    def _force_finalize(self, fn, args, env, kernels, dynamic=False, prefer="(split"):
+        """`fn` compiled with the grid-reduce candidate `prefer` names taken
+        and `env` set: the wrapper code, the tree kernel's record and the
+        forced finalize's declines. Numerics against today's compiled kernels
+        (a bf16 total)."""
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        recs = []
+        seam = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": prefer}
+        with (
+            mock.patch.dict(os.environ, {**seam, **env}),
+            mock.patch.object(
+                fusion, "_write_record", lambda r, suffix="": recs.append(r)
+            ),
+        ):
+            tol = dict(rtol=2e-2, atol=2e-2)
+            cfn = self._check(fn, args, 1, kernels, tol, dynamic, ref=ref)
+            _, codes = run_and_get_code(cfn, *args)
+        rec = next(r for r in fusion.shadow_log if r.status == "tree_fused")
+        whys = [r["why"] for r in recs if r.get("disposition") == "declined"]
+        code = "\n".join(c.split("\n", 1)[1] for c in codes)  # less the AOT id line
+        return code, rec, sorted({w for w in whys if "forced finalize" in w})
+
+    @parametrize("form", ["node", "wrapper"])
+    def test_force_finalize(self, form):
+        # ST_FORCE_FINALIZE builds a kernel's grid-reduced finalize as a graph
+        # node (the member split in the scheduler once the plan is taken: the
+        # kernel stores its partials to their own buffer and an ordinary
+        # reduction kernel is the second stage) or in the wrapper
+        # (ST_WRAPPER_FINALIZE=1's text); the request is in the plan record
+        # only when the node form was asked
+        x = torch.randn(65536, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(256, device=GPU_TYPE)
+
+        def fn(x, w):
+            r = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).to(torch.bfloat16).sum()
+
+        code, rec, declined = self._force_finalize(fn, (x, w), {}, 1)
+        self.assertTrue(any(m.startswith("grid_reduce:") for m in rec.moves), rec.moves)
+        self.assertNotIn("forced_finalize", rec.fingerprint)
+        self.assertIn(".sum(dim=0)", code)
+        env = {"ST_FORCE_FINALIZE": form}
+        kernels = 2 if form == "node" else 1
+        forced, rec, declined = self._force_finalize(fn, (x, w), env, kernels)
+        self.assertFalse(declined)
+        if form == "node":
+            want = {"asked": "node", "form": "node"}
+            self.assertEqual(rec.fingerprint["forced_finalize"], want)
+            self.assertFalse(any(m.startswith("grid_reduce:") for m in rec.moves))
+            self.assertNotIn(".sum(dim=0)", forced)
+            self.assertNotIn("workspace", forced)
+        else:
+            self.assertNotIn("forced_finalize", rec.fingerprint)
+            env = {"ST_WRAPPER_FINALIZE": "1"}
+            old, _, _ = self._force_finalize(fn, (x, w), env, 1)
+            self.assertEqual(forced, old)
+            self.assertEqual(forced, code)
+        torch._dynamo.reset()
+        with mock.patch.dict(os.environ, {"ST_FORCE_FINALIZE": "graph"}):
+            with self.assertRaisesRegex(Exception, "node or wrapper"):
+                torch.compile(fn)(x, w)
+
+    @parametrize(
+        "case,why",
+        [
+            ("ragged", "rows are not a static multiple of the chunk"),
+            ("dynamic", "rows are not a static multiple of the chunk"),
+            ("pair", "the finalize of a lowering-split pair is absorbed"),
+            ("chunked", "the chunked spelling"),
+        ],
+    )
+    def test_force_finalize_node_declines(self, case, why):
+        # a wrapper finalize the forced node form does not cover keeps its
+        # kernel, text and all, and says why in the plan record and in a
+        # disposition: never another form in silence
+        rows = 65536 if case == "dynamic" else 65544
+        x = torch.randn(rows, 256, device=GPU_TYPE)
+        w = torch.randn(256, device=GPU_TYPE)
+
+        def total(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).sum()
+
+        fn = total if case in ("ragged", "dynamic") else t6_rms_col
+        prefer = "(chunked" if case == "chunked" else "(split"
+        kw = dict(dynamic=case == "dynamic", prefer=prefer)
+        code, _, _ = self._force_finalize(fn, (x, w), {}, 1, **kw)
+        env = {"ST_FORCE_FINALIZE": "node"}
+        forced, rec, declined = self._force_finalize(fn, (x, w), env, 1, **kw)
+        self.assertEqual(forced, code)
+        self.assertEqual(len(declined), 1, declined)
+        self.assertIn(why, declined[0])
+        want = {"asked": "node", "form": "wrapper", "why": declined[0]}
+        self.assertEqual(rec.fingerprint["forced_finalize"], want)
+
+    def test_force_finalize_node_no_undo(self):
+        # the split in the scheduler has no undo: members that no longer plan
+        # after it (planted) stand unfused, by name, with the same numerics
+        x = torch.randn(65536, 256, device=GPU_TYPE)
+        w = torch.randn(256, device=GPU_TYPE)
+
+        def fn(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).sum()
+
+        split, plan = fusion.split_reduction_in_scheduler, fusion.plan_or_decline
+        was_split = []
+
+        def split_once(*a):
+            was_split.append(a[1].get_name())
+            return split(*a)
+
+        def plan_after(*a, **kw):
+            return (None, "planted") if was_split else plan(*a, **kw)
+
+        recs = []
+        fusion.shadow_log.clear()
+        env = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "(split"}
+        with (
+            mock.patch.dict(os.environ, {**env, "ST_FORCE_FINALIZE": "node"}),
+            mock.patch.object(
+                fusion, "_write_record", lambda r, suffix="": recs.append(r)
+            ),
+            mock.patch.object(fusion, "split_reduction_in_scheduler", split_once),
+            mock.patch.object(fusion, "plan_or_decline", plan_after),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn), x, w)
+        self.assertEqual(len(was_split), 1, was_split)
+        self._close(out, fn(x, w), dict(rtol=1e-3, atol=1e-2))
+        whys = [r["why"] for r in recs if r.get("disposition") == "declined"]
+        planted = "after the split the members do not plan: planted"
+        self.assertTrue(any(planted in why for why in whys), whys)
+        self.assertFalse([r for r in fusion.shadow_log if r.status == "tree_fused"])
+        self.assertGreater(len(kernel_names(codes)), 2)
+
     @mock.patch.dict(
         os.environ,
         {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "split"},
