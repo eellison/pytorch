@@ -3542,13 +3542,69 @@ def update_constant_dtype(
 
 
 class DivisibleTwinSpec(NamedTuple):
-    """config.triton.divisible_twin: the kernel's source with `generic`
-    replaced by `fast` is the build with tt.divisibility on the size
-    arguments of `tests`, (position in the run call, divisor) pairs."""
+    """The kernel's source with every (generic, fast) pair of `subs` replaced
+    is the fast build. config.triton.divisible_twin: tt.divisibility on the
+    size arguments of `tests`, (position in the run call, divisor) pairs.
+    config.triton.ks32: int32 size arguments in index arithmetic, exact while
+    lo <= argument <= hi for the (position, lo, hi) triples of `ranges`."""
 
     tests: tuple[tuple[int, int], ...]
-    generic: str
-    fast: str
+    ranges: tuple[tuple[int, int, int], ...]
+    subs: tuple[tuple[str, str], ...]
+
+
+class _Ks32NoFit(Exception):
+    pass
+
+
+def _ks32_interval(
+    expr: sympy.Expr,
+    box: dict[str, tuple[int, int]],
+    defs: dict[str, sympy.Expr],
+) -> tuple[int, int]:
+    """Bounds of an integer index expression over `box` (symbol name ->
+    bounds; `defs` are the iteration entries' definitions). Raises unless
+    every subexpression stays in int32 in any order of evaluation: a sum is
+    bounded by the sum of its terms' magnitudes, a product by their product."""
+    if isinstance(expr, sympy.Integer):
+        lo = hi = bound = int(expr)
+    elif isinstance(expr, sympy.Symbol):
+        if expr.name not in box:
+            if expr.name not in defs:
+                raise _Ks32NoFit
+            box[expr.name] = _ks32_interval(defs[expr.name], box, defs)
+        lo, hi = box[expr.name]
+        bound = max(-lo, hi)
+    else:
+        args = [_ks32_interval(a, box, defs) for a in expr.args]
+        mags = [max(-a, b) for a, b in args]
+        if isinstance(expr, sympy.Add):
+            lo, hi, bound = sum(a for a, _ in args), sum(b for _, b in args), sum(mags)
+        elif isinstance(expr, sympy.Mul):
+            lo, hi, bound = 1, 1, math.prod(mags)
+            for a, b in args:
+                ends = (lo * a, lo * b, hi * a, hi * b)
+                lo, hi = min(ends), max(ends)
+        elif isinstance(expr, (FloorDiv, ModularIndexing)):
+            (a, b), (dlo, dhi) = args[:2]
+            if dlo < 1:
+                raise _Ks32NoFit
+            ends = (a // dlo, a // dhi, b // dlo, b // dhi)
+            # the printed division either truncates toward zero or is a floor
+            # division of signed operands that computes quotient - 1
+            lo, hi, bound = min(ends), max(*ends, min(-a, 0)), max(mags[:2]) + 1
+            if isinstance(expr, ModularIndexing):
+                mlo, mhi = args[2]
+                if mlo < 1:
+                    raise _Ks32NoFit
+                # % truncates toward zero
+                lo, hi = (0 if lo >= 0 else 1 - mhi), min(max(hi, 0), mhi - 1)
+                bound = max(bound, mhi)
+        else:
+            raise _Ks32NoFit
+    if max(-lo, hi, bound) > 2**31 - 1:
+        raise _Ks32NoFit
+    return lo, hi
 
 
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
@@ -3616,6 +3672,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._emitted_device_tma = False
         self.hint_override = hint_override
         self.divisible_twin: DivisibleTwinSpec | None = None
+        # config.triton.ks32: the index expressions printed with 32-bit names,
+        # every iteration entry's definition, and the entries that have a
+        # 32-bit name (NAME_32 beside NAME)
+        self.ks32_sites: list[sympy.Expr] = []
+        self.ks32_defs: dict[str, sympy.Expr] = {}
+        self.ks32_entries: OrderedSet[str] = OrderedSet()
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0
         self._pdl_has_wait = False
@@ -4493,7 +4555,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 return options
         expand_str = None
         expand_shape: BlockShapeType = None
-        index_str = self.index_to_str(index)
+        index_str = self.narrow_index_str(index) or self.index_to_str(index)
 
         def _get_expand_str():
             if copy_shape:
@@ -8061,7 +8123,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         code.splice(
             self.heuristics_decorator(size_hints, signature, triton_meta, inductor_meta)
         )
-        self.divisible_twin = self._divisible_twin_spec(signature, triton_meta)
+        self.divisible_twin = self._twin_spec(signature, triton_meta)
         kernel_name = name or str(Placeholder.KERNEL_NAME)
         code.writeline(
             f"def {kernel_name}({', '.join(x.full_name() for x in argdefs)}):"
@@ -8072,6 +8134,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.codegen_static_numels(code)
             for old, new in self.args.aliases():
                 code.writeline(f"{old} = {new}")
+            # the fast build of _twin_spec casts these to int32
+            for size in self._ks32_names():
+                code.writeline(f"{size}_32 = {size}")
             code.splice(self._named_constant_defs)
             code.splice(self.body)
             if config.triton.proton_profiling:
@@ -8086,48 +8151,58 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         return code.getvalue()
 
-    def _divisible_twin_spec(
+    def _twin_spec(
         self, signature: list[Any], triton_meta: TritonMeta
     ) -> DivisibleTwinSpec | None:
-        """Symbolic size args whose hint is a multiple of 16 but which nothing
-        proves to be one. Read after heuristics_decorator: a subclass may have
-        replaced triton_meta["configs"] there."""
-        if (
-            not config.triton.divisible_twin
-            or not config.triton.divisible_by_16
-            or config.triton.multi_kernel
-            or config.triton.autotune_at_compile_time
-            or V.graph.cpp_wrapper
-            or V.graph.fx_wrapper
-            or V.graph.aot_mode
-            or self.is_combo_kernel
-            or self.hint_override is not None
-        ):
+        """divisible_twin: symbolic size args whose hint is a multiple of 16
+        but which nothing proves to be one. Read after heuristics_decorator: a
+        subclass may have replaced triton_meta["configs"] there. ks32: the
+        bounds of _ks32_ranges; without them the 32-bit names stay int64."""
+        if self._twin_declined():
             return None
-        generic = triton_meta["configs"][0]
-        if not isinstance(generic, dict):
-            return None
-        fact = ["tt.divisibility", 16]
-        hint = V.graph.sizevars.optimization_hint
-        idxs = [
-            i
-            for i, a in enumerate(signature)
-            if isinstance(a, SizeArg)
-            and isinstance(a.expr, sympy.Expr)
-            and a.expr.free_symbols
-            and not a.name.startswith("load_seed_offset")
-            and fact not in generic.get((i,), [])
-            and hint(a.expr) % 16 == 0
-        ]
-        if not idxs:
-            return None
-        fast = {**generic, **{(i,): [fact, *generic.get((i,), [])] for i in idxs}}
         # constexpr args are in the signature but not in the run call
         consts = [isinstance(a, ConstexprArg) for a in signature]
-        tests = tuple((i - sum(consts[:i]), 16) for i in idxs)
-        return DivisibleTwinSpec(
-            tests, f"'configs': {[generic]!r}", f"'configs': {[fast]!r}"
+        tests: tuple[tuple[int, int], ...] = ()
+        subs: tuple[tuple[str, str], ...] = ()
+        if (
+            config.triton.divisible_twin
+            and config.triton.divisible_by_16
+            and isinstance(triton_meta["configs"][0], dict)
+        ):
+            generic = triton_meta["configs"][0]
+            fact = ["tt.divisibility", 16]
+            hint = V.graph.sizevars.optimization_hint
+            idxs = [
+                i
+                for i, a in enumerate(signature)
+                if isinstance(a, SizeArg)
+                and isinstance(a.expr, sympy.Expr)
+                and a.expr.free_symbols
+                and not a.name.startswith("load_seed_offset")
+                and fact not in generic.get((i,), [])
+                and hint(a.expr) % 16 == 0
+            ]
+            if idxs:
+                fast = {
+                    **generic,
+                    **{(i,): [fact, *generic.get((i,), [])] for i in idxs},
+                }
+                tests = tuple((i - sum(consts[:i]), 16) for i in idxs)
+                subs = ((f"'configs': {[generic]!r}", f"'configs': {[fast]!r}"),)
+        bounds = self._ks32_ranges(signature) if self.ks32_sites else {}
+        names = [a.name if isinstance(a, SizeArg) else None for a in signature]
+        ranges = tuple(
+            (names.index(n) - sum(consts[: names.index(n)]), lo, hi)
+            for n, (lo, hi) in bounds.items()
         )
+        if ranges:
+            subs += tuple(
+                (f"{n}_32 = {n}\n", f"{n}_32 = {n}.to(tl.int32)\n")
+                for n in self._ks32_names()
+            )
+        if not subs:
+            return None
+        return DivisibleTwinSpec(tests, ranges, subs)
 
     @staticmethod
     def _get_persistent_RBLOCK(rnumel):
@@ -8317,15 +8392,122 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return TritonCSEVariable(*args, **kwargs)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
-        line = f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
-
         # mix order reduction introduces an extra loop across the x
         # dimension
         if entry.root.is_loop or (self.mix_order_reduction and entry.prefix == "x"):
-            self.indexing_code.writeline(line)
+            buffer = self.indexing_code
         else:
             # lift non-reduction stores outside loop
-            self.body.writeline(line)
+            buffer = self.body
+        for line in self.entry_def_lines(entry):
+            buffer.writeline(line)
+
+    def entry_def_lines(self, entry: IterationRangesEntry) -> list[str]:
+        narrow = self.narrow_index_str(entry.expr)
+        expr = self.ks32_sites[-1] if narrow else self.rename_indexing(entry.expr)
+        if config.triton.ks32:
+            self.ks32_defs[entry.name] = expr
+        if narrow is None:
+            return [f"{entry.name} = {self.kexpr(expr)}"]
+        self.ks32_entries.add(entry.name)
+        # NAME keeps the type it has without the switch (an operation on an
+        # int64 size is int64): only narrow_index_str prints NAME_32
+        return [
+            f"{entry.name}_32 = {narrow}",
+            f"{entry.name} = {entry.name}_32.to(tl.int64)",
+        ]
+
+    def _twin_declined(self) -> bool:
+        return bool(
+            config.triton.multi_kernel
+            or config.triton.autotune_at_compile_time
+            or V.graph.cpp_wrapper
+            or V.graph.fx_wrapper
+            or V.graph.aot_mode
+            or self.is_combo_kernel
+            or self.hint_override is not None
+        )
+
+    def narrow_index_str(self, index: sympy.Expr) -> str | None:
+        """config.triton.ks32: an address or an entry definition printed with
+        the 32-bit names of its size args and of the entries defined from
+        them. None when it has neither, or when it is not integer arithmetic
+        over the iteration that _ks32_interval can bound (it then prints as it
+        does without the switch). Whether the 32-bit names are int32 is
+        decided per kernel in _ks32_ranges, over every expression seen here."""
+        if (
+            not config.triton.ks32
+            or self.index_dtype != "tl.int32"
+            or self._twin_declined()
+        ):
+            return None
+        expr = self.rename_indexing(index)
+        sizes = OrderedSet(self.args.sizevars.values())
+        roots = OrderedSet(f"{tree.prefix}index" for tree in self.range_trees)
+        subs = {}
+        for sym in expr.free_symbols:
+            name = sym.name  # type: ignore[attr-defined]
+            if name in self.ks32_entries or (name in sizes and name.startswith("ks")):
+                subs[sym] = sympy.Symbol(f"{name}_32", **sym.assumptions0)
+            elif name not in self.ks32_defs and name not in roots:
+                return None
+        kinds = (sympy.Integer, sympy.Symbol, sympy.Add, sympy.Mul, FloorDiv)
+        nodes = sympy.preorder_traversal(expr)
+        if not subs or not all(isinstance(e, (*kinds, ModularIndexing)) for e in nodes):
+            return None
+        self.ks32_sites.append(expr)
+        return self.kexpr(expr.xreplace(subs))
+
+    def _ks32_ranges(self, signature: list[Any]) -> dict[str, tuple[int, int]]:
+        """Bounds on the size and numel arguments, by name, inside which no
+        expression of ks32_sites leaves int32: the hints, then each bound
+        doubled or halved in turn while the interval check still passes.
+        Empty when the check fails at the hints."""
+        exprs = {a.name: a.expr for a in signature if isinstance(a, SizeArg)}
+        trees = [t for t in self.range_trees if f"{t.prefix}numel" in exprs]
+        names = [*self._ks32_names(), *(f"{t.prefix}numel" for t in trees)]
+        hint = V.graph.sizevars.optimization_hint
+        hints = {n: int(hint(exprs[n])) for n in names}
+        ranges = {n: (h, h) for n, h in hints.items()}
+        symbolic = [n for n in names if getattr(exprs[n], "free_symbols", None)]
+
+        def fits(ranges: dict[str, tuple[int, int]]) -> bool:
+            box = {n: r for n, r in ranges.items() if n.startswith("ks")}
+            for tree in trees:
+                # index = offset + arange(block), offset < numel; a block is at
+                # most max_block or, persistent, the next power of 2 of the
+                # hint. Lanes past numel are masked; the box holds them anyway.
+                numel = f"{tree.prefix}numel"
+                block = max(self.max_block(tree.prefix), next_power_of_2(hints[numel]))
+                box[f"{tree.prefix}index"] = (0, ranges[numel][1] + block)
+            try:
+                for site in self.ks32_sites:
+                    _ks32_interval(site, box, self.ks32_defs)
+            except _Ks32NoFit:
+                return False
+            return True
+
+        if any(lo < 1 for lo, _ in ranges.values()) or not fits(ranges):
+            return {}
+        grew = True
+        while grew:
+            grew = False
+            for n, up in itertools.product(symbolic, (True, False)):
+                lo, hi = ranges[n]
+                wider = (lo, min(2 * hi, 1 << 30)) if up else (max(lo // 2, 1), hi)
+                if wider != ranges[n] and fits({**ranges, n: wider}):
+                    ranges[n] = wider
+                    grew = True
+        return {n: ranges[n] for n in symbolic}
+
+    def _ks32_names(self) -> list[str]:
+        names = OrderedSet(
+            s.name  # type: ignore[attr-defined]
+            for site in self.ks32_sites
+            for s in site.free_symbols
+            if s.name.startswith("ks")  # type: ignore[attr-defined]
+        )
+        return sorted(names, key=lambda n: int(n[2:]))
 
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
         if entry.tensor_dim is None:
@@ -8899,22 +9081,25 @@ class TritonScheduling(SIMDScheduling):
         if (
             twin is not None
             and wrapper.divisible_twin_count < budget
-            and src_code.count(twin.generic) == 1
+            and all(src_code.count(generic) == 1 for generic, _ in twin.subs)
         ):
-            # NAME_f has the divisibility fact, NAME_g is the kernel as it is
-            # without the switch; NAME tests the sizes on every call. The test
-            # is here and not in one autotuner's launcher choice because
-            # CachingAutotuner.run caches its launcher after the first launch.
+            # NAME_f has the facts of the twin (divisibility, int32 sizes),
+            # NAME_g is the kernel without them; NAME tests the sizes on every
+            # call. The test is here and not in one autotuner's launcher choice
+            # because CachingAutotuner.run caches its launcher after the first
+            # launch.
             wrapper.divisible_twin_count += 1
+            fast_src, fast_body = src_code, body
+            for generic, fast in twin.subs:
+                fast_src = fast_src.replace(generic, fast)
+                fast_body = fast_body.replace(generic, fast)
             if async_compile.use_process_pool():
-                fast_src = src_code.replace(twin.generic, twin.fast)
                 async_compile.triton(subs_name, fast_src)
-            fast_body = body.replace(twin.generic, twin.fast)
             wrapper.define_kernel(f"{kernel_name}_f", fast_body, metadata_comment)
             wrapper.define_kernel(f"{kernel_name}_g", body, metadata_comment)
             cls = f"{triton_heuristics.__name__}.DivisibleTwin"
             thunks = f"lambda: {kernel_name}_f, lambda: {kernel_name}_g"
-            body = f"{cls}({thunks}, {twin.tests!r})\n"
+            body = f"{cls}({thunks}, {twin.tests!r}, {twin.ranges!r})\n"
         wrapper.define_kernel(kernel_name, body, metadata_comment)
 
     def define_kernel(self, src_code, node_schedule, kernel):

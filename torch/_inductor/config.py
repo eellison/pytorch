@@ -2317,6 +2317,13 @@ class triton:
     divisible_twin = os.environ.get("TORCHINDUCTOR_DIVISIBLE_TWIN", "0") == "1"
     divisible_twin_budget = 4
 
+    # Size arguments stay int64 in the signature; a kernel that indexes with
+    # int32 is built with them cast to int32 in its index arithmetic, and each
+    # call tests `lo <= size <= hi` for bounds under which an interval check
+    # at compile time shows no index expression leaves int32 (no guard, no
+    # recompile). Outside the bounds the call runs the int64 build.
+    ks32 = os.environ.get("TORCHINDUCTOR_KS32", "0") == "1"
+
     # On AMD/HIP, annotate pointer args with tt.pointer_range=32 when the
     # tensor storage provably fits in 2 GB. This lets Triton emit efficient
     # buffer load/store ops. Disable if a Triton compiler bug is triggered.

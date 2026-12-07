@@ -1,0 +1,155 @@
+# Owner(s): ["module: inductor"]
+
+from unittest import skipUnless
+from unittest.mock import patch
+
+import sympy
+
+import torch
+from torch._inductor import config
+from torch._inductor.codegen.triton import _ks32_interval, _Ks32NoFit
+from torch._inductor.runtime.triton_heuristics import CachingAutotuner, DivisibleTwin
+from torch._inductor.test_case import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
+from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+
+
+def transposed(x, y):
+    return x + y.t() + torch.roll(x, 3, 1)
+
+
+def reduction(x, y):
+    return (x + y.t()).sum(-1)
+
+
+CASES = {"transposed": transposed, "reduction": reduction}
+# (n, m) of x; the first is the hint, the fourth and sixth are outside the bounds
+SIZES = [(64, 48), (37, 129), (64, 48), (40, 100000), (5, 7), (100000, 40), (64, 48)]
+
+
+class TestKs32Interval(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.ks0, self.ks1, self.ks2, self.xindex, self.x0, self.x1 = sympy.symbols(
+            "ks0 ks1 ks2 xindex x0 x1", integer=True, nonnegative=True
+        )
+        self.defs = {
+            "x0": ModularIndexing(self.xindex, 1, self.ks0),
+            "x1": FloorDiv(self.xindex, self.ks0),
+        }
+        self.address = self.x0 * self.ks1 + self.x1
+
+    def box(self, size: int) -> dict[str, tuple[int, int]]:
+        return {
+            "ks0": (1, size),
+            "ks1": (1, size),
+            "ks2": (1, size),
+            "xindex": (0, size * size),
+        }
+
+    def test_bounds(self):
+        box = self.box(128)
+        self.assertEqual(_ks32_interval(self.address, box, self.defs), (0, 32640))
+        self.assertEqual(box["x0"], (0, 127))
+        self.assertEqual(box["x1"], (0, 128 * 128))
+
+    def test_product_of_independent_bounds(self):
+        # x1 is bounded without ks0's lower bound, so x1 * ks1 is as large as
+        # numel * ks1: the check is an interval check, not a proof about numel
+        _ks32_interval(self.x1 * self.ks1, self.box(1024), self.defs)
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(self.x1 * self.ks1, self.box(2048), self.defs)
+
+    def test_partial_sums(self):
+        # the terms cancel, but a sum is checked in any order of evaluation
+        expr = sympy.Add(
+            self.ks0 * self.ks1, -self.ks0 * self.ks2, self.x0, evaluate=False
+        )
+        _ks32_interval(expr, self.box(1 << 14), self.defs)
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(expr, self.box(1 << 16), self.defs)
+
+    def test_three_factors(self):
+        expr = self.ks0 * self.ks1 * self.ks2 * self.x0
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(expr, self.box(256), self.defs)
+
+    def test_not_bounded(self):
+        tmp = sympy.Symbol("tmp0", integer=True)
+        for expr in (self.x0 + tmp, sympy.Max(self.x0, 1), self.x0 * 0.5):
+            with self.assertRaises(_Ks32NoFit):
+                _ks32_interval(expr, self.box(16), self.defs)
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(self.x1, {"ks0": (0, 16), "xindex": (0, 16)}, self.defs)
+
+
+@skipUnless(HAS_GPU_AND_TRITON, "requires a GPU and Triton")
+class TestKs32(TestCase):
+    def run_sizes(self, case: str, **opts):
+        """One torch.compile object called at SIZES. Returns the outputs, the
+        (kernel, args) pairs CachingAutotuner.run saw and the twins."""
+        calls, twins = [], []
+        real_run, real_first = CachingAutotuner.run, DivisibleTwin._first_run
+
+        def run(kernel, *args, **kwargs):
+            calls.append((kernel, args))
+            return real_run(kernel, *args, **kwargs)
+
+        def first_run(twin, *args):
+            twins.append(twin)
+            return real_first(twin, *args)
+
+        torch._dynamo.reset()
+        outs = []
+        with (
+            config.patch({"autotune_local_cache": False, **opts}),
+            patch.object(CachingAutotuner, "run", run),
+            patch.object(DivisibleTwin, "_first_run", first_run),
+        ):
+            compiled = torch.compile(CASES[case], dynamic=True)
+            for n, m in SIZES:
+                torch.manual_seed(n)
+                x = torch.randn(n, m, device=GPU_TYPE)
+                y = torch.randn(m, n, device=GPU_TYPE)
+                outs.append(compiled(x, y))
+        return outs, calls, twins
+
+    @parametrize("case", list(CASES))
+    def test_dispatch(self, case):
+        ref, ref_calls, ref_twins = self.run_sizes(case)
+        self.assertEqual(ref_twins, [])
+        self.assertEqual(len({id(k) for k, _ in ref_calls}), 1)
+
+        outs, calls, (twin,) = self.run_sizes(case, **{"triton.ks32": True})
+        self.assertEqual(twin.tests, ())
+        self.assertGreater(len(twin.ranges), 1)
+        kinds = []
+        for kernel, args in calls:
+            inside = all(lo <= args[i] <= hi for i, lo, hi in twin.ranges)
+            self.assertIs(kernel, twin.fast if inside else twin.generic)
+            kinds.append(inside)
+        self.assertEqual(kinds, [True, True, True, False, True, False, True])
+        for out, expect in zip(outs, ref):
+            self.assertTrue(torch.equal(out, expect))
+
+    @parametrize("case", list(CASES))
+    def test_twin_text(self, case):
+        _, _, (twin,) = self.run_sizes(case, **{"triton.ks32": True})
+        fast, generic = twin.fast.fn.src, twin.generic.fn.src
+        self.assertIn("ks0_32 = ks0.to(tl.int32)\n", fast)
+        self.assertIn("ks0_32 = ks0\n", generic)
+        self.assertEqual(fast.replace(".to(tl.int32)\n", "\n"), generic)
+        # the size arguments are int64 in both builds
+        for kernel in (twin.fast, twin.generic):
+            signature = kernel.triton_meta["signature"]
+            self.assertEqual(signature["ks0"], "i64")
+
+
+instantiate_parametrized_tests(TestKs32)
+
+if __name__ == "__main__":
+    run_tests()

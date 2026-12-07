@@ -2765,26 +2765,31 @@ class CachingAutotuner(KernelInterface):
 
 
 class DivisibleTwin:
-    """config.triton.divisible_twin: two builds of one kernel. `fast` was
-    compiled with tt.divisibility on the size arguments named by `tests`,
-    (position, divisor) pairs; `generic` without. Every call tests the sizes
-    and runs one of them, so no guard is added and nothing recompiles."""
+    """Two builds of one kernel. `fast` is only right for sizes that pass
+    `tests`, (position, divisor) pairs (config.triton.divisible_twin: built
+    with tt.divisibility on them), and `ranges`, (position, lo, hi) triples
+    (config.triton.ks32: built with int32 sizes); `generic` is right at any
+    size. Every call tests the sizes and runs one of them, so no guard is
+    added and nothing recompiles."""
 
     def __init__(
         self,
         fast: Callable[[], CachingAutotuner],
         generic: Callable[[], CachingAutotuner],
         tests: tuple[tuple[int, int], ...],
+        ranges: tuple[tuple[int, int, int], ...] = (),
     ) -> None:
         # thunks: the wrapper module's globals are compile futures until
         # async_compile.wait has run
         self.thunks = (fast, generic)
         self.tests = tests
+        self.ranges = ranges
         self.fast: CachingAutotuner | None = None
         self.generic: CachingAutotuner | None = None
 
     def run(self, *args, stream, **kwargs):
         is_fast = all(args[i] % d == 0 for i, d in self.tests)
+        is_fast = is_fast and all(lo <= args[i] <= hi for i, lo, hi in self.ranges)
         if self.fast is None or self.generic is None:
             return self._first_run(is_fast, args, stream, kwargs)
         kernel = self.fast if is_fast else self.generic

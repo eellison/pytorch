@@ -892,9 +892,8 @@ class Adapter(TritonKernel):
         if entry in env.emitted:
             return
         env.emitted.add(entry)
-        env.header.writeline(
-            f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
-        )
+        for line in self.entry_def_lines(entry):
+            env.header.writeline(line)
 
     def active_range_trees(self):
         return [t for t in self.range_trees if t.prefix in self.active]
