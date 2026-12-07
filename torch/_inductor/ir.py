@@ -1414,6 +1414,7 @@ class SplitStage:
     parts: _IntLike
     block: _IntLike
     default: _NumLike | Sequence[_NumLike]
+    hint: ReductionHint  # the unsplit reduction's
     indexing: str = "lowering_block"  # flat index = block * part + r
     masked: bool = False  # lowering's need_mask predicate
     dense_dim: int | None = None
@@ -2410,6 +2411,7 @@ class Reduction(Loops):
                 parts=split,
                 block=block_size,
                 default=default,
+                hint=reduction_hint,
             )
         wrapper_fn = cls._multilayer_wrap_loader(
             inner_fn,

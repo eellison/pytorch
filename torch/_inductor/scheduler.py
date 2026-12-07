@@ -5836,6 +5836,10 @@ class Scheduler:
                 *V.graph.torchbind_constants.keys(),
             ]
         )
+        if config.triton.schedule_tree_fusion:
+            from .schedule_tree.unsplit import unsplit_view
+
+            unsplit_view(nodes)
         self.nodes = [self.create_scheduler_node(n) for n in nodes]
         self.previous_node: BaseSchedulerNode | None = None
         self.current_node: BaseSchedulerNode | None = None
