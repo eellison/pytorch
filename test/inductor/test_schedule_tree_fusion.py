@@ -8153,6 +8153,40 @@ class TestScheduleTreeFusion(TestCase):
                         old_rule.append(k.programs * len(shapes) * 4 == nbytes)
         self.assertEqual(old_rule, [False] * 18)
 
+    def test_priced_stores_are_the_emitted_stores(self):
+        # a persistent kernel holds every member's value over the whole row:
+        # the softmax's division, after the amax and the sum fold, reads
+        # neither back, and the text stores the output alone. The stores the
+        # model prices are the text's (before: the amax and the sum were
+        # priced as stored and read back, three stores against one)
+        seen = []
+        record = fusion._shadow_tree_record
+
+        def emitted(snodes, plan, kernel_name, *a, **kw):
+            kc = cost.kernel_cost("k", plan.kernel, plan.real, V.graph.scheduler)
+            priced = sorted(plan.renames.get(b, b) for b in kc.stores)
+            ptrs = plan.emitter.k.args.output_buffers
+            seen.append((kernel_name, plan.real.inductor.persistent, priced, ptrs))
+            return record(snodes, plan, kernel_name, *a, **kw)
+
+        x = torch.randn(256, 12, 513, device=GPU_TYPE)
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "_shadow_tree_record", emitted),
+        ):
+            fn = torch.compile(lambda x: torch.softmax(x, -1))
+            out, codes = run_and_get_code(fn, x)
+        ((name, persistent, priced, ptrs),) = seen
+        self.assertTrue(persistent)
+        text = codes[0][codes[0].index(f"def {name}") :]
+        text = text[: text.index("'''")]
+        buf_of = {ptr: buf for buf, ptr in ptrs.items()}
+        stored = sorted({buf_of[p] for p in re.findall(r"tl\.store\((\w+)", text)})
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(priced, stored)
+        self.assertEqual(out, torch.softmax(x, -1))
+
     def test_eager_finalize_is_priced_with_the_device_table(self):
         # a wrapper candidate's partials are written at the stream's rate and
         # read back by the eager finalize at the device's measured rate, with

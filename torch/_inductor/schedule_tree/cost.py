@@ -1169,6 +1169,10 @@ def kernel_costs(
         # inside the nest, is read back (Q_ln_fp8: the normalized row is
         # stored beside the row amax and reloaded to quantize)
         wn = region_of.get(w.name, ())
+        if not wn:
+            # the writer sits under no looped Loop (a persistent kernel holds
+            # the whole row): no nest closes over its value
+            return False
         return any(
             (r := writer_of.get(a.buf)) is not None
             and r is not w
