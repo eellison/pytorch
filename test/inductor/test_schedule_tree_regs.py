@@ -4,7 +4,7 @@ expectations are computed from the terms' definitions, not by the prior's
 own code."""
 
 import torch
-from torch._inductor.schedule_tree import interpret as I, regs
+from torch._inductor.schedule_tree import inflight, interpret as I, regs
 from torch._inductor.schedule_tree.loopir import (
     Dim,
     Fold,
@@ -21,6 +21,7 @@ from torch._inductor.schedule_tree.loopir import (
     Value,
 )
 from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.utils._triton import has_triton_package
 
 
 def _value(prog, dtype, dims):
@@ -209,6 +210,107 @@ class TestScheduleTreeRegsProbe(TestCase):
         self.assertGreater(rec["n_regs"], 0)
         self.assertGreaterEqual(rec["n_spills"], 0)
         self.assertTrue(regs.probe(src, cfg)["cached"])
+
+
+def _sass(*lines):
+    # nvdisasm's layout: a label starts its line, an instruction follows its address
+    out = []
+    for i, x in enumerate(lines):
+        out.append(
+            x
+            if x.endswith(":")
+            else f"        /*{16 * i:04x}*/                   {x} ;"
+        )
+    return "\n".join(out)
+
+
+class TestScheduleTreeInFlight(TestCase):
+    def test_read_text_counts_the_waits_of_a_trip(self):
+        step = ("IADD3 R2, P0, R2, 0x8, RZ", "BRA `(.L_x_1)")
+        # both loads are issued before the add that reads them: one latency a trip
+        together = _sass(
+            ".L_x_1:",
+            "LDG.E R4, [R2.64]",
+            "LDG.E R5, [R2.64+0x4]",
+            "FADD R6, R4, R5",
+            *step,
+        )
+        self.assertEqual(inflight.read_text(together), inflight.InFlight(8, 1.0, 2, 4))
+        # the same bytes with a read between the loads: two latencies
+        chained = _sass(
+            ".L_x_1:",
+            "LDG.E R4, [R2.64]",
+            "FADD R6, R6, R4",
+            "LDG.E R5, [R2.64+0x4]",
+            "FADD R6, R6, R5",
+            *step,
+        )
+        self.assertEqual(inflight.read_text(chained), inflight.InFlight(8, 2.0, 2, 5))
+        # a 16-byte load writes four registers (a UR base register is not one of them)
+        wide = _sass(
+            ".L_x_1:", "@!P0 LDG.E.128 R8, desc[UR8][R2.64]", "FADD R6, R6, R11", *step
+        )
+        self.assertEqual(inflight.read_text(wide), inflight.InFlight(16, 1.0, 1, 3))
+        # a load issued after the trip's last read is on the way at the next trip's first
+        late = _sass(".L_x_1:", "FADD R6, R6, R4", "LDG.E R4, [R2.64]", *step)
+        self.assertEqual(inflight.read_text(late), inflight.InFlight(4, 1.0, 1, 3))
+        # the loop that loads the most bytes is the one read
+        two = (
+            _sass(".L_x_1:", "LDG.E R4, [R2.64]", "FADD R6, R6, R4", "BRA `(.L_x_1)")
+            + "\n"
+            + together.replace("L_x_1", "L_x_2")
+        )
+        self.assertEqual(inflight.read_text(two), inflight.InFlight(8, 1.0, 2, 4))
+        # no loop: the program is the trip; nothing loaded: no reading
+        flat = _sass(
+            "LDG.E R4, [R2.64]",
+            "LDG.E R5, [R2.64+0x4]",
+            "FADD R6, R4, R5",
+            "STG.E [R8.64], R6",
+            "EXIT",
+        )
+        self.assertEqual(inflight.read_text(flat), inflight.InFlight(8, 1.0, 2, 5))
+        self.assertIsNone(inflight.read_text(_sass("FADD R6, R4, R5", "EXIT")))
+
+    def test_read_cubin_needs_the_launched_binary(self):
+        # negative control: the same source compiled without the alignment a
+        # launch specializes on loads scalars, and reads differently
+        if not has_triton_package():
+            self.skipTest("compiles with Triton (no GPU)")
+        import triton
+        import triton.language as tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler import ASTSource
+
+        @triton.jit
+        def k_sum(x, out, n, BLOCK: tl.constexpr):
+            pid = tl.program_id(0)
+            lanes = tl.arange(0, BLOCK)
+            acc = tl.zeros([BLOCK], tl.float32)
+            for start in range(pid * BLOCK, n, tl.num_programs(0) * BLOCK):
+                offs = start + lanes
+                acc += tl.load(x + offs, mask=offs < n, other=0.0)
+            tl.store(out + pid, tl.sum(acc, axis=0))
+
+        def read(attrs):
+            # 4 warps, 512 lanes: 4 fp32 a thread a trip
+            sig = {"x": "*fp32", "out": "*fp32", "n": "i32"}
+            src = ASTSource(
+                fn=k_sum, signature=sig, constexprs={"BLOCK": 512}, attrs=attrs
+            )
+            options = {"num_warps": 4, "num_stages": 1}
+            return inflight.read_cubin(
+                triton.compile(
+                    src, target=GPUTarget("cuda", 90, 32), options=options
+                ).asm["cubin"]
+            )
+
+        launched = read({(i,): [["tt.divisibility", 16]] for i in range(3)})
+        plain = read({})
+        self.assertEqual((launched.step_bytes, launched.loads), (16, 1))
+        self.assertEqual((plain.step_bytes, plain.loads), (16, 4))
+        self.assertEqual(launched.waits, 1.0)
+        self.assertIsNone(inflight.read_cubin(b"not a binary"))
 
 
 if __name__ == "__main__":
