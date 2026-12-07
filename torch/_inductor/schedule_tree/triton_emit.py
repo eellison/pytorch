@@ -1988,6 +1988,18 @@ class Emitter:
         with self.active(d.name for d in active_dims(self.p, s.in_reduction)):
             self._load(code, s, ptr, name, dtype, index, mask)
 
+    def _member_var(self, ixs: list[Index]) -> sympy.Expr:
+        """A member var over the range trees: its slot's entry, or for a var
+        joined over several slots the expression of the entry TritonKernel
+        gives it (IterationRangesRoot.lookup), no entry created."""
+        if len(ixs) == 1:
+            return self.sub[ixs[0].sym]
+        tree, divisor = self.tree_of[ixs[0].dim], ixs[-1].divisor
+        length = sympy.Mul(*[ix.length for ix in ixs])
+        if V.graph.sizevars.statically_known_equals(divisor * length, tree.numel):
+            return FloorDiv(tree.index_sym(), divisor)
+        return ModularIndexing(tree.index_sym(), divisor, length)
+
     def _load(self, code, s, ptr, name, dtype, index, mask) -> None:
         k = self.k
         is_gathered = gathered(s.index, self.p)
@@ -2024,8 +2036,17 @@ class Emitter:
         # uncoalesced address is kept (evict_last); inside a reduction's
         # iteration space a buffer loaded again later in the program is kept,
         # the last load of it is not (evict_first); outside, no hint
-        address = s.index.xreplace(self.sub)
-        coalesced = any(st == 1 for st in k.get_strides_of_load(address).values())
+        # the unit-stride test reads the address TritonKernel.load reads: in
+        # a pointwise kernel the member's own spelling (it rewrites a
+        # whole-range var onto an earlier load's split basis in a reduction
+        # only: _reuse_load_index_basis). With symbolic sizes the split
+        # spelling does not prove the unit stride the member's one var does
+        address = strided = s.index.xreplace(self.sub)
+        if k.parity and s.spelled is not None and not k.features.is_reduction():
+            own, slots = s.spelled
+            entries = {v: self._member_var(ixs) for v, ixs in slots.items()}
+            strided = own.xreplace(entries)
+        coalesced = any(st == 1 for st in k.get_strides_of_load(strided).values())
         if unspec:
             # as TritonKernel.load: an unspec 0-d tensor is the scalar argument
             # itself (passed as float32 when half: triton_utils.signature_of)

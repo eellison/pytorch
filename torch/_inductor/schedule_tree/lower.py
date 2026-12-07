@@ -42,6 +42,7 @@ from .loopir import (
     derive_cache_hints,
     Dim,
     Fold,
+    gathered,
     Index,
     index_derived,
     IR_KWARGS,
@@ -685,7 +686,13 @@ class _Recorder(DefaultHandler):
         in this region chain, a read-back of a buffer a sibling region
         stored, or a recompute of a pointwise producer at other coordinates."""
         lw = self.lw
+        own = None
+        if not lw.real.inductor.generalized:
+            slots = {v: ixs for v, (_, _, ixs) in zip(self.leaf.syms, self.leaf.vars)}
+            own = (index, slots)
         index = self.canon(index)
+        if gathered(index, lw.prog):
+            own = None
         name = self.leaf.member.renamed_reads.get(name, name)
         lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
         chain = self.region.chain()
@@ -760,7 +767,7 @@ class _Recorder(DefaultHandler):
                     self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
                 lw.note_syms(index)
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                ld = Load(buf, index, mask, other, out, self.in_reduction, spelled=own)
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)

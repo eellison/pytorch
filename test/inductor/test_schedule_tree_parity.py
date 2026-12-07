@@ -543,6 +543,13 @@ def gated_basis(x):
     return a.reshape(-1, 128) * torch.sigmoid(b.reshape(-1, 128)) - m.reshape(-1, 1)
 
 
+def split_and_flat(x, b, y):
+    # one pointwise kernel: the first member reads x by row and column (the
+    # bias splits its domain), the second reads y through the whole domain
+    h = x + b
+    return h, h.view(-1) * y.view(-1)
+
+
 def dead_entry(a, w):
     # a dim no index names (the repeat): its entry is never written, so its
     # symbolic product never becomes a precomputed size of the graph
@@ -1452,6 +1459,23 @@ class TestScheduleTreeParity(TestCase):
         # ranges to the split member's); b's flat read is another
         self.assertEqual(len(loads), 2)
         self.assertEqual(len(re.findall(r"tl\.load\(in_ptr0 \+", codes[0])), 2)
+
+    def test_pointwise_hint_tests_the_members_spelling(self):
+        # with a symbolic row length the split spelling of x's address does
+        # not prove a unit stride (evict_last) and y's whole-domain one does
+        # (no hint): TritonKernel.load tests each member's own spelling, not
+        # the lowering's canonical (split) address
+        args = (
+            torch.randn(64, 96, device=GPU_TYPE),
+            torch.randn(96, device=GPU_TYPE),
+            torch.randn(64, 96, device=GPU_TYPE),
+        )
+        torch._dynamo.mark_dynamic(args[1], 0)
+        torch._dynamo.mark_dynamic(args[2], 1)
+        codes0, _ = self._parity(split_and_flat, args, dynamic=(1,))
+        hints = dict(re.findall(r"load\((in_ptr\d) \+ \(\w+\), xmask(.*)\)", codes0[0]))
+        evict = ", eviction_policy='evict_last'"
+        self.assertEqual((hints["in_ptr0"], hints["in_ptr2"]), (evict, ""))
 
     def test_dead_entry_is_not_written(self):
         a = torch.randn(280, 512, device=GPU_TYPE, dtype=torch.float16)

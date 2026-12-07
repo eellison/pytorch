@@ -184,6 +184,11 @@ class Load:  # masked-off lanes do not access memory and read `other`
     # streamed input (a buffer loaded once), None otherwise.
     # The emitter spells it 1:1 and applies no rule of its own
     eviction: str | None = None
+    # an Inductor-shaped kernel only: the address as the recording member
+    # spelled it (one symbol per member var) and each var's slots, outer to
+    # inner. TritonKernel.load's unit-stride test reads this spelling; `index`
+    # writes a var joined over several slots in its split chain
+    spelled: tuple[sympy.Expr, dict[sympy.Symbol, list[Index]]] | None = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:
