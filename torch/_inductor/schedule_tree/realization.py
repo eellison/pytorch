@@ -149,6 +149,12 @@ class InductorPlan:
     # a ComboKernel sub-kernel (stage 1 of COMBO_KERNELS.md): Inductor's combo
     # kwargs are in kernel_kwargs and the Adapter keeps the unit r tree
     combo: bool = False
+    # a node no decision took (codegen_node_via_tree, a ComboKernel's
+    # sub-kernel, the fuser's mix-order pair), emitted as Inductor's kernel:
+    # its list is Inductor's and nothing of the tree's shapes it. Written
+    # here once; every site that asks "whose list is this" reads it, none
+    # tests the mode
+    reemit: bool = False
 
 
 @dataclasses.dataclass
@@ -784,6 +790,7 @@ def _realize_inductor_shaped(
         store_lane=store_lane,
         forced_form=forced,
         configs=configs,
+        reemit=reemit,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
     index_dtype = features.select_index_dtype()
@@ -949,7 +956,12 @@ def _chunked_shape(
 
 
 def _realize_chunked(
-    kernel: Kernel, snodes: list[Any], rows: list[str], k: str, cols: list[Member]
+    kernel: Kernel,
+    snodes: list[Any],
+    rows: list[str],
+    k: str,
+    cols: list[Member],
+    reemit: bool = False,
 ) -> tuple[Realization | None, str]:
     """The planner's mix-order kernel (simd.py _codegen_mix_order_reduction):
     one persistent kernel on (x = flat rows, r0_ = columns) whose programs
@@ -1036,7 +1048,9 @@ def _realize_chunked(
 
     indices.update(slots(rows))
     indices[k] = Index(k, r, 1, rnumel)
-    plan = InductorPlan(tiling, kwargs, True, chunk=int(chunk), forced_form=forced)
+    plan = InductorPlan(
+        tiling, kwargs, True, chunk=int(chunk), forced_form=forced, reemit=reemit
+    )
     grid, looped = [GridDim(x, chunk)], OrderedSet([x])
     index_dtype = features.select_index_dtype()
     args = ([x, r], indices, _hint(parts), tails, plan, grid, looped, index_dtype)
@@ -1060,7 +1074,8 @@ def _realize_generalized(
     """A chunked kernel (CHUNKED_ROWS.md) takes the chunked-grid plan or
     declines, never the per-level rules (which would read its grid-reduced
     rows as grid levels); any other tree shape takes Inductor's rules per
-    level. `chunked_only` (the planner's pair, stage 1) requires the fact."""
+    level. `chunked_only` (the planner's pair, stage 1) requires the fact;
+    that pair is a re-emitted node (InductorPlan.reemit)."""
     if kernel.chunked is not None:
         shape = _chunked_shape(kernel)
         if shape is None:
@@ -1069,7 +1084,7 @@ def _realize_generalized(
                 None,
                 f"chunked rows: not the mix-order shape (atoms {atoms}, grid {kernel.grid}, rows {list(kernel.chunked[0])})",
             )
-        return _realize_chunked(kernel, snodes, *shape)
+        return _realize_chunked(kernel, snodes, *shape, reemit=chunked_only)
     if chunked_only:
         return None, "chunked grid: not a chunked kernel"
     return _realize_generalized_levels(kernel, snodes, lane_inputs)

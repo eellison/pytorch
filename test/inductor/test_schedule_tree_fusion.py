@@ -7501,6 +7501,63 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((calls["additive"], calls["emit"]), (0, 0))
         self.assertGreater(calls["take_all"], 0)
 
+    @parametrize("dynamic", [False, True])
+    def test_emit_every_kernel_launches_inductors_list(self, dynamic):
+        # the list path of a re-emitted node, static and dynamic: the cells
+        # the autotuner compiles are the ones of Inductor's own kernel
+        # (additive without the switch), whatever cell a guard refuses.
+        # Control: take_all, where the kernel is the tree's to change, drops
+        # the refused cell. A site that shapes a re-emitted kernel's list by
+        # the mode instead of InductorPlan.reemit fails here
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import cost
+
+        def fn(x):
+            return (x * 3).sum(dim=0)
+
+        x = torch.randn(64, 65536, device=GPU_TYPE)
+        stock, tune = cost.guards, CachingAutotuner.autotune_to_one_config
+
+        def lists(flags, refuse=None):
+            compiled = []
+
+            def guards(k, dev):
+                return ["refused"] if k.config == refuse else stock(k, dev)
+
+            def tuned(tuner, *a, **kw):
+                cells = [c.config for c in tuner.launchers]
+                compiled.append([(c.kwargs, c.num_warps, c.num_stages) for c in cells])
+                return tune(tuner, *a, **kw)
+
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+                torch._dynamo.mark_dynamic(x, 1)
+            with (
+                inductor_config.patch({**flags, "force_disable_caches": True}),
+                mock.patch.object(cost, "guards", guards),
+                mock.patch.object(CachingAutotuner, "autotune_to_one_config", tuned),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn), x)
+            self._close(out, fn(x), dict(atol=1e-2, rtol=1e-2))
+            pat = r"configs=(\[.*?\]),\n[^@]*@triton\.jit\ndef \w+\("
+            texts = re.findall(pat, "\n".join(codes), re.DOTALL)
+            emitted = [ast.literal_eval(t) for t in texts]
+            return compiled, emitted, [r.status for r in fusion.shadow_log]
+
+        emit = {"triton.schedule_tree_emit_every_kernel": True}
+        take_all = {"triton.schedule_tree_mode": "take_all"}
+        inductors, emitted, statuses = lists({})
+        self.assertEqual((len(inductors), emitted, statuses), (1, [], []))
+        self.assertGreater(len(inductors[0]), 1)
+        compiled, (listed,), statuses = lists(emit)
+        self.assertEqual((compiled, statuses), (inductors, ["tree"]))
+        self.assertEqual(lists(emit, listed[-1]), (inductors, [listed], ["tree"]))
+        _, (whole,), _ = lists(take_all)
+        self.assertGreater(len(whole), 1)
+        self.assertEqual(lists(take_all, whole[-1])[1], [whole[:-1]])
+
     def test_guard_amplification_q2b(self):
         # Q2b: the fused kernel (the column-group amax, then the fp8 cast of
         # the row re-read) reads x and writes the cast contiguous along the
@@ -8534,8 +8591,8 @@ class TestScheduleTreeFusion(TestCase):
         # nor launched while another listed cell passes, and the kernel is
         # still the tree's. Controls: with no cell refused the list is whole,
         # with every cell refused the list stands (the decision then refuses
-        # the form on its fastest cell), and replace mode emits Inductor's
-        # list whole
+        # the form on its fastest cell), and a re-emitted node (replace mode;
+        # additive under emit_every_kernel) keeps Inductor's list whole
         from torch._inductor.schedule_tree import cost
 
         def fn(x):
@@ -8580,17 +8637,19 @@ class TestScheduleTreeFusion(TestCase):
         fastest = min(costs, key=lambda k: cost.time_bytes(k, dev))
         drop = next(k.config for k in costs if k is not fastest)
 
-        def under(refused):
+        def under(refused, reemit=False):
             def guards(k, dev):
                 return ["refused"] if refused(k) else []
 
+            plan = types.SimpleNamespace(reemit=reemit)
+            real = types.SimpleNamespace(inductor=plan)
             with (
                 mock.patch.object(cost, "guards", guards),
                 mock.patch.object(cost, "kernel_costs", lambda *a: costs),
                 mock.patch.object(cost, "_device_of", lambda k: args[0].device),
             ):
-                pick = cost.kernel_cost(name, None, None, None)
-                return [k.config for k in cost.launched(costs, dev)], pick
+                pick = cost.kernel_cost(name, None, real, None)
+                return [k.config for k in cost.launched(costs, dev, reemit)], pick
 
         rest = [c for c in listed if c != drop]
         others = [k for k in costs if k is not fastest]
@@ -8602,8 +8661,7 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertEqual(under(lambda k: True), (listed, fastest))
         self.assertEqual(lists(lambda cfg: cfg == drop)[name], rest)
-        with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
-            self.assertEqual(under(lambda k: k.config == drop), (listed, fastest))
+        self.assertEqual(under(lambda k: k.config == drop, True), (listed, fastest))
 
     def test_symbolic_reduction_list_does_not_count_size_symbols(self):
         # reduction() counts the "ks" names of a signature and, when there are

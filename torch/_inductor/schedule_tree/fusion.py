@@ -454,7 +454,7 @@ def _shadow_tree_record(
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
                     "domains": domains,
                 }
-                for k in cost.launched(costs, dev)
+                for k in cost.launched(costs, dev, ip.reemit)
             ]
         except Exception:
             log.debug(
