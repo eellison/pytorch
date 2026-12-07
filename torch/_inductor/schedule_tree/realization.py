@@ -171,6 +171,10 @@ class Realization:
     # it (the row softmax's normalize runs under the rows' programs in
     # Inductor's kernel too)
     baseline_programs: int | None = None
+    # `cost.kernel_costs`' memo: its key -> (the kernel priced, the costs)
+    priced: dict[tuple[Any, ...], tuple[Any, list[Any]]] = dataclasses.field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
 
 TILE_ELEMS = 2048  # Inductor's reduction configs size a tile about this large
