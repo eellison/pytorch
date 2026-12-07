@@ -387,6 +387,7 @@ def _shadow_tree_record(
             tile_blocks=dict(ip.tile_blocks),
             configs=plan.emitter.k.tree_configs,
             inductor_configs=plan.emitter.k.inductor_configs,
+            launch_configs=plan.emitter.k.launch_list,
         )
         if ip.forced_form is not None:
             fingerprint["forced_form"] = ip.forced_form

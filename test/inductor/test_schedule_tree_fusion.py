@@ -8451,10 +8451,14 @@ class TestScheduleTreeFusion(TestCase):
                 out, codes = run_and_get_code(torch.compile(fn), *args)
             self._close(out, fn(*args), dict(atol=1e-2, rtol=1e-2))
             tree = ("tree", "tree_fused")
-            names = [r.kernel_name for r in fusion.shadow_log if r.status in tree]
+            recs = {r.kernel_name: r for r in fusion.shadow_log if r.status in tree}
             pat = r"configs=(\[.*?\]),\n[^@]*@triton\.jit\ndef (\w+)\("
             heads = re.findall(pat, "\n".join(codes), re.DOTALL)
-            return {n: ast.literal_eval(c) for c, n in heads if n in names}
+            emitted = {n: ast.literal_eval(c) for c, n in heads if n in recs}
+            # the record carries the list the decorator names
+            for n, cfgs in emitted.items():
+                self.assertEqual(recs[n].fingerprint["launch_configs"], cfgs, n)
+            return emitted
 
         whole = lists(lambda cfg: False)
         name, listed = next((n, c) for n, c in whole.items() if len(c) > 1)

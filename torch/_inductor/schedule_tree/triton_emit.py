@@ -702,11 +702,11 @@ class Adapter(TritonKernel):
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
-        # the candidate configs the decorator names (shadow record): the
-        # realization's and the ones Inductor's generator would have produced
+        # the shadow record's lists: the generator's own, the ones Inductor's
+        # generator would have produced, and the one the decorator names
         self.tree_configs: list[dict[str, int]] | None = None
         self.inductor_configs: list[dict[str, int]] | None = None
-        self.launch_list: list[dict[str, Any]] | None = None  # launch_configs
+        self.launch_list: list[dict[str, Any]] | None = None
         # the listed configs a guard refuses (cost.refused_configs): not launched
         self.refused: list[dict[str, int]] = []
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
