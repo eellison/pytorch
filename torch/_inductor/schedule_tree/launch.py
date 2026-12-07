@@ -8,7 +8,9 @@ operation made of a declared one (st-astra/INHERITED.md lists them); the
 runtime's occupancy scaling of the reduce block is not one of them. The
 post-compile step runs the spill adjust (adjust.py) on a list whose compiled
 readings all spill, unless config.triton.schedule_tree_spill_adjust is off
-(the emitter then writes adjust.META_KEY False into the kernel's meta)."""
+(the emitter then writes adjust.META_KEY False into the kernel's meta). With
+config.triton.schedule_tree_inflight_read the first launch also records the
+launched binary's in-flight read (inflight.py); nothing reads that row."""
 
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import copy
 import dataclasses
 import functools
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -25,11 +28,15 @@ import torch
 from torch._logging import trace_structured
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config as inductor_config
 from ..runtime import triton_heuristics as th
-from . import adjust
+from ..runtime.cache_dir_utils import triton_cache_dir
+from . import adjust, inflight
 
 
 log = logging.getLogger(__name__)
+
+INFLIGHT_KEY = "schedule_tree_inflight_read"
 
 KINDS = {
     "pointwise": th.HeuristicType.POINTWISE,
@@ -53,6 +60,25 @@ def reading(launcher: Any) -> tuple[int, int] | None:
     if launcher.n_regs is None or launcher.n_spills is None:
         return None
     return launcher.n_regs, launcher.n_spills
+
+
+def launched_binary(tuner: TreeAutotuner) -> bytes | None:
+    """The binary of the launcher `tuner` settled on: the file Triton's cache
+    keeps under the launcher's hash, which is the one that was loaded (never a
+    recompile), in the cache directory of the kernel's compile or the current
+    one; None when it is not on hand or the device is not CUDA."""
+    meta = tuner.triton_meta
+    if meta.get("device_type", "cuda") != "cuda":
+        return None
+    device = th._resolve_load_device(meta.get("device"), "cuda")
+    key, name = tuner.launchers[0].cache_hash, f"{tuner.fn.__name__}.cubin"
+    for root in (tuner.compiled_in, triton_cache_dir(device)):
+        try:
+            with open(os.path.join(root, key, name), "rb") as f:
+                return f.read()
+        except OSError:
+            continue
+    return None
 
 
 def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
@@ -109,6 +135,11 @@ class TreeAutotuner(th.CachingAutotuner):
         self.origin: str | None = None  # launch_origin, once a launcher is chosen
         # one row per compiled cell of the spill adjust; None until it has run
         self.adjust_rows: list[dict[str, Any]] | None = None
+        # the first launch's row under schedule_tree_inflight_read
+        self.inflight_row: dict[str, Any] | None = None
+        # Triton's cache directory at the kernel's compile: with caches off a
+        # temporary one, no longer the current one at the first launch
+        self.compiled_in = triton_cache_dir(self.triton_meta.get("device", 0))
         # stock keeps no autotune cache for a one-entry list its own scaling
         # does not reach; the adjust's survivor is kept there all the same
         meta, name = self.inductor_meta, self.filename
@@ -233,6 +264,26 @@ class TreeAutotuner(th.CachingAutotuner):
             self.compile_results.remove(result)
         return made
 
+    def _inflight_read(self) -> dict[str, Any]:
+        """The launch row with the launched binary's in-flight read; record
+        only ("inflight" is None when no binary is on hand or nothing loads)."""
+        cubin = launched_binary(self)
+        read = inflight.read_cubin(cubin) if cubin else None
+        row = {
+            "kernel": self.fn.__name__,
+            "origin": self.origin,
+            "config": entry_of(self.launchers[0].config),
+            "inflight": dataclasses.asdict(read) if read else None,
+        }
+        trace_structured(
+            "artifact",
+            metadata_fn=lambda: {"name": INFLIGHT_KEY, "encoding": "json"},
+            payload_fn=lambda: row,
+            expect_trace_id=False,
+            compile_id=self.compile_id,
+        )
+        return row
+
     def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         out = super().run(*args, stream=stream, **kwargs)
         if len(self.launchers) == 1 and not self.triton_interpret:
@@ -243,6 +294,8 @@ class TreeAutotuner(th.CachingAutotuner):
                     f"schedule_tree: {self.fn.__name__} launched "
                     f"{self.launchers[0].config}, not in its declared list {self.declared}"
                 )
+            if inductor_config.triton.schedule_tree_inflight_read:
+                self.inflight_row = self._inflight_read()
             # checked: later launches go straight to the autotuner's run
             self.run = super().run  # type: ignore[method-assign]
         return out

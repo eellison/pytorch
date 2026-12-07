@@ -8231,6 +8231,55 @@ class TestScheduleTreeFusion(TestCase):
         cfgs, meta = timed[-1]
         self.assertFalse(kept({**meta, "deterministic": True}, cfgs), cfgs)
 
+    def test_inflight_read_records_the_launched_binary(self):
+        # switch on: the first launch of a tree kernel records the read of the
+        # binary Triton's cache holds under the launcher's hash, and the plan
+        # and the kernel text are the switch-off ones. Controls: switch off
+        # reads no binary; no binary on hand records None
+        from torch._inductor.schedule_tree import inflight, launch
+
+        softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
+        row = (torch.randn(4096, 1025, device=GPU_TYPE),)
+        real, binary = launch.TreeAutotuner._inflight_read, launch.launched_binary
+
+        def launched(on, found=binary):
+            rows, cubins = [], []
+
+            def read(tuner):
+                rows.append(real(tuner))
+                return rows[-1]
+
+            def looked(tuner):
+                cubins.append(found(tuner))
+                return cubins[-1]
+
+            torch._dynamo.reset()
+            patch = {"triton.schedule_tree_mode": "take_all", "compile_threads": 1}
+            patch["triton.schedule_tree_inflight_read"] = on
+            with (
+                inductor_config.patch({**patch, "force_disable_caches": True}),
+                mock.patch.object(launch.TreeAutotuner, "_inflight_read", read),
+                mock.patch.object(launch, "launched_binary", looked),
+            ):
+                out, codes = run_and_get_code(torch.compile(softmax), *row)
+            self._close(out, softmax(*row), dict(atol=1e-2, rtol=1e-2))
+            return rows, cubins, [self._module_text(c) for c in codes]
+
+        rows, cubins, codes = launched(True)
+        self.assertTrue(rows)
+        fields = [f.name for f in dataclasses.fields(inflight.InFlight)]
+        self.assertEqual(fields, ["step_bytes", "waits", "loads", "instructions"])
+        for r, cubin in zip(rows, cubins):
+            self.assertEqual(cubin[:4], b"\x7fELF", r["kernel"])
+            self.assertEqual(list(r), ["kernel", "origin", "config", "inflight"])
+            self.assertIn(r["origin"], ("declared", "rblock"))
+            self.assertEqual(list(r["inflight"]), fields, r["kernel"])
+            self.assertGreater(r["inflight"]["step_bytes"], 0, r["kernel"])
+        self.assertEqual(launched(False), ([], [], codes))
+        rows, cubins, _ = launched(True, lambda tuner: None)
+        self.assertEqual([r["inflight"] for r in rows], [None] * len(cubins))
+        self.assertTrue(rows)
+
     def test_spill_adjust_replaces_a_list_whose_readings_all_spill(self):
         # by default every listed config of a looped kernel reading 40
         # spills at the ceiling (set on the launchers, so the tuner's own

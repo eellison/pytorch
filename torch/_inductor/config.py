@@ -2541,6 +2541,13 @@ class triton:
     schedule_tree_accumulate_forwarding: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ACCUMULATE_FORWARDING", "0") == "1"
     )
+    # Record only: at a tree kernel's first launch, read the bytes a thread of
+    # the launched binary keeps in flight (schedule_tree.inflight) into the
+    # launch row; one nvdisasm process a kernel. Nothing in the planner reads
+    # the row.
+    schedule_tree_inflight_read: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_INFLIGHT_READ", "0") == "1"
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the
