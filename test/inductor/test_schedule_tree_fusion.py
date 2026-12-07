@@ -6714,6 +6714,42 @@ class TestScheduleTreeFusion(TestCase):
         args = (torch.rand(32768, 768, device=GPU_TYPE) + 0.5,)
         self._check(fn, args, 0, 3)
 
+    @inductor_config.patch({"triton.mix_order_reduction": False})
+    def test_split_partial_beside_a_row_reduction_of_equal_group(self):
+        # rmsnorm backward at 131072 x 1024 on H100: lowering split the weight
+        # gradient's column sum into 128 chunks of 1024 rows, so the partial's
+        # group (128 * 1024, 1024) equalled the row reduction's (131072, 1024)
+        # and the post-pass skipped the pair as one Inductor had already seen
+        from torch._inductor.choices import InductorChoices
+
+        M, N, splits = 32768, 256, 128
+
+        def split_factor(self, device, rnumel, numel, inner_reduction):
+            return 1 if inner_reduction else splits
+
+        def fn(x, w, gy):
+            rms = torch.sqrt(torch.mean(x.square(), dim=-1, keepdim=True) + 1e-6)
+            return torch.autograd.grad(x / rms * w, (x, w), gy)
+
+        x = torch.randn(M, N, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(N, device=GPU_TYPE, requires_grad=True)
+        gy = torch.randn(M, N, device=GPU_TYPE)
+        ref = fn(x, w, gy)
+        said = []
+        record = fusion.record_disposition
+
+        def record_disposition(kind, name, why, **more):
+            said.append((kind, name, why))
+            record(kind, name, why, **more)
+
+        with (
+            mock.patch.object(InductorChoices, "reduction_split_factor", split_factor),
+            mock.patch.object(fusion, "record_disposition", record_disposition),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn), x, w, gy)
+        self.assertNotIn("group", [why for _, _, why in said], said)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sink_backward_unaligned_lane_segments_row_kernel(self):
         # GPT-OSS attention-sink softmax backward (the weird catalog's
