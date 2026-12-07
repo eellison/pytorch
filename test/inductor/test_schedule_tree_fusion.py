@@ -12137,6 +12137,47 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([r["name"] for r in declined], ["op0_op1 + op2"])
         self.assertEqual(declined[0]["kind"], "disposition")
         self.assertIn("past atom", declined[0]["why"])
+        # no candidate got a yes, so none is recorded as dropped after one
+        self.assertEqual([r for r in recs if r.get("disposition") == "dropped"], [])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_dropped_candidate_is_recorded(self):
+        # sum_42c689cc9c14's shape: an output and its column sum, which
+        # Inductor's lowering splits. The decision says yes to the split
+        # candidate at the node form's price, the node form is refused and the
+        # wrapper form does not pay: each step is a "dropped" record of its
+        # own with the text uncut (the pair's one "declined" line joins every
+        # why and is cut). Control: the declined pair of the test above
+        import json
+
+        def f(x):
+            y = torch.sin(x)
+            return y, y.sum(0)
+
+        x = torch.randn(8192, 768, device=GPU_TYPE, dtype=torch.bfloat16)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            with inductor_config.patch({"triton.schedule_tree_arbiter_log": path}):
+                out = torch.compile(f, fullgraph=True)(x)
+            self.assertTrue(os.path.exists(path), "no arbiter record written")
+            with open(path) as fh:
+                recs = [json.loads(ln) for ln in fh]
+        self.assertEqual(out, f(x), rtol=1e-2, atol=1e-1)
+        dropped = [r for r in recs if r.get("disposition") == "dropped"]
+        steps = [(r["step"], r["form"], r["priced"], r["ended"]) for r in dropped]
+        node_step = ("node form", "node", "node", False)
+        price_step = ("wrapper form price", "wrapper", "node", True)
+        self.assertEqual(steps, [node_step, price_step], recs)
+        for r in dropped:
+            self.assertEqual(r["kind"], "disposition")
+            self.assertIn("(split ", r["name"])
+            self.assertEqual(r["members"], ["op0", "op1"])
+            self.assertEqual(r["bases"], 3)
+            self.assertEqual(r["why"], r["text"][:600])
+        self.assertEqual(dropped[1]["why_kind"], "policy")
+        self.assertIn("under the margin", dropped[1]["text"])
+        declined = [r for r in recs if r.get("disposition") == "declined"]
+        self.assertIn("op0 + op1", [r["name"] for r in declined])
 
     @inductor_config.patch(
         {

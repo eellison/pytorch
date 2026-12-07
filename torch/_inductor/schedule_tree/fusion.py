@@ -3712,8 +3712,9 @@ def _record_decision(
 def record_disposition(kind: str, name: str, why: str, **more: Any) -> None:
     """A candidate's fate outside a timing: pruned by the model's prefilter,
     shortlisted out, declined by the model (the gate), excluded as not
-    comparable, or a node the post-pass skipped as not its to plan; one line
-    each, so the feedback is not survivor biased."""
+    comparable, a node the post-pass skipped as not its to plan, or a
+    candidate dropped after the decision said yes; one line each, so the
+    feedback is not survivor biased."""
     st = _arbiter_state()
     st["records"] += 1
     _write_record(
@@ -4530,12 +4531,27 @@ def fuse_candidates(
             whys,
             device,  # type: ignore[arg-type]
         )
+    names = [s.get_name() for s in snodes]
+
+    def drop(cand: Candidate, priced: str, form: str, step: str, why: Any) -> None:
+        # a candidate the decision said yes to (in the `priced` form) and a
+        # later step dropped (working on `form`): its own record with the text
+        # uncut. The pair's one "declined" line joins every candidate's why
+        # and is cut, so only the first survived there. A refused node form
+        # leaves the wrapper form to try, so it does not end the candidate
+        more: dict[str, Any] = {"step": step, "form": form, "priced": priced}
+        more.update(ended=step != "node form", why_kind=kind_of(why))
+        more.update(text=str(why), members=names)
+        record_disposition("dropped", str(cand), str(why), bases=len(base), **more)
+
     for cand, realized_as, rz, _, (form, why) in scored:
+        priced = "node" if form == "mo2" else "wrapper"
         rechunked = cand.chunk != realized_as.chunk
         if rechunked:
             rz, miss = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 whys.append(f"{cand}: {miss}")
+                drop(cand, priced, priced, "realize at the chunk", miss)
                 continue
         estimate = text
         if form == "mo2":
@@ -4547,6 +4563,7 @@ def fuse_candidates(
                 return plan, ""
         if why:
             whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
+            drop(cand, priced, "node", "node form", why)
         if rechunked or form == "mo2":
             # the chunk was priced on another chunk's kernel, or at the node
             # form's price: the wrapper form realized at the chunk must
@@ -4555,9 +4572,9 @@ def fuse_candidates(
             kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler)
             d = cost.fusion_decision(base, kc, cost.device_constants(device))
             if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
-                whys.append(
-                    f"{cand} {'wrapper form' if form == 'mo2' else 'realized'}: {d.text}"
-                )
+                at = "wrapper form" if form == "mo2" else "realized"
+                whys.append(f"{cand} {at}: {d.text}")
+                drop(cand, priced, "wrapper", f"{at} price", Decline(d.text, "policy"))
                 continue
             estimate = f"{text}; wrapper form: {d.text}"
         plan, why = plan_or_decline(
@@ -4573,10 +4590,12 @@ def fuse_candidates(
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
+            drop(cand, priced, "wrapper", "lowering", why)
             continue
         d = _issue_decision(scheduler, base, cand, rz, plan, side_programs, device)
         if d is not None:
             whys.append(f"{cand} lowered: {d.text}")
+            drop(cand, priced, "wrapper", "lowered price", Decline(d.text, "policy"))
             continue
         _register_census(scheduler, snodes, base, cand, rz, plan, device)
         plan.estimate = estimate
