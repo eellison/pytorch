@@ -626,7 +626,7 @@ class Emitter:
         k.cse._cache = env.scope
         k.loads = k.compute = k.stores = env.code
 
-    def layout(self, env: Env, stmts: list[Any]) -> list[Any]:
+    def layout(self, env: Env, stmts: list[Any]) -> list[list[Any]]:
         """The emitter's layout policy for a body, over the IR: the dims'
         masks first, then the loads that read only through them (not gathered,
         not behind a read-after-write barrier on their buffer), then the rest
@@ -643,17 +643,38 @@ class Emitter:
         # ahead of the first reduce (codegen_body writes one loads section
         # per step). Nothing moves across a boundary, loads early and stores
         # late within
-        out: list[Any] = []
+        out: list[list[Any]] = []
         segment: list[Any] = []
         for st in stmts:
             if isinstance(st, Loop) or (
                 isinstance(st, Reduce) and self.collapses(env, st)
             ):
-                out += self.layout_segment(segment) + [st]
+                out += [self.layout_segment(segment), [st]]
                 segment = []
             else:
                 segment.append(st)
-        return out + self.layout_segment(segment)
+        return out + [self.layout_segment(segment)]
+
+    def preemit_entries(self, stmts: list[Any]) -> None:
+        """The entries the segment's loads and index expressions will read,
+        emitted ahead of its statements through TritonKernel's own indexing
+        (prepare_indexing / codegen_indexing: the symbols of the simplified
+        index, each entry once per env), under the trees each statement sees.
+        A generalized kernel's stores and the workspace partials keep their
+        own emission (their spelling needs the value or the slice)."""
+        k = self.k
+        for st in walk(stmts):
+            if isinstance(st, Load):
+                with self.active(d.name for d in active_dims(self.p, st.in_reduction)):
+                    k.codegen_indexing(k.prepare_indexing(self.address(st)))
+            elif isinstance(st, Store) and st.buf.role != "workspace" and k.parity:
+                with self.active(self.store_prefixes(st, None)):
+                    k.codegen_indexing(k.prepare_indexing(self.address(st)))
+            elif isinstance(st, Op):
+                for a in st.args:
+                    e = self.arg(a)
+                    if isinstance(e, sympy.Expr) and not e.is_number:
+                        k.codegen_indexing(k.prepare_indexing(e))
 
     def layout_segment(self, stmts: list[Any]) -> list[Any]:
         later_mem: dict[int, OrderedSet[Any]] = {}
@@ -693,12 +714,21 @@ class Emitter:
         return early + rest + stores
 
     def region(self, env: Env, stmts: list[Any]) -> None:
-        for s in self.layout(env, stmts):
-            if isinstance(s, Loop):
-                self.loop(env, s)
-            else:
-                self.bind(env)
-                self._stmt(env, s)
+        for segment in self.layout(env, stmts):
+            # the segment's index entries first (Inductor's indexing_code
+            # header): an entry first read after the hoisted loads would
+            # otherwise compute an i64 division with every load live. A
+            # loop is its own segment and its body's entries are its own
+            # (its dim's index is defined by its header)
+            self.bind(env)
+            if not any(isinstance(s, (Loop, Reduce)) for s in segment):
+                self.preemit_entries(segment)
+            for s in segment:
+                if isinstance(s, Loop):
+                    self.loop(env, s)
+                else:
+                    self.bind(env)
+                    self._stmt(env, s)
 
     def check_unbound(self) -> None:
         """TritonKernel must have written nothing into a buffer the Emitter
@@ -1021,6 +1051,27 @@ class Emitter:
                 f"{sorted(got)} vs program {sorted(want)}"
             )
 
+    def store_prefixes(self, s: Store, spans: OrderedSet[Dim] | None) -> list[str]:
+        """The trees a store's address is spelled over. As TritonKernel: a
+        store inside the reduction sees every tree (an address that does not
+        span them all is broadcast, dense_indexing), a store outside it and a
+        reduction's own store the grid trees; a generalized kernel's store the
+        dims its value spans (`spans`, None before the value is known: every
+        active dim)."""
+        k = self.k
+        if k.parity:
+            grid_only = s.reduction or not s.in_reduction
+            return [
+                d.name
+                for d in self.p.dims
+                if (d in self.p.grid_dims or not grid_only) and d.name in k.active
+            ]
+        return [
+            d.name
+            for d in self.p.dims
+            if d.name in k.active and (k.axis[d] is None or spans is None or d in spans)
+        ]
+
     def store(self, code: IndentedBuffer, s: Store) -> None:
         """TritonKernel.store / store_reduction for a Store statement: the
         active trees per Inductor's rules, a workspace store by element
@@ -1033,24 +1084,7 @@ class Emitter:
             for d in self.p.dims
             if k.axis[d] is not None and str(v.shape[k.axis[d]]) != "1"
         )
-        saved = k.active
-        if k.parity:
-            # as TritonKernel: a store inside the reduction sees every tree (an
-            # address that does not span them all is broadcast, dense_indexing),
-            # a store outside it and a reduction's own store the grid trees
-            grid_only = s.reduction or not s.in_reduction
-            prefixes = [
-                d.name
-                for d in self.p.dims
-                if (d in self.p.grid_dims or not grid_only) and d.name in saved
-            ]
-        else:
-            prefixes = [
-                d.name
-                for d in self.p.dims
-                if d.name in saved and (k.axis[d] is None or d in spans)
-            ]
-        with self.active(prefixes):
+        with self.active(self.store_prefixes(s, spans)):
             index = self.address(s)
             mask = None if s.mask is None else self.val[s.mask]
             if s.buf.role == "workspace" and self.chunked is not None:
