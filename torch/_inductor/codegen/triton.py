@@ -3557,6 +3557,10 @@ class _Ks32NoFit(Exception):
     pass
 
 
+def _ks32_power(expr: sympy.Expr) -> bool:
+    return isinstance(expr, sympy.Pow) and expr.exp.is_Integer and int(expr.exp) > 0
+
+
 def _ks32_interval(
     expr: sympy.Expr,
     box: dict[str, tuple[int, int]],
@@ -3575,6 +3579,10 @@ def _ks32_interval(
             box[expr.name] = _ks32_interval(defs[expr.name], box, defs)
         lo, hi = box[expr.name]
         bound = max(-lo, hi)
+    elif _ks32_power(expr):
+        # printed as a repeated product
+        product = sympy.Mul(*[expr.base] * int(expr.exp), evaluate=False)
+        return _ks32_interval(product, box, defs)
     else:
         args = [_ks32_interval(a, box, defs) for a in expr.args]
         mags = [max(-a, b) for a, b in args]
@@ -8458,7 +8466,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         div = (FloorDiv, ModularIndexing)
         kinds = (sympy.Integer, sympy.Symbol, sympy.Add, sympy.Mul, *div)
         nodes = sympy.preorder_traversal(expr)
-        if not subs or not all(isinstance(e, kinds) for e in nodes):
+        if not subs or not all(isinstance(e, kinds) or _ks32_power(e) for e in nodes):
             return None
         names = OrderedSet(f"{t.prefix}index" for t in self.range_trees if t.is_loop)
         names.update(e.name for e in self.range_tree_nodes.values() if e.root.is_loop)

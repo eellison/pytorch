@@ -87,6 +87,16 @@ class TestKs32Interval(TestCase):
         with self.assertRaises(_Ks32NoFit):
             _ks32_interval(expr, self.box(256), self.defs)
 
+    def test_power(self):
+        # ks1**2 prints as ks1*ks1
+        expr = self.ks1**2 * self.x0
+        bounds = _ks32_interval(expr, self.box(256), self.defs)
+        self.assertEqual(bounds, (0, 256**2 * 255))
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(expr, self.box(2048), self.defs)
+        with self.assertRaises(_Ks32NoFit):
+            _ks32_interval(self.x0 / self.ks1, self.box(16), self.defs)
+
     def test_not_bounded(self):
         tmp = sympy.Symbol("tmp0", integer=True)
         for expr in (self.x0 + tmp, sympy.Max(self.x0, 1), self.x0 * 0.5):
