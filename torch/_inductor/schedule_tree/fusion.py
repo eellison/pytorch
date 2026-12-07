@@ -77,6 +77,7 @@ from .realization import (
     inductor_shape_reason,
     Realization,
     realize_inductor,
+    split_chunk,
     structure_programs,
     tensor_axes,
     unconfigured,
@@ -1779,6 +1780,20 @@ class Scored(NamedTuple):
     form: tuple[str, str]
 
 
+def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | None:
+    """Rows per program of the mix-order kernel Inductor's own pass would
+    launch for this pair (`realization.split_chunk`); None when that pass
+    would not fuse the pair."""
+    if any(type(n) not in (SchedulerNode, FusedSchedulerNode) for n in (a, b)):
+        return None
+    with config.patch({"triton.mix_order_reduction": True}):
+        if not MixOrderReduction.can_fuse(a, b):
+            return None
+    rows_node = a if MixOrderReduction.is_contiguous_node(a) else b
+    rows = MixOrderReduction.get_numel_rnumel(rows_node)[0]
+    return split_chunk(V.graph.sizevars.optimization_hint(rows), a.get_device())
+
+
 def select(
     scheduler: Scheduler,
     base: list[KernelCost],
@@ -1788,11 +1803,14 @@ def select(
     base_sources: list[tuple[str, Any, Any]] | None = None,
     pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
     realize: Callable[[Candidate], Realized | None] | None = None,
+    stock_chunk: int | None = None,
 ) -> tuple[list[Scored], str]:
     """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
     them and the split finalizes it absorbs) through `cost.fusion_decision`; a
-    grid-reduce candidate takes the smallest chunk (the most programs) whose
+    grid-reduce candidate takes `stock_chunk` (the pair is one Inductor's
+    mix-order pass fuses: its kernel's rows per program) when the saving
+    carries its partials, else the smallest chunk (the most programs) whose
     partials the saving carries, each chunk priced in the form it ships in
     (`finalize_form` on the chunk's own realization: the chunked spelling's
     chunks share the candidate's grid; a split chunk is a boundary of the
@@ -1829,6 +1847,8 @@ def select(
             and all(n in pairs for n in cand.group)
         )
 
+        picks: list[str] = []
+
         def decide(
             base: list[KernelCost] = base,
         ) -> tuple[KernelCost, Decision, tuple[str, str]]:
@@ -1839,8 +1859,12 @@ def select(
                 options = [
                     (kc.with_chunk(k), cand.with_chunk(k)) for k in ladder
                 ] or options
-            # chunks ascending: the first whose partials the saving carries
-            first = None
+            # every offered chunk priced in its own form: Inductor's chunk
+            # when the pair is its mix-order pass's and the saving carries its
+            # partials, else the first (chunks ascending) whose partials the
+            # saving carries, the first of all when none does or the decision
+            # is bypassed (a forced text stays)
+            priced = []
             for o, c in options:
                 if own_rungs and c.chunk not in rungs:
                     rungs[c.chunk] = realize(c)  # type: ignore[misc]
@@ -1850,10 +1874,20 @@ def select(
                     form = finalize_form(c, r, pending)
                 o = o.node_form() if form[0] == "mo2" else o
                 t = (o, cost.fusion_decision(base, o, dev), form)
-                if t[1].profitable or bypass:
+                if bypass:
                     return t
-                first = first or t
-            return first  # type: ignore[return-value]
+                priced.append(t)
+            stock = [t for t in priced if t[0].chunk == stock_chunk]
+            if stock and not picks:
+                # what the price alone would have launched, for the offline table
+                best = min(priced, key=lambda t: (not t[1].profitable, t[1].ratio or 0))
+                picks.append(
+                    f" [Inductor's chunk {stock_chunk}: ratio {stock[0][1].ratio or 0.0:.3f};"
+                    f" the price's pick: chunk {best[0].chunk}, ratio {best[1].ratio or 0.0:.3f}]"
+                )
+            if stock and stock[0][1].profitable:
+                return stock[0]
+            return next((t for t in priced if t[1].profitable), priced[0])
 
         option, decision, form = decide()
         # the per-program chain's verdict, recorded beside the decision's
@@ -1865,6 +1899,7 @@ def select(
         with cost.shadow_programs():
             _, shadow_p, _ = decide(base_programs)
         chain += f" [programs shadow: {'take' if shadow_p.profitable else 'decline'}, saved {shadow_p.saved / 2**20:.1f} MB]"
+        chain += "".join(picks)
         if not (decision.profitable or bypass):
             notes.append(f"{cand}: {decision.text}{chain}")
             continue
@@ -4399,6 +4434,7 @@ def fuse_candidates(
     side_programs: Callable[[], list[Program | None]] | None = None,
     sides: Sides | None = None,
     base_sources: list[tuple[str, Any, Any]] | None = None,
+    stock_chunk: int | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -4466,6 +4502,7 @@ def fuse_candidates(
         base_sources=base_sources,
         pending=pending,
         realize=lambda c: realize_or_decline(scheduler, snodes, c)[0],
+        stock_chunk=stock_chunk,
     )
     if not scored:
         return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
@@ -4768,6 +4805,7 @@ def _try_fuse(
     # Inductor's choice, costed before any body changes: the two sides as
     # they are, then the finalizes the unsplit attempt would absorb
     base = [_cost_alone(scheduler, n, cache) for n in (a, b)]
+    stock_chunk = stock_mix_order_chunk(a, b)
     for _, f in pending:
         c, why = _cost_alone(scheduler, f, cache)
         if c is not None:
@@ -4834,6 +4872,7 @@ def _try_fuse(
             side_programs,
             sides=sides,
             base_sources=sources,
+            stock_chunk=stock_chunk,
         )
         if plan is not None:
             # a node-form member's finalize stays a graph node, and the pair
@@ -4854,6 +4893,7 @@ def _try_fuse(
         side_programs=side_programs,
         sides=Sides(scheduler, [a, b]),
         base_sources=sources[:2],
+        stock_chunk=stock_chunk,
     )
     if plan is None:
         log.debug(

@@ -7584,8 +7584,9 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_profitability_margin_and_chunk(self):
         # T6 fp32 fuses (1.5x measured) with the smallest chunk whose partials
-        # the saving carries at the margin; a margin no candidate clears keeps
-        # Inductor's kernels
+        # the saving carries at the margin (not a pair of Inductor's mix-order
+        # pass, so its chunk rule has no say); a margin no candidate clears
+        # keeps Inductor's kernels
         args = (
             torch.randn(32768, 768, device=GPU_TYPE),
             torch.randn(768, device=GPU_TYPE),
@@ -7598,6 +7599,7 @@ class TestScheduleTreeFusion(TestCase):
         # k = 16: 12 MB of partials against ~100 MB saved; the planner's own k
         # sweep on RMS bwd 32768x768 measured k = 16 the fastest
         self.assertEqual(fused[0].programs, 2048)
+        self.assertNotIn("Inductor's chunk", fused[0].estimate)
         _, names, fused, declined = self._decision(
             t6_rms_col, args, attrs={"MARGIN": 10.0}
         )
@@ -8589,7 +8591,8 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
         self.assertIn("finalize {'chunk': 'node'}", fused[0].tree)
         self.assertNotIn(".sum(dim=0)", "\n".join(codes))
-        node = [(kc, d, dev) for kc, d, dev in priced if kc.finalize_launches == 2]
+        # every rung is priced; 16 rows per program is the one launched
+        node = [t for t in priced if t[0].finalize_launches == 2 and t[0].chunk == 16]
         self.assertTrue(node)
         mb = 1 << 20
         for kc, d, dev in node:
@@ -10048,6 +10051,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(
             code.count("tl.program_id(0) + 0 * tl.num_programs(0)) * r0_numel"), 2
         )
+        # a pair of Inductor's mix-order pass: its kernel's rows per program
+        # (16 here) launch, and the record keeps the price's own pick
+        self.assertIn("[Inductor's chunk 16: ratio ", rec.estimate)
+        self.assertIn("the price's pick: chunk ", rec.estimate)
         self.assertEqual(
             code.count("empty_strided_cuda((512, 768), (768, 1), torch.float32)"), 2
         )
