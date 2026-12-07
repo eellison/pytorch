@@ -10984,6 +10984,35 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(m.startswith("grid_reduce:") for m in moves), moves)
         return wrapper.count("# reuse")
 
+    def test_lanes_plan_records_the_finalize_sum_depth(self):
+        # the lane spelling's kernel stores terms and the wrapper's finalize
+        # (ATen's sum over the workspace) adds them: the kernel's own sum
+        # depth reads nothing, and the record carries the finalize's apart
+        from torch._inductor.schedule_tree import interpret
+
+        def fn(x, d):
+            x0, x1, x2, x3 = x[:, 0::4], x[:, 1::4], x[:, 2::4], x[:, 3::4]
+            q = torch.where((x0 > x1) & (x2 < x3), x0, x2) / d.expand(x0.shape)
+            return q.sum(0), q.reshape(-1, 2, 16).sum((0, 1))
+
+        args = (
+            torch.rand(4096, 64, device=GPU_TYPE),
+            torch.rand(16, device=GPU_TYPE) + 1,
+        )
+        fusion.shadow_log.clear()
+        with mock.patch.dict(os.environ, SINK_ROW_SEAM):
+            out = torch.compile(fn)(*args)
+        self._close_as_eager(out, fn, args)
+        (rec,) = [r for r in fusion.shadow_log if "(lanes)" in r.estimate]
+        self.assertEqual([i["sum_depth"] for i in rec.interp], [{}] * len(rec.interp))
+        dev = cost.device_constants(args[0].device)
+        depth = interpret.aten_sum_depth(4096, 16, dev.sms, 32 * dev.warp_slots)
+        self.assertEqual(rec.finalize_depth_estimate, {"float32": depth})
+        # 4 M rows of 16 on an H100 (132 SMs, 2048 threads each): 2112 blocks
+        # an output, 32 threads of a block on it, 63 values a thread:
+        # (16 + 3 + 5) in a block, then (66 + 5) across the blocks
+        self.assertEqual(interpret.aten_sum_depth(4194304, 16, 132, 2048), 95)
+
     def test_sink_row_kernel_default_verdict_is_a_close_call(self):
         # the model's own verdict on the sink row kernel (plan 3ar, 3at): on
         # the padded-row backward the first step (row sum + sink partial as

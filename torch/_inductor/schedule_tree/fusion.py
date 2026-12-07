@@ -197,6 +197,10 @@ class ShadowRecord:
     # sectors, loops, live words, issue; shadow, no decision reads it
     interp: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     interp_sides: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # the accumulation depth of the wrapper's finalize of the sum partials,
+    # per dtype (interpret.finalize_depth_estimate): apart from interp's
+    # sum_depth, which counts the kernel only; an estimate, no decision reads it
+    finalize_depth_estimate: dict[str, int] = dataclasses.field(default_factory=dict)
     # the register prior per autotune candidate, in `model`'s order (regs.prior);
     # collection mode joins it with the compiled n_regs
     priors: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -458,6 +462,7 @@ def _shadow_tree_record(
             )
     interp: list[dict[str, Any]] = []
     priors: list[dict[str, Any]] = []
+    finalize_depth: dict[str, int] = {}
     if model and plan.emitter is not None:
         try:
             from . import interpret as _interpret
@@ -489,6 +494,7 @@ def _shadow_tree_record(
                         exc_info=True,
                     )
                     priors.append({})
+            finalize_depth = _interpret.finalize_depth_estimate(prog, dev)
         except Exception:
             log.debug(
                 "schedule_tree: no interpreter facts for %s", kernel_name, exc_info=True
@@ -504,6 +510,7 @@ def _shadow_tree_record(
         fingerprint=fingerprint,
         model=model,
         interp=interp,
+        finalize_depth_estimate=finalize_depth,
         priors=priors,
         register=plan.register
         or _register_census_table().get(_register_key(snodes, plan.src)),

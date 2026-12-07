@@ -52,6 +52,8 @@ from .loopir import (
 if TYPE_CHECKING:
     import torch
 
+    from .cost import Device
+
 
 ENUMERATE_CAP = 1 << 16  # addresses enumerated exactly per access, else bounded
 # the index functions Inductor's sympy carries (FloorDiv, ModularIndexing),
@@ -775,6 +777,72 @@ def sum_depth(prog: Program, exe: Execution) -> dict[str, int]:
     return out
 
 
+def aten_sum_depth(inputs: int, outputs: int, sms: int, sm_threads: int) -> int:
+    """The accumulation depth of ATen's CUDA `x.view(inputs, outputs).sum(dim=0)`
+    over contiguous floating storage, from its launch rule (setReduceConfig
+    and ReduceOp in aten/src/ATen/native/cuda/Reduce.cuh): a thread adds its
+    values into 4 accumulators and joins them in sequence, a block's threads
+    and warps join as trees, and the blocks sharing an output are joined by
+    the last one (a thread adds its share in sequence, then the trees
+    again). Read from the source, not measured; the output vector width is
+    taken from `outputs` alone (ATen also reads the addresses)."""
+    fastest = outputs == 1  # the reduced dim is the contiguous one
+    vec = 1 if fastest else next(v for v in (4, 2, 1) if outputs % v == 0)
+    dim0, dim1 = (inputs, 1) if fastest else (outputs // vec, inputs)
+    if fastest and dim0 >= 128:
+        dim0 //= 4
+    threads = 512 // vec
+
+    def pow2(n: int) -> int:
+        return threads if n >= threads else 1 << (n.bit_length() - 1)
+
+    width = min(pow2(dim0), 32)
+    height = min(pow2(dim1), threads // width)
+    width = min(pow2(dim0), threads // height)
+    step_in, step_out = (width, 1) if fastest else (1, width)
+    by_warps = -(-inputs // step_in) >= min(16 * height, 256)
+    if by_warps:
+        step_in *= height
+    else:
+        step_out *= height
+    per_thread = -(-inputs // step_in)
+    grid = -(-(outputs // vec) // step_out)
+    target = sms * (sm_threads // (width * height))
+    blocks = 1
+    if by_warps and per_thread >= 256 and grid <= target:
+        most, least = -(-per_thread // 16), -(-per_thread // 256)
+        blocks = min(max(-(-target // grid), least), most)
+        per_thread = -(-inputs // (step_in * blocks))
+    joined = (width if fastest else 1) * (height if by_warps else 1)
+    trees = joined.bit_length() - 1
+    depth = -(-per_thread // 4) + 3 + trees
+    if blocks > 1:
+        depth += -(-blocks // joined) + trees
+    return depth
+
+
+def finalize_depth_estimate(prog: Program, dev: Device) -> dict[str, int]:
+    """The accumulation depth of the wrapper's finalize of a Program's sum
+    partials (triton_emit.partial_reduces: `ws.view(parts, numel).sum(dim=0)`,
+    ATen's reduce on the device), per workspace dtype and at hint sizes.
+    sum_depth counts the kernel only and reads nothing for a form whose sums
+    the finalize does (lane partials); a summand passes through both, and
+    the two are kept apart. An estimate (aten_sum_depth). A record; no
+    decision reads it."""
+    from ..virtualized import V
+
+    hint = V.graph.sizevars.optimization_hint
+    out: dict[str, int] = {}
+    for buf, part in prog.partials.items():
+        live = buf not in V.graph.removed_buffers
+        if live and part.rtype == "sum" and part.ws.dtype.is_floating_point:
+            parts, numel = (int(hint(s)) for s in part.ws.shape)
+            key = str(part.ws.dtype).removeprefix("torch.")
+            depth = aten_sum_depth(parts, numel, dev.sms, 32 * dev.warp_slots)
+            out[key] = max(out.get(key, 0), depth)
+    return out
+
+
 def execution_of(
     prog: Program,
     real: Any,
@@ -890,8 +958,10 @@ __all__ = [
     "KernelFacts",
     "Layout",
     "LoopFacts",
+    "aten_sum_depth",
     "contiguity_first_layout",
     "execution_of",
+    "finalize_depth_estimate",
     "interpret",
     "requested_sectors",
     "sum_depth",
