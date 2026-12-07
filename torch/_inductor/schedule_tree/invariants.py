@@ -158,9 +158,12 @@ def blocks_pow2(
         for b in bs:
             if b < 1 or b & (b - 1):
                 out.append(f"{p} block {b}")
+    # a chunk is a loop bound and the grid's divisor, no block: off the
+    # powers of two its step has to divide it, and the planner's step
+    # (apply_rsplit_size's XBLOCK) is 16 from 512 rows up
     chunks = [real.inductor.chunk, *(g.chunk for g in real.grid)]
     for c in chunks:
-        if isinstance(c, int) and (c < 1 or c & (c - 1)):
+        if isinstance(c, int) and (c < 1 or (c & (c - 1) and (c < 512 or c % 16))):
             out.append(f"chunk {c}")
     return out
 

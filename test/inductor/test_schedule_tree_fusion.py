@@ -16957,6 +16957,12 @@ class TestInvariants(TestCase):
                 None,
             )
             self.assertEqual(sorted(found), ["r0_ block 3", "r1_ block 10"])
+            # a chunk off the powers of two: a multiple of the planner's step
+            cases = ((128, []), (1952, []), (2047, ["chunk 2047"]), (48, ["chunk 48"]))
+            for chunk, bad in cases:
+                real = self._real(chunk=chunk)
+                found = invariants.blocks_pow2(None, real, prog, "", [], None)
+                self.assertEqual(found, bad)
 
     def test_storage_consistent(self):
         from torch._inductor.schedule_tree import invariants
