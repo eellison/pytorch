@@ -98,6 +98,13 @@ _TT_STORE = r"tt\.store (%[\w.]+), .* : tensor<(\d+)x!tt\.ptr"
 @unittest.skipIf(torch.version.hip, "the 0-d spelling is CUDA only")
 @instantiate_parametrized_tests
 class TestScheduleTreeScalarBridge(TestCase):
+    def _call(self, code, name):
+        """The wrapper's call of the plan's kernel: NAME.run, or NAME_texts.run
+        where the node has a second text (launch.TextChoice)."""
+        call = re.search(rf"\b{name}(?:_texts)?\.run\((.*)\)", code)
+        self.assertIsNotNone(call, code[-2000:])
+        return call
+
     def _lanes_row_kernel(self, fn, x, w, dynamic=False):
         """fn compiled under the lanes seam: the row kernel's stores."""
         cache = tempfile.mkdtemp(prefix="st_rank1_store_")
@@ -123,8 +130,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         ]
         self.assertEqual(len(rows), 1, [(s.status, s.moves) for s in fusion.shadow_log])
         name = rows[0].kernel_name
-        call = re.search(rf"{name}\.run\((.*)\)", code)
-        self.assertIsNotNone(call, code[-2000:])
+        call = self._call(code, name)
         if dynamic:
             self.assertRegex(call.group(1), r"\bs\d+\b")
         # rank 1: one row per program, the row its only tile dim
@@ -226,7 +232,7 @@ class TestScheduleTreeScalarBridge(TestCase):
             len(peeled), 1, [(s.status, s.moves) for s in fusion.shadow_log]
         )
         name = peeled[0].kernel_name
-        self.assertIn(f"{name}.run(", code)
+        self._call(code, name)
         head = code[: code.find(f"def {name}(")]
         head = head[head.rfind("@tree_launch") :]
         self.assertIn("@tree_launch.persistent_reduction(", head)
@@ -288,7 +294,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         trees = [s for s in fusion.shadow_log if s.status == "tree"]
         self.assertEqual(len(trees), 1, [(s.status, s.why) for s in fusion.shadow_log])
         name = trees[0].kernel_name
-        self.assertIn(f"{name}.run(", code)
+        self._call(code, name)
         src = code[code.find(f"def {name}(") :]
         self.assertRegex(src[: src.find("\n")], r"XBLOCK ?: tl\.constexpr")
         self.assertEqual(out, ref, atol=1e-4, rtol=1e-4)
@@ -390,22 +396,29 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertEqual(
             len(peeled), 1, [(s.status, s.moves) for s in fusion.shadow_log]
         )
-        self.assertIn(f"{peeled[0].kernel_name}.run(", code)
+        self._call(code, peeled[0].kernel_name)
         self.assertTrue(torch.equal(out, ref))
         self.assertTrue(folds)
         for before, after, in_loop in folds:
             self.assertEqual(before, after)
             self.assertFalse(in_loop and () in before, folds)
         scalar = [f for f in folds if () in f[0]]
-        side = re.search(r"(tmp\d+) = tl\.load\(in_ptr0 \+ \(8 \+ 9\*x0\)", code)
-        self.assertIsNotNone(side)
-        uses = re.findall(rf"\b{side.group(1)}\b(\.item\(\))?", code)
-        if persistent:
-            self.assertTrue(scalar, folds)
-            self.assertEqual(uses, ["", ".item()"])
-        else:
-            self.assertEqual(scalar, [])
-            self.assertNotIn(".item()", uses)
+        self.assertEqual(bool(scalar), persistent, folds)
+        # each text of the module in its own form: a persistent node's second
+        # text (launch.TextChoice) is its looped form
+        uses = {}
+        for text in re.finditer(r"@tree_launch\.(\w+)\(", code):
+            src = code[text.start() :]
+            src = src[: src.find("''', device_str")]
+            side = re.search(r"(tmp\d+) = tl\.load\(in_ptr0 \+ \(8 \+ 9\*x0\)", src)
+            self.assertIsNotNone(side, src)
+            uses[text.group(1)] = re.findall(rf"\b{side.group(1)}\b(\.item\(\))?", src)
+        self.assertIn("persistent_reduction" if persistent else "reduction", uses)
+        if not persistent:
+            self.assertEqual(list(uses), ["reduction"])
+        for form, used in uses.items():
+            item = ".item()" if form == "persistent_reduction" else ""
+            self.assertEqual(used, ["", item], form)
 
     @parametrize("weighted", (False, True))
     def test_peeled_remainder_without_the_bridge(self, weighted):
@@ -458,7 +471,7 @@ class TestScheduleTreeScalarBridge(TestCase):
             self.assertEqual(declines, [])
             self.assertEqual(len(peeled), 1, log)
             name = peeled[0][2]
-            self.assertIn(f"{name}.run(", code)
+            self._call(code, name)
             head = code[: code.find(f"def {name}(")]
             self.assertIn("'no_x_dim': True", head[head.rfind("@tree_launch") :])
 
@@ -492,7 +505,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         ]
         self.assertTrue(held, [(s.status, s.moves) for s in fusion.shadow_log])
         name = held[0].kernel_name
-        self.assertIn(f"{name}.run(", code)
+        self._call(code, name)
         self.assertEqual(out[1], ref[1])
         self.assertEqual(out[0], ref[0], atol=1e-5, rtol=1e-5)
         # the bridges: the whole-tree reduces leave as 0-d values, consumed by
@@ -581,7 +594,7 @@ class TestScheduleTreeScalarBridge(TestCase):
         fused = [s for s in fusion.shadow_log if s.status == "tree_fused"]
         self.assertEqual(len(fused), 1, log)
         name = fused[0].kernel_name
-        self.assertIn(f"{name}.run(", code)
+        self._call(code, name)
         for o, r in zip(out, ref):
             self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
         src = code[code.find(f"def {name}(") :]

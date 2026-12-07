@@ -112,7 +112,8 @@ def run_and_get_code(fn, *args, **kwargs):
 
 
 def kernel_names(codes):
-    return [m for c in codes for m in re.findall(r"(triton_\w+)\.run\(", c)]
+    # a two-text node's call (launch.TextChoice) counts as its first text's
+    return [m for c in codes for m in re.findall(r"(triton_\w+?)(?:_texts)?\.run\(", c)]
 
 
 def widened_layout_conversions(ttgir):
@@ -5023,6 +5024,8 @@ class TestScheduleTreeFusion(TestCase):
             )
             self.assertIn(expect, lone[1])
 
+    # one text: the tile's spelling is the plan's form (the other form loops it)
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "off"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sibling_tile_beside_a_loop_is_scoped(self):
         # the sink softmax forward: the 2049-wide online softmax loop and the
@@ -5662,7 +5665,9 @@ class TestScheduleTreeFusion(TestCase):
             pinned = triton_emit.block_pins(real.grid, real.looped)
             return own, theirs, configs if configs and pinned else emitted
 
-        mode = {"triton.schedule_tree_mode": "take_all", **(patch or {})}
+        # one text: `listed` replaces the list of the module's one kernel
+        one_text = {"triton.schedule_tree_multi_text": "off"}
+        mode = {"triton.schedule_tree_mode": "take_all", **one_text, **(patch or {})}
         torch._dynamo.reset()
         with (
             inductor_config.patch(mode),
@@ -6920,7 +6925,7 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertTrue(any(why in d for d in declines), declines)
 
     def test_padded_tile_node_offers_the_walked_text(self):
-        # ST_MULTI_TEXT: a kernel holding 12 as a padded tile of 16
+        # schedule_tree_multi_text: a kernel holding 12 as a padded tile of 16
         # lanes offers the walked text (what ST_ATOM_LOOP at the tile's extent
         # emits alone) as its second and the first call times the two, under
         # "check" on clones too; ST_WALK_TEXT=0 leaves the other reduction
@@ -6936,10 +6941,11 @@ class TestScheduleTreeFusion(TestCase):
             s = x.sum(-1)
             return s * 2, s.amax(-1)
 
-        def texts(env, multi="", n=12):
+        def texts(env, multi="off", n=12):
             x = torch.randn(1024, n, 64, device=GPU_TYPE)
             torch._dynamo.reset()
-            with mock.patch.dict(os.environ, {**env, "ST_MULTI_TEXT": multi}):
+            multi = {"triton.schedule_tree_multi_text": multi}
+            with mock.patch.dict(os.environ, env), inductor_config.patch(multi):
                 out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
             self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
             found = re.findall(kernels, codes[0])
@@ -6964,7 +6970,7 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(fusion, "record_disposition", record),
         ):
             self.assertEqual(texts({}, "check"), [padded, launch.staged(walked)])
-        (why,) = [why for kind, why in said if kind == "codegen"]
+        (why,) = [why for kind, why in said if kind == "texts"]
         self.assertRegex(why, r"^walked: \w+ 12 by 4: second text$")
         (choice,) = choices
         self.assertEqual(choice.origin, "tuner")
@@ -6978,13 +6984,29 @@ class TestScheduleTreeFusion(TestCase):
             past = texts({"ST_WALK_TEXT": "48"}, "on", n)
             self.assertEqual(launch.staged(alone[0]) in past[1:], walkable, n)
 
+    @parametrize("listed", [True, False])
+    def test_multi_text_unset_follows_the_device(self, listed):
+        # the entry unset: a second text on a fusion.TEXT_DEVICES device alone
+        def fn(x):
+            s = x.sum(-1)
+            return s * 2, s.amax(-1)
+
+        x = torch.randn(1024, 12, 64, device=GPU_TYPE)
+        name = cost.device_constants(x.device).k.device
+        unset = inductor_config.patch({"triton.schedule_tree_multi_text": None})
+        devices = mock.patch.object(fusion, "TEXT_DEVICES", (name,) if listed else ())
+        with unset, devices:
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual("TextChoice" in codes[0], listed)
+
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("launched", ["timed", "first", "other"])
     def test_multi_text_node_times_both_forms(self, launched):
-        # ST_MULTI_TEXT: a fused node's call runs a launch.TextChoice over the
-        # plan's text and the ST_FORCE_FORM=flip text, each its own kernel;
-        # the first call tunes and cross-checks both and launches one. The
-        # numerics hold whichever launches
+        # schedule_tree_multi_text: a fused node's call runs a launch.TextChoice
+        # over the plan's text and the ST_FORCE_FORM=flip text, each its own
+        # kernel; the first call tunes and cross-checks both and launches
+        # one. The numerics hold whichever launches
         from torch._inductor.schedule_tree import launch
 
         x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -6997,9 +7019,12 @@ class TestScheduleTreeFusion(TestCase):
             m = x.mean((-1, -2)).float()
             return F.layer_norm(m, (48,), w, b, 1e-6).to(torch.bfloat16)
 
-        def texts(env):
+        def texts(env, multi="off"):
             torch._dynamo.reset()
-            with mock.patch.dict(os.environ, env):
+            with (
+                mock.patch.dict(os.environ, env),
+                inductor_config.patch({"triton.schedule_tree_multi_text": multi}),
+            ):
                 out, codes = run_and_get_code(
                     torch.compile(fn, fullgraph=True), x, w, b
                 )
@@ -7019,14 +7044,14 @@ class TestScheduleTreeFusion(TestCase):
             _, _, (flipped,) = texts({"ST_FORCE_FORM": "flip"})
             self.assertNotEqual(own, flipped)
             with mock.patch.object(launch.TextChoice, "_choose", spy):
-                out, code, both = texts({"ST_MULTI_TEXT": "check"})
+                out, code, both = texts({}, "check")
         self.assertEqual(both, [own, launch.staged(flipped)])
         self.assertEqual(
             code.count("launch.alternate(lambda: async_compile.triton("), 1
         )
         self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
         (name,) = kernel_names([code])
-        self.assertTrue(name.endswith("_texts"), name)
+        self.assertIn(f"{name}_texts.run(", code)
         (choice,) = choices
         self.assertTrue(choice.check)
         self.assertEqual(choice.origin, "tuner")
@@ -7041,9 +7066,7 @@ class TestScheduleTreeFusion(TestCase):
                 rec["cells"],
             )
 
-    @mock.patch.dict(
-        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
-    )
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("threads", [1, 4])
     def test_multi_text_node_other_text_does_not_compile(self, threads):
         # no config of the other text compiles, where its definition runs
@@ -7097,9 +7120,8 @@ class TestScheduleTreeFusion(TestCase):
         (why,) = (r["dropped"] for r in dropped.record.values() if "dropped" in r)
         self.assertIn("No valid triton configs", why)
 
-    @mock.patch.dict(
-        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
-    )
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "on"})
     @parametrize("threads", [1, 4])
     @parametrize("over", ["clean", "spilling"])
     def test_multi_text_node_other_text_list_compiles_in_stages(self, threads, over):
@@ -7164,8 +7186,9 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(other.unbuilt, [] if clean else held)
 
     @mock.patch.dict(
-        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "check"}
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_RUNNER_UP_TEXT": "last"}
     )
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "check"})
     @parametrize(
         "dtype,shape,first,other",
         [
@@ -7191,7 +7214,7 @@ class TestScheduleTreeFusion(TestCase):
         whys, pairs, other_text = [], [], fusion._other_text
 
         def record(kind, name, why, **more):
-            if kind == "codegen":
+            if kind == "texts":
                 whys.append(why)
 
         def read(prog):
@@ -7255,7 +7278,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_runner_up(self, launched):
-        # ST_MULTI_TEXT: the forms that passed the decision behind the taken
+        # ST_RUNNER_UP_TEXT: the forms that passed the decision behind the taken
         # one stay on the post-pass plan and are offered as the node's second
         # text after the flipped form. The peeled fuse is taken here and the
         # uncut fuse is the runner-up; the probe order puts it in the slot.
@@ -7277,7 +7300,7 @@ class TestScheduleTreeFusion(TestCase):
         codegen, choose = fusion.codegen_tree_node, launch.TextChoice._choose
 
         def record(kind, name, why, **more):
-            if kind == "codegen":
+            if kind == "texts":
                 whys.append(why)
 
         def codegen_spy(node, backend):
@@ -7289,10 +7312,11 @@ class TestScheduleTreeFusion(TestCase):
             choices.append(self)
             return {"first": 0, "other": 1}[launched]
 
-        def texts(env):
+        def texts(mode, env):
             torch._dynamo.reset()
             del whys[:], runners_up[:]
-            with mock.patch.dict(os.environ, env):
+            multi = inductor_config.patch({"triton.schedule_tree_multi_text": mode})
+            with multi, mock.patch.dict(os.environ, env):
                 out, codes = run_and_get_code(
                     torch.compile(fn, fullgraph=True), scores, sinks
                 )
@@ -7306,17 +7330,18 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(fusion, "codegen_tree_node", codegen_spy),
             mock.patch.object(launch.TextChoice, "_choose", choose_spy),
         ):
-            _, (own,) = texts({})
+            _, (own,) = texts("off", {})
             self.assertEqual((runners_up, whys), ([0], []))
             with mock.patch.object(fusion, "PARTITION_PROPOSER", None):
-                _, (uncut,) = texts({})
+                _, (uncut,) = texts("off", {})
             self.assertNotEqual(own, uncut)
-            _, both = texts({"ST_MULTI_TEXT": "1"})
+            texts("on", {})
+            self.assertEqual((runners_up, whys), ([0], ["second text"]))
+            _, both = texts("on", {"ST_RUNNER_UP_TEXT": "last"})
             self.assertEqual((runners_up, whys), ([1], ["second text"]))
             self.assertEqual(both[0], own)
             self.assertNotIn(launch.staged(uncut), both)
-            env = {"ST_MULTI_TEXT": "check", "ST_RUNNER_UP_TEXT": "first"}
-            out, both = texts(env)
+            out, both = texts("check", {"ST_RUNNER_UP_TEXT": "first"})
         self.assertEqual((runners_up, whys), ([1], ["runner-up: second text"]))
         self.assertEqual(both, [own, launch.staged(uncut)])
         self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
@@ -7327,8 +7352,9 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(len(choice.record[text]["ms"]), 2)
 
     @mock.patch.dict(
-        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "check"}
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_RUNNER_UP_TEXT": "last"}
     )
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "check"})
     @parametrize("writer", ["own", "another"])
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_in_place_update(self, writer, launched):
@@ -7355,7 +7381,7 @@ class TestScheduleTreeFusion(TestCase):
         whys, choices, choose = [], [], launch.TextChoice._choose
 
         def record(kind, name, why, **more):
-            if kind == "codegen":
+            if kind == "texts":
                 whys.append(why)
 
         def choose_spy(self, args, kwargs):
@@ -7399,13 +7425,9 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual((choices, codes[0].count("TextChoice")), ([], 0))
 
     @mock.patch.dict(
-        os.environ,
-        {
-            "ST_FUSION_DECISION_BYPASS": "1",
-            "ST_MULTI_TEXT": "check",
-            "ST_RUNNER_UP_TEXT": "first",
-        },
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_RUNNER_UP_TEXT": "first"}
     )
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "check"})
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_own_reduces(self, launched):
         # the split text leaves 256 partials of the total and the x-kept text
@@ -7428,7 +7450,7 @@ class TestScheduleTreeFusion(TestCase):
         whys, choices, choose = [], [], launch.TextChoice._choose
 
         def record(kind, name, why, **more):
-            if kind == "codegen":
+            if kind == "texts":
                 whys.append(why)
 
         def choose_spy(self, args, kwargs):
@@ -7466,9 +7488,7 @@ class TestScheduleTreeFusion(TestCase):
         finalize = r"(?m)^ +buf\d+ = \w+_texts\.finalize\(0, workspace_\d+\)$"
         self.assertRegex(codes[0], finalize)
 
-    @mock.patch.dict(
-        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
-    )
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     def test_multi_text_node_keeps_one_text(self):
         # a node whose other form has no spelling keeps its one kernel and
         # its call, and says why
@@ -7496,6 +7516,56 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(
             any(w.startswith("one text: ") and "tile of" in w for w in whys), whys
         )
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "check"})
+    @parametrize("launched", ["first", "other"])
+    def test_multi_text_node_updates_an_input_once(self, launched):
+        # an input the node updates is its argument twice, as what is read and
+        # as what is written. The first call tunes, times and checks each text
+        # on clones of what the text writes, so the update happens once, by
+        # the text launched, in the first call and in the calls after it
+        from torch._inductor.schedule_tree import launch
+
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b, y = (torch.randn(n, device=GPU_TYPE) for n in (48, 48, (64, 48)))
+
+        def fn(x, w, b, y):
+            m = x.mean((-1, -2)).float()
+            return y.add_(F.layer_norm(m, (48,), w, b, 1e-6))
+
+        whys, choices, choose = [], [], launch.TextChoice._choose
+
+        def record(kind, name, why, **more):
+            if kind == "texts":
+                whys.append(why)
+
+        def choose_spy(self, args, kwargs):
+            choose(self, args, kwargs)
+            choices.append(self)
+            return {"first": 0, "other": 1}[launched]
+
+        ref, got = fn(x, w, b, y.clone()), y.clone()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "record_disposition", record),
+            mock.patch.object(launch.TextChoice, "_choose", choose_spy),
+        ):
+            cfn = torch.compile(fn, fullgraph=True)
+            out, codes = run_and_get_code(cfn, x, w, b, got)
+            once = got.clone()
+            cfn(x, w, b, got)
+        note = "written by this node in every launch before it is read"
+        self.assertEqual(whys, [f"second text (in place: {note})"])
+        (choice,) = choices
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        (call,) = re.findall(r"\w+\.run\((.*?), stream=", codes[0])
+        buffers = [a for a in call.split(", ") if a.startswith("arg")]
+        self.assertEqual(len(buffers), len(OrderedSet(buffers)) + 1, call)
+        self.assertIs(out, got)
+        self.assertEqual(once, ref, rtol=2e-2, atol=2e-2)
+        self.assertEqual(got, ref + (ref - y), rtol=2e-2, atol=2e-2)
 
     @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_FORCE_FORM": "persistent"}
@@ -8306,7 +8376,8 @@ class TestScheduleTreeFusion(TestCase):
             r"tl\.load\(in_ptr0 \+ \(tl\.broadcast_to\(\w+, \[1, R0_BLOCK\]\)\), (.+?), eviction_policy",
             src,
         )
-        # one load a text: the padded one and, under ST_MULTI_TEXT, the walked
+        # one load a text: the padded one and, under schedule_tree_multi_text,
+        # the walked
         self.assertTrue(gathered, src)
         for mask in gathered:
             self.assertRegex(mask, r"^(xmask & \w+|\w+ & xmask)$")
@@ -12453,8 +12524,11 @@ class TestScheduleTreeFusion(TestCase):
                 said.append((kind, why))
                 record(kind, name, why, **more)
 
+            # one text: the kernels and store lines read are the module's
+            one_text = {"triton.schedule_tree_multi_text": "off"}
+            pieces = {"triton.schedule_tree_wide_side_pieces": wide, **one_text}
             with (
-                inductor_config.patch({"triton.schedule_tree_wide_side_pieces": wide}),
+                inductor_config.patch(pieces),
                 mock.patch.object(fusion, "record_disposition", record_disposition),
                 mock.patch.dict(os.environ, {"ST_FORCE_FORM": form} if form else {}),
             ):
@@ -13348,6 +13422,8 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(q5_sum_group_amax, (x,), 0, 2)
 
+    # one text: the last program lowered is read against the module's kernel
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "off"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_cache_hints_follow_the_program_reuse(self):
         # the MLA indexer (t7_mla): one generalized kernel whose LayerNorm
@@ -13732,7 +13808,8 @@ class TestScheduleTreeFusion(TestCase):
             with inductor_config.patch({"triton.schedule_tree_mode": mode}):
                 out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
             code = "\n".join(codes)
-            self.assertEqual(len(re.findall(r"def triton_\w+\(", code)), 1, mode)
+            # one launch; no text of the node updates in place
+            self.assertEqual(len(kernel_names(codes)), 1, mode)
             self.assertNotIn("in_out_ptr", code)
             self.assertEqual(out, ref, rtol=0, atol=0)
 
@@ -13867,6 +13944,9 @@ class TestScheduleTreeFusion(TestCase):
 
     @parametrize("op", ("rand", "bucketize"))
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    # one emission decides in-place reuses: the node's other form, which a
+    # second text would be planned in, does not replay
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "off"})
     def test_replay_records_a_seed_or_whole_buffer_read(self, op):
         # a replayed draw reads the seeds buffer again and a replayed
         # bucketize its boundaries; neither is a Load of the kernel program
@@ -14073,6 +14153,9 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(torch.equal(out[0].view(torch.uint8), ref[0].view(torch.uint8)))
         self.assertEqual(out[1], ref[1])
 
+    # check: the node's texts are compared on the first call, so the stream
+    # is Inductor's whichever launches
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "check"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rand_over_strided_rows_with_the_lane_mid_tile_keeps_inductor_stream(self):
         # the core set's pointwise_350819a7c609: two dropout masks over
@@ -14108,7 +14191,7 @@ class TestScheduleTreeFusion(TestCase):
         fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
         self.assertTrue(fused, [(r.status, r.why) for r in fusion.shadow_log])
         src = "\n".join(codes)
-        self.assertEqual(len(re.findall(r"def triton_\w+\(", src)), 1)
+        self.assertEqual(len(kernel_names(codes)), 1)
         self.assertIn("rand4x_rows(", src)
         self.assertIn("tl.permute(", src)
         self.assertNotIn("tl.rand(", src)

@@ -885,7 +885,8 @@ class TestInternalEdge(TestCase):
 
 
 MOCKED = f"{precision.REASON}: a mocked verdict"
-TWO_TEXTS = {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
+BYPASS = {"ST_FUSION_DECISION_BYPASS": "1"}
+TWO_TEXTS = {**TAKE_ALL, "triton.schedule_tree_multi_text": "on"}
 UNMIXED = {"triton.mix_order_reduction": False}
 
 
@@ -986,7 +987,7 @@ class TestAcceptancePathsOnDevice(TestCase):
             returned=returned,
             fired=fired,
             refused=by.get("legality", []),
-            codegen=by.get("codegen", []),
+            texts=by.get("texts", []),
             shadow=[(r.status, r.nodes, str(r.why)) for r in fusion.shadow_log],
         )
 
@@ -1038,13 +1039,13 @@ class TestAcceptancePathsOnDevice(TestCase):
         x = x.to(memory_format=torch.channels_last)
         args = (x, torch.randn(48, device=GPU_TYPE), torch.randn(48, device=GPU_TYPE))
         path = (fusion, "_other_text")
-        r = self._path(_layer_norm, args, path, TWO_TEXTS, **TAKE_ALL)
+        r = self._path(_layer_norm, args, path, BYPASS, **TWO_TEXTS)
         self.assertGreater(len(r.returned), 0)
         self.assertEqual(set(r.returned), {(None, f"one text: {MOCKED}")})
         self.assertEqual(r.refused, [("op0", MOCKED, "plan")] * len(r.returned))
         heads = ["one text: "] + ["runner-up: "] * (len(r.returned) - 1)
         why = "; ".join(head + MOCKED for head in heads)
-        self.assertIn(("op0", why, None), r.codegen)
+        self.assertIn(("op0", why, None), r.texts)
         self.assertEqual([status for status, _, _ in r.shadow], ["tree_fused"])
         self.assertEqual(len(r.kernels), 1)
         self.assertEqual(r.out, r.ref)

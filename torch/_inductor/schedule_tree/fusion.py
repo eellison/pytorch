@@ -160,9 +160,10 @@ class Plan:
     takes: str = ""
     # text_hash of the post-pass plan a codegen re-plan stands for (shadow)
     planned_text: str = ""
-    # ST_MULTI_TEXT, on a post-pass plan: the other forms of the same members
-    # that passed the decision and lowered to another text, best price first.
-    # Codegen offers each as the node's second text after the flipped form
+    # ST_RUNNER_UP_TEXT (PROBE ONLY), on a post-pass plan: the other forms of
+    # the same members that passed the decision and lowered to another text,
+    # best price first. Codegen offers each as the node's second text after
+    # the flipped form
     runners_up: list[Plan] = dataclasses.field(default_factory=list)
 
 
@@ -5364,7 +5365,7 @@ def fuse_candidates(
             recs[id(realized_as)].take(plan)
         if whys:
             log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))
-        if os.environ.get("ST_MULTI_TEXT"):
+        if os.environ.get("ST_RUNNER_UP_TEXT"):  # PROBE ONLY
             # the forms the decision ranked behind the taken one, through the
             # same steps; none of them recomputes a member's reads (the node
             # form's re-split does, and a runner-up never enters it)
@@ -6243,10 +6244,10 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     plan.estimate = node.plan.estimate
     plan.interp_sides = list(node.plan.interp_sides)
     plan.forced_finalize = node.plan.forced_finalize
-    if os.environ.get("ST_MULTI_TEXT"):
+    if _texts_mode(snodes) != "off":
         # one slot: the walked form, the flipped reduction form, then the forms
-        # that passed the decision behind the taken one; the first the contract
-        # accepts
+        # that passed the decision behind the taken one (ST_RUNNER_UP_TEXT);
+        # the first the contract accepts
         walk, said = _walk_form(plan), []
         forms: list[dict[str, Any]] = [{"flip_form": True}]
         if walk is not None:
@@ -6270,7 +6271,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         if plan.other is not None and _reused_buffers(plan.other.emitter.k):
             note = "written by this node in every launch before it is read"
             said[-1] += f" (in place: {note})"
-        record_disposition("codegen", snodes[0].get_name(), "; ".join(said))
+        record_disposition("texts", snodes[0].get_name(), "; ".join(said))
     if config.triton.schedule_tree_shadow_log:
         plan.planned_text = text_hash(node.plan.src)
     plan.is_finisher = node.plan.is_finisher
@@ -6278,6 +6279,21 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     same = before is not None and after is not None and str(before.p) == str(after.p)
     status = "tree_finisher" if plan.is_finisher else "tree_fused"
     _emit(snodes, plan, backend, status, idempotent=same)
+
+
+# the devices whose fused nodes get a second text where the config entry is
+# unset: an H100's core and wide rows are read with it; a B200 keeps one text
+# until its own rows are
+TEXT_DEVICES = ("H100",)
+
+
+def _texts_mode(snodes: list[BaseSchedulerNode]) -> str:
+    """config.triton.schedule_tree_multi_text, or the device's default."""
+    mode = config.triton.schedule_tree_multi_text
+    if mode is not None:
+        return mode
+    dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
+    return "on" if dev.k.device in TEXT_DEVICES else "off"
 
 
 # Provisional (st-astra/INHERITED.md): the bound the walk was timed against the
@@ -6317,13 +6333,14 @@ def _reused_buffers(k: Any) -> list[str]:
 def _other_text(
     plan: Plan, ws_start: int, replan: Callable[[], tuple[Plan | None, str]]
 ) -> tuple[Plan | None, str]:
-    """ST_MULTI_TEXT (st-astra/DESIGN_multi_text.md): a fused node's second
-    text, `replan`'s (the codegen plan in its walked form, _walk_form, with
-    the other reduction form, or of another form that passed the decision,
-    `Plan.runners_up`), or why the node keeps one. The launch times the
-    second against `plan`'s on the first call, so it is made only where a
-    first call tunes and the wrapper is Python's, and only where it can take
-    the first's place at the call: static sizes, the same workspaces
+    """config.triton.schedule_tree_multi_text (st-astra/DESIGN_multi_text.md):
+    a fused node's second text, `replan`'s (the codegen plan in its walked
+    form, _walk_form, with the other reduction form, or of another form that
+    passed the decision, `Plan.runners_up`), or why the node keeps one. The
+    launch times the second against `plan`'s on the first call, so it is made
+    only where a first call tunes and the wrapper is Python's, and only where
+    it can take the first's place at the call: static sizes, the same
+    workspaces
     (`ws_start`: the first id the codegen plan took) and finalizes, no in-place
     update of a storage with a buffer another node wrote (a text may read an
     input after another text's store to the buffer that reuses it; a storage
@@ -6886,7 +6903,7 @@ def _define_text_choice(
         define = line.kernel_body.strip()
         line.kernel_body = f"{launch.__name__}.alternate(lambda: {define})\n"
     fallback.note_tree_kernel(name, src, [s.get_name() for s in snodes])
-    check = os.environ.get("ST_MULTI_TEXT") == "check"
+    check = _texts_mode(snodes) == "check"
     cls = f"{launch.__name__}.{launch.TextChoice.__name__}"
     takes = other.takes or None
     sizes = zip(args.workspace_args, other.emitter.k.args.workspace_args)

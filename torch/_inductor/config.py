@@ -2572,6 +2572,15 @@ class triton:
     schedule_tree_inflight_read: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_INFLIGHT_READ", "0") == "1"
     )
+    # Two texts of one computation (schedule_tree.launch.TextChoice): a fused
+    # node whose first call tunes is emitted in a second form too (walked, or
+    # the other reduction form) and that call launches the faster. "check":
+    # the call also runs both on clones of what they write and raises where
+    # they differ. Unset: "on" for the devices of
+    # schedule_tree.fusion.TEXT_DEVICES, "off" for the others.
+    schedule_tree_multi_text: Literal["off", "on", "check"] | None = os.environ.get(  # type: ignore[assignment]
+        "TORCHINDUCTOR_SCHEDULE_TREE_MULTI_TEXT"
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the
