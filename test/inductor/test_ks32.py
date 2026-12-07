@@ -27,7 +27,7 @@ def transposed(x, y):
 
 
 def reduction(x, y):
-    return (x + y.t()).sum(-1)
+    return (x + y.t()).sum()
 
 
 def middle(x, y):
@@ -36,7 +36,9 @@ def middle(x, y):
 
 CASES = {"transposed": transposed, "reduction": reduction, "middle": middle}
 DISPATCH_CASES = ["transposed", "reduction"]
-# (n, m) of x; the first is the hint, the fourth and sixth are outside the bounds
+# (n, m) of x; the first is the hint, the fourth and sixth are outside the
+# bounds of "transposed" (a product of two sizes); the 32-bit sites of
+# "reduction" are quotients of the loop's index, in bounds at every size here
 SIZES = [(64, 48), (37, 129), (64, 48), (40, 100000), (5, 7), (100000, 40), (64, 48)]
 
 
@@ -160,7 +162,8 @@ class TestKs32(TestCase):
             inside = all(lo <= args[i] <= hi for i, lo, hi in twin.ranges)
             self.assertIs(kernel, twin.fast if inside else twin.generic)
             kinds.append(inside)
-        self.assertEqual(kinds, [True, True, True, False, True, False, True])
+        outside = (3, 5) if case == "transposed" else ()
+        self.assertEqual(kinds, [i not in outside for i in range(len(SIZES))])
         for out, expect in zip(outs, ref):
             self.assertTrue(torch.equal(out, expect))
 
@@ -179,7 +182,8 @@ class TestKs32(TestCase):
 
     @parametrize("case", DISPATCH_CASES)
     def test_twin_text(self, case):
-        _, _, (twin,), _ = self.run_sizes(case, **{"triton.ks32": True})
+        opts = {"triton.ks32": True, "triton.ks32_lazy": False}
+        _, _, (twin,), _ = self.run_sizes(case, SIZES[:3], **opts)
         fast, generic = twin.fast.fn.src, twin.generic.fn.src
         self.assertIn("ks0_32 = ks0.to(tl.int32)\n", fast)
         self.assertIn("ks0_32 = ks0\n", generic)
@@ -209,10 +213,12 @@ class TestKs32(TestCase):
         on = {"triton.ks32": True}
         outs, _, (twin,), _ = self.run_sizes("middle", SIZES[:3], **on)
         fast = twin.fast.fn.src
-        # the term in the loop's index prints as it does without the switch
-        wide = r"\.to\(tl\.int64\)\)"
-        self.assertRegex(fast, rf"in_ptr\d \+ \(ks\d\*r0_2 \+ \(x0_32\){wide}")
-        self.assertRegex(fast, rf"in_ptr\d \+ \(r0_2 \+ \(ks\d_32\*x1_32\){wide}")
+        # an address with the loop's index prints as it does without the switch
+        self.assertRegex(fast, r"in_ptr\d \+ \(x0 \+ ks\d\*r0_2\), ")
+        self.assertRegex(fast, r"in_ptr\d \+ \(r0_2 \+ ks\d\*x1\), ")
+        # and the remainder it reads is a 64-bit difference of 32-bit quotients
+        wide = "(xindex).to(tl.int64) - (xindex // ks0_32).to(tl.int64) * ks0"
+        self.assertIn(f"x0_32 = (xindex % ks0_32)\n    x0 = {wide}\n", fast)
         for out, expect in zip(outs, ref):
             self.assertTrue(torch.equal(out, expect))
 

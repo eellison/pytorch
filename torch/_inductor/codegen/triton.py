@@ -8421,10 +8421,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.ks32_entries.add(entry.name)
         # NAME keeps the type it has without the switch (an operation on an
         # int64 size is int64): only narrow_index_str prints NAME_32
-        return [
-            f"{entry.name}_32 = {narrow}",
-            f"{entry.name} = {entry.name}_32.to(tl.int64)",
-        ]
+        wide = f"{entry.name}_32.to(tl.int64)"
+        looped = not entry.root.is_loop and any(t.is_loop for t in self.range_trees)
+        if looped and isinstance(entry.expr, ModularIndexing):
+            # outside the loop, (idx // div) % length as
+            # idx // div - (idx // (div * length)) * length with 32-bit
+            # quotients and a 64-bit difference: LLVM folds it into the rest of
+            # a looped 64-bit address, and cannot fold a 32-bit remainder
+            # across its sign extension
+            idx, div, length = entry.expr.args
+            quot = self.narrow_index_str(FloorDiv(idx, div * length))
+            num: str | None = self.kexpr(idx)
+            if div != 1:
+                num = self.narrow_index_str(FloorDiv(idx, div))
+            if quot is not None and num is not None:
+                wide = f"({num}).to(tl.int64) - ({quot}).to(tl.int64) * {self.kexpr(self.rename_indexing(length))}"
+        return [f"{entry.name}_32 = {narrow}", f"{entry.name} = {wide}"]
 
     def ks32_enabled(self) -> bool:
         return config.triton.ks32
@@ -8447,9 +8459,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         over the iteration that _ks32_interval can bound (it then prints as it
         does without the switch). Whether the 32-bit names are int32 is
         decided per kernel in _ks32_ranges, over every expression seen here.
-        An address keeps its terms linear in a loop's index as they print
-        without the switch: LLVM hoists the rest of a 64-bit sum out of the
-        loop, and cannot split a 32-bit sum under its sign extension."""
+        An address with a loop's index narrows only its terms with a division and
+        keeps the others as they print without the switch: LLVM reassociates
+        and hoists a 64-bit sum, and cannot split a 32-bit sum under its sign
+        extension."""
         if (
             not self.ks32_enabled()
             or self.index_dtype != "tl.int32"
@@ -8475,7 +8488,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         names.update(e.name for e in self.range_tree_nodes.values() if e.root.is_loop)
         loop = [s for s in expr.free_symbols if s.name in names]  # type: ignore[attr-defined]
         terms = sympy.Add.make_args(expr) if address and loop else ()
-        wide = [t for t in terms if t.has(*loop) and not t.has(*div)]
+        wide = [t for t in terms if not t.has(*div)]
         if wide:
             expr = sympy.Add(*(t for t in terms if t not in wide))
             if not expr.free_symbols.intersection(subs):
