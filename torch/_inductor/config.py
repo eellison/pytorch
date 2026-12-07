@@ -2521,6 +2521,13 @@ class triton:
     # every tree kernel, a failed one declines it by name. Off only for a
     # test that forces the shape a check refuses.
     schedule_tree_invariants: bool = True
+    # The post-compile spill adjust (schedule_tree.adjust): a tree kernel
+    # none of whose launch configs compiles at or under the spill line
+    # compiles at most two replacements named by a fixed move table and
+    # launches the first that does (else the fewest spills).
+    schedule_tree_spill_adjust: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_SPILL_ADJUST", "0") == "1"
+    )
     # The compile-time arbiter (MIXORDER_FP_PLAN.md 4b'): every fusion the
     # tree proposes (a pair that changes the kernel set) is decided by timing
     # the region's complete kernel sequences (Inductor's kernels for the

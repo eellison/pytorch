@@ -68,6 +68,7 @@ from ..utils import (
     triton_type,
 )
 from ..virtualized import V
+from .adjust import META_KEY as SPILL_ADJUST_KEY
 from .configs import candidates
 from .loopir import (
     active_dims,
@@ -853,6 +854,8 @@ class Adapter(TritonKernel):
         if self.inside_reduction:
             hint = self.features.get_reduction_hint(self.tiling_scores)
             hint = f"reduction_hint={hint},"
+        if config.triton.schedule_tree_spill_adjust:
+            inductor_meta[SPILL_ADJUST_KEY] = True
         return f"""
             from torch._inductor.schedule_tree import launch as tree_launch
             @tree_launch.{heuristic}(
