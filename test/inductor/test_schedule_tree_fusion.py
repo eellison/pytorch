@@ -8088,7 +8088,7 @@ class TestScheduleTreeFusion(TestCase):
         # chunked node form, a looped and a persistent reduction) is
         # launch's, its list is one `launch_configs` returned, TritonKernel's
         # decorator is never reached from an Adapter, and the config each
-        # launches is one it declared (or a halved reduce block of one).
+        # launches is one it declared.
         # Control: a rewrite of the warps hidden in cached_autotune fails the
         # first launch
         from torch._inductor.codegen.triton import TritonKernel
@@ -8151,7 +8151,7 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertEqual(module, "tree_launch", name)
                 emitted = re.search(r"configs=(\[.*?\]),\n", text).group(1)
                 self.assertIn(ast.literal_eval(emitted), returned, name)
-                self.assertIn(origins[name], ("declared", "rblock"), name)
+                self.assertEqual(origins[name], "declared", name)
                 kinds.append(kind)
             return kinds
 
@@ -8186,6 +8186,30 @@ class TestScheduleTreeFusion(TestCase):
 
         with self.assertRaisesRegex(AssertionError, "not in its declared list"):
             launched(sum_84a4, (x84, m84), forced, other_warps)
+
+        # the runtime's occupancy scaling of the reduce block (halved twins
+        # compiled beside the list) is not run on a tree kernel, here a
+        # looped reduction the runtime holds eligible for it
+        step, eligible, scaled = launch.TreeAutotuner._dynamic_scale_rblock, [], []
+
+        def post_compile(tuner):
+            eligible.append(tuner._could_rblock_scale)
+            return step(tuner)
+
+        def scaling(tuner):
+            scaled.append(tuner.fn.__name__)
+            return iter(())
+
+        with (
+            mock.patch.object(
+                launch.TreeAutotuner, "_dynamic_scale_rblock", post_compile
+            ),
+            mock.patch.object(
+                th.CachingAutotuner, "_iter_rblock_scale_candidates", scaling
+            ),
+        ):
+            launched(softmax, row, {}, **looped)
+        self.assertEqual((eligible, scaled), ([True], []))
 
         # deterministic mode: the declared list is what Inductor's filter
         # keeps of it. Control: the list of the default mode is not
@@ -8276,9 +8300,9 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual({r["policy"] for r in rows}, {adjust.POLICY})
 
         how, rows, config = launched(softmax, row, spills=16, **looped, **on)
-        self.assertEqual((rows, how in ("declared", "rblock")), ([], True), how)
+        self.assertEqual((rows, how), ([], "declared"))
         how, rows, config = launched(softmax, row, **looped)
-        self.assertEqual((rows, how in ("declared", "rblock")), (None, True), how)
+        self.assertEqual((rows, how), (None, "declared"))
 
         rms = (
             torch.randn(32768, 768, device=GPU_TYPE),

@@ -4,7 +4,8 @@ the planner's (triton_emit.launch_configs, the list the cost model priced);
 no heuristic wrapper of Inductor's runtime runs on it. It goes to
 `cached_autotune` as declared, and the first launch checks that the config
 the autotuner settled on is one of the declared, or one a named tuning
-operation made of a declared one (st-astra/INHERITED.md lists them). With
+operation made of a declared one (st-astra/INHERITED.md lists them); the
+runtime's occupancy scaling of the reduce block is not one of them. With
 config.triton.schedule_tree_spill_adjust the post-compile step also runs the
 spill adjust (adjust.py) on a list whose compiled readings all spill."""
 
@@ -55,12 +56,11 @@ def reading(launcher: Any) -> tuple[int, int] | None:
 
 def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
     """How the config `tuner` launches relates to the declared list:
-    "declared"; "rblock" (the runtime halved reduce blocks of a declared
-    entry for occupancy); "stages" (a declared entry recompiled without
-    pipelining after a resource failure); "adjust" (a cell the spill adjust
-    compiled of a declared entry: in the tuner's rows, or read back from the
-    autotune cache); a search the meta or the user's config turned on
-    ("frozen", "coordesc", "lookup", "plugin"); "" when it is none of these."""
+    "declared"; "stages" (a declared entry recompiled without pipelining
+    after a resource failure); "adjust" (a cell the spill adjust compiled of
+    a declared entry: in the tuner's rows, or read back from the autotune
+    cache); a search the meta or the user's config turned on ("frozen",
+    "coordesc", "lookup", "plugin"); "" when it is none of these."""
     meta = tuner.inductor_meta
     if meta.get("frozen_config"):
         return "frozen"
@@ -71,7 +71,6 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
     stage_keys = ("num_stages", "NUM_STAGES")
     launched = {**config.kwargs, "num_warps": config.num_warps}
     launched = {k: v for k, v in launched.items() if k not in stage_keys}
-    halved = False
     for entry in declared:
         stages = entry.get("num_stages", config.num_stages)
         entry = {k: v for k, v in entry.items() if k not in stage_keys}
@@ -79,19 +78,9 @@ def launch_origin(tuner: TreeAutotuner, declared: list[dict[str, Any]]) -> str:
             entry.pop("XBLOCK")
         if entry == launched and config.num_stages in (stages, 1):
             return "declared" if config.num_stages == stages else "stages"
-        differ = [k for k in entry if entry[k] != launched.get(k)]
-        ratios = [entry[k] // max(launched.get(k, 0), 1) for k in differ]
-        halved = halved or (
-            OrderedSet(entry) == OrderedSet(launched)
-            and all(k.startswith("R") and k.endswith("BLOCK") for k in differ)
-            and all(r > 1 and r & (r - 1) == 0 for r in ratios)
-        )
-    if halved and tuner._could_rblock_scale:
-        return "rblock"
     hit = (tuner.autotune_cache_info or {}).get("autotune_cache_state") == "hit"
     if hit and meta.get(adjust.META_KEY):
         # the survivor an earlier process cached: a move of a declared entry
-        # (a half_r cell is also stock's halving, and reads "rblock" above)
         persistent = tuner.heuristic_type == th.HeuristicType.PERSISTENT_REDUCTION
         floors, kept = th._block_minimums(meta), (*config.kwargs, *CONFIG_ATTRS)
         for c in th._explicit_configs(declared):
@@ -130,9 +119,10 @@ class TreeAutotuner(th.CachingAutotuner):
             self.save_cache_hook = cache and cache.save
 
     def _dynamic_scale_rblock(self) -> None:
-        """The runtime's post-compile step, under precompile's lock: stock's
-        occupancy scaling of the reduce block, then the spill adjust."""
-        super()._dynamic_scale_rblock()
+        """The runtime's post-compile step, under precompile's lock: the spill
+        adjust. Stock's step here (halved reduce blocks compiled beside the
+        list when the compiled registers cap the occupancy) does not run for
+        a tree kernel: the tuner times the declared list."""
         if self.adjust_rows is None and self._spill_adjustable():
             self.adjust_rows = self._spill_adjust()
             if self.adjust_rows:
@@ -174,7 +164,7 @@ class TreeAutotuner(th.CachingAutotuner):
         floors = th._block_minimums(self.inductor_meta)
         while (move := adjust.next_move(persistent, cells, floors)) is not None:
             name, entry = move
-            # a twin stock's scaling already compiled costs no compile
+            # a move that is itself a listed entry costs no compile
             twins = (x for x in self.launchers if entry_of(x.config) == entry)
             made = next(twins, None) or self._compile_entry(listed[0], entry)
             if made is None:

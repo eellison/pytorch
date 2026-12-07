@@ -867,7 +867,7 @@ class Adapter(TritonKernel):
         """Every tree kernel's decorator names its configs: `launch_configs`,
         the list the cost model prices. TritonKernel's decorator, which
         leaves the list to Inductor's runtime, is never reached; the runtime
-        keeps its floors, cache, tuning and rblock scaling."""
+        keeps its floors, cache and tuning, not its rblock scaling (launch.py)."""
         extra = self._implied_divisible(signature)
         if extra:
             triton_meta["configs"] = [
