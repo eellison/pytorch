@@ -295,7 +295,8 @@ class TextChoice:
     `check`: the first call also launches every text on clones of what it
     writes and raises where they differ."""
 
-    # `check`'s tolerance, the fusion suite's default (_check)
+    # `check`'s tolerance, the fusion suite's default; _check widens rtol to
+    # two steps of a narrower output dtype
     TOL = {"rtol": 1e-3, "atol": 1e-2}
 
     def __init__(
@@ -459,10 +460,14 @@ class TextChoice:
             ]
             try:
                 for o, f in pairs:
-                    # assert_close compares one-byte floats (fp8) bitwise only
-                    tol = (
-                        self.TOL if o.dtype.itemsize > 1 else {"rtol": 0.0, "atol": 0.0}
-                    )
+                    tol = dict(self.TOL)
+                    if o.dtype.itemsize == 1:
+                        # assert_close compares one-byte floats (fp8) bitwise only
+                        tol = {"rtol": 0.0, "atol": 0.0}
+                    elif o.is_floating_point():
+                        # the texts sum in different orders, so a stored value
+                        # may round to its neighbour: two steps of the dtype
+                        tol["rtol"] = max(tol["rtol"], 2 * torch.finfo(o.dtype).eps)
                     torch.testing.assert_close(o, f, equal_nan=True, **tol)
             except AssertionError as e:
                 raise AssertionError(

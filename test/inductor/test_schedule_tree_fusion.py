@@ -16661,6 +16661,27 @@ class TestTextChoice(TestCase):
                 choice.run(x, out, stream=0)
         self.assertEqual(out, torch.zeros(4))
 
+    @parametrize(
+        "dtype,steps,differs",
+        [
+            (torch.bfloat16, 1, False),
+            (torch.bfloat16, 8, True),
+            (torch.float32, 1, True),
+        ],
+    )
+    def test_check_allows_a_rounding_step_of_the_dtype(self, dtype, steps, differs):
+        # two summation orders may round a stored bf16 value to its neighbour
+        # (1 / 64 at 3.0); the same distance apart in fp32 is a difference
+        a = _FakeText("a", [(64, 0, 5.0)], fill=3.0)
+        b = _FakeText("b", [(64, 0, 1.0)], fill=3.0 + steps / 64)
+        choice = self._choice(a, b, check=True)
+        x, out = torch.ones(4), torch.zeros(4, dtype=dtype)
+        if differs:
+            with self.assertRaisesRegex(AssertionError, "differs from triton_a"):
+                choice.run(x, out, stream=0)
+        else:
+            self.assertEqual(choice.run(x, out, stream=0), "b")
+
     def test_other_text_that_does_not_build_is_dropped(self):
         a = _FakeText("a", [(64, 0, 5.0)])
         b = _FakeText("b", [], broken=RuntimeError("out of resources"))
