@@ -428,6 +428,8 @@ def _shadow_tree_record(
     if scheduler is not None:
         try:
             dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
+            costs = cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
+            # the cells that launch: a guard-refused cell is not in the record
             model = [
                 {
                     "config": dict(k.config),
@@ -447,7 +449,7 @@ def _shadow_tree_record(
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
                     "domains": domains,
                 }
-                for k in cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
+                for k in cost.launched(costs, dev)
             ]
         except Exception:
             log.debug(
@@ -1154,8 +1156,16 @@ def plan_kernel(
             prog = lower(
                 str(Placeholder.KERNEL_NAME), kernel, real, renames, recompute_reloads
             )
+            refused: list[dict[str, int]] = []
+            if combo is None:
+                try:
+                    name = snodes[0].get_name()
+                    refused = cost.refused_configs(name, kernel, real, scheduler)
+                except Exception:
+                    log.debug("schedule_tree: no guard read", exc_info=True)
+            config = frozen and frozen.config
             emitter = Emitter(
-                prog, snodes, real, inplace=codegen, frozen=frozen and frozen.config
+                prog, snodes, real, inplace=codegen, frozen=config, refused=refused
             )
             if combo is None:
                 src = emitter.source()

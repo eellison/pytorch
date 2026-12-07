@@ -703,6 +703,8 @@ class Adapter(TritonKernel):
         self.tree_configs: list[dict[str, int]] | None = None
         self.inductor_configs: list[dict[str, int]] | None = None
         self.launch_list: list[dict[str, Any]] | None = None  # launch_configs
+        # the listed configs a guard refuses (cost.refused_configs): not launched
+        self.refused: list[dict[str, int]] = []
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -886,6 +888,7 @@ class Adapter(TritonKernel):
         heuristic, configs, why = launch_configs(
             self.real, device, len(loads), n_red, buffers, body
         )
+        configs = [c for c in configs if c not in self.refused] or configs
         if heuristic != self._get_heuristic() or not configs:
             raise AssertionError(
                 f"schedule_tree: no launch list for a {self._get_heuristic()} "
@@ -976,6 +979,7 @@ class Emitter:
         real: Realization,
         inplace: bool = False,
         frozen: dict[str, Any] | None = None,
+        refused: list[dict[str, int]] | None = None,
     ) -> None:
         self.p = prog
         # TritonKernel's outside_loop_vars: the CSE entries a loop close keeps
@@ -989,6 +993,7 @@ class Emitter:
         # the config the arbiter measured this kernel at, frozen into its
         # text (inductor_meta["frozen_config"]) for the codegen emission
         self.k.frozen_config = frozen
+        self.k.refused = list(refused or [])
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its

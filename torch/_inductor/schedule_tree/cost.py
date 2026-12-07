@@ -46,6 +46,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config
 from ..runtime.runtime_utils import next_power_of_2
 from ..utils import prefix_is_reduction
 from ..virtualized import V
@@ -1771,11 +1772,35 @@ def _sectors(key: tuple[Any, ...]) -> tuple[OrderedSet[int], int]:
 def kernel_cost(
     name: str, kernel: Kernel, real: Realization, scheduler: Any
 ) -> KernelCost:
-    """The kernel's cost: its fastest autotune candidate's (`kernel_costs`,
-    `time_bytes`), as the autotuner runs it."""
+    """The kernel's cost: its fastest launched candidate's (`kernel_costs`,
+    `launched`, `time_bytes`), as the autotuner runs it."""
     costs = kernel_costs(name, kernel, real, scheduler)
     dev = device_constants(_device_of(kernel))
-    return min(costs, key=lambda k: time_bytes(k, dev))
+    return min(launched(costs, dev), key=lambda k: time_bytes(k, dev))
+
+
+def launched(costs: list[KernelCost], dev: Device) -> list[KernelCost]:
+    """The listed cells that launch: the ones no guard refuses. A guard
+    refuses a cell, not the kernel: the refused cell is neither priced nor
+    launched while another listed cell passes. When every cell is refused
+    the list stands and `fusion_decision` refuses the form on its fastest
+    cell. The occupancy guard is relative to the sides and reads the cell
+    this picks. Replace mode emits Inductor's kernel with Inductor's list:
+    every listed cell launches there."""
+    if config.triton.schedule_tree_mode == "replace":
+        return costs
+    passing = [k for k in costs if not guards(k, dev)]
+    return passing or costs
+
+
+def refused_configs(
+    name: str, kernel: Kernel, real: Realization, scheduler: Any
+) -> list[dict[str, int]]:
+    """The configs of the kernel's list that do not launch (`launched`): the
+    emitter drops them from the decorator's list."""
+    costs = kernel_costs(name, kernel, real, scheduler)
+    kept = launched(costs, device_constants(_device_of(kernel)))
+    return [k.config for k in costs if not any(k is x for x in kept)]
 
 
 def _device_of(kernel: Kernel) -> torch.device:

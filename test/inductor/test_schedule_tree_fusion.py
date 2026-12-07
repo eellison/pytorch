@@ -8369,6 +8369,78 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(added > 0, bool(rule))
             self.assertEqual(looped > 0, rule != "step_a")
 
+    def test_a_guard_refuses_a_cell_not_the_kernel(self):
+        # the guards read every listed cell: a refused cell is neither priced
+        # nor launched while another listed cell passes, and the kernel is
+        # still the tree's. Controls: with no cell refused the list is whole,
+        # with every cell refused the list stands (the decision then refuses
+        # the form on its fastest cell), and replace mode emits Inductor's
+        # list whole
+        from torch._inductor.schedule_tree import cost
+
+        def fn(x):
+            return (x * 3).sum(dim=1), (x + 1).sum(dim=1)
+
+        args = (torch.randn(4096, 512, device=GPU_TYPE),)
+        stock, priced = cost.guards, []
+        real_costs = cost.kernel_costs
+
+        def kernel_costs(*a):
+            priced.append(real_costs(*a))
+            return priced[-1]
+
+        def lists(refuse):
+            def guards(k, dev):
+                return ["refused"] if refuse(k.config) else stock(k, dev)
+
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            patch = {"triton.schedule_tree_mode": "take_all", "compile_threads": 1}
+            with (
+                inductor_config.patch({**patch, "force_disable_caches": True}),
+                mock.patch.object(cost, "guards", guards),
+                mock.patch.object(cost, "kernel_costs", kernel_costs),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn), *args)
+            self._close(out, fn(*args), dict(atol=1e-2, rtol=1e-2))
+            tree = ("tree", "tree_fused")
+            names = [r.kernel_name for r in fusion.shadow_log if r.status in tree]
+            pat = r"configs=(\[.*?\]),\n[^@]*@triton\.jit\ndef (\w+)\("
+            heads = re.findall(pat, "\n".join(codes), re.DOTALL)
+            return {n: ast.literal_eval(c) for c, n in heads if n in names}
+
+        whole = lists(lambda cfg: False)
+        name, listed = next((n, c) for n, c in whole.items() if len(c) > 1)
+        costs = next(k for k in priced if [x.config for x in k] == listed)
+        dev = cost.device_constants(args[0].device)
+        fastest = min(costs, key=lambda k: cost.time_bytes(k, dev))
+        drop = next(k.config for k in costs if k is not fastest)
+
+        def under(refused):
+            def guards(k, dev):
+                return ["refused"] if refused(k) else []
+
+            with (
+                mock.patch.object(cost, "guards", guards),
+                mock.patch.object(cost, "kernel_costs", lambda *a: costs),
+                mock.patch.object(cost, "_device_of", lambda k: args[0].device),
+            ):
+                pick = cost.kernel_cost(name, None, None, None)
+                return [k.config for k in cost.launched(costs, dev)], pick
+
+        rest = [c for c in listed if c != drop]
+        others = [k for k in costs if k is not fastest]
+        second = min(others, key=lambda k: cost.time_bytes(k, dev))
+        self.assertEqual(under(lambda k: False), (listed, fastest))
+        self.assertEqual(under(lambda k: k.config == drop), (rest, fastest))
+        self.assertEqual(
+            under(lambda k: k is fastest), ([k.config for k in others], second)
+        )
+        self.assertEqual(under(lambda k: True), (listed, fastest))
+        self.assertEqual(lists(lambda cfg: cfg == drop)[name], rest)
+        with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
+            self.assertEqual(under(lambda k: k.config == drop), (listed, fastest))
+
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and
         # partial_bytes under every config of the kernel's list) against the
