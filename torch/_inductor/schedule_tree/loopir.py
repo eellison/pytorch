@@ -187,11 +187,11 @@ class Masked:
     `pred`, the conjunction of the body's own mask with the enclosing
     predicate, recorded ahead of the statement new mask first (mask_loads).
     A Load in the body touches lanes(mask, pred). `result` is the body's
-    value: on the direct path (`direct`: every output of the body is a raw
-    load of a buffer the kernel does not produce) a Load carrying the
-    body's `other`; else the body's loads keep the default `other` and the
-    enclosing region selects where(pred, result, full(other)) right after
-    (the `other` is on the Load or on that where: not a field here). A value made in
+    value; the body's loads keep the default `other` and the enclosing region
+    selects where(pred, result, full(other)) right after (one spelling; the
+    `other` is on that where, not a field here). `folded`: no where follows,
+    `result` is a body Load whose `other` is the masked `other`, so the
+    where would select the load's own value on every lane. A value made in
     the body is visible later only as `result` or inside another Masked body
     under the same `pred` (TritonKernel's CSE is keyed by the mask's name);
     no Loop opens inside a Masked body."""
@@ -199,7 +199,7 @@ class Masked:
     pred: Value
     body: list[Any] = dataclasses.field(default_factory=list)
     result: Value | None = None
-    direct: bool = False
+    folded: bool = False
     loc: int = -1  # record position (Program.tick), set by the lowering
 
 
@@ -757,9 +757,9 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     computed from indices and constants alone (range-tree names). Masked:
     a value made in the body is used later only while its predicate is in
     force (the body, a body nested in it, a later body under the same
-    predicate) or once it is the result of a Masked under that predicate; the direct path's result is a Load carrying `other`
-    and a where-path body's loads keep the default; no Loop inside, none
-    ahead of a loop."""
+    predicate) or once it is the result of a Masked under that predicate; a
+    body's loads keep the default `other`; no Loop inside, none ahead of a
+    loop."""
     problems: list[str] = []
     looped, grid = prog.loop_dims(), prog.grid_dims
     tailed, has_ws = tailed_dims(prog), has_workspace_store(prog)
@@ -768,6 +768,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
         return prog.is_loop(d, looped)
 
     defined: OrderedSet[Value] = OrderedSet()
+    load_outs: OrderedSet[Value] = OrderedSet()
     readbacks: list[Load] = []  # loads of a storage the program stored, so far
     scoped: dict[Value, Value] = {}  # value made in a Masked body -> its pred
     # storage -> (buffer stored to it, its index, scattered), first store in
@@ -858,17 +859,13 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 # CSE hit)
                 if result is not None and scoped.get(result) is s.pred:
                     del scoped[result]
-                ld = load_of.get(result) if result is not None else None
                 for b in s.body:
-                    if isinstance(b, Load) and not s.direct:
-                        if b.other != default_other(b.buf.dtype):
-                            problems.append(
-                                f"masked {s.pred}: where-path load {b.out} carries other={b.other}"
-                            )
-                if s.direct and ld is None:
-                    problems.append(
-                        f"masked {s.pred}: direct result {s.result} is not a load"
-                    )
+                    if isinstance(b, Load) and b.other != default_other(b.buf.dtype):
+                        problems.append(
+                            f"masked {s.pred}: load {b.out} carries other={b.other}"
+                        )
+                if s.folded and result not in load_outs:
+                    problems.append(f"masked {s.pred}: folded, result is not a load")
                 continue
             if isinstance(s, Op):
                 for a in s.args:
@@ -907,6 +904,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 if s.dim in looped and not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
+                load_outs.add(s.out)
                 st = s.buf.storage or s.buf.name
                 loaded.add(st)
                 if st in stored:
@@ -1162,8 +1160,8 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             _print(s.body, lines, depth + 1, loc)
             lines.append(f"{pad}  yield {', '.join(map(str, s.yields))}")
         elif isinstance(s, Masked):
-            d = " direct" if s.direct else ""
-            lines.append(f"{pad}masked {s.pred}{d} -> {s.result}:")
+            fold = " folded" if s.folded else ""
+            lines.append(f"{pad}masked {s.pred} -> {s.result}{fold}:")
             _print(s.body, lines, depth + 1, loc)
         elif isinstance(s, Barrier):
             m = "" if s.mask is None else f", mask={s.mask}"

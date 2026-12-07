@@ -785,8 +785,9 @@ class Emitter:
         """TritonKernel.mask_loads: the body's statements see the predicate
         as `_load_mask` (their CSE key, need_dense, the integer-index mask and
         the `other` of a scalar load); `_load_other` stays None, `other` is
-        each Load's own. TritonKernel.masked then drops the predicate from
-        the result's mask_vars (the where path's result does it in `op`)."""
+        each Load's own. The where that follows the region drops the
+        predicate from the result's mask_vars, as TritonKernel.masked does;
+        a folded region (the load is the value) drops it here."""
         k, pv = self.k, self.val[s.pred]
         saved = k._load_mask
         k._load_mask = pv
@@ -795,7 +796,7 @@ class Emitter:
                 self._stmt(env, st)
         finally:
             k._load_mask = saved
-        if s.direct:
+        if s.folded:
             r = self.val[s.result]
             r.mask_vars = OrderedSet(
                 m for m in r.mask_vars if m is not pv and str(m) != str(pv)

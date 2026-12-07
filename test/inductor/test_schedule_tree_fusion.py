@@ -350,6 +350,41 @@ class TestScheduleTreeFusion(TestCase):
         for o, r in zip(outs, refs):
             self.assertEqual(o.float(), r.float(), **tol)
 
+    def test_masked_where_fold(self):
+        # where(pred, load(under pred, other=c), c) is the load: a pooling
+        # window's taps (other 0.0, the load's default) fold; a max pool's
+        # (-inf) and a pad value the load does not read keep the where
+        x = torch.randn(2, 8, 16, 16, device=GPU_TYPE)
+
+        def census(fn):
+            fusion.shadow_log.clear()
+            with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
+                out, _ = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
+            progs = [r.program for r in fusion.shadow_log if r.program is not None]
+            stmts = [s for p in progs for s in loopir.walk(p.body)]
+            masked = [s for s in stmts if isinstance(s, loopir.Masked)]
+            wheres = [
+                s
+                for s in stmts
+                if isinstance(s, loopir.Op)
+                and s.name == "where"
+                and s.kwargs.get("full")
+            ]
+            self.assertTrue(masked)
+            for p in progs:
+                self.assertEqual(loopir.verify(p, parity=True), [], str(p))
+            return len(masked), sum(m.folded for m in masked), len(wheres)
+
+        n, folded, wheres = census(lambda x: F.avg_pool2d(x, 3, 1, 1))
+        self.assertEqual((folded, wheres), (n, 0))
+        n, folded, wheres = census(lambda x: F.max_pool2d(x, 3, 1, 1))
+        self.assertEqual((folded, wheres), (0, n))
+        # constant_pad_nd: the load's region (other 0.0) folds, the pad
+        # value's region is a constant body under the complement
+        n, folded, wheres = census(lambda x: F.pad(x, (0, 2), value=3.0))
+        self.assertEqual((n, folded, wheres), (2, 1, 1))
+
     def test_t2_chunk(self):
         args = (
             torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16),
@@ -3730,8 +3765,8 @@ class TestLoopIR(TestCase):
 
     def test_verify_masked_rules(self):
         # a value made in a Masked body is used later only as the result or
-        # under the same predicate; a direct result is a Load carrying other;
-        # a where-path body's loads keep the default other; no Loop inside
+        # under the same predicate; a body's loads keep the default other (the
+        # body's `other` is the where's after the region); no Loop inside
         x = loopir.Dim("a0", 64)
         prog = loopir.Program("p", [x], grid=[loopir.GridDim(x)])
         inp = loopir.Param("in0", "in", torch.float32, [64], [1])
@@ -3740,7 +3775,7 @@ class TestLoopIR(TestCase):
             t.dims, t.dtype = (x,), torch.float32
         p0.dims, p0.dtype = (x,), torch.bool
         i = sympy.Symbol("i_l0")
-        m = loopir.Masked(p0, [loopir.Load(inp, i, None, 2.0, ld, False)], ld, True)
+        m = loopir.Masked(p0, [loopir.Load(inp, i, None, 0.0, ld, False)], ld)
         prog.body = [
             loopir.Op("constant", (1.0, torch.float32), {}, c),
             loopir.Op("gt", (c, c), {}, p0),
@@ -3748,7 +3783,7 @@ class TestLoopIR(TestCase):
             loopir.Op("add", (ld, c), {}, out),
         ]
         self.assertEqual(loopir.verify(prog, parity=True), [])
-        self.assertIn("masked %2 direct -> %3:", str(prog))
+        self.assertIn("masked %2 -> %3:", str(prog))
         m.body.append(loopir.Op("neg", (ld,), {}, inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
         problems = loopir.verify(prog, parity=True)
@@ -3781,24 +3816,17 @@ class TestLoopIR(TestCase):
         m.body.pop()
         m.body.pop()
         # the inner value escapes once a Masked under the predicate returns it
-        prog.body.append(loopir.Masked(p0, [], inner, True))
+        prog.body.append(loopir.Masked(p0, [], inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
         problems = loopir.verify(prog, parity=True)
         self.assertEqual([p for p in problems if "masked scope" in p], [])
         prog.body.pop()
         prog.body.pop()
-        # the direct path's result must be a load (its `other` is the load's)
-        m.result = c
-        self.assertTrue(
-            any("direct result" in p for p in loopir.verify(prog, parity=True))
-        )
-        m.result = ld
-        m.body[0].other = 0.0
-        m.direct = False
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        # a body's load keeps the default other: the body's `other` is selected
+        # by the where after the region
         m.body[0].other = 2.0
         self.assertTrue(
-            any("where-path load" in p for p in loopir.verify(prog, parity=True))
+            any("carries other" in p for p in loopir.verify(prog, parity=True))
         )
         m.body[0].other = 0.0
         m.body.append(loopir.Loop(loopir.Dim("a1", 8)))

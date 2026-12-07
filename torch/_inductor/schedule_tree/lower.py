@@ -119,7 +119,6 @@ class Region:
     parent: Region | None
     loop: Loop | None  # the loop this region is the body of
     masked: Masked | None = None  # the ops.masked this region is the body of
-    other: Any = None  # a direct-path body's `other` (mask_loads(value=other))
 
     def chain(self) -> list[Region]:
         return (self.parent.chain() if self.parent else []) + [self]
@@ -158,6 +157,13 @@ class Region:
         self.stmts.insert(self.stmts.index(child.loop), stmt)
 
 
+def same_constant(a: Any, b: Any) -> bool:
+    """Two `other` constants equal as numbers (0, 0.0 and False are one
+    value; a NaN equals nothing); anything but a plain number is not."""
+    nums = (bool, int, float)
+    return isinstance(a, nums) and isinstance(b, nums) and a == b
+
+
 class _Recorder(DefaultHandler):
     def __init__(
         self, lw: Lowering, leaf: Leaf, region: Region, in_reduction: bool
@@ -170,15 +176,6 @@ class _Recorder(DefaultHandler):
     def pred(self) -> Any:
         """The ops.masked predicate in force (the enclosing Masked's)."""
         return self.region.pred
-
-    @property
-    def masked_other(self) -> Any:
-        """The `other` the loads of a direct-path ops.masked body carry
-        (TritonKernel's mask_loads(value=other)); None on the where path."""
-        for r in reversed(self.region.chain()):
-            if r.masked is not None:
-                return r.other if r.masked.direct else None
-        return None
 
     def depth(self, v: Any) -> int:
         """Position in the current region chain of the region defining `v`;
@@ -346,8 +343,14 @@ class _Recorder(DefaultHandler):
                 depth = max(self.depth(v) for v in (m, p))
             region = chain[depth]
             before = chain[depth + 1] if depth + 1 < len(chain) else None
-            m = self.lw.op(region, "and_", (m, p), before=before)
+            parts = (m, p)
+            m = self.lw.op(region, "and_", parts, before=before)
+            self.lw.conjs[m] = parts
         return m
+
+    def implies(self, p: Any, pred: Any) -> bool:
+        """`p` is `pred` or a conjunction with `pred` among its parts."""
+        return p is pred or any(self.implies(q, pred) for q in self.lw.conjs.get(p, ()))
 
     def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
         return self.conj([self.lw.dim_mask[d] for d in dims] + list(extra))
@@ -374,46 +377,36 @@ class _Recorder(DefaultHandler):
 
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
         """ops.masked as a Masked region: its body records under the
-        conjoined predicate (new mask first, as TritonKernel.mask_loads),
-        with TritonKernel.masked's decision taken from the body's graph before
-        it runs: when every output of the body is a raw load of a buffer this
-        kernel does not produce (and not an unspec scalar), the loads inside
-        take `other` and the result is the load itself; otherwise the loads
-        keep their default `other` and the result is where(pred, result,
-        other) with `other` a full tile, recorded after the region. The
-        predicate is dropped from the result's mask_vars either way."""
-        from ..codegen.triton_utils import should_unwrap_unspec_arg
-
-        produced = OrderedSet(self.lw.kernel.producers(self.leaf.member).values())
-        outs = (
-            list(body.graph.find_nodes(op="output")) if hasattr(body, "graph") else []
-        )
-        direct = bool(outs)
-        for node in outs:
-            for arg in node.args:
-                if (
-                    getattr(arg, "target", None) != "load"
-                    or arg.args[1] in produced
-                    or should_unwrap_unspec_arg(arg.args[1])
-                ):
-                    direct = False
+        conjoined predicate (new mask first, as TritonKernel.mask_loads), its
+        loads keep the default `other`, and the result is where(pred, result,
+        other) with `other` a full tile, recorded after the region: one
+        spelling (TritonKernel.masked's load-carries-other shortcut was a
+        text decision read off the body's graph). One identity folds the
+        where: a result that is a body Load reads `other` on every lane the
+        predicate masks off, so when the load's `other` is the masked `other`
+        both arms agree and the load is the value (a pooling window, a cat
+        piece); a pad value the load does not read, or a body that computes,
+        keeps the where."""
         pred = self.conj([mask, self.pred])
-        m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
+        m = Masked(pred, loc=self.lw.prog.tick())
         saved = self.region
         saved.stmts.append(m)
         self.region = Region(m.body, saved, None, m)
-        self.region.other = other
         try:
             result = body()
         finally:
             self.region = saved
         m.result = result
-        if direct:
-            ld = self.lw.load_stmt.get(result)
-            if ld is None or ld.other != other:
-                raise NotImplementedError(
-                    "schedule_tree: masked body result is not its load"
-                )
+        # the identity needs the load's lanes to be the predicate's (its own
+        # predicate is `pred` or a conjunction with it: a load of an earlier
+        # body under the same predicate is the cache's hit, as TritonKernel's)
+        ld = self.lw.loads.get(result)
+        if (
+            ld is not None
+            and self.implies(ld[1], pred)
+            and same_constant(ld[0].other, other)
+        ):
+            m.folded = True
             return result
         # `other` spelled as a full tile of the result's shape, selected by the
         # conjoined predicate (TritonKernel.masked's new_mask), which the
@@ -465,11 +458,7 @@ class _Recorder(DefaultHandler):
             region, before = self.anchor(index, span)
 
             fresh: dict[str, Any] = {}
-            # a zero `other` of a direct-path body spells as the default
-            # (TritonKernel.load: `if self._load_other:`)
             other = default_other(buf.dtype)
-            if self.masked_other:
-                other = self.masked_other
 
             def make() -> Any:
                 if reload:
@@ -478,15 +467,12 @@ class _Recorder(DefaultHandler):
                 out = lw.prog.value()
                 ld = Load(buf, index, mask, other, out, self.in_reduction)
                 fresh["ld"] = ld
-                lw.load_stmt[out] = ld
+                lw.loads[out] = (ld, self.pred)
                 self.place(region, ld)
                 return lw.define(out, span, buf.dtype, region)
 
-            # keyed on the canonical address, mask and the spelled `other` (a
-            # where-path body's default-other load hits an earlier direct-path
-            # load of the same address only when the two spell the same): one
-            # Load per address per region chain, whatever the members'
-            # spellings or TritonKernel's eviction clauses would have said
+            # keyed on the canonical address, mask and `other`: one Load per
+            # address per region chain
             key = ("load", buf, index, mask, type(other).__name__, other)
             if index.is_number:
                 # a scalar load is kept per segment, as an op: TritonKernel
@@ -1099,9 +1085,6 @@ class Lowering:
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
         self.dim_mask: dict[Dim, Any] = {}  # per dim: its tail predicate, or None
-        # a load's value -> its statement: the masked direct-path check reads it
-        # (the Load may sit outside the Masked body: hoisted, or a CSE hit)
-        self.load_stmt: dict[Any, Load] = {}
         # loads and reductions: (region, key) -> Value, visible from the region
         # and the regions nested in it (a load issued outside a loop stays
         # valid after it, Inductor's outside_loop_vars)
@@ -1111,6 +1094,10 @@ class Lowering:
         # the loops nested in it only (Inductor invalidates every other CSE
         # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
+        # per loaded value: its Load and the ops.masked predicate it was
+        # recorded under; per conjunction: its two parts (the masked fold)
+        self.loads: dict[Any, tuple[Load, Any]] = {}
+        self.conjs: dict[Any, tuple[Any, Any]] = {}
         # the dims that are tensor axes (not a scalar grid dim): what a
         # Value's `dims` may name
         self.vector = OrderedSet(
