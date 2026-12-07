@@ -30,6 +30,7 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 
+from .device import SECTOR
 from .loopir import (
     live_statements,
     Load,
@@ -43,7 +44,6 @@ from .loopir import (
 )
 
 
-SECTOR = 32  # bytes
 ENUMERATE_CAP = 1 << 16  # addresses enumerated exactly per access, else bounded
 # the index functions Inductor's sympy carries (FloorDiv, ModularIndexing),
 # as integer arithmetic for lambdify

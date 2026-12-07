@@ -5290,7 +5290,8 @@ def _digit_candidates(
                 dims,
             )
             continue
-        gain, text = group_gain(gen, group)
+        device = snodes[0].get_device() or torch.device("cpu")
+        gain, text = group_gain(gen, group, device)
         log.debug("schedule_tree: %s %s; dims %s", names, text, dims)
         if gain:
             move = f"retile:lane{'x'.join(group)}"

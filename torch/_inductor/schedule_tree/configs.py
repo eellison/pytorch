@@ -24,6 +24,7 @@ from torch.utils._ordered_set import OrderedSet
 from ..runtime.hints import DeviceProperties
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..runtime.triton_heuristics import _num_warps
+from .device import H100
 
 
 # live fp32 values per thread of a persistent program: a quarter of the
@@ -181,9 +182,11 @@ class ConfigInputs:
     store_floor: tuple[str, int] | None = None
     # loop tree -> the floor the runtime raises its block to (min_blocks)
     floors: dict[str, int] = dataclasses.field(default_factory=dict)
+    # bytes a warp keeps in flight per step, of the device's table: the
+    # primary's step stops growing at warps x this many
+    warp_outstanding_bytes: int = H100.warp_outstanding_bytes
 
 
-SECTOR = 32  # bytes: the DRAM sector, the unit a strided access pays per element
 SECTOR_LINE = 128  # bytes: a store's run per program should fill a line
 
 
@@ -201,11 +204,6 @@ def store_floor_of(store_lane: tuple[str, int, int] | None) -> tuple[str, int] |
     return (prefix, floor) if floor > 1 else None
 
 
-# Little's law per program and step: the bandwidth-delay product of one SM
-# (H100: ~3 TB/s x 0.44 us round trip over 132 SMs, 10 KB) spread over the
-# warps that share it, measured at about 1 KB per warp by the mix-order
-# agent's streaming model; a step keeps warps x this many bytes in flight
-BYTES_IN_FLIGHT_PER_WARP = 1024
 # elements of one program's tile that an output-lane floor may ask for: the
 # dim1 cast's [128 x 64] band (16 per thread at 16 warps); the flat-grid dual
 # cast's floor of 64 tiles of 1024 (64 K elements per program) spilled to 15 ms
@@ -415,7 +413,7 @@ def candidates(inp: ConfigInputs) -> list[dict[str, int]]:
         step = ge * lane_nest.tile * math.prod(b[p] for p in lane_nest.loops)
         primary_g = g
         warps = _num_warps(step // 128, max_num_warps=16, min_num_warps=2)
-        if step * inp.elem_bytes >= warps * BYTES_IN_FLIGHT_PER_WARP:
+        if step * inp.elem_bytes >= warps * inp.warp_outstanding_bytes:
             break
     primary_blocks = blocks_for(primary_g)
     out.append(config(primary_g, primary_blocks))
@@ -525,7 +523,6 @@ def step_live(reductions: list[str | None]) -> int:
 
 
 __all__ = [
-    "BYTES_IN_FLIGHT_PER_WARP",
     "MAX_GRID",
     "MAX_PROGRAM_ELEMS",
     "SECTOR_LINE",

@@ -34,9 +34,9 @@ from ..tiling_utils import (
     has_indirect_access,
     try_get_buf_size,
 )
-from ..utils import get_gpu_dram_gbps
 from ..virtualized import V
-from .configs import lane_floor, SECTOR
+from .configs import lane_floor
+from .device import SECTOR
 
 
 log = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ def retile(
     sms = DeviceProperties.create(device).multi_processor_count
     k = device_constants(device).k
     rate = sms * k.issue_lanes_per_sm * k.issue_clock_hz
-    bw = get_gpu_dram_gbps() * 2**30
+    bw = k.datasheet_bandwidth
 
     red = [tiling[p] for p in tiling if p.startswith("r")]
     # a pointwise 2-D tiling's configs give both groups a block of a sector or
@@ -150,7 +150,7 @@ def retile(
     return ([ynumel, numel // ynumel], red), note
 
 
-def group_gain(plan: Any, group: list[str]) -> tuple[bool, str]:
+def group_gain(plan: Any, group: list[str], device: Any) -> tuple[bool, str]:
     """Whether a generalized plan tiling the lane group innermost beats
     Inductor's 1-D tiling of the same kernel, by the sector side of the
     roofline over the split kernel's atoms: with the group tiled together an
@@ -158,6 +158,7 @@ def group_gain(plan: Any, group: list[str]) -> tuple[bool, str]:
     only the innermost pointwise atom's accesses do (the issue side is the
     same body either way)."""
     from ..tiling_utils import analyze_normalized
+    from .cost import device_constants
     from .tiling import normalized_read_writes
 
     kernel = plan.kernel
@@ -189,7 +190,7 @@ def group_gain(plan: Any, group: list[str]) -> tuple[bool, str]:
                 accesses.append((cv, n, buf.dtype.itemsize, is_write))
     if not accesses:
         return False, "lane group: no accesses"
-    bw = get_gpu_dram_gbps() * 2**30
+    bw = device_constants(device).k.datasheet_bandwidth
 
     def sectors(lanes: OrderedSet[Any]) -> float:
         total = 0.0

@@ -8585,13 +8585,15 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.model_fingerprint(), cost.MODEL_FINGERPRINT)
         # and the device's table, its name included: a band fitted on an
         # H100's ledger is not a B200's where the B200 table copies H100's
-        # (all but the eager finalize, measured on both)
-        finalize = dict(
+        # (all but the eager finalize, measured on both, and the datasheet's
+        # bandwidth)
+        own = dict(
             finalize_seconds=cost.H100.finalize_seconds,
             finalize_bandwidth=cost.H100.finalize_bandwidth,
+            datasheet_bandwidth=cost.H100.datasheet_bandwidth,
         )
         names = dict(name="H100", device="H100")
-        copied = dataclasses.replace(cost.B200, **names, **finalize)
+        copied = dataclasses.replace(cost.B200, **names, **own)
         self.assertEqual(copied, cost.H100)
         self.assertNotEqual(dataclasses.replace(cost.B200, **names), cost.H100)
         self.assertNotEqual(cost.model_fingerprint(cost.B200), cost.MODEL_FINGERPRINT)
@@ -8637,6 +8639,35 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIs(tables.constants("B200"), micro)
             self.assertIs(tables.constants("H100"), cost.H100)
         self.assertIs(tables.constants("B200"), cost.B200)
+
+    def test_datasheet_fields_and_bytes_in_flight_come_from_the_set(self):
+        # retile's bandwidth is the analysis table's datasheet number, the
+        # sector is one number for every set (it is counted before a device
+        # is known), and the generator's bytes in flight per warp are the
+        # device's, passed in ConfigInputs
+        from torch._inductor.analysis.device_info import datasheet_dram_bw_gbs
+        from torch._inductor.schedule_tree import device as tables
+
+        for s in tables.SETS.values():
+            gbs = datasheet_dram_bw_gbs(f"NVIDIA {s.k.device}")
+            self.assertEqual(s.k.datasheet_bandwidth, gbs * 2**30)
+            self.assertEqual(s.source("datasheet_bandwidth"), tables.NOMINAL)
+            self.assertEqual(s.k.sector_bytes, tables.SECTOR)
+        self.assertEqual(cost.SECTOR, tables.SECTOR)
+        inp = configs.ConfigInputs(
+            grid=[("x", 4096, None)],
+            nests=[configs.Nest(tile=1, loops=("r0_",), live=2, floor=1)],
+            hints={"r0_": 64},
+            lane=None,
+            persistent=False,
+            no_x_dim=False,
+            programs=4096,
+            sms=132,
+        )
+        self.assertEqual(inp.warp_outstanding_bytes, cost.H100.warp_outstanding_bytes)
+        self.assertEqual(configs.candidates(inp)[0]["XBLOCK"], 8)
+        few = dataclasses.replace(inp, warp_outstanding_bytes=256)
+        self.assertEqual(configs.candidates(few)[0]["XBLOCK"], 2)
 
     def test_audit_sample_is_deterministic_and_sparse(self):
         # a sure decision is still measured for AUDIT_FRACTION of the sequence

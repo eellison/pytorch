@@ -50,7 +50,7 @@ from ..utils import prefix_is_reduction
 from ..virtualized import V
 from . import device as device_tables
 from .configs import candidates
-from .device import B200, DeviceConstants, H100
+from .device import B200, DeviceConstants, H100, SECTOR
 from .lower import partial_dtype
 from .realization import tensor_axes, TILE_ELEMS
 from .structure import contiguous_atom, Leaf
@@ -69,7 +69,6 @@ if TYPE_CHECKING:
     from .realization import Realization
     from .structure import Kernel, Member
 
-SECTOR = 32  # bytes per memory sector
 MARGIN = 1.2  # the saving must exceed the cost by this factor (model error)
 # the share of the decisions the model is sure of that the arbiter still
 # measures (a deterministic sample on the sequence key): the ledger's labels

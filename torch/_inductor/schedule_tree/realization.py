@@ -795,6 +795,8 @@ def _inductor_shaped_configs(
             lane_grid = (lane_prefix, lf)
         elif loops and loops[-1] == lane_prefix:
             floor = lf
+    from .cost import device_constants
+
     device = V.graph.get_current_device_or_throw()
     inputs = ConfigInputs(
         grid=[(p, next_power_of_2(_hint(n)), None) for p, n in pw_trees],
@@ -815,6 +817,7 @@ def _inductor_shaped_configs(
         max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
         elem_bytes=lane_elem or 4,
         store_floor=store_floor,
+        warp_outstanding_bytes=device_constants(device).k.warp_outstanding_bytes,
     )
     return inputs, store_lane
 
@@ -1614,6 +1617,8 @@ def _realize_generalized_levels(
     )
     configs = None
     if n_r:
+        from .cost import device_constants
+
         lane_grid = None
         if lane_cfg is not None and not prefix_is_reduction(lane_cfg[0]):
             lane_grid = lane_cfg
@@ -1648,6 +1653,7 @@ def _realize_generalized_levels(
             max_autotune=bool(config.max_autotune or config.max_autotune_pointwise),
             elem_bytes=lane_elem or 4,
             store_floor=store_floor_of(store_lane),
+            warp_outstanding_bytes=device_constants(device).k.warp_outstanding_bytes,
         )
     plan = InductorPlan(
         dict(numels),

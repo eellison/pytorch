@@ -28,6 +28,7 @@ class DeviceConstants:
     name: str  # the set's name: what a score table prints
     device: str  # the device the set prices: "H100" or "B200"
     bandwidth: float  # bytes per second a streaming kernel moves
+    datasheet_bandwidth: float  # the datasheet's peak, as retile's roofline reads it
     round_seconds: float  # a dependent round trip under the kernel's own traffic
     stream_round_seconds: float  # one load's round trip in a streaming program
     stream_round_slow_seconds: float  # the slow end of that round trip's spread
@@ -52,6 +53,7 @@ class DeviceConstants:
     store_completed_bytes: int  # the buffer size that discount was measured to
     issue_lanes_per_sm: int  # fp32 lanes an SM issues a statement on per cycle
     issue_clock_hz: float  # the SM clock a streaming program issues at
+    sector_bytes: int  # the unit a strided access pays per element
 
 
 H100 = DeviceConstants(
@@ -62,6 +64,11 @@ H100 = DeviceConstants(
     # moved, torch.sum 2.20; Inductor's T6 row kernel 50 MB in 22.6 us = 2.2;
     # peak is 3.35)
     bandwidth=2.2e12,
+    # analysis/device_info.py's dram_bw_gbs (3350 for "NVIDIA H100", 7700 for
+    # "NVIDIA B200") times 2**30, the number retile's sector side has always
+    # divided by: a second bandwidth beside the measured one, kept so that no
+    # retile decision moves; which of the two retile should read is unscored
+    datasheet_bandwidth=3350 * 2**30,
     # one dependent global-memory round trip as a streaming kernel's programs
     # see it. agent_space/remote_bundle/latency_bench.py bounds it on an H100: a
     # pointer chase alone is 0.16-0.36 us a hop, a chase starved beside a
@@ -166,16 +173,29 @@ H100 = DeviceConstants(
     store_completed_bytes=8 * 2**20,
     # a streaming program's issue rate, in emitted statements per element per
     # second: the SMs times 128 fp32 lanes at about 1.7 GHz. Provisional (the
-    # post-pass's cost terms: cost.issue_seconds, retile)
+    # post-pass's cost terms: cost.issue_seconds, retile). As seconds per warp
+    # instruction over the device (1 / (SMs x 4 warp lanes x the clock)) that
+    # is 1.114 ps here and 0.994 ps on a B200; the standalone microbenchmark
+    # reads 1.10 / 1.00 ps (agent_space cfgterm, h100c and b200st, Dec 6: one
+    # pointwise text at 9 to 296 M warp instructions), and the corpus's
+    # compute-bound kernels with every SM occupied imply 1.11 to 1.30 / 0.87
+    # to 1.19 ps: the three agree within x0.9 to x1.2, so there is no fitted
+    # value. Below full occupancy a kernel takes x2.7 to x8 longer than this
+    # rate says
     issue_lanes_per_sm=128,
     issue_clock_hz=1.7e9,
+    # a DRAM sector: an access that is not coalesced pays one per element
+    sector_bytes=32,
 )
 
 # the eager finalize is measured on a B200 by H100's method (b200st GPU 4,
 # the 1845 MHz clock level; 70 points: 12.51 us per output + 1.538 us/MiB,
 # |residual| 5.5 us at p50, 14.2 at p90); every other field is H100's value
 _B200_FINALIZE = {"finalize_seconds": 12.5e-6, "finalize_bandwidth": 0.68e12}
-B200 = dataclasses.replace(H100, name="B200", device="B200", **_B200_FINALIZE)
+_B200_DATASHEET = {"datasheet_bandwidth": 7700 * 2**30}
+B200 = dataclasses.replace(
+    H100, name="B200", device="B200", **_B200_FINALIZE, **_B200_DATASHEET
+)
 
 # the fields a B200 was measured for by H100's own scripts
 # (st-astra/DEVICE_CONSTANTS.md D, H). l2_rate_bench.py: a read stream
@@ -216,11 +236,12 @@ _FITTED = dict.fromkeys(
     ),
     CORPUS,
 )
+_DATASHEET = dict.fromkeys(("datasheet_bandwidth", "sector_bytes"), NOMINAL)
 _ISSUE = dict.fromkeys(("issue_lanes_per_sm", "issue_clock_hz"), NOMINAL)
-_B200_OWN = dict.fromkeys(_B200_FINALIZE, CORPUS)
+_B200_OWN = {**dict.fromkeys(_B200_FINALIZE, CORPUS), **_DATASHEET}
 
 _SETS = (
-    ConstantSet(H100, MICRO, {**_FITTED, **_ISSUE}),
+    ConstantSet(H100, MICRO, {**_FITTED, **_ISSUE, **_DATASHEET}),
     ConstantSet(B200, BORROWED, _B200_OWN),
     ConstantSet(
         B200_MICRO, BORROWED, {**_B200_OWN, **dict.fromkeys(_B200_MICRO, MICRO)}
@@ -230,6 +251,10 @@ SETS: dict[str, ConstantSet] = {s.k.name: s for s in _SETS}
 
 # the one switch: the set a build prices each device with
 ACTIVE = {"H100": "H100", "B200": "B200"}
+
+# the sector is one number for every set: the sector counts (cost, configs,
+# interpret) are taken before a device is known
+SECTOR = H100.sector_bytes
 
 # an H100's geometry, for a device that does not report its own (CPU, an old
 # driver); a GPU's own is read from the driver (cost._device)

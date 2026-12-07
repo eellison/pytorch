@@ -27,14 +27,12 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 
+from .device import SECTOR
 from .loopir import Load, Loop, Mask, Masked, Op, Program, Store, Value
 
 
 if TYPE_CHECKING:
     from .interpret import Execution, Layout
-
-
-SECTOR = 32
 
 
 @dataclasses.dataclass
