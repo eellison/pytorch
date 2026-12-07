@@ -527,7 +527,7 @@ class Partition:
     """A var cut into pieces at boundaries: `cuts` ascending from 0 to the
     var's range, piece i the sub-range [cuts[i], cuts[i+1]). The largest
     piece (`main`) is the member's var in the kernel (its range the piece's
-    extent, its slot offset the piece's start: Index.offset); every other
+    extent, the piece's start in the member's addresses: Leaf.exprs); every other
     piece is a replay of the body with the var bound to a constant (extent
     1; a larger side piece, its own Dim, is not lowered yet). `live`, per
     piece: the loads (buffer, index name) the piece reads (a move that
@@ -1083,10 +1083,11 @@ class Member:
 def _piece_offset_error(
     members: list[Member], pieces: dict[str, Partition]
 ) -> str | None:
-    """Index.offset moves every member var on a piece's atom, a cut var or
-    not, so a main piece that starts above 0 needs each var on its atom to
-    have the same main piece there (the side pieces are each member's own
-    replays and may differ; a per-var offset would lift this)."""
+    """A main piece that starts above 0 needs each var on its atom to have
+    the same main piece there (the side pieces are each member's own replays
+    and may differ). The start is each member's own (Leaf.exprs), so members
+    at different starts on one atom are expressible; nothing proposes or
+    checks that alignment yet, so it stays refused."""
     for m in members:
         for v in m.var_splits:
             atoms = m.atoms_of(v)
@@ -1710,8 +1711,8 @@ class Kernel:
         # and a kernel with no moves must be Inductor's text (census rule)
         named = {m.name: m for m in members}
         self.moves: list[str] = []
-        # a partitioned var's innermost atom -> its Partition (Index.offset
-        # is the main piece's start; the side pieces replay the body)
+        # a partitioned var's innermost atom -> its Partition (the atom's
+        # extent is the main piece's; the side pieces replay the body)
         self.pieces: dict[str, Partition] = {}
         for m in members:
             for v, spec in m.partition.items():
@@ -1720,7 +1721,7 @@ class Kernel:
                     continue
                 atom = m.atoms_of(v)[-1]
                 prev = self.pieces.setdefault(atom, spec)
-                # one atom has one slot offset: a second main piece is refused
+                # one atom has one extent: a second main piece is refused
                 if prev.pieces[prev.main] != spec.pieces[spec.main]:
                     self.error = self.error or (
                         f"partition: atom {atom} has main piece {prev} and "

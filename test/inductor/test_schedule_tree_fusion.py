@@ -11070,18 +11070,18 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch({"triton.schedule_tree_strict": False})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
-    def test_peel_lead_piece_uncut_member_lowering_raises(self):
-        # the plan-time refusal off: the lowering must raise (a decline of
-        # kind internal, Inductor's kernels run) and never emit the shift
+    def test_peel_lead_piece_uncut_member_lowers_without_the_refusal(self):
+        # the plan-time refusal off: the piece's start is the cut member's
+        # own (Leaf.exprs), so the uncut member on its atom is not shifted
+        # and the kernel lowers (the case's canaries and tolerance check it)
         def fn(s, sinks):
             x = torch.cat([sinks.reshape(1, -1, 1, 1).expand(2, -1, 1024, 1), s], -1)
             return (x - x.mean(-1, keepdim=True))[..., 1:] * 2.0
 
         with mock.patch.object(structure, "_piece_offset_error", lambda *_: None):
             logs = self._lead_peel_case(fn, "take_all")
-        self.assertTrue(any(line.startswith("WARNING") for line in logs))
-        whys = [line for line in logs if "internal error: AssertionError" in line]
-        self.assertTrue(any("carries offset 1" in line for line in whys), whys)
+        self.assertFalse(any(line.startswith("WARNING") for line in logs), logs)
+        self.assertTrue(any("fused op0 + op1" in line for line in logs), logs)
 
     @parametrize("mode", ("take_all", "additive"))
     def test_peel_lead_piece_uncut_member_amax(self, mode):
@@ -16124,7 +16124,7 @@ split node var op1.d1 -> (l1[469], l0[64])
         self.assertIn("piece:op0.d1@[0:1024, 1024:1025]", k.moves)
 
     def test_partition_offset_and_index(self):
-        # the small piece first: the main piece starts at 1 (Index.offset);
+        # the small piece first: the main piece starts at 1 (in the addresses);
         # the lowering's var value is offset + slot
         from torch._inductor.schedule_tree.loopir import Dim, Index
         from torch._inductor.schedule_tree.lower import Leaf as LowerLeaf
@@ -16144,8 +16144,7 @@ split node var op1.d1 -> (l1[469], l0[64])
         atom = op0.atoms_of(d1)[-1]
         self.assertEqual(k.pieces[atom].offset, 1)
         self.assertEqual(k.pieces[atom].sides(), [0])
-        ix = Index("l1", Dim("r0_", 1024), offset=1)
-        self.assertEqual(repr(ix), "l1=r0_+1")
+        ix = Index("l1", Dim("r0_", 1024))
         leaf = LowerLeaf(op0, [(d0, 32768, []), (d1, 1024, [ix])])
         self.assertEqual(leaf.exprs()[1], ix.sym + 1)
 

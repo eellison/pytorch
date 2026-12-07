@@ -4,8 +4,8 @@ tile. Breakpoints come from the body's comparisons of the var against
 constants (the cat / pad / slice spellings), else from the largest power of
 two below the range (a realized cat or a plain 2^k + small row has the same
 looped kernel and no predicate). The move only decides the cuts and which
-loads each piece keeps; the lowering of pieces (the main piece's Dim with
-its Index.offset, the constant replays, the Fold combine) is the
+loads each piece keeps; the lowering of pieces (the main piece's Dim, its
+start in the addresses, the constant replays, the Fold combine) is the
 partition primitive's. Nothing here names a cat or a column."""
 
 from __future__ import annotations

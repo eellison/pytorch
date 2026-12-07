@@ -886,12 +886,12 @@ class TestScheduleTreeInterpretCheck(TestCase):
         # stays in [0, 64), so the checker must not add the start again
         x = Dim("x", 64)
         prog = Program("k", [x], grid=[GridDim(x)])
-        ix = Index("x0", x, offset=3)
+        ix = Index("x0", x)
         prog.indices = [ix]
         a = Param("A", "in", torch.float32, [70])
         b = Param("B", "out", torch.float32, [70])
         v = _value(prog, torch.float32, [x])
-        addr = ix.sym + ix.offset
+        addr = ix.sym + 3
         prog.body = [Load(a, addr, None, 0.0, v), Store(b, addr, v, None)]
         exe = I.Execution(blocks={"x": 32}, axes=["x"], extents={"x": 64}, programs=2)
         _, touched = self._agree(prog, exe, {"A": 70, "B": 70})

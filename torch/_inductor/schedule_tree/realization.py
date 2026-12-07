@@ -536,20 +536,15 @@ def realize_inductor(
     return res, why
 
 
-def _entry_order(
-    dims: dict[str, Dim], slots: dict[str, Any], kernel: Kernel | None = None
-) -> dict[str, Index]:
-    """Inductor's entry order: per range tree, innermost slot first. A
-    partitioned var's innermost slot carries its main piece's start."""
+def _entry_order(dims: dict[str, Dim], slots: dict[str, Any]) -> dict[str, Index]:
+    """Inductor's entry order: per range tree, innermost slot first."""
     indices: dict[str, Index] = {}
-    pieces = kernel.pieces if kernel is not None else {}
     for prefix in dims:
         for a, (p, divisor, length) in sorted(
             slots.items(), key=lambda kv: _hint(kv[1][1])
         ):
             if p == prefix:
-                offset = pieces[a].offset if a in pieces else 0
-                indices[a] = Index(a, dims[prefix], divisor, length, offset)
+                indices[a] = Index(a, dims[prefix], divisor, length)
     return indices
 
 
@@ -764,7 +759,7 @@ def _realize_inductor_shaped(
             strict_rblock,
             combo_mask is not None,
         )
-    indices = _entry_order(dims, slots, kernel)
+    indices = _entry_order(dims, slots)
     programs = math.prod(_hint(n) for _, n in pw_trees)
     if (over := launch_exceeds([(p, _hint(n)) for p, n in pw_trees], {})) is not None:
         return None, over
@@ -1629,7 +1624,7 @@ def _realize_generalized_levels(
         tails[p] = int(numels[p]) % b != 0
     # a chunked dim's own entry first (a var spanning the rows is `x0 = xindex`)
     indices = {p: Index(p, dims[p]) for p in pinned}
-    indices.update(_entry_order(dims, slots, kernel))
+    indices.update(_entry_order(dims, slots))
     features = SIMDKernelFeatures(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,

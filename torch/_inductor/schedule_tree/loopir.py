@@ -53,22 +53,6 @@ class Dim:
         return self.block
 
 
-@dataclasses.dataclass(frozen=True)
-class Piece:
-    """One sub-range [lo, hi) of a Loop's dim, in the dim's coordinates; `lo`
-    and `hi` may be written in the dim's block symbol. `tail`: the piece's
-    last step has lanes past `hi`, so the dim's Mask applies in it; a piece
-    with `tail=False` is whole steps and its body runs unmasked. The pieces of
-    a Loop partition [0, extent) in order and are visited in order by the same
-    program, so a later piece's iter_args are the earlier piece's results (the
-    carry continues; no combine across pieces). Peel's static breakpoints and
-    the tail split's block-symbolic one are the same field (TAIL_SPLIT.md)."""
-
-    lo: sympy.Expr
-    hi: sympy.Expr
-    tail: bool
-
-
 @dataclasses.dataclass(eq=False)
 class GridDim:
     """One launch axis of `Program.grid` (the axis is the list position): the
@@ -89,30 +73,26 @@ class Index:
     """A loop index carved out of a dim: (dim // divisor) % length. Indices
     are the symbols the program's index expressions are written in; several
     indices can share one dim (Inductor's x0 = xindex % 128,
-    x1 = xindex // 128). `offset`: the slot is a piece of a partitioned var
-    (structure.Partition) starting there; the var's value is offset + the
-    slot, which the lowering writes into the addresses (the symbol itself
-    stays in [0, length))."""
+    x1 = xindex // 128). A slot of a partitioned var's main piece
+    (structure.Partition) is no different: the symbol stays in [0, length)
+    and the piece's start is in the member's addresses (lower.Leaf.exprs)."""
 
     name: str
     dim: Dim
     divisor: sympy.Expr = sympy.S.One
     length: sympy.Expr | None = None  # None: the whole dim
-    offset: sympy.Expr = sympy.S.Zero
 
     def __post_init__(self) -> None:
         self.divisor = sympy.sympify(self.divisor)
         self.length = (
             self.dim.extent if self.length is None else sympy.sympify(self.length)
         )
-        self.offset = sympy.sympify(self.offset)
         self.sym = sympy.Symbol(f"i_{self.name}", integer=True, nonnegative=True)
 
     def __repr__(self) -> str:
-        off = f"+{self.offset}" if self.offset != 0 else ""
         if self.divisor == 1 and self.length == self.dim.extent:
-            return f"{self.name}={self.dim.name}{off}"
-        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}{off}"
+            return f"{self.name}={self.dim.name}"
+        return f"{self.name}=({self.dim.name}//{self.divisor})%{self.length}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -403,8 +383,8 @@ class Loop:
     (scf.for over a blocked dim: the one departure from scf.for, which is
     what lets Value.dims type the carries; the sub-range is the dim's, so
     no bounds land on the Loop). A piece of a partitioned var is a Dim of
-    the piece's extent whose slot carries the start (Index.offset), never a
-    bounded Loop; a visiting order (reversal) is a pass that adds its field
+    the piece's extent whose start is in the member's addresses
+    (lower.Leaf.exprs), never a bounded Loop; a visiting order (reversal) is a pass that adds its field
     with its legality checks; nothing here anticipates it. The
     loop dim has a tail iff a `Mask` of it is in the body (the lowering
     writes one exactly when the realization says lanes past the extent
@@ -422,53 +402,9 @@ class Loop:
     results: list[Value] = dataclasses.field(default_factory=list)
 
     loc: int = -1  # record position (Program.tick), set by the lowering
-    # None: one piece [0, extent) with the dim's tail rule (`tailed`)
-    pieces: list[Piece] | None = None
 
     def tailed(self) -> bool:
         return any(isinstance(b, Mask) and b.dim is self.dim for b in self.body)
-
-
-def split_tail(prog: Program) -> list[Loop]:
-    """The tail split: a tailed Loop (a Mask of its dim in the body) over a dim
-    of extent N becomes the pieces [0, M) unmasked and [M, N) masked, with
-    M = floor(N / B) * B in the dim's block symbol B, so whatever block the
-    autotuner picks, the main piece is whole steps and the one masked step is
-    the tail. Loops along which a Scan or Sort runs are left alone (their
-    step order carries data); so is a chunked grid dim's loop (its range is the
-    program's chunk, not the dim). Returns the loops it split."""
-    out: list[Loop] = []
-    chunked = OrderedSet(g.dim for g in prog.grid if g.chunk is not None)
-
-    def along(stmts: list[Any], d: Dim) -> bool:
-        for st in stmts:
-            if isinstance(st, (Scan, Sort)) and getattr(st, "dim", None) is d:
-                return True
-            if isinstance(st, Loop) and along(st.body, d):
-                return True
-            if isinstance(st, Masked) and along(st.body, d):
-                return True
-        return False
-
-    def walk(stmts: list[Any]) -> None:
-        for st in stmts:
-            if isinstance(st, Loop):
-                walk(st.body)
-                if (
-                    st.pieces is None
-                    and st.tailed()
-                    and st.dim not in chunked
-                    and not along(st.body, st.dim)
-                ):
-                    n, b = st.dim.extent, st.dim.block_symbol()
-                    main = FloorDiv(n, b) * b
-                    st.pieces = [Piece(sympy.S.Zero, main, False), Piece(main, n, True)]
-                    out.append(st)
-            elif isinstance(st, Masked):
-                walk(st.body)
-
-    walk(prog.body)
-    return out
 
 
 def derive_cache_hints(prog: Program, l2_bytes: int) -> None:
@@ -1054,28 +990,6 @@ def has_partial_store(prog: Program) -> bool:
         and (s.buf.role == "workspace" or any(s.index.has(x) for x in slots))
         for s in walk(prog.body)
     )
-
-
-def verify_pieces(lp: Loop) -> list[str]:
-    """The pieces of a Loop partition [0, extent) in order; a piece without a
-    tail exists only on a tailed loop (the pass's claim: whole steps)."""
-    if not lp.pieces:
-        return []
-    errs = []
-    if sympy.simplify(lp.pieces[0].lo) != 0:
-        errs.append(f"{lp.dim}: first piece starts at {lp.pieces[0].lo}")
-    for a, b in zip(lp.pieces, lp.pieces[1:]):
-        if sympy.simplify(a.hi - b.lo) != 0:
-            errs.append(
-                f"{lp.dim}: pieces [{a.lo}, {a.hi}) and [{b.lo}, {b.hi}) do not meet"
-            )
-    if sympy.simplify(lp.pieces[-1].hi - lp.dim.extent) != 0:
-        errs.append(
-            f"{lp.dim}: last piece ends at {lp.pieces[-1].hi}, extent {lp.dim.extent}"
-        )
-    if any(not pc.tail for pc in lp.pieces) and not lp.tailed():
-        errs.append(f"{lp.dim}: an unmasked piece on a loop with no tail mask")
-    return errs
 
 
 def verify(prog: Program, parity: bool = False) -> list[str]:
