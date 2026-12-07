@@ -23,6 +23,7 @@ import contextlib
 import copy
 import dataclasses
 import logging
+import math
 import os
 from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
@@ -69,7 +70,7 @@ from ..utils import (
 )
 from ..virtualized import V
 from .adjust import META_KEY as SPILL_ADJUST_KEY
-from .configs import candidates
+from .configs import candidates, ConfigInputs, REGS_PER_THREAD
 from .loopir import (
     active_dims,
     Barrier,
@@ -323,10 +324,12 @@ def config_lists(
     the plan's floors (min_blocks and the tile constants, as the runtime
     enforces them) with the tile kwargs dropped; [] when its generator does
     not name the kernel's trees (a z grid, a third reduce tree). The emitted
-    list is the union under max_autotune; otherwise `default_list` on a
-    persistent kernel, then each of the generator's entries again at one
-    warp, and `looped_list` on a looped one (ST_LIST_RULE=step_a: the
-    control, `default_list` on both).
+    list is the union under max_autotune, then on a persistent kernel each of
+    the generator's entries again at one warp; otherwise `short_list` of
+    `default_list` on a persistent kernel and `looped_list` on a looped one.
+    ST_LIST_RULE is a probe switch: `l1` emits a persistent kernel's list as
+    under max_autotune's tail (`default_list` plus the one-warp entries),
+    `step_a` also puts looped kernels back on `default_list`.
     `device` is a DeviceProperties or a torch device."""
     from ..runtime.hints import DeviceProperties
     from ..runtime.triton_heuristics import (
@@ -345,6 +348,9 @@ def config_lists(
         return [c for c in cfgs if all(c.get(k) == b for k, b in pin_blocks.items())]
 
     own = pinned(floored_candidates(plan))
+    full_list = plan.configs is None or plan.configs.max_autotune
+    rule = os.environ.get("ST_LIST_RULE")
+    short = not full_list and plan.persistent and rule not in ("l1", "step_a")
     sv = V.graph.sizevars
     hints = {
         d.name: next_power_of_2(int(sv.optimization_hint(d.extent))) for d in real.dims
@@ -352,6 +358,9 @@ def config_lists(
     # Inductor's generator on the tile the kernel is emitted with (the
     # Adapter's size hint), not the dim's extent: its x blocks stop at the hint
     hints.update(pins)
+    # the kernel's size_hints (Adapter.size_hints), before the persistent
+    # generator's one r0_ hint replaces the reduce trees
+    sizes = {**hints, **{p: next_power_of_2(b) for p, b in pins.items()}}
     if plan.persistent_hint is not None:
         for p in [p for p in hints if prefix_is_reduction(p)]:
             hints.pop(p)
@@ -361,7 +370,7 @@ def config_lists(
     if "z" in hints or any(
         prefix_is_reduction(p) and p not in ("r0_", "r1_") for p in hints
     ):
-        return own, [], own
+        return own, [], short_list(own, sizes, plan.configs) if short else own
     meta = kernel_meta_for_configs(real, n_load, n_red)
     if meta.get("no_x_dim"):
         hints["x"] = 1
@@ -391,9 +400,11 @@ def config_lists(
     seen = OrderedSet([tuple(sorted(c.items())) for c in own])
     union = own + [c for c in theirs if tuple(sorted(c.items())) not in seen]
     out = union
-    if plan.configs is not None and not plan.configs.max_autotune:
-        looped = not plan.persistent and os.environ.get("ST_LIST_RULE") != "step_a"
+    if not full_list:
+        looped = not plan.persistent and rule != "step_a"
         out = looped_list(own, theirs) if looped else default_list(own, theirs)
+    if short:
+        return own, theirs, short_list(out, sizes, plan.configs)
     if plan.persistent:
         # warps are an axis of their own on a persistent kernel: every
         # block setting the planner lists is offered again at one warp
@@ -401,6 +412,45 @@ def config_lists(
             if (one := {**c, "num_warps": 1}) not in out:
                 out = [*out, one]
     return own, theirs, out
+
+
+def short_list(
+    out: list[dict[str, int]], hints: dict[str, int], inp: ConfigInputs
+) -> list[dict[str, int]]:
+    """The list a persistent kernel is launched with outside max_autotune:
+    `out`'s first three block and warps settings, then the first entry's
+    blocks at the register-full X block at one warp and at two. Register-full:
+    the largest power-of-two X block, from the X floor up to the x hint, whose
+    program is REGS_PER_THREAD elements a thread or under; another dim counts
+    the block the first entry names for it, its size hint (`hints`, the
+    kernel's size_hints) without one. The first entry's X block when the grid
+    pins x or the kernel has no x dim. The tuner compiles every entry at first
+    call."""
+
+    def key(c: dict[str, int]) -> tuple[tuple[str, int], ...]:
+        return tuple(sorted((k, v) for k, v in c.items() if k != "num_stages"))
+
+    out = [c for i, c in enumerate(out) if key(c) not in map(key, out[:i])]
+    if not out:
+        return out
+    first = out[0]
+    blocks = {k: v for k, v in first.items() if k.endswith("BLOCK") and k != "XBLOCK"}
+    named = OrderedSet(k[: -len("BLOCK")].lower() for k in blocks)
+    rest = math.prod(blocks.values()) * math.prod(
+        n for p, n in hints.items() if p != "x" and p not in named
+    )
+    x_hint = next((hint for p, hint, pin in inp.grid if p == "x" and pin is None), 0)
+    listed = out[:3]
+    for warps in (1, 2):
+        full = {**first, "num_warps": warps, "num_stages": 1}
+        if "XBLOCK" in first and x_hint and not inp.no_x_dim:
+            x = min(inp.floors.get("x") or 1, x_hint)
+            while x * 2 <= x_hint and x * 2 * rest <= REGS_PER_THREAD * 32 * warps:
+                x *= 2
+            full["XBLOCK"] = x
+        if all(key(c) != key(full) for c in listed):
+            listed.append(full)
+    return listed
 
 
 def default_list(
