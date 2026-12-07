@@ -55,6 +55,13 @@ class DeviceConstants:
     issue_clock_hz: float  # the SM clock a streaming program issues at
     sector_bytes: int  # the unit a strided access pays per element
 
+    @property
+    def saturation_inflight_bytes(self) -> float:
+        """Bytes in flight over the whole device at which a stream reaches the
+        bandwidth (the bandwidth-delay product). Defined once: the price's
+        starvation and the late reduction split read this value."""
+        return self.bandwidth * self.stream_round_seconds
+
 
 H100 = DeviceConstants(
     name="H100",
@@ -89,7 +96,10 @@ H100 = DeviceConstants(
     # a thread (80 registers, the loads serialized under the budget): register
     # pressure is the realizer's per-thread budget and the state guard's, not
     # this term's. L0 holds from 14% to 100% of the bandwidth: the full rate
-    # needs 0.95 MB in flight, 7 KB an SM.
+    # needs saturation_inflight_bytes (0.97 MB) in flight, 7 KB an SM. The
+    # in-flight microbenchmark (inflight_bench.py on h100c, 665 synthetic
+    # stream cells, fixed and shuffled order) reads 1.05 MB: 2.33 TB/s at 0.43
+    # to 0.45 us, whether the warps sit on half the SMs or on all of them.
     stream_round_seconds=0.44e-6,
     # the unsure band moves the round trip to the catalog agent's 0.8-1.0 us
     # per dependent step on the split channel-statistics kernels
@@ -202,19 +212,30 @@ B200 = dataclasses.replace(
 )
 
 # the fields a B200 was measured for by H100's own scripts
-# (st-astra/DEVICE_CONSTANTS.md D, H). l2_rate_bench.py: a read stream
-# 6.72 TB/s (6.36 for torch copy_), an in-kernel re-read 4.35x the DRAM rate
-# at its peak and resident to 0.38 of L2; persm_bench.py + persm_fit.py: L0
-# 0.48 us, 768 B a warp. Not the build's set: over the B200 takes measured
-# both ways it keeps -166 us where today's keeps +242 (st-astra/INHERITED.md)
+# (st-astra/DEVICE_CONSTANTS.md D, H, "In-flight saturation").
+# inflight_bench.py: the best sustained stream cell 7.26 TB/s on a 1845 MHz
+# GPU and 7.28 on a 1965 MHz one (a floor: the plateau is not flat at the
+# grid's edge; l2_rate_bench.py's read stream was 6.72), which with L0 0.48 us
+# puts saturation_inflight_bytes at 3.5 MB where the build's borrowed set has
+# 0.97; l2_rate_bench.py: an in-kernel re-read 4.35x the DRAM rate at its peak
+# and resident to 0.38 of L2; persm_bench.py + persm_fit.py: 768 B a warp. Not
+# the build's set: at 6.72e12, over the B200 takes measured both ways it kept
+# -166 us where today's keeps +242 (st-astra/INHERITED.md); at 7.26e12 the
+# price level goes from 1.46 over to 0.7 under, and the pair error to 40% from
+# 16% unless a warp keeps 2 KB or more (the bytes a warp keeps are a fact of
+# the emitted text, not one device number)
 _B200_MICRO = {
-    "bandwidth": 6.72e12,
+    "bandwidth": 7.26e12,
     "stream_round_seconds": 0.48e-6,
     "warp_outstanding_bytes": 768,
     "l2_reread": 4.35,
     **_B200_L2,
 }
 B200_MICRO = dataclasses.replace(B200, name="B200_MICRO", **_B200_MICRO)
+
+
+# a derived constant's source is its factors' (one label when they agree)
+DERIVED = {"saturation_inflight_bytes": ("bandwidth", "stream_round_seconds")}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -226,6 +247,9 @@ class ConstantSet:
     sources: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def source(self, field: str) -> str:
+        if field in DERIVED:
+            sources = dict.fromkeys(self.source(f) for f in DERIVED[field])
+            return "*".join(sorted(sources))
         return self.sources.get(field, self.default_source)
 
 

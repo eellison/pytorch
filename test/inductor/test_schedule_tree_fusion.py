@@ -7421,7 +7421,7 @@ class TestScheduleTreeFusion(TestCase):
     def test_guard_latency_in_flight(self):
         # Little's law in bytes on hand-built costs: a kernel whose resident
         # programs keep less in flight than the bandwidth-delay product
-        # (bandwidth x stream_round_seconds, 0.95 MB) streams at that
+        # (saturation_inflight_bytes, 0.97 MB) streams at that
         # fraction. 64 programs of 4 KB steps (Q5's shape) have 256 KB in
         # flight, a 3.7x factor, and fail the guard; 1056 programs of 8 KB
         # steps at 4 warps keep 4 KB each (1 KB a warp outstanding) and
@@ -9213,6 +9213,33 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIs(tables.constants("B200"), micro)
             self.assertIs(tables.constants("H100"), cost.H100)
         self.assertIs(tables.constants("B200"), cost.B200)
+
+    def test_saturation_inflight_bytes_is_one_derived_constant(self):
+        # the bytes in flight a stream needs for the bandwidth are one derived
+        # constant of the set (bandwidth x stream_round_seconds) with its
+        # factors' source; the build's B200 borrows H100's and the measured
+        # 3.5 MB is the candidate set's; starvation reads the set's value
+        from torch._inductor.schedule_tree import device as tables
+
+        name = "saturation_inflight_bytes"
+        for s in tables.SETS.values():
+            window = s.k.bandwidth * s.k.stream_round_seconds
+            self.assertEqual(s.k.saturation_inflight_bytes, window)
+        source = {n: s.source(name) for n, s in tables.SETS.items()}
+        borrowed = {"H100": "MICRO", "B200": "BORROWED", "B200_MICRO": "MICRO"}
+        self.assertEqual(source, borrowed)
+        h100, micro = cost.H100, tables.B200_MICRO
+        self.assertAlmostEqual(h100.saturation_inflight_bytes / 1e6, 0.968, places=3)
+        self.assertEqual(cost.B200.saturation_inflight_bytes, 2.2e12 * 0.44e-6)
+        self.assertAlmostEqual(micro.saturation_inflight_bytes / 1e6, 3.48, places=2)
+        io = ({"x": (2**25, 1.0)}, {"y": (2**21, 1.0)})
+        shape = {"numel": 2**24, "live": 2, "realized_tile": 1024, "realized_warps": 4}
+        k = cost.KernelCost("k", *io, 64, step_bytes=4096, **shape)
+        for consts in (h100, micro):
+            dev = cost.Device(132, 60 * 2**20, k=consts)
+            starved = consts.saturation_inflight_bytes / cost.in_flight_bytes(k, dev)
+            self.assertGreater(starved, 1.0)
+            self.assertEqual(cost.starvation(k, dev), starved)
 
     def test_datasheet_fields_and_bytes_in_flight_come_from_the_set(self):
         # retile's bandwidth is the analysis table's datasheet number, the

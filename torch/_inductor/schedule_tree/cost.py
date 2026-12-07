@@ -382,7 +382,7 @@ def starvation(k: KernelCost, dev: Device) -> float:
     recorded)."""
     if not k.step_bytes:
         return 1.0
-    needed = dev.bytes_of(dev.k.stream_round_seconds)
+    needed = dev.k.saturation_inflight_bytes
     return max(1.0, needed / max(in_flight_bytes(k, dev), 1.0))
 
 
@@ -588,7 +588,7 @@ def guards(k: KernelCost, dev: Device) -> list[str]:
             f"latency ({latency_bytes(k, dev) / 2**20:.0f} MB of round trips over {total_bytes(k, dev) / 2**20:.0f} MB of bytes"
             + (
                 f"; x{starvation(k, dev):.1f} starved: {in_flight_bytes(k, dev) / 2**20:.1f} MB in flight"
-                f" of the {dev.bytes_of(dev.k.stream_round_seconds) / 2**20:.1f} the bandwidth needs,"
+                f" of the {dev.k.saturation_inflight_bytes / 2**20:.1f} the bandwidth needs,"
                 f" {resident_programs(k, dev)} resident programs x {k.step_bytes / 2**10:.1f} KB steps)"
                 if starvation(k, dev) > 1
                 else ")"
