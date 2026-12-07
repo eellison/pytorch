@@ -38,7 +38,11 @@ def column(x, y):
     return x + y[:, 0]
 
 
-CASES = {f.__name__: f for f in (transposed, reduction, middle, column)}
+def repeated(x, y):
+    return (x.repeat(1, 2) + y.t().repeat(1, 2)).sum(1)
+
+
+CASES = {f.__name__: f for f in (transposed, reduction, middle, column, repeated)}
 DISPATCH_CASES = ["transposed", "reduction"]
 # (n, m) of x; the first is the hint, the fourth and sixth are outside the
 # bounds of "transposed" (a product of two sizes); the 32-bit sites of
@@ -233,6 +237,17 @@ class TestKs32(TestCase):
         # no loop to fold into: the remainder stays one 32-bit operation
         narrow = "x0_32 = (xindex % ks0_32)\n    x0 = x0_32.to(tl.int64)\n"
         self.assertIn(narrow, twin.fast.fn.src)
+        for out, expect in zip(outs, ref):
+            self.assertTrue(torch.equal(out, expect))
+
+    def test_loop_under_remainder(self):
+        ref, _, _, _ = self.run_sizes("repeated", SIZES[:3])
+        on = {"triton.ks32": True}
+        outs, _, (twin,), _ = self.run_sizes("repeated", SIZES[:3], **on)
+        fast = twin.fast.fn.src
+        # the loop's index only under a remainder: the address stays 32-bit
+        self.assertRegex(fast, r"in_ptr\d \+ \(ks0_32\*x0 \+ \(\(r0_1 % ks0_32\)\)\), ")
+        self.assertRegex(fast, r"in_ptr\d \+ \(x0 \+ ks1_32\*\(\(r0_1 % ks0_32\)\)\), ")
         for out, expect in zip(outs, ref):
             self.assertTrue(torch.equal(out, expect))
 

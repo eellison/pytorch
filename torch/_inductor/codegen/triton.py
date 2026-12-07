@@ -8461,10 +8461,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         over the iteration that _ks32_interval can bound (it then prints as it
         does without the switch). Whether the 32-bit names are int32 is
         decided per kernel in _ks32_ranges, over every expression seen here.
-        An address with a loop's index narrows only its terms with a division and
-        keeps the others as they print without the switch: LLVM reassociates
-        and hoists a 64-bit sum, and cannot split a 32-bit sum under its sign
-        extension."""
+        An address with a loop's index outside a division narrows only its
+        terms with a division and keeps the others as they print without the
+        switch: LLVM reassociates and hoists a 64-bit sum, and cannot split a
+        32-bit sum under its sign extension. With the loop's index only under
+        a division there is no such sum, and the address stays 32-bit."""
         if (
             not self.ks32_enabled()
             or self.index_dtype != "tl.int32"
@@ -8491,6 +8492,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         loop = [s for s in expr.free_symbols if s.name in names]  # type: ignore[attr-defined]
         terms = sympy.Add.make_args(expr) if address and loop else ()
         wide = [t for t in terms if not t.has(*div)]
+        if not any(t.has(*loop) for t in wide):
+            wide = []
         if wide:
             expr = sympy.Add(*(t for t in terms if t not in wide))
             if not expr.free_symbols.intersection(subs):
