@@ -8441,6 +8441,68 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch({"triton.schedule_tree_mode": "replace"}):
             self.assertEqual(under(lambda k: k.config == drop), (listed, fastest))
 
+    def test_symbolic_reduction_list_does_not_count_size_symbols(self):
+        # reduction() counts the "ks" names of a signature and, when there are
+        # any, returns the one config of its num_dynamic branch. A tree
+        # kernel's list is made with no names, so a kernel with symbolic sizes
+        # launches the list the model priced (the static rule's) less the
+        # cells a guard refuses. The branch only acts on an outer reduction
+        # over more than 8 * 4096 outputs.
+        # Control: the kernel has a ks argument, and the same call with one
+        # name gives another list
+        from torch._inductor.runtime import triton_heuristics as th
+
+        def fn(x):
+            return (x * 3).sum(dim=0)
+
+        stock, calls = th.reduction, []
+        stock_refused, refusals = cost.refused_configs, []
+
+        def reduction(*args, **kwargs):
+            out = stock(*args, **kwargs)
+            if kwargs.get("return_configs"):
+                calls.append((args, kwargs, out))
+            return out
+
+        def refused_configs(*args):
+            refusals.append(stock_refused(*args))
+            return refusals[-1]
+
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        x = torch.randn(64, 65536, device=GPU_TYPE)
+        patch = {"triton.schedule_tree_mode": "take_all", "compile_threads": 1}
+        with (
+            inductor_config.patch({**patch, "force_disable_caches": True}),
+            mock.patch.object(th, "reduction", reduction),
+            mock.patch.object(cost, "refused_configs", refused_configs),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        self.assertEqual(out, fn(x), rtol=1e-4, atol=1e-3)
+        tree = [r.kernel_name for r in fusion.shadow_log if r.status == "tree"]
+        self.assertTrue(tree, [r.why for r in fusion.shadow_log])
+        pat = rf"configs=(\[.*?\]),\n.*?def {tree[0]}\((.*?)\):"
+        head = re.search(pat, "\n".join(codes), re.DOTALL)
+        self.assertIn("ks0", head.group(2))
+        self.assertTrue(calls)
+
+        def listed(cfgs):
+            return [{**c.kwargs, "num_warps": c.num_warps} for c in cfgs]
+
+        for (hints, hint, triton_meta, *rest), kwargs, cfgs in calls:
+            self.assertEqual(triton_meta["signature"], {})
+            named = {**triton_meta, "signature": {"ks0": None}}
+            counted = stock(hints, hint, named, *rest, **kwargs)
+            self.assertNotEqual(listed(counted), listed(cfgs))
+
+        def unstaged(cfgs):
+            return [{k: v for k, v in c.items() if k != "num_stages"} for c in cfgs]
+
+        emitted = unstaged(ast.literal_eval(head.group(1)))
+        priced = [listed(th.unique_configs(call[-1])) for call in calls]
+        refused = unstaged([c for r in refusals for c in r])
+        self.assertIn(emitted, [[c for c in p if c not in refused] for p in priced])
+
     def test_priced_partials_are_the_emitted_workspaces(self):
         # the partials the model prices (KernelCost.cols, partial_width and
         # partial_bytes under every config of the kernel's list) against the

@@ -551,7 +551,9 @@ class BodyFacts(NamedTuple):
     # the emitted body's hints (a carry read after its loop, a bucketize's one
     # per thread); None before emission: the plan's scalar-accumulator estimate
     autotune_hints: tuple[AutotuneHint, ...] | None = None
-    signature: tuple[str, ...] = ()  # the reduction rule counts its symbol sizes
+    # replace mode only (Inductor's text, list included): the signature's
+    # names, of which Inductor's reduction rule counts the size symbols
+    signature: tuple[str, ...] = ()
     # the emitted body's load statements (TritonKernel.num_load); None before
     # emission: the caller's count of loaded buffers
     num_load: int | None = None
@@ -623,6 +625,8 @@ def launch_configs(
             hints["x"] = 1
         if not isinstance(device, DeviceProperties):
             device = DeviceProperties.create(device)
+        # no size-symbol names outside replace mode: reduction() counts them
+        # into num_dynamic, a register workaround the tree's list does not ride
         names = dict.fromkeys(body.signature)
         triton_meta = {"device": device, "signature": names}
         if heuristic == "persistent_reduction":
@@ -882,8 +886,9 @@ class Adapter(TritonKernel):
         device, n_red = triton_meta["device"], self.prog.n_reductions
         # the buffers: the square-tile rule counts them, not the symbol args
         buffers = sum(not isinstance(a, (SizeArg, ConstexprArg)) for a in signature)
-        hints, names = tuple(self.autotune_hints), tuple(triton_meta["signature"])
-        n_stmts = inductor_meta["num_load"]
+        hints, n_stmts = tuple(self.autotune_hints), inductor_meta["num_load"]
+        replace = config.triton.schedule_tree_mode == "replace"
+        names = tuple(triton_meta["signature"]) if replace else ()
         body = BodyFacts(self.min_elem_per_thread, hints, names, n_stmts)
         heuristic, configs, why = launch_configs(
             self.real, device, len(loads), n_red, buffers, body
