@@ -68,7 +68,12 @@ from torch._inductor.schedule_tree.structure import (
     terms,
     WHOLE,
 )
-from torch._inductor.scheduler import FusedSchedulerNode, Scheduler, SchedulerNode
+from torch._inductor.scheduler import (
+    FusedSchedulerNode,
+    Scheduler,
+    SchedulerNode,
+    StarDep,
+)
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.triton_bundler import TritonBundler
@@ -398,6 +403,26 @@ def stacked_rmsnorm_bwd(x, r, w1, w2, g1, g2):
     dx, dw1 = bwd(n1, rs1, w1f, g1.float() + dy)
     outs = (h1, n2 * w2f, dx, dy, dw1, dw2)
     return tuple(o.to(x.dtype) for o in outs)
+
+
+def fill_copy_col_sums(x, y, m):
+    """A buffer with two writers in sequence (a constant fill, then a copy
+    over all of it through a view), read through a broadcast by two column
+    sums and by a later pointwise use, next to a producer that does not read
+    it. A kernel that joins the producer with the sums must launch after the
+    copy; the fill is far from the copied values, so a read of it shows."""
+    rows, cols = x.shape
+    p = x * y + 0.5
+    buf = torch.full((cols,), 64.0, dtype=m.dtype, device=x.device)
+    buf.as_strided((cols,), (1,)).copy_(m.squeeze())
+    t = p + buf.view(1, cols).expand(rows, cols).float() / 8.0
+    return p, t.sum(0), (t * t).sum(0), buf.float() * 2.0 + 1.0
+
+
+def _fill_copy_args(rows=65536, cols=64):
+    x, y = (torch.rand(rows, cols, device=GPU_TYPE) + 0.5 for _ in range(2))
+    m = (torch.rand(1, cols, 1, device=GPU_TYPE) + 0.5).to(torch.bfloat16)
+    return x, y, m
 
 
 def _mla_args(rot, dtype=torch.float32):
@@ -13873,6 +13898,81 @@ class TestScheduleTreeFusion(TestCase):
             }
             for fn in (lambda x: x.sum(), lambda x: x.var()):
                 self.assertIsNone(self._lowered(fn, x, **patch).split_events)
+
+    def test_cancelled_split_member_keeps_mutation_rename(self):
+        # the unsplit plan cancels the two column sums' lowering splits while
+        # planning; each must still depend on the copy's version of the
+        # buffer, or the joined node is ordered against the fill
+        built = []
+        init = fusion.ScheduleTreeFusedNode.__init__
+
+        def spy(node, *args, **kwargs):
+            init(node, *args, **kwargs)
+            built.append(node)
+
+        seam = {"ST_FUSION_DECISION_BYPASS": "1"}
+        with (
+            mock.patch.dict(os.environ, seam),
+            mock.patch.object(fusion.ScheduleTreeFusedNode, "__init__", spy),
+        ):
+            torch.compile(fill_copy_col_sums)(*_fill_copy_args())
+        node = built[-1]
+        self.assertEqual(len(node.absorbed), 2, [n.get_name() for n in node.absorbed])
+        renamed = [m for m in node.members if m.mutation_renames]
+        self.assertEqual(len(renamed), 2, [m.get_name() for m in node.members])
+        unmet = OrderedSet(d.name for d in node.unmet_dependencies)
+        for m in renamed:
+            (old, new), *rest = m.mutation_renames.items()
+            self.assertFalse(rest, m.mutation_renames)
+            self.assertIn(new, unmet)
+            self.assertNotIn(old, unmet)
+
+    def test_late_split_partial_follows_what_the_member_followed(self):
+        # the node form splits a member again in the scheduler; the partial is
+        # a new node and takes the member's mutation renames and its fake
+        # deps (both planted here, on the member's first read)
+        x = torch.randn(65536, 256, device=GPU_TYPE)
+        w = torch.randn(256, device=GPU_TYPE)
+
+        def fn(x, w):
+            r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (x * r * w).sum()
+
+        split = fusion.split_reduction_in_scheduler
+        seen = []
+
+        def spy(scheduler, snode, parts):
+            name = next(d.name for d in snode.unmet_dependencies)
+            snode.mutation_renames = {"planted": name}
+            snode.add_fake_dep(StarDep(name))
+            pnode = split(scheduler, snode, parts)
+            deps = [(type(d), d.name) for d in pnode.unmet_dependencies]
+            seen.append((name, pnode.mutation_renames, deps))
+            return pnode
+
+        env = {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "(split"}
+        with (
+            mock.patch.dict(os.environ, {**env, "ST_FORCE_FINALIZE": "node"}),
+            mock.patch.object(fusion, "split_reduction_in_scheduler", spy),
+        ):
+            out = torch.compile(fn)(x, w)
+        ((name, renames, deps),) = seen
+        self.assertEqual(renames, {"planted": name})
+        self.assertIn((StarDep, name), deps)
+        self._close(out, fn(x, w), dict(rtol=1e-3, atol=1e-2))
+
+    @parametrize("seam", ({"ST_FUSION_DECISION_BYPASS": "1"}, SINK_ROW_SEAM))
+    def test_joined_kernel_launches_after_the_copy(self, seam):
+        args = _fill_copy_args()
+        with mock.patch.dict(os.environ, seam):
+            out, codes = run_and_get_code(torch.compile(fill_copy_col_sums), *args)
+        # the fill, the copy (with the later pointwise use), the joined kernel
+        names = kernel_names(codes)
+        self.assertEqual(len(names), 3, names)
+        self.assertIn("full", names[0])
+        self.assertIn("squeeze", names[1])
+        self.assertIn("sum", names[2])
+        self._close(out, fill_copy_col_sums(*args), dict(rtol=1e-4, atol=0))
 
 
 # ---------------------------------------------------------------- legality (no compile)

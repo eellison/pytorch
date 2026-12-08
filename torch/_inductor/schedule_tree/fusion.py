@@ -45,6 +45,7 @@ from ..scheduler import (
     NodeUser,
     Scheduler,
     SchedulerNode,
+    StarDep,
     WeakDep,
 )
 from ..utils import aggregate_origins, Placeholder, sympy_product
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from ..codegen.triton import TritonScheduling
+    from ..dependencies import Dep
     from .cost import Decision, KernelCost
 
 log = logging.getLogger(__name__)
@@ -807,8 +809,29 @@ def _cancel_split(snode: SchedulerNode) -> Callable[[], None]:
     reverted, and the body cache on the buffer is cleared so a later recompute
     sees the split data again)."""
     saved = _node_state(snode)
-    snode.cancel_reduction_split()
+    _keeping_deps(snode, snode.cancel_reduction_split)
     return lambda: _restore_node_state(snode, saved)
+
+
+def _fake_deps(snode: SchedulerNode) -> OrderedSet[Dep]:
+    return OrderedSet(
+        d for d in snode.read_writes.reads if isinstance(d, (WeakDep, StarDep))
+    )
+
+
+def _keeping_deps(snode: SchedulerNode, recompute: Callable[[], None]) -> None:
+    """`recompute` re-extracts the node's reads from its body, which loses
+    what refresh_dependencies keeps: the WeakDep / StarDep reads and the
+    mutation renames. The planner recomputes before its sort (Inductor
+    cancels a split at codegen, after it), so a reader of a mutated buffer
+    left without the rename is ordered after the buffer's first writer, not
+    its last. The caches of the old body go, as there."""
+    fake = _fake_deps(snode)
+    recompute()
+    if fake or snode.mutation_renames:
+        reads = snode.read_writes.with_read(fake)
+        snode.set_read_writes(reads.rename(snode.mutation_renames))
+    snode.clear_loop_body_dependent_caches(need_clear_tiling_cache=True)
 
 
 def _two_stage(
@@ -902,8 +925,7 @@ def _two_stage(
 def _recompute(snode: SchedulerNode) -> None:
     buf = snode.node
     buf.get_default_sizes_body.clear_cache(buf)  # type: ignore[union-attr]
-    snode._compute_attrs()
-    snode.clear_read_writes_dependent_caches()
+    _keeping_deps(snode, snode._compute_attrs)
 
 
 def split_reduction_in_scheduler(
@@ -932,6 +954,11 @@ def split_reduction_in_scheduler(
     pnode = scheduler.create_scheduler_node(pbuf)
     if not isinstance(pnode, SchedulerNode):
         raise AssertionError(f"{name}: {type(pnode).__name__}")
+    # the partial reads what `snode` read, the same mutation versions of it,
+    # and follows what `snode` was made to follow
+    pnode.mutation_renames = dict(snode.mutation_renames)
+    reads = pnode.read_writes.with_read(_fake_deps(snode))
+    pnode.set_read_writes(reads.rename(pnode.mutation_renames))
     scheduler.name_to_node[pnode.get_name()] = pnode
     scheduler.name_to_fused_node[pnode.get_name()] = pnode
     out = pnode.outputs[0]
@@ -1019,7 +1046,7 @@ def _node_state(snode: SchedulerNode) -> tuple[Any, ...]:
 def _restore_node_state(snode: SchedulerNode, state: tuple[Any, ...]) -> None:
     snode._body, snode._sizes, snode.group = state[:3]
     snode.read_writes, snode.unmet_dependencies = state[3:]
-    snode.clear_read_writes_dependent_caches()
+    snode.clear_loop_body_dependent_caches(need_clear_tiling_cache=True)
     snode.node.get_default_sizes_body.clear_cache(snode.node)  # type: ignore[union-attr]
 
 
