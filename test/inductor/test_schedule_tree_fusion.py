@@ -334,9 +334,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(sum(n in tree for n in names), n_tree, (names, tree))
         for r in fusion.shadow_log:
             if r.program is not None:
-                self.assertEqual(
-                    loopir.verify(r.program, parity=True), [], r.kernel_name
-                )
+                self.assertEqual(loopir.verify(r.program), [], r.kernel_name)
             if r.idempotent is not None:
                 self.assertTrue(
                     r.idempotent, f"{r.kernel_name}: lowering is not idempotent"
@@ -373,7 +371,7 @@ class TestScheduleTreeFusion(TestCase):
             ]
             self.assertTrue(masked)
             for p in progs:
-                self.assertEqual(loopir.verify(p, parity=True), [], str(p))
+                self.assertEqual(loopir.verify(p), [], str(p))
             return len(masked), sum(m.folded for m in masked), len(wheres)
 
         n, folded, wheres = census(lambda x: F.avg_pool2d(x, 3, 1, 1))
@@ -563,7 +561,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertFalse(
             any(m.startswith(("split:", "grid_reduce:")) for m in rec.moves)
         )
-        self.assertEqual(loopir.verify(rec.program, parity=True), [])
+        self.assertEqual(loopir.verify(rec.program), [])
         if rec.idempotent is not None:
             self.assertTrue(rec.idempotent)
         lines = [
@@ -993,7 +991,7 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([r.status for r in recs], ["tree_fused"])
         self.assertEqual(recs[0].realizer, "inductor-generalized")
         self.assertIn("xnumel = 1", codes[0])
-        self.assertEqual(loopir.verify(recs[0].program, parity=True), [])
+        self.assertEqual(loopir.verify(recs[0].program), [])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_rng_retile_bitwise(self):
@@ -1348,7 +1346,7 @@ class TestScheduleTreeFusion(TestCase):
                 plans.append(([s.get_name() for s in snodes], kinds))
                 if kinds.count("loop") >= 2:
                     # the mask it chose is in scope (the thing the fix is about)
-                    self.assertEqual(loopir.verify(plan.emitter.p, parity=True), [])
+                    self.assertEqual(loopir.verify(plan.emitter.p), [])
             return plan, why
 
         # eager is the reference: a pointwise cat is one buffer, no view of
@@ -3521,11 +3519,11 @@ class TestLoopIR(TestCase):
             loopir.Op("constant", (3.0, torch.float32), {}, i),
             loopir.Sort((k, i), tile, (sk, si), False, False),
         ]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         self.assertIn("scan sum(%1, axis r0_[512])", prog.text())
         s.dims = (grid,)  # a scan result that drops its axis is a Reduce
         self.assertEqual(
-            loopir.verify(prog, parity=True),
+            loopir.verify(prog),
             [
                 "scan sum %2: %1 spans more than the result",
                 "scan sum %2: result drops r0_[512]",
@@ -3533,18 +3531,16 @@ class TestLoopIR(TestCase):
         )
         # a broadcast operand (x[:, None] scanned over r) is within the result
         s.dims, v.dims = (grid, tile), (grid,)
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         other = loopir.Dim("r1_", 8)
         v.dims = (grid, tile, other)
         self.assertEqual(
-            loopir.verify(prog, parity=True),
+            loopir.verify(prog),
             ["scan sum %2: %1 spans more than the result"],
         )
         v.dims = (grid, tile)
         prog.body[1] = loopir.Scan("welford_reduce", v, tile, s)
-        self.assertEqual(
-            loopir.verify(prog, parity=True), ["scan welford_reduce %2: arity 3"]
-        )
+        self.assertEqual(loopir.verify(prog), ["scan welford_reduce %2: arity 3"])
 
     def test_ranges_replays_value_range_analysis(self):
         # IR_PRIMITIVES step 8: ranges(prog) is ValueRangeAnalysis over the
@@ -3631,31 +3627,31 @@ class TestLoopIR(TestCase):
             loopir.Reduce("sum", res, [tile], red),
         ]
         undefined = ["fold sum: %3 used before its definition"]
-        self.assertEqual(loopir.verify(prog, parity=True), undefined)
+        self.assertEqual(loopir.verify(prog), undefined)
         v.dims = (tile,)
         prog.body.insert(0, loopir.Op("constant", (1.0, torch.float32), {}, v))
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         # a tailed loop (a Mask of its dim in the body) needs a guard on a
         # yield spanning its dim
         out.dims = (seq, tile)
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertTrue(any("dims" in p for p in problems), problems)
         acc.dims = init.dims = res.dims = (seq, tile)
         mask = prog.value()
         mask.dtype, mask.dims = torch.bool, (seq,)
         lp.body.insert(0, loopir.Mask(seq, mask))
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertEqual(problems, ["loop a1[96]: %4 has no tail guard"])
         lp.body[1].mask = mask
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         # a loop dim's mask lives in that loop's body
         prog.body.insert(0, lp.body.pop(0))
         self.assertEqual(
-            loopir.verify(prog, parity=True),
+            loopir.verify(prog),
             ["mask %7: loop dim a1[96] outside its loop"],
         )
         lp.body.insert(0, prog.body.pop(0))
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
 
     def test_block_minimums_per_prefix(self):
         # a tile level's block is pinned through inductor_meta["min_blocks"]
@@ -3729,7 +3725,7 @@ class TestLoopIR(TestCase):
             ],
         )
         prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         self.assertIn("barrier buf0[32*i_l0 + i_l2 + 1], mask=%", prog.text())
         # a repeated read-back of the same value is a fence alone (the Load
         # is the record-time CSE's), here under an ops.masked predicate as
@@ -3741,7 +3737,7 @@ class TestLoopIR(TestCase):
         fence = loopir.Barrier(buf, 32 * i0 + i2 + 1, m2)
         again = loopir.Masked(pv, [fence, loopir.Op("mul", (ld, c), {}, rv)], rv)
         l2.body.append(again)
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         # a fence for a read nobody makes (another mask), and a read-back
         # without its fence, are both reported
         again.body[0] = loopir.Barrier(buf, 32 * i0 + i2 + 1, m1)
@@ -3751,7 +3747,7 @@ class TestLoopIR(TestCase):
         del l2.body[1]  # the first read-back's fence
         self.assertTrue(any("read after" in p for p in loopir.verify(prog)))
         l2.body.insert(1, loopir.Barrier(buf, 32 * i0 + i2 + 1, m2))
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         # a load made in the loop body does not outlive the loop
         prog.body.append(loopir.Op("mul", (ld, c), {}, prog.value()))
         self.assertTrue(any("after the loop" in p for p in loopir.verify(prog)))
@@ -3759,9 +3755,7 @@ class TestLoopIR(TestCase):
         l1.body.append(l2.body.pop())  # read back inside the storing loop, shifted
         prog.body.pop()
         l1.body.insert(1, loopir.Mask(s2, m2))
-        self.assertTrue(
-            any("read after" in p for p in loopir.verify(prog, parity=True))
-        )
+        self.assertTrue(any("read after" in p for p in loopir.verify(prog)))
 
     def test_verify_masked_rules(self):
         # a value made in a Masked body is used later only as the result or
@@ -3782,11 +3776,11 @@ class TestLoopIR(TestCase):
             m,
             loopir.Op("add", (ld, c), {}, out),
         ]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         self.assertIn("masked %2 -> %3:", str(prog))
         m.body.append(loopir.Op("neg", (ld,), {}, inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertTrue(
             any("outside its masked scope" in p for p in problems), problems
         )
@@ -3794,14 +3788,14 @@ class TestLoopIR(TestCase):
         prog.body.append(
             loopir.Masked(p0, [loopir.Op("add", (inner, c), {}, out)], out)
         )
-        self.assertEqual(loopir.verify(prog, parity=True), [])  # same predicate: shared
+        self.assertEqual(loopir.verify(prog), [])  # same predicate: shared
         # a sibling body under a different predicate does not (TritonKernel's
         # CSE keys on the mask's name: no hit across predicates)
         q0 = prog.value()
         q0.dims, q0.dtype = (x,), torch.bool
         prog.body.append(loopir.Op("lt", (c, c), {}, q0))
         prog.body.append(loopir.Masked(q0, [loopir.Op("neg", (inner,), {}, out)], out))
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertTrue(
             any("outside its masked scope" in p for p in problems), problems
         )
@@ -3812,27 +3806,23 @@ class TestLoopIR(TestCase):
         p1.dims, p1.dtype = (x,), torch.bool
         m.body.append(loopir.Op("and_", (p0, p0), {}, p1))
         m.body.append(loopir.Masked(p1, [loopir.Op("neg", (inner,), {}, out)], out))
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         m.body.pop()
         m.body.pop()
         # the inner value escapes once a Masked under the predicate returns it
         prog.body.append(loopir.Masked(p0, [], inner))
         prog.body.append(loopir.Op("add", (inner, c), {}, out))
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertEqual([p for p in problems if "masked scope" in p], [])
         prog.body.pop()
         prog.body.pop()
         # a body's load keeps the default other: the body's `other` is selected
         # by the where after the region
         m.body[0].other = 2.0
-        self.assertTrue(
-            any("carries other" in p for p in loopir.verify(prog, parity=True))
-        )
+        self.assertTrue(any("carries other" in p for p in loopir.verify(prog)))
         m.body[0].other = 0.0
         m.body.append(loopir.Loop(loopir.Dim("a1", 8)))
-        self.assertTrue(
-            any("a loop opens inside" in p for p in loopir.verify(prog, parity=True))
-        )
+        self.assertTrue(any("a loop opens inside" in p for p in loopir.verify(prog)))
 
     def test_verify_looped_scan(self):
         # a looped scan: a Loop carry (init nan, not the identity), the
@@ -3882,7 +3872,7 @@ class TestLoopIR(TestCase):
             loopir.Store(out, i_r + 8192 * i_x, result, mask),
         ]
         prog.body = [loopir.Splat(float("nan"), [x], init, scan=True), lp]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         self.assertIn("step r0_", prog.text())
         # Step hoisted out of the loop
         step = lp.body.pop(4)
@@ -3967,32 +3957,25 @@ class TestLoopIR(TestCase):
             loopir.Op("indirect_indexing", (v,), {}, idx),
             loopir.Store(out, ind, v, None, "atomic_add"),
         ]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         prog.body.append(loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
         self.assertTrue(
-            any("read after" in p for p in loopir.verify(prog, parity=True)),
-            loopir.verify(prog, parity=True),
+            any("read after" in p for p in loopir.verify(prog)),
+            loopir.verify(prog),
         )
         prog.body.pop()
         prog.body.insert(0, loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
         self.assertTrue(
-            any(
-                "which the program loads" in p for p in loopir.verify(prog, parity=True)
-            )
+            any("which the program loads" in p for p in loopir.verify(prog))
         )
         prog.body.pop(0)
         prog.body.append(loopir.Store(out, sympy.Symbol("i_l0"), v, None, None))
         self.assertTrue(
-            any(
-                "stored again after a scatter" in p
-                for p in loopir.verify(prog, parity=True)
-            )
+            any("stored again after a scatter" in p for p in loopir.verify(prog))
         )
         prog.body.pop()
         prog.body[-1].mode = "atomic_max"
-        self.assertTrue(
-            any("mode atomic_max" in p for p in loopir.verify(prog, parity=True))
-        )
+        self.assertTrue(any("mode atomic_max" in p for p in loopir.verify(prog)))
         # an atomic add at an affine address, read back at that address behind
         # a fence: the memory holds the sum, so the read is a Load (the
         # lowering never serves it from its store cache) and verify flags it;
@@ -4005,11 +3988,11 @@ class TestLoopIR(TestCase):
             loopir.Load(out, i, None, 0.0, g, False),
         ]
         self.assertTrue(
-            any("read after" in p for p in loopir.verify(prog, parity=True)),
-            loopir.verify(prog, parity=True),
+            any("read after" in p for p in loopir.verify(prog)),
+            loopir.verify(prog),
         )
         prog.body[1].mode = None
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
 
     def test_verify_grid_rules(self):
         # Dim 4/4: what a dim is comes off the program. A Loop over a grid
@@ -4025,7 +4008,7 @@ class TestLoopIR(TestCase):
             loopir.Op("constant", (1.0, torch.float32), {}, v),
             loopir.Reduce("sum", v, [x], red),
         ]
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertIn("sum %2: grid dim x[64] has no chunk", problems)
         prog.body.append(loopir.Loop(x))
         self.assertIn("loop x[64]: a grid dim with no chunk", loopir.verify(prog))
@@ -4035,12 +4018,10 @@ class TestLoopIR(TestCase):
         ws = loopir.Param("buf0_partial", "workspace", torch.float32, [4, 8])
         prog.partials["buf0"] = loopir.Partial("buf0", ws, "sum", torch.float32)
         prog.body.append(loopir.Store(ws, sympy.Integer(0), red, None))
-        problems = loopir.verify(prog, parity=True)
+        problems = loopir.verify(prog)
         self.assertFalse(any("grid dim" in p for p in problems), problems)
         red.dims = (x, r)
-        self.assertIn(
-            "sum %2: result spans grid dim x[64]", loopir.verify(prog, parity=True)
-        )
+        self.assertIn("sum %2: result spans grid dim x[64]", loopir.verify(prog))
 
     def test_verify_loop_store_and_slot_rules(self):
         # Dim 5: no Loop over d inside a Loop over d; an unmasked Store across
@@ -4098,7 +4079,7 @@ class TestLoopIR(TestCase):
             loopir.Splat((0.0, 0.0, 0.0), [tile], acc),
             loopir.Reduce("welford_combine", acc, [tile], out),
         ]
-        self.assertEqual(loopir.verify(prog, parity=True), [])
+        self.assertEqual(loopir.verify(prog), [])
         line = "%4, %5, %6 = welford_combine(%1, %2, %3, tile axes [a2[256]])"
         self.assertIn(line, str(prog))
 

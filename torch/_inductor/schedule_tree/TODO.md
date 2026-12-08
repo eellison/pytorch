@@ -38,9 +38,11 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    Inductor's registers), G3a (one ops.masked spelling, where(pred, body,
    other), folded by one identity when the body is a load whose `other` is
    the masked `other`; the direct-load shortcut and its body-graph
-   inspection are gone).
-   Next: G2c-2 (values named from the IR), G3 remainder (op_cache,
-   need_dense, in_reduction emulation).
+   inspection are gone), G3-i (one record-time CSE scope per region chain;
+   the segment-scoped op_cache and verify's segment rule are gone). G2c-2
+   dropped (names stay TritonKernel's). Next: G3-ii need_dense, G3-iii the
+   in_reduction emulation, then a full milestone; G2_PLAN.md section 7
+   lists what remains after them.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to
@@ -130,3 +132,13 @@ Branches below are on github.com/eellison/pytorch; side branches start from
     carried mask (no extern), so it fuses with the router's softmax/grouping.
     Reference: /data/users/eellison/st-ideal/kernels/c9_grouped_topk.py. Not
     immediate.
+18. Inductor-side follow-up (from phase 3 G3-i, Dec 8): `dynamic_scale_rblock`
+    replaces a reduction config's largest R block at a hard register
+    threshold (n_regs > regs_per_SM / max_threads, 32 on H100) instead of
+    keeping both shapes as autotune candidates; at the edge it can keep the
+    slower one. Seen on the LM-loss backward kernel of DebertaV2 (dynamic):
+    the tree's kernel, two scalar reloads lighter than Inductor's, sits at
+    exactly 32 registers, keeps R0_BLOCK=2048 and runs 1.157x slower than
+    Inductor's halved 1024 block (29 registers); the same kernel static runs
+    0.953x. Any lighter Inductor kernel can land there too. No runtime change
+    in phase 3; raised with Elias.

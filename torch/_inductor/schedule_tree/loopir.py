@@ -744,17 +744,13 @@ def has_workspace_store(prog: Program) -> bool:
     )
 
 
-def verify(prog: Program, parity: bool = False) -> list[str]:
+def verify(prog: Program) -> list[str]:
     """The IR's rules as checks; returns the violations (empty when sound).
     Every use after its def along the region chain; Loop arities and carry
     dims equal across inits / iter args / yields; Reduce axes inside the
     value's dims; masks are i1; tail-guarded yields when the loop has a
     tail (a Mask of its dim in its body); a Mask of a loop dim inside that
-    loop; and, with `parity` (text parity, not soundness), the segment rule:
-    a region is cut into segments at each Loop, and an op made in
-    segment k is not used in segment k+1 (Inductor invalidates its CSE when
-    a loop closes), except loads (its outside_loop_vars), masks and values
-    computed from indices and constants alone (range-tree names). Masked:
+    loop. Masked:
     a value made in the body is used later only while its predicate is in
     force (the body, a body nested in it, a later body under the same
     predicate) or once it is the result of a Masked under that predicate; a
@@ -782,13 +778,10 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
     derived = index_derived(prog)
     stored_in: list[OrderedSet[str]] = []  # per open loop, the storages it stores
     escaped: OrderedSet[Value] = OrderedSet()  # made inside a loop that has ended
-    made: dict[Value, tuple[int, int]] = {}  # value -> (id(stmts), segment)
-    crossing: OrderedSet[Value] = OrderedSet()  # may be used in a later segment
+    made: OrderedSet[Value] = OrderedSet()  # defined so far
     load_of: dict[
         Value, Load
     ] = {}  # load value -> its statement (may sit outside its Masked)
-
-    segs: dict[int, int] = {}  # id(stmts) -> segment being walked
 
     pred_stack: list[Value | None] = [None]  # the ops.masked predicate in force
 
@@ -799,20 +792,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
             problems.append(f"{where}: {v} is used outside its masked scope")
         elif isinstance(v, Value) and v in escaped:
             # soundness: nothing made in a loop body outlives the loop but
-            # its yields (`crossing` is the segment rule's exemption, not
-            # this one's: a body load or the loop dim's mask is gone too)
+            # its yields (a body load or the loop dim's mask is gone too)
             problems.append(f"{where}: {v} is used after the loop that made it")
-        elif parity and isinstance(v, Value) and v in made and v not in crossing:
-            # text parity, not soundness: Inductor invalidates its CSE when a
-            # loop closes, so a value it would recompute in the next segment
-            # must be recorded again there (the lowering's segment-scoped
-            # CSE does that); a value defined before a loop is usable after
-            # it in any sound program
-            sid, k = made[v]
-            if sid in segs and segs[sid] != k:
-                problems.append(
-                    f"{where}: {v} made in segment {k} is used in segment {segs[sid]}"
-                )
 
     def same_read(b: Barrier, ld: Load) -> bool:
         return (
@@ -822,8 +803,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
         )
 
     def walk(stmts: list[Any], loops: list[Loop]) -> None:
-        sid = id(stmts)
-        segs[sid] = 0
         for pos, s in enumerate(stmts):
             if isinstance(s, Barrier):
                 # the fence ahead of a read-back: its own Load follows it, or
@@ -884,9 +863,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                                 problems.append(
                                     f"check_bounds: indirect {sym} used before {v}"
                                 )
-                vals = [a for a in s.args if isinstance(a, Value)]
-                if all(a in crossing for a in vals):
-                    crossing.add(s.out)  # computed from indices and constants
                 if s.name == "load_seed":
                     buf = s.args[0]
                     if isinstance(buf, Param) and buf.role != "in":
@@ -900,7 +876,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                             f"{s.name} {s.out}: offset {off} is not index-derived"
                         )
             elif isinstance(s, Mask):
-                crossing.add(s.out)
                 if s.dim in looped and not any(lp.dim is s.dim for lp in loops):
                     problems.append(f"mask {s.out}: loop dim {s.dim} outside its loop")
             elif isinstance(s, Load):
@@ -936,7 +911,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                             problems.append(
                                 f"load {s.out}: indirect {sym} used before {v}"
                             )
-                crossing.add(s.out)  # issued outside a loop it survives the loop
                 load_of.setdefault(s.out, s)
                 for m in lanes(s.mask, pred_stack[-1]):
                     check_use(m, f"load {s.buf}")
@@ -988,8 +962,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                             problems.append(
                                 f"store {s.buf.name}: no chunk slot {whole[0]} // {g.chunk}"
                             )
-                if not loops:
-                    crossing.add(s.value)  # TritonKernel.store's outside_loop_vars
                 check_use(s.value, f"store {s.buf}")
                 check_use(s.mask, f"store {s.buf}")
             elif isinstance(s, Splat):
@@ -1017,9 +989,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         )
                 if s.rtype == "any" and s.out.dtype not in (None, torch.bool):
                     problems.append(f"any {s.out}: dtype {s.out.dtype}")
-                # a reduction's result outlives every later loop
-                # (TritonKernel.reduction's outside_loop_vars)
-                crossing.update(values(s.out))
             elif isinstance(s, (Scan, Sort)):
                 what = f"scan {s.rtype}" if isinstance(s, Scan) else "sort"
                 outs = values(s.out)
@@ -1092,8 +1061,6 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 completed.update(stored_in.pop())
                 yields = OrderedSet(s.yields)
                 escaped.update(v for v in made if v not in before and v not in yields)
-                segs[sid] += 1
-                crossing.update(s.results)
                 for i, y in zip(s.iter_args, s.yields):
                     check_use(y, f"loop {s.dim} yield")
                     if i.dims and y.dims and i.dims != y.dims:
@@ -1103,9 +1070,7 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                         if f is None or f.mask is None:
                             problems.append(f"loop {s.dim}: {y} has no tail guard")
             defined.update(defs(s))
-            for v in defs(s):
-                made[v] = (sid, segs[sid])
-        del segs[sid]
+            made.update(defs(s))
 
     walk(prog.body, [])
     return problems

@@ -995,9 +995,9 @@ class TestParityClassifier(TestCase):
 
     def test_scalar_reload_after_loop_is_visible(self):
         # Inductor reloads a scalar input ahead of a second loop (the load
-        # line leaves its CSE at the loop close; the broadcast stays). The
-        # lowering keeps a scalar load per segment for the same reason, so
-        # a one-sided reload is a real difference, not a counted rule
+        # line leaves its CSE at the loop close; the broadcast stays); the
+        # tree loads it once. A one-sided reload is a real difference the
+        # test declares (merged_loads), not a counted rule
         twice = _kernel(
             "tmp0 = tl.load(in_ptr0 + (0))",
             "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):",
@@ -1374,7 +1374,7 @@ class TestScheduleTreeParity(TestCase):
             else:
                 self.assertEqual(x.float(), y.float(), rtol=1e-3, atol=1e-2)
         for prog in self._programs:
-            self.assertEqual(loopir.verify(prog, parity=True), [])
+            self.assertEqual(loopir.verify(prog), [])
         # a bug is never an acceptable fallback, whatever the fixture expects
         self.assertFalse(
             [s for s in shadow if fusion.kind_of(s[2]) == "internal"], shadow
@@ -1510,6 +1510,13 @@ class TestScheduleTreeParity(TestCase):
             if not any("inductor_meta" in l or "# ops" in l for l in m + p)
         ]
         dropped = sum(sum("tl.load(" in l for l in m) for m, _ in hunks)
+        # a scalar input reloaded ahead of a later loop is a textual
+        # duplicate, which the canonicalizer counts rather than lists
+        dup = re.compile(r"duplicate load text x(\d+)")
+        for m, p in hunks:
+            dm = [int(x.group(1)) for l in m if (x := dup.search(l))]
+            dp = [int(x.group(1)) for l in p if (x := dup.search(l))]
+            dropped += sum(dm) - sum(dp)
         self.assertEqual(dropped, n, msg)
         self.assertFalse(any("tl.load(" in l for _, p in hunks for l in p), msg)
         return n
@@ -1575,16 +1582,14 @@ class TestScheduleTreeParity(TestCase):
             (torch.randn(64, 8192, device=GPU_TYPE),),
             dynamic=dynamic,
         )
-        prog = next(p for p in self._programs if loopir.verify(p, parity=True) == [])
+        prog = next(p for p in self._programs if loopir.verify(p) == [])
         loop = next(s for s in prog.body if isinstance(s, loopir.Loop) and s.yields)
         y = loop.yields[0]
         self.assertNotIn(loop.dim, y.dims)
         # the tail rule is vacuous for a per-step carry because its yields do
         # not span the loop dim; a yield that did would need a masked fold
         y.dims = (*y.dims, loop.dim)
-        self.assertIn(
-            f"loop {loop.dim}: {y} has no tail guard", loopir.verify(prog, parity=True)
-        )
+        self.assertIn(f"loop {loop.dim}: {y} has no tail guard", loopir.verify(prog))
 
     @parametrize("name", list(_scalar_cases()))
     def test_scalar_accumulators_case(self, name):
@@ -2357,7 +2362,7 @@ class TestScheduleTreeParity(TestCase):
         # check_bounds(x0, ks0) in both LayerNorm nodes; TritonKernel hoists
         # the loop-invariant assert ahead of each node's reduction loop (two
         # asserts, its CSE invalidated by the loop), the tree records the Op
-        # ahead of the loop and writes it once: the rule respelled_assert
+        # once ahead of the first loop and writes it once: respelled_assert
         tok = torch.randn(4, 128, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         pos_table = torch.randn(130, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         w = torch.randn(2560, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -2383,7 +2388,7 @@ class TestScheduleTreeParity(TestCase):
             for s in prog.body:
                 if isinstance(s, loopir.Loop):
                     inside += checks(s.body)
-        self.assertEqual(len(hoisted), 2, "check_bounds ahead of each reduce loop")
+        self.assertEqual(len(hoisted), 1, "one check_bounds, ahead of the loops")
         self.assertEqual(inside, [], "a loop-invariant check left inside the loop")
 
     # Size arguments are named in record order (Emitter.name_sizes): three
@@ -2882,9 +2887,9 @@ class TestScheduleTreeParity(TestCase):
             grad = torch.where(valid[:, None], onehot.float() * (-g / n), 0.0)
             return grad - torch.exp(lsm) * grad.sum(-1, keepdim=True)
 
-        # Inductor reloads the two scalars (g, n) ahead of its second loop; so
-        # does the lowering (a scalar load is kept per segment)
-        self._parity(fn, (lsm, t, g))
+        # Inductor reloads the two scalars (g, n) ahead of its second loop (its
+        # CSE is invalidated at the loop close); the tree loads each once
+        self._parity(fn, (lsm, t, g), merged_loads=2)
         self._moved("size_default", "(r)")
 
     def test_epilogue_embedding_layernorm(self):
