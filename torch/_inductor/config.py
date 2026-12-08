@@ -2543,9 +2543,10 @@ class triton:
     )
     # Accumulate forwarding (schedule_tree.accumulate): buf = init;
     # scatter_add(buf, v); out = buf + h becomes out = init + h;
-    # scatter_add(out, v). It reassociates the sum (rounding, and special
-    # values where an update lands), so it is its own switch; off, the
-    # regions are only recorded.
+    # scatter_add(out, v). The updates are added into h one by one instead
+    # of being summed first, so with duplicate indices updates small against
+    # h can be lost entirely (special values differ too where an update
+    # lands); off, the regions are only recorded.
     schedule_tree_accumulate_forwarding: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ACCUMULATE_FORWARDING", "0") == "1"
     )

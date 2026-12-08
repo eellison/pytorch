@@ -15,9 +15,12 @@ output included, depends on the last scatter through the scheduler's ordinary
 mutation versions. The init is left without a reader and dead node elimination
 drops it. Each launch is one stock already knows how to emit.
 
-The rewrite reassociates: (init + sum(v)) + h becomes (init + h) + sum(v). The
-two differ in rounding, and in special values (an intermediate overflow, an
-infinite init), wherever an update lands; hence its own switch,
+The rewrite reassociates: (init + sum(v)) + h becomes (init + h) + sum(v), and
+the updates are added into h one by one. With duplicate indices, updates small
+against h can be lost entirely (100 updates of 1.0 onto 2**25 in float32 leave
+2**25); it is exact only for integer dtypes, or one scatter of unique indices
+into zeros. Special values (an intermediate overflow, an infinite init) differ
+too wherever an update lands. Hence its own switch,
 config.triton.schedule_tree_accumulate_forwarding, default off. Every
 scatter-accumulate region's disposition is recorded either way."""
 

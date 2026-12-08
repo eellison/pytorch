@@ -20455,6 +20455,35 @@ class TestAccumulateForwarding(TestCase):
         # rows no update lands on are exact in bf16 either way
         self.assertEqual(on_r[~hit], stock_r[~hit], rtol=0, atol=0)
 
+    @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_duplicate_updates_are_lost_when_forwarded(self, dtype):
+        # What the switch does today, not a wanted result: forwarded, each
+        # update is added into h on its own, and one of a quarter of h's unit
+        # in the last place rounds away. Eager and Inductor sum the 100 updates
+        # of row 0 in the zero buffer first. Nobody flips the default past this
+        base = 4 / torch.finfo(dtype).eps
+        h = torch.full((1000, 64), base, device=GPU_TYPE, dtype=dtype)
+        v = torch.ones(100, 64, device=GPU_TYPE, dtype=dtype)
+        i = torch.zeros(100, dtype=torch.int64, device=GPU_TYPE)
+
+        def fn(h, i, v):
+            return h + torch.zeros_like(h).index_put((i,), v, accumulate=True)
+
+        eager, exact = fn(h, i, v), fn(h.double(), i, v.double())
+        self.assertEqual(eager.double(), exact, rtol=0, atol=0)
+        self.assertEqual(eager[0], h[0] + 100, rtol=0, atol=0)
+        planner_off = {"triton.schedule_tree_fusion": False}
+        stock, _, _ = self._compile(fn, h, i, v, on=False, **planner_off)
+        off, _, (rec,) = self._compile(fn, h, i, v, on=False)
+        self.assertEqual((rec.decline, rec.forwarded), ("", False))
+        on, _, (rec,) = self._compile(fn, h, i, v, on=True)
+        self.assertEqual((rec.decline, rec.forwarded), ("", True))
+        for out in (stock, off):
+            self.assertEqual(out, eager, rtol=0, atol=0, exact_dtype=True)
+        # forwarded, all 100 are gone: the output is h, bit for bit
+        self.assertEqual(on, h, rtol=0, atol=0, exact_dtype=True)
+        self.assertNotEqual(on[0], eager[0], rtol=0, atol=99)
+
     def test_dynamic_shapes(self):
         def fn(h, i, v):
             return h + torch.zeros_like(h).index_put((i,), v, accumulate=True)
