@@ -2110,6 +2110,78 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(fused, [], [(r.nodes, r.why) for r in fused])
         self.assertTrue(any("-> inductor" in d for d in declines), declines)
 
+    @parametrize(
+        "arbiter,fused_ms,taken",
+        [
+            (False, 0.5, False),
+            (True, 0.5, True),
+            (True, 0.98, False),
+            (True, 1.5, False),
+        ],
+    )
+    def test_state_refusal_is_measured_under_the_arbiter(
+        self, arbiter, fused_ms, taken
+    ):
+        # measurement required, through the compile: a pair whose fused kernel
+        # only the state guard refuses (forced here). With the arbiter off the
+        # guard vetoes. With it on, at the gate "unsure" (the sure shortcut
+        # reachable), the fused text is timed against its sides and taken only
+        # when it wins beyond the noise; its guard_call row says which
+        x = torch.randn(4, 2**18, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        ref = fn(x)
+        state = "state (999 KB per program over the register file)"
+        timed = []
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            tree = any("schedule_tree" in l.src for l in launches)
+            timed.append(tree)
+            return (fused_ms if tree else 1.0), 0, False
+
+        path = os.path.join(tempfile.mkdtemp(), "arbiter.jsonl")
+        cfg = {
+            **self.ARBITER_ON,
+            "triton.schedule_tree_arbiter": arbiter,
+            "triton.schedule_tree_arbiter_gate": "unsure",
+            "triton.schedule_tree_arbiter_log": path,
+        }
+        fusion.shadow_log.clear()
+        with (
+            inductor_config.patch(cfg),
+            mock.patch.object(cost, "PROGRAM_FLOOR", False),
+            mock.patch.object(cost, "guards", lambda k, dev: [state]),
+            mock.patch.object(fusion, "_time_sequence", timer),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-2))
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertEqual(
+            bool(fused), taken, [(r.status, r.why) for r in fusion.shadow_log]
+        )
+        rows = []
+        if os.path.exists(path):
+            with open(path) as f:
+                rows = [r for r in map(json.loads, f) if r["kind"] == "guard_call"]
+        if not arbiter:
+            # the switch off: the guard vetoes, nothing is timed for it
+            self.assertEqual((rows, timed), ([], []))
+            return
+        measured = [r for r in rows if r["reason"] == "timed"]
+        self.assertEqual(len(measured), 1, [(r["name"], r["reason"]) for r in rows])
+        row = measured[0]
+        won = "fused" if fused_ms * (1 + fusion.ARBITER_NOISE) < 1 else "sides"
+        got = (row["guards"], row["measured_ratio"], row["winner"], row["applied"])
+        self.assertEqual(got, (["state"], fused_ms, won, "fused" if taken else "sides"))
+        times = (row["fused"]["time_ms"], row["sides"]["time_ms"])
+        self.assertEqual(times, (fused_ms, 1.0))
+        self.assertEqual({n["tree"] for n in row["sides"]["nodes"]}, {False})
+        # the call's other refused forms: never measured, never applied
+        rest = {(r["applied"], r.get("measured_ratio")) for r in rows if r is not row}
+        self.assertEqual(rest, {("sides", None)})
+
     @inductor_config.patch(ARBITER_ON)
     def test_arbiter_decides_the_lane_group(self):
         # T5's amax_sum (test_retile_lane_group_across_reduction): the digit
@@ -2592,21 +2664,34 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(pin["XBLOCK"], 1024, pin)
 
     def test_arbiter_prefilter_prunes_what_the_model_prices_out(self):
-        # DistilBert infer's 80x candidate (the held-out dry run): the model
-        # priced it at 1.9x the sides in bytes and failed the latency guard;
-        # it is not compiled. A profitable candidate, or one failing only the
-        # relative occupancy guard, goes to the measurement
+        # a candidate priced past 2x the sides in bytes, or failing the
+        # amplification guard, is not compiled. A profitable candidate, one
+        # failing only the relative occupancy guard, and one only the latency
+        # and state guards refuse (measurement required; DistilBert infer's
+        # 80x candidate priced 1.94x was pruned on latency before) go to the
+        # measurement inside the price bound; a latency or state refusal
+        # beside another guard's is pruned as before
         mb = 2**20
-        out = fusion.arbiter_prefilter(
-            cost.Decision(
-                -61098.6 * mb,
-                0.0,
-                ["latency (56362 MB of round trips over 3816 MB of bytes)"],
-                [],
-                125917 * mb,
+        latency = "latency (56362 MB of round trips over 3816 MB of bytes)"
+        state = "state (512 KB per program over the register file)"
+        occupancy = "occupancy (4 programs under a wave)"
+        amplification = "amplification (buf3 +900 MB)"
+
+        def priced(saved, failed, nbytes):
+            return fusion.arbiter_prefilter(
+                cost.Decision(saved * mb, 0.0, failed, [], nbytes * mb)
             )
+
+        for failed in ([latency], [state], [latency, state]):
+            self.assertIsNone(priced(-61098.6, failed, 125917))
+            self.assertIn("modeled 2.50x", priced(-120, failed, 200))
+        self.assertIn(
+            "modeled 1.94x the sides, fails latency",
+            priced(-61098.6, [occupancy, latency], 125917),
         )
-        self.assertIn("prefilter: modeled 1.94x the sides, fails latency", out)
+        self.assertIn(
+            f"fails {amplification}; state", priced(50, [amplification, state], 300)
+        )
         self.assertIsNone(
             fusion.arbiter_prefilter(cost.Decision(100 * mb, 10 * mb, [], [], 300 * mb))
         )
@@ -2921,6 +3006,149 @@ class TestScheduleTreeFusion(TestCase):
             )
             self.assertEqual(len(calls), 3)
             self.assertIn("model (sure): declined", why)
+
+    def test_guard_call_is_taken_only_on_a_winning_comparison(self):
+        # measurement required: a form only the latency and state guards refuse
+        # (Alternative.guard_call) is put to the arbiter even where the model
+        # is sure, and is taken only as the arbiter's choice; an inconclusive
+        # comparison, the sides winning, record mode and a call the model takes
+        # another form of all keep it out. One guard_call row per form each time
+        calls = []
+        verdict = [""]  # the fake arbiter's choice by name; "": inconclusive
+
+        def guarded(name, price, model="decline"):
+            facts = {
+                "guards": ["state"],
+                "price_ratio": price,
+                "unsure": ["state guard"],
+            }
+            launches = [fusion.Launch(name, [], [])]
+            payload = ("wrapper", name, None, name)
+            return fusion.Alternative(name, launches, -1.0, payload, model, {}, facts)
+
+        def plain(name, model):
+            launches = [fusion.Launch(name, [], [])]
+            return fusion.Alternative(
+                name, launches, -1.0, ("wrapper", name, None, name), model
+            )
+
+        def fake_arbitrate(
+            scheduler, alternatives, reason="", device=None, unsure=None, **kw
+        ):
+            names = [a.name for a in alternatives]
+            calls.append((names, list(unsure or [])))
+            st = fusion._arbiter_state()
+            if not verdict[0]:
+                st["disposition"] = "unstable"
+                return fusion.Arbitration(None, {}, {}, "arbiter: unstable")
+            st["disposition"] = "timed"
+            ms = dict.fromkeys(names, 1.0)
+            ms[verdict[0]] = 0.5
+            timings = {
+                n: fusion.Timing(t, instrument="graph_replay") for n, t in ms.items()
+            }
+            chosen = next(a for a in alternatives if a.name == verdict[0])
+            return fusion.Arbitration(
+                chosen, ms, {}, f"arbiter: -> {chosen.name}", timings
+            )
+
+        def run(alts, unsure=(), **cfg):
+            del calls[:]
+            sides = fusion.Alternative("inductor", [fusion.Launch("i", [], [])], 0.0)
+            with (
+                inductor_config.patch({f"triton.{k}": v for k, v in cfg.items()}),
+                mock.patch.object(
+                    fusion,
+                    "FUSION_ALTERNATIVES",
+                    lambda *a: ([sides, *alts], [], list(unsure)),
+                ),
+            ):
+                return fusion._arbitrated(
+                    None, [], [], {}, None, fusion.Sides(None, []), [], "t", [], device
+                )
+
+        def rows():
+            with open(path) as f:
+                recs = [json.loads(ln) for ln in f]
+            os.remove(path)  # each case reads its own rows
+            return [
+                (
+                    r["name"],
+                    r["reason"],
+                    r["applied"],
+                    r.get("winner"),
+                    r.get("measured_ratio"),
+                )
+                for r in recs
+                if r["kind"] == "guard_call"
+            ]
+
+        device = torch.device(GPU_TYPE, 0)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            cfg = {
+                "triton.schedule_tree_arbiter": True,
+                "triton.schedule_tree_arbiter_log": path,
+            }
+            with (
+                V.set_graph_handler(_FakeGraph()),
+                inductor_config.patch(cfg),
+                mock.patch.object(fusion, "arbitrate", fake_arbitrate),
+            ):
+                # the model sure, the comparison inconclusive: the sides
+                plan, why = run([guarded("g", 0.7)])
+                self.assertIsNone(plan)
+                self.assertIn("arbiter: unstable", why)
+                self.assertEqual(calls, [(["inductor", "g"], ["state guard"])])
+                self.assertEqual(rows(), [("g", "unstable", "sides", None, None)])
+                # the sides win the comparison: the sides
+                verdict[0] = "inductor"
+                plan, why = run([guarded("g", 0.7)])
+                self.assertIsNone(plan)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(rows(), [("g", "timed", "sides", "sides", 2.0)])
+                # the model's sure decline of another form stands unmeasured, and
+                # of two refused forms the cheaper is the one measured
+                plan, why = run(
+                    [plain("c1", "decline"), guarded("g", 0.9), guarded("h", 0.7)]
+                )
+                self.assertIsNone(plan)
+                self.assertEqual(calls, [(["inductor", "h"], ["state guard"])])
+                self.assertEqual(
+                    rows(),
+                    [
+                        ("g", "another form", "sides", None, None),
+                        ("h", "timed", "sides", "sides", 2.0),
+                    ],
+                )
+                # record mode: timed, never applied
+                verdict[0] = "g"
+                plan, why = run(
+                    [guarded("g", 0.7)], schedule_tree_arbiter_mode="record"
+                )
+                self.assertIsNone(plan)
+                self.assertIn("model: declined", why)
+                self.assertEqual(rows(), [("g", "timed", "sides", "fused", 0.5)])
+                # a refused form the supplier marked a take is still no model's
+                # take: sure or not, it is the sides without a winning comparison
+                verdict[0] = ""
+                for unsure in ([], ["bytes"]):
+                    plan, why = run([guarded("g", 0.7, "take")], unsure)
+                    self.assertIsNone(plan)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(rows(), [("g", "unstable", "sides", None, None)])
+                # the model takes another form: that form is the call's, by the
+                # gate as before, and the refused one is not measured
+                with self.assertRaises(AttributeError):  # the take reached the plan
+                    run([guarded("g", 0.7), plain("c2", "take")])
+                self.assertEqual(calls, [])
+                self.assertEqual(rows(), [("g", "another form", "sides", None, None)])
+                # the one way in: the arbiter chose it over the sides
+                verdict[0] = "g"
+                with self.assertRaises(AttributeError):  # the take reached the plan
+                    run([guarded("g", 0.7)])
+                self.assertEqual(calls, [(["inductor", "g"], ["state guard"])])
+                self.assertEqual(rows(), [("g", "timed", "fused", "fused", 0.5)])
 
     def test_sequence_renders_a_launchs_after_statements(self):
         # a Launch's after-statements (the wrapper's finalize of a split
@@ -10041,6 +10269,55 @@ class TestScheduleTreeFusion(TestCase):
             step_bytes=16384,
         )
         self.assertEqual(cost.unsure(base, amplified, dev), [])
+
+    def test_cost_unsure_names_a_measured_guard_refusal(self):
+        # measurement required: a decision only the latency and state guards
+        # refuse is never sure (cost.unsure names the guards, whatever the
+        # predicted ratio) and never the model's take; with another guard's
+        # refusal beside them it stays a hard decline, sure as before
+        ctx = mock.patch.object(cost, "_calibration", return_value=None)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb)
+
+        def kernel(programs=1056, amp=1.0, **kw):
+            fields = dict(numel=16 * mb, live=2, realized_tile=4096)
+            fields.update(realized_warps=16, step_bytes=16384)
+            fields.update(kw)
+            loads, stores = {"x": (32 * mb, 1.0)}, {"z": (32 * mb, amp)}
+            return cost.KernelCost("k", loads, stores, programs, **fields)
+
+        y = {"y": (32 * mb, 1.0)}
+        base = [
+            dataclasses.replace(kernel(), stores=y),
+            dataclasses.replace(kernel(), loads=y),
+        ]
+        spilling = dict(realized_tile=65536)  # 512 KB of state per program
+        starved = dict(realized_warps=1, step_bytes=64)
+        for fields, names in (
+            (spilling, ["state"]),
+            (starved, ["latency"]),
+            ({**spilling, **starved}, ["latency", "state"]),
+        ):
+            d = cost.fusion_decision(base, kernel(**fields), dev)
+            self.assertEqual([f.split(" ")[0] for f in d.failed], names)
+            self.assertEqual(cost.measurement_required(d), names)
+            self.assertFalse(d.profitable)
+            self.assertEqual(
+                cost.unsure(base, kernel(**fields), dev), [f"{n} guard" for n in names]
+            )
+        for fields, names in (
+            (dict(amp=4.0, **spilling), ["amplification", "state"]),
+            (dict(programs=64, **spilling), ["occupancy", "state"]),
+        ):
+            d = cost.fusion_decision(base, kernel(**fields), dev)
+            self.assertEqual([f.split(" ")[0] for f in d.failed], names)
+            self.assertEqual(cost.measurement_required(d), [])
+            self.assertFalse(d.profitable)
+        self.assertEqual(cost.unsure(base, kernel(amp=4.0, **spilling), dev), [])
+        clear = cost.fusion_decision(base, kernel(), dev)
+        self.assertEqual((clear.failed, cost.measurement_required(clear)), ([], []))
 
     def test_calibrated_band_gates_on_the_model_fingerprint(self):
         # the ledger's band (BAND_PROPOSAL.md): cost.unsure routes a decision

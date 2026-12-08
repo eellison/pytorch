@@ -2492,6 +2492,9 @@ class Alternative:
     # the candidate's plan in words, for a catastrophic dump: kernel tree,
     # dims, grid, moves, blocks
     describe: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # set when only the measured guards refuse it (`guard_call`): it is taken
+    # on a valid winning comparison and on nothing else
+    guard_call: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass
@@ -2591,6 +2594,8 @@ def _arbiter_state() -> dict[str, Any]:
             "passing": 0,
             "side_checked": 0,
             "side_mismatch": 0,
+            # the last decision record's disposition (a guard call's row reads it)
+            "disposition": None,
         }
         V.graph._schedule_tree_arbiter = st
     return st
@@ -2625,15 +2630,40 @@ def arbiter_prefilter(d: Decision) -> str | None:
     measurement decides): a candidate priced past ARBITER_PREFILTER of the
     sides in bytes, or failing a guard that names a wrong kernel
     (amplification, latency, state; occupancy is relative to the sides and
-    measurable), is not compiled. The reason, or None to keep it."""
+    measurable), is not compiled. A decision only the latency and state
+    guards refuse (cost.measurement_required) is kept inside the same price
+    bound: the measurement decides it. The reason, or None to keep it."""
     sides = d.bytes + d.saved
     modeled = (d.bytes + d.added) / sides if sides > 0 else float("inf")
     hard = [g for g in d.failed if g.startswith(("amplification", "latency", "state"))]
+    if cost.measurement_required(d):
+        hard = []
     if modeled > ARBITER_PREFILTER or hard:
         return f"prefilter: modeled {modeled:.2f}x the sides" + (
             f", fails {'; '.join(hard)}" if hard else ""
         )
     return None
+
+
+def guard_call(d: Decision) -> dict[str, Any] | None:
+    """The facts of a decision only the measured guards refuse
+    (cost.measurement_required), at this form's own price: the guards, every
+    guard's verdict (its text when it refuses), the price ratio (the candidate
+    over the sides, in bytes) and the predicted time ratio. None for any
+    other decision."""
+    need = cost.measurement_required(d)
+    if not need:
+        return None
+    sides = d.bytes + d.saved
+    verdicts = {
+        g: next((f for f in d.failed if f.startswith(g)), None) for g in cost.GUARDS
+    }
+    return {
+        "guards": need,
+        "verdicts": verdicts,
+        "price_ratio": (d.bytes + d.added) / sides if sides > 0 else float("inf"),
+        "predicted_ratio": d.ratio,
+    }
 
 
 def _sequence_key(
@@ -3888,6 +3918,7 @@ def _record_decision(
     tot["catastrophic"] += len(catastrophic)
     tot["budget"] += disposition == "budget"
     st["records"] += 1
+    st["disposition"] = disposition
     missed = None
     if (
         chosen is not None
@@ -4004,6 +4035,94 @@ def record_disposition(kind: str, name: str, why: str, **more: Any) -> None:
             **more,
         }
     )
+
+
+def record_guard_call(
+    region: list[str],
+    name: str,
+    form: str,
+    facts: dict[str, Any],
+    reason: str,
+    why: str,
+    applied: str = "sides",
+    **measured: Any,
+) -> None:
+    """One row per form of a fusion decision that only the measured guards
+    refuse (`guard_call`: the form's own price ratio, predicted time ratio
+    and guard verdicts), measured or not, so no outcome is survivor biased.
+    `reason` is "timed" for a comparison the arbiter made (`_guard_arms`),
+    else why there was none; `applied` is "fused" only after a valid winning
+    comparison ("other": another form of the call won it)."""
+    _arbiter_state()["records"] += 1
+    _write_record(
+        {
+            "kind": "guard_call",
+            "region": region,
+            "name": name,
+            "form": form,
+            **facts,
+            "reason": reason,
+            "why": why[:600],
+            "applied": applied,
+            **measured,
+        }
+    )
+
+
+def _guard_arms(
+    arb: Arbitration, fused: Alternative, default: Alternative, sides: Sides
+) -> tuple[str, dict[str, Any]]:
+    """A guard call put to the arbiter: the reason (the decision record's
+    disposition; a form the budget skipped, one that failed and one the
+    screen cut short are named, and are no comparison) and both arms: the
+    sequence's row key, its kernels' texts, its time and the kept config of
+    each kernel with its registers and spills (kept among the cells its tuner
+    timed, which the spill adjust can make fewer than the list declares: a
+    row compares kept configs, not lists); the sides also by node, since
+    a side may be a tree kernel taken earlier; the measured ratio (fused over
+    sides), the winner of the two at the arbiter's noise, and the arbiter's
+    choice among everything it timed (None: inconclusive, or record mode)."""
+    from ..codecache import code_hash
+
+    def arm(a: Alternative) -> dict[str, Any]:
+        t = arb.timings.get(a.name)
+        return {
+            "name": a.name,
+            "key": row_key(a.launches),
+            "texts": [code_hash(kernel_text(l.src)) for l in a.launches],
+            "time_ms": t.ms if t else None,
+            "kernels": t.kernels if t else [],
+        }
+
+    reason = _arbiter_state()["disposition"]
+    if reason is None:  # the arbiter returned ahead of its record
+        reason = "deterministic" if config.deterministic else "not recorded"
+    t, ratio, winner = arb.timings.get(fused.name), None, None
+    if reason in ("timed", "record-only"):
+        if t is None:
+            reason = "budget"
+        elif t.ms == float("inf"):
+            reason = f"failed: {t.failed}"[:200]
+        elif t.aborted:
+            reason = "aborted"
+        else:
+            ratio = t.ms / arb.timings[default.name].ms
+            winner = "fused" if ratio * (1 + ARBITER_NOISE) < 1 else "sides"
+    side = arm(default)
+    side["nodes"] = [
+        {
+            "names": [s.get_name() for s in n.get_nodes()],
+            "tree": isinstance(n, ScheduleTreeFusedNode),
+        }
+        for n in sides.nodes
+    ]
+    return reason, {
+        "fused": arm(fused),
+        "sides": side,
+        "measured_ratio": ratio,
+        "winner": winner,
+        "chosen": arb.chosen.name if arb.chosen is not None else None,
+    }
 
 
 def _write_record(rec: dict[str, Any], suffix: str = "") -> None:
@@ -4277,7 +4396,9 @@ def fusion_alternatives(
     payload is (form, cand, rz, plan), the verdict the model's own. Also
     the declines of the candidates that did not plan, and the terms the
     model is unsure of over the candidates offered (cost.unsure, the
-    mix-order agent's definition; [] when none, or on a tree without it)."""
+    mix-order agent's definition; [] when none, or on a tree without it).
+    A form only the measured guards refuse carries `guard_call` (its facts,
+    with its own unsure terms) and writes a guard-call row when it ends here."""
     alts = [Alternative("inductor", sides.launches(), 0.0, None)]
     whys: list[str] = []
     unsure: list[str] = []
@@ -4296,7 +4417,12 @@ def fusion_alternatives(
         not sympy.sympify(size).is_number for s in snodes for size in s.group[1]
     )
 
-    def offered(name: str, d: Decision) -> str | None:
+    def unmeasured(name: str, form: str, d: Decision, reason: str, why: str) -> None:
+        # a guard call that ends ahead of the arbiter keeps its row
+        if (facts := guard_call(d)) is not None:
+            record_guard_call(list(by), name, form, facts, reason, why)
+
+    def offered(name: str, form: str, d: Decision) -> str | None:
         """The model's verdict of an alternative priced `d`; None, recorded,
         when the arbiter is not offered it."""
         # the candidate dataset (record mode, record_all): no prefilter, every
@@ -4306,6 +4432,7 @@ def fusion_alternatives(
             _arbiter_state()["pruned"] += 1
             whys.append(f"{name}: {pruned}")
             record_disposition("pruned", name, pruned, decision=d.text)
+            unmeasured(name, form, d, "prefilter", pruned)
             return None
         if not d.profitable and symbolic and not record_all:
             # confirm-only on symbolic shapes: a hint-size measurement is
@@ -4314,12 +4441,19 @@ def fusion_alternatives(
             why = "declined by the model; confirm-only on symbolic shapes"
             whys.append(f"{name}: {why}")
             record_disposition("confirm-only", name, why, decision=d.text)
+            unmeasured(name, form, d, "confirm-only", why)
             return None
         return "take" if d.profitable else "decline"
 
-    def note_unsure(kc: KernelCost) -> None:
-        if unsure_fn is not None:
-            terms = unsure_fn(base, kc, dev, family=family)
+    def note_unsure(kc: KernelCost, facts: dict[str, Any] | None) -> None:
+        if unsure_fn is None:
+            return
+        terms = unsure_fn(base, kc, dev, family=family)
+        if facts is not None:
+            # a guard's refusal is its alternative's own requirement, not a
+            # doubt over the model's other verdicts
+            facts["unsure"] = terms
+        else:
             unsure.extend(t for t in terms if t not in unsure)
 
     for cand, realized_as, rz, predicted, (form, form_why) in scored:
@@ -4339,9 +4473,11 @@ def fusion_alternatives(
         # wrapper form's beside it
         node_kc = kc.node_form()
         node_d = cost.fusion_decision(base, node_kc, dev)
-        verdict = offered(f"{cand} node form", node_d) if form == "mo2" else None
+        node_name = f"{cand} node form"
+        verdict = offered(node_name, "node", node_d) if form == "mo2" else None
         if verdict is not None:
-            note_unsure(node_kc)
+            node_facts = guard_call(node_d)
+            note_unsure(node_kc, node_facts)
             plan, why, undo = _take_node_form(
                 scheduler, snodes, cand, rz, base, renames, pending, gate=False
             )
@@ -4368,12 +4504,13 @@ def fusion_alternatives(
                 finally:
                     undo()
                 if node_why is not None:
-                    whys.append(f"{cand} node form: {node_why}")
-                    record_disposition("excluded", f"{cand} node form", node_why)
+                    whys.append(f"{node_name}: {node_why}")
+                    record_disposition("excluded", node_name, node_why)
+                    unmeasured(node_name, "node", node_d, "excluded", node_why)
                 else:
                     alts.append(
                         Alternative(
-                            f"{cand} node form",
+                            node_name,
                             launches,
                             -node_d.net,
                             ("node", cand, rz, None),
@@ -4385,14 +4522,17 @@ def fusion_alternatives(
                                 moves=list(plan.kernel.moves),
                                 summary=node_summary,
                             ),
+                            node_facts,
                         )
                     )
             else:
                 whys.append(f"{cand}: {why}")
-        verdict = offered(str(cand), d)
+                unmeasured(node_name, "node", node_d, "does not plan", why)
+        verdict = offered(str(cand), "wrapper", d)
         if verdict is None:
             continue
-        note_unsure(kc)
+        facts = guard_call(d)
+        note_unsure(kc, facts)
         plan, why = plan_or_decline(
             scheduler,
             snodes,
@@ -4406,6 +4546,7 @@ def fusion_alternatives(
         )
         if plan is None:
             whys.append(f"{cand}: {why}")
+            unmeasured(str(cand), "wrapper", d, "does not plan", why)
             continue
         if form == "mo2":
             # the screen priced the node form: the wrapper alternative's own
@@ -4425,6 +4566,7 @@ def fusion_alternatives(
             why = str(e)
             whys.append(f"{cand}: {why}")
             record_disposition("excluded", str(cand), why)
+            unmeasured(str(cand), "wrapper", d, "excluded", why)
             continue
         alts.append(
             Alternative(
@@ -4441,6 +4583,7 @@ def fusion_alternatives(
                     moves=list(plan.kernel.moves),
                     summary=_plan_summary(plan, rz, kc) if record_all else None,
                 ),
+                facts,
             )
         )
     return alts, whys, unsure, family
@@ -4522,7 +4665,9 @@ def _arbitrated(
     kernels for the region, or its top few when it is unsure; the model only
     shortlisted, and every decision is recorded as its feedback.
     Inductor's kernels stand when the budget is spent, the decline naming
-    it, and when a side is no Triton kernel the arbiter can run."""
+    it, and when a side is no Triton kernel the arbiter can run. A form only
+    the measured guards refuse is taken on a valid winning comparison and on
+    nothing else (measurement required), each such form's outcome a row."""
     try:
         res = FUSION_ALTERNATIVES(
             scheduler, snodes, base, renames, pending, sides, scored, device
@@ -4536,7 +4681,27 @@ def _arbitrated(
         return None, Decline(
             f"estimate: {text}; {'; '.join(whys)}", kind_of(whys and whys[0])
         )
-    model = next((a for a in alts[1:] if a.verdict == "take"), None)
+    # measurement required: a call the model takes no form of, with a form only
+    # the measured guards refuse (Alternative.guard_call). Its cheapest such
+    # form is timed against the sides whatever the gate says; a guard call is
+    # never the model's to take, so only the arbiter's winner below takes one
+    guarded = [a for a in alts[1:] if a.guard_call is not None]
+    model = next(
+        (a for a in alts[1:] if a.verdict == "take" and a.guard_call is None), None
+    )
+    region = [s.get_name() for s in snodes]
+    required = None
+    if guarded and model is None:
+        required = min(guarded, key=lambda a: a.guard_call["price_ratio"])  # type: ignore[index]
+    if guarded and not _record_all():
+        alts = [a for a in alts if a.guard_call is None]
+        for a in guarded:
+            if a is not required:
+                other = model or required
+                why = f"{other.name} is the call's form"  # type: ignore[union-attr]
+                record_guard_call(
+                    region, a.name, a.payload[0], a.guard_call, "another form", why
+                )
     gate = config.triton.schedule_tree_arbiter_gate
     # the audit sample: a sure decision measured anyway (cost.audit_sample), the
     # ledger's labels where the model is confident; metadata beside the unsure
@@ -4547,12 +4712,13 @@ def _arbitrated(
         and config.triton.schedule_tree_arbiter_mode != "record"
         and cost.audit_sample(_sequence_key(alts[0].launches, device))
     )
-    if (
+    sure = (
         gate == "unsure"
         and not unsure
         and not audit
         and config.triton.schedule_tree_arbiter_mode != "record"
-    ):
+    )
+    if sure and len(alts) > 1:
         # the gate: a decision the model is sure of is the model's; the
         # arbiter measures only where cost.unsure names a flipping term
         record_disposition(
@@ -4561,6 +4727,7 @@ def _arbitrated(
             "the model is sure",
             verdicts={a.name: a.verdict for a in alts[1:]},
         )
+    if sure and required is None:
         if model is None:
             return None, Decline(
                 f"model (sure): declined; estimate: {text}; {'; '.join(whys)}", "policy"
@@ -4568,6 +4735,10 @@ def _arbitrated(
         chosen = model
         arb_why = f"model (sure): {model.name}"
     else:
+        if sure:
+            alts = alts[
+                :1
+            ]  # the model's sure declines stand; the required form is timed
         # one finalist unless the model is very unsure; then its top
         # schedule_tree_arbiter_unsure_finalists (parked at 1 until the
         # feedback shows hint-time shape decisions wrong)
@@ -4590,11 +4761,17 @@ def _arbitrated(
                     predicted=a.predicted,
                 )
             alts = alts[:keep]
+        if required is not None and required not in alts:
+            alts.append(required)
+            unsure = unsure + required.guard_call.get("unsure", [])  # type: ignore[union-attr]
         reason = (
             "fusion decision"
             + (f", unsure of {', '.join(unsure)}" if unsure else "")
             + (", audit sample" if audit else "")
         )
+        st = _arbiter_state()
+        st["disposition"] = None
+        t_arb = time.time()
         arb = arbitrate(
             scheduler,
             alts,
@@ -4603,9 +4780,27 @@ def _arbitrated(
             unsure,
             family=family,
             audit=audit,
-            region=[s.get_name() for s in snodes],
+            region=region,
         )
-        if config.triton.schedule_tree_arbiter_mode == "record":
+        record = config.triton.schedule_tree_arbiter_mode == "record"
+        taken = model if record else arb.chosen
+        for a in alts[1:]:
+            if a.guard_call is not None:
+                code, arms = _guard_arms(arb, a, alts[0], sides)
+                kept = taken is None or taken.payload is None
+                applied = "sides" if kept else "fused" if a is taken else "other"
+                arms["wall_s"] = round(time.time() - t_arb, 3)
+                record_guard_call(
+                    region,
+                    a.name,
+                    a.payload[0],
+                    a.guard_call,
+                    code,
+                    arb.why,
+                    applied,
+                    **arms,
+                )
+        if record:
             # record-only: timed and logged, the decision the model's own
             if model is None:
                 return None, Decline(

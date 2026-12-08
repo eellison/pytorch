@@ -97,6 +97,10 @@ CRITICAL_PATH = False
 PROGRAM_FLOOR = True
 # the guards, by name; a test lifts one to show what it alone declines
 GUARDS = ("amplification", "occupancy", "latency", "state")
+# the guards a measurement may overrule under the arbiter (measurement_required):
+# each stands for a fact of the compiled kernel that its timing shows (bytes in
+# flight, register pressure); with the arbiter off they veto like the others
+MEASURED_GUARDS = ("latency", "state")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -650,6 +654,15 @@ class Decision:
         )
 
 
+def measurement_required(d: Decision) -> list[str]:
+    """The guards refusing a decision that only MEASURED_GUARDS refuse: under
+    the arbiter it is timed against its sides, a valid winning comparison
+    takes it and anything else keeps the sides. [] when no guard refuses it
+    or another guard does too."""
+    names = [f.split(" ", 1)[0] for f in d.failed]
+    return names if names and all(n in MEASURED_GUARDS for n in names) else []
+
+
 def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
     """The candidate against the kernels it replaces (the sides as Inductor
     emits them and the split finalizes it absorbs)."""
@@ -770,9 +783,12 @@ def unsure(
     plan change, symbolic shapes, a candidate kind with no history. [] when
     the ratio is outside the band and nothing else is flagged, or when a
     hard guard declines on its own (an amplified stream or a spilling tile
-    is not a close call). The per-term breakdown is `unsure_terms`, for the
-    feedback record only."""
+    is not a close call). A decision only the measured guards refuse
+    (`measurement_required`) names them and nothing else: it is never sure.
+    The per-term breakdown is `unsure_terms`, for the feedback record only."""
     d = fusion_decision(base, cand, dev)
+    if need := measurement_required(d):
+        return [f"{g} guard" for g in need]
     if any(f.startswith(("amplification", "state")) for f in d.failed):
         return []
     out = []
@@ -2064,6 +2080,7 @@ __all__ = [
     "price",
     "price_cell",
     "latency_bytes",
+    "measurement_required",
     "resident_programs",
     "starvation",
     "reread_cost",
