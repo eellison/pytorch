@@ -153,6 +153,10 @@ class Plan:
     takes: str = ""
     # text_hash of the post-pass plan a codegen re-plan stands for (shadow)
     planned_text: str = ""
+    # ST_MULTI_TEXT, on a post-pass plan: the other forms of the same members
+    # that passed the decision and lowered to another text, best price first.
+    # Codegen offers each as the node's second text after the flipped form
+    runners_up: list[Plan] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -5233,28 +5237,12 @@ def fuse_candidates(
         more.update(text=str(why), members=names)
         record_disposition("dropped", str(cand), str(why), bases=len(base), **more)
 
-    for cand, realized_as, rz, _, (form, why) in scored:
-        priced = "node" if form == "mo2" else "wrapper"
-        rechunked = cand.chunk != realized_as.chunk
-        if rechunked:
-            rz, miss = realize_or_decline(scheduler, snodes, cand)
-            if rz is None:
-                whys.append(f"{cand}: {miss}")
-                drop(cand, priced, priced, "realize at the chunk", miss)
-                continue
+    def wrapper_form(
+        cand: Candidate, rz: Realized, form: str, rechunked: bool
+    ) -> tuple[Plan | None, str, Any]:
+        # a candidate the decision passed, in the wrapper form: its plan, or
+        # the step that dropped it and why
         estimate = text
-        if form == "mo2":
-            plan, why, _ = _take_node_form(
-                scheduler, snodes, cand, rz, base, renames, pending
-            )
-            if plan is not None:
-                plan.estimate = f"{text}; {plan.estimate}"
-                if recs:
-                    recs[id(realized_as)].take(plan)
-                return plan, ""
-        if why:
-            whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
-            drop(cand, priced, "node", "node form", why)
         if rechunked or form == "mo2":
             # the chunk was priced on another chunk's kernel, or at the node
             # form's price: the wrapper form realized at the chunk must
@@ -5264,9 +5252,7 @@ def fuse_candidates(
             d = cost.fusion_decision(base, kc, cost.device_constants(device))
             if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
                 at = "wrapper form" if form == "mo2" else "realized"
-                whys.append(f"{cand} {at}: {d.text}")
-                drop(cand, priced, "wrapper", f"{at} price", Decline(d.text, "policy"))
-                continue
+                return None, f"{at} price", Decline(d.text, "policy")
             estimate = f"{text}; wrapper form: {d.text}"
         plan, why = plan_or_decline(
             scheduler,
@@ -5280,20 +5266,59 @@ def fuse_candidates(
             window=True,
         )
         if plan is None:
-            whys.append(f"{cand}: {why}")
-            drop(cand, priced, "wrapper", "lowering", why)
-            continue
+            return None, "lowering", why
         d = _issue_decision(scheduler, base, cand, rz, plan, side_programs, device)
         if d is not None:
-            whys.append(f"{cand} lowered: {d.text}")
-            drop(cand, priced, "wrapper", "lowered price", Decline(d.text, "policy"))
+            return None, "lowered price", Decline(d.text, "policy")
+        plan.estimate = estimate
+        return plan, "", ""
+
+    for at_scored, (cand, realized_as, rz, _, (form, why)) in enumerate(scored):
+        priced = "node" if form == "mo2" else "wrapper"
+        rechunked = cand.chunk != realized_as.chunk
+        if rechunked:
+            rz, miss = realize_or_decline(scheduler, snodes, cand)
+            if rz is None:
+                whys.append(f"{cand}: {miss}")
+                drop(cand, priced, priced, "realize at the chunk", miss)
+                continue
+        if form == "mo2":
+            plan, why, _ = _take_node_form(
+                scheduler, snodes, cand, rz, base, renames, pending
+            )
+            if plan is not None:
+                plan.estimate = f"{text}; {plan.estimate}"
+                if recs:
+                    recs[id(realized_as)].take(plan)
+                return plan, ""
+        if why:
+            whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
+            drop(cand, priced, "node", "node form", why)
+        plan, step, why = wrapper_form(cand, rz, form, rechunked)
+        if plan is None:
+            at = "" if step == "lowering" else f" {step.removesuffix(' price')}"
+            whys.append(f"{cand}{at}: {why}")
+            drop(cand, priced, "wrapper", step, why)
             continue
         _register_census(scheduler, snodes, base, cand, rz, plan, device)
-        plan.estimate = estimate
         if recs:
             recs[id(realized_as)].take(plan)
         if whys:
             log.debug("schedule_tree: %s taken; declined: %s", cand, "; ".join(whys))
+        if os.environ.get("ST_MULTI_TEXT"):
+            # the forms the decision ranked behind the taken one, through the
+            # same steps; none of them recomputes a member's reads (the node
+            # form's re-split does, and a runner-up never enters it)
+            texts = [plan.src]
+            for c, priced_as, r, _, (f, _) in scored[at_scored + 1 :]:
+                moved = c.chunk != priced_as.chunk
+                at_chunk = realize_or_decline(scheduler, snodes, c)[0] if moved else r
+                if at_chunk is None:
+                    continue
+                other = wrapper_form(c, at_chunk, f, moved)[0]
+                if other is not None and other.src not in texts:
+                    texts.append(other.src)
+                    plan.runners_up.append(other)
         return plan, ""
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
@@ -6111,29 +6136,28 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     if isinstance(backend, CUDACombinedScheduling):
         backend = backend._triton_scheduling
     snodes = list(node.members)
-    chunked = node.plan.kernel.chunked_vars
-    if chunked is not None:
+    if node.plan.kernel.chunked_vars is not None:
         # the planner's codegen count: one per emitted mix-order kernel
         metrics.codegen_mix_order_reduction += 1
-    # realization is a pure function of the tree; recompute it on the current bodies
-    args = (
-        node.scheduler,
-        snodes,
-        node.plan.kernel.split,
-        _grid_reduced_vars(node.plan),
-        node.plan.renames,
-    )
-    kwargs: dict[str, Any] = dict(
-        codegen=True,
-        refined=node.plan.kernel.refined,
-        window=node.plan.window,
-        chunked=chunked,
-        held=node.plan.kernel.held,
-        frozen=node.plan.frozen,
-        partition=node.plan.partition,
-        x_kept=node.plan.kernel.x_kept,
-        atom_loop=node.plan.kernel.atom_loop,
-    )
+
+    def replan_of(of: Plan) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        # realization is a pure function of the tree; recompute it on the current bodies
+        k = of.kernel
+        args = (node.scheduler, snodes, k.split, _grid_reduced_vars(of), of.renames)
+        kwargs: dict[str, Any] = dict(
+            codegen=True,
+            refined=k.refined,
+            window=of.window,
+            chunked=k.chunked_vars,
+            held=k.held,
+            frozen=of.frozen,
+            partition=of.partition,
+            x_kept=k.x_kept,
+            atom_loop=k.atom_loop,
+        )
+        return args, kwargs
+
+    args, kwargs = replan_of(node.plan)
     ws_start = next(V.graph.workspace_id)
     V.graph.workspace_id = itertools.count(ws_start)
     plan, why = plan_kernel(*args, **kwargs)
@@ -6143,14 +6167,21 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     plan.interp_sides = list(node.plan.interp_sides)
     plan.forced_finalize = node.plan.forced_finalize
     if os.environ.get("ST_MULTI_TEXT"):
+        # one slot: the walked form, the flipped reduction form, then the forms
+        # that passed the decision behind the taken one; the first the contract
+        # accepts
         walk, said = _walk_form(plan), []
         forms: list[dict[str, Any]] = [{"flip_form": True}]
         if walk is not None:
             forms.insert(0, {"atom_loop": walk})
-        for form in forms:
-            replan = functools.partial(plan_or_decline, *args, **{**kwargs, **form})
+        heads = ["walked: " if "atom_loop" in f else "" for f in forms]
+        slot = [(h, args, {**kwargs, **f}) for h, f in zip(heads, forms)]
+        slot += [("runner-up: ", *replan_of(of)) for of in node.plan.runners_up]
+        if os.environ.get("ST_RUNNER_UP_TEXT") == "first":  # PROBE ONLY
+            slot = slot[len(forms) :] + slot[: len(forms)]
+        for head, form_args, form_kwargs in slot:
+            replan = functools.partial(plan_or_decline, *form_args, **form_kwargs)
             plan.other, why = _other_text(plan, ws_start, replan)
-            head = "walked: " if "atom_loop" in form else ""
             if plan.other is not None:
                 extents = {d.name: d.extent for d in plan.other.real.dims}
                 steps = plan.other.real.inductor.atom_steps.items()
@@ -6197,8 +6228,9 @@ def _other_text(
     plan: Plan, ws_start: int, replan: Callable[[], tuple[Plan | None, str]]
 ) -> tuple[Plan | None, str]:
     """ST_MULTI_TEXT (st-astra/DESIGN_multi_text.md): a fused node's second
-    text, `replan`'s (the codegen plan in its walked form, _walk_form, or with
-    the other reduction form), or why the node keeps one. The launch times the
+    text, `replan`'s (the codegen plan in its walked form, _walk_form, with
+    the other reduction form, or of another form that passed the decision,
+    `Plan.runners_up`), or why the node keeps one. The launch times the
     second against `plan`'s on the first call, so it is made only where a
     first call tunes and the wrapper is Python's, and only where it can take
     the first's place at the call: static sizes, the same workspaces
@@ -6284,6 +6316,15 @@ def _other_text(
             return None, "one text: the forms' arguments differ"
     if any(n not in names[1] and n not in alt["removed"] for n in names[0]):
         return None, "one text: the forms' arguments differ"
+    # the node keeps its place in the schedule whichever text launches: the
+    # same members, reading and writing the same buffers outside the node
+    scratch = own["removed"] | alt["removed"]
+    outside = [
+        OrderedSet([a[:2] for a in c["buffers"] if a[0] not in scratch]) for c in calls
+    ]
+    members = [[m.name for m in p.kernel.members] for p in (plan, other)]
+    if outside[0] != outside[1] or members[0] != members[1]:
+        return None, "one text: the forms' reads or writes outside the node differ"
     if alt["buffers"] != own["buffers"] or alt["numels"] != own["numels"]:
         tuples = ("".join(f"{x}, " for x in xs) for xs in (buffers, alt["numels"]))
         other.takes = "(({}), ({}))".format(*tuples)

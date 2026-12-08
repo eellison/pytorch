@@ -7039,6 +7039,79 @@ class TestScheduleTreeFusion(TestCase):
         (why,) = (r["dropped"] for r in dropped.record.values() if "dropped" in r)
         self.assertIn("No valid triton configs", why)
 
+    @parametrize("launched", ["first", "other"])
+    def test_multi_text_node_runner_up(self, launched):
+        # ST_MULTI_TEXT: the forms that passed the decision behind the taken
+        # one stay on the post-pass plan and are offered as the node's second
+        # text after the flipped form. The peeled fuse is taken here and the
+        # uncut fuse is the runner-up; the probe order puts it in the slot.
+        # The numerics hold whichever launches
+        from torch._inductor.schedule_tree import launch
+
+        B, H, S = 2, 4, 2048
+        scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+        define = r"(?:torch\._inductor\.schedule_tree\.launch\.alternate\(lambda: )?"
+        kernels = rf"(?m)^triton_\w+ = {define}async_compile\.triton\('(\w+)', '''([\s\S]*?)'''"
+
+        def fn(scores, sinks):
+            sink = sinks.reshape(1, H, 1, 1).expand(B, H, S, 1)
+            x = torch.cat([scores, sink], -1).float()
+            return torch.softmax(x, -1)[..., :-1].to(scores.dtype)
+
+        whys, runners_up, choices = [], [], []
+        codegen, choose = fusion.codegen_tree_node, launch.TextChoice._choose
+
+        def record(kind, name, why, **more):
+            if kind == "codegen":
+                whys.append(why)
+
+        def codegen_spy(node, backend):
+            runners_up.append(len(node.plan.runners_up))
+            return codegen(node, backend)
+
+        def choose_spy(self, args, kwargs):
+            choose(self, args, kwargs)
+            choices.append(self)
+            return {"first": 0, "other": 1}[launched]
+
+        def texts(env):
+            torch._dynamo.reset()
+            del whys[:], runners_up[:]
+            with mock.patch.dict(os.environ, env):
+                out, codes = run_and_get_code(
+                    torch.compile(fn, fullgraph=True), scores, sinks
+                )
+            found = re.findall(kernels, codes[0])
+            return out, [body.replace(sub, "NAME") for sub, body in found]
+
+        ref = fn(scores, sinks)
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "additive"}),
+            mock.patch.object(fusion, "record_disposition", record),
+            mock.patch.object(fusion, "codegen_tree_node", codegen_spy),
+            mock.patch.object(launch.TextChoice, "_choose", choose_spy),
+        ):
+            _, (own,) = texts({})
+            self.assertEqual((runners_up, whys), ([0], []))
+            with mock.patch.object(fusion, "PARTITION_PROPOSER", None):
+                _, (uncut,) = texts({})
+            self.assertNotEqual(own, uncut)
+            _, both = texts({"ST_MULTI_TEXT": "1"})
+            self.assertEqual((runners_up, whys), ([1], ["second text"]))
+            self.assertEqual(both[0], own)
+            self.assertNotIn(uncut, both)
+            env = {"ST_MULTI_TEXT": "check", "ST_RUNNER_UP_TEXT": "first"}
+            out, both = texts(env)
+        self.assertEqual((runners_up, whys), ([1], ["runner-up: second text"]))
+        self.assertEqual(both, [own, uncut])
+        self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
+        choice = choices[-1]
+        self.assertTrue(choice.check)
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        for text in choice.texts:
+            self.assertEqual(len(choice.record[text]["ms"]), 2)
+
     @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
     )
