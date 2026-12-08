@@ -362,6 +362,12 @@ def kernel(
     )
 
 
+# What the tuner's bench reads apart on one kernel at one config, twice in one
+# process (st-astra/TIMING_BASIS.md, same-process band: p95 on a B200 under
+# 200 us, p99 on an H100): a fraction of the timing and a floor in ms.
+SAME_PROCESS_BAND = (0.03, 1.0e-3)
+
+
 class TextChoice:
     """More than one text of one computation (st-astra/DESIGN_multi_text.md),
     launched under one name. `texts` are the kernels of the node's texts, the
@@ -371,9 +377,10 @@ class TextChoice:
     descent included where it is on), then times the
     texts' configs against each other with the tuner's own bench, first /
     other / other / first: another text replaces the first only when each of
-    its timings beats each of the first's, so an unresolved pair launches
-    what one text would. A text other than the first that does not build or
-    tune is dropped by name. `takes`: how a text after the first makes its
+    its timings beats each of the first's by more than SAME_PROCESS_BAND, so
+    an unresolved pair launches what one text would, in every process. A
+    text other than the first that does not build or tune is dropped by
+    name. `takes`: how a text after the first makes its
     arguments from the call's (the first text's): its buffers, each an index
     into the call's or an allocation of a buffer only it stores (one the
     first keeps in registers and no other kernel reads), then its numels;
@@ -497,6 +504,7 @@ class TextChoice:
             return 0
         worst = {id(t): max(self.record[t.kernel_hash]["ms"]) for t in tuned}
         bar = min(self.record[first.kernel_hash]["ms"])
+        bar -= max(SAME_PROCESS_BAND[0] * bar, SAME_PROCESS_BAND[1])
         faster = [t for t in tuned[1:] if worst[id(t)] < bar]
         chosen = min(faster, key=lambda t: worst[id(t)], default=first)
         self.choice, self.origin = chosen.kernel_hash, "tuner"

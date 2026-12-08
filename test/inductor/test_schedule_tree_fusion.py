@@ -18293,6 +18293,20 @@ class TestTextChoice(TestCase):
         self.assertEqual([c["XBLOCK"] for c in choice.record["a"]["cells"]], [64, 32])
         self.assertEqual(choice.record["b"]["n_spills"], 3)
 
+    @parametrize(
+        "first_ms,other_ms,chosen",
+        [(2.0, 1.95, "a"), (2.0, 1.9, "b"), (0.011, 0.0105, "a"), (0.011, 0.0095, "b")],
+    )
+    def test_other_text_must_clear_the_same_process_band(
+        self, first_ms, other_ms, chosen
+    ):
+        # 3% of the first's timing or 1 us, the larger: inside it two fresh
+        # processes would not agree on the text
+        a, b = _FakeText("a", [(64, 0, first_ms)]), _FakeText("b", [(64, 0, other_ms)])
+        choice = self._choice(a, b)
+        self.assertEqual(choice.run(1, stream=0), chosen)
+        self.assertEqual((choice.origin, choice.choice), ("tuner", chosen))
+
     def test_other_text_takes_its_own_arguments(self):
         # the second text's call: the first's buffers it reads or writes, a
         # buffer only it stores (allocated per call) and its own numels
