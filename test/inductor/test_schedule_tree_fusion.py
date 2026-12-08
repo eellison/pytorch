@@ -47,6 +47,7 @@ from torch._inductor.schedule_tree import (
     fallback,
     fusion,
     loopir,
+    peel,
     realization,
     split_tile,
     structure,
@@ -536,6 +537,62 @@ class TestScheduleTreeFusion(TestCase):
                 )
         self._close(out, ref, tol)
         return cfn
+
+    def _no_guards(self, fn, args, gate, on=None, sizes=(7, 3, 2, 3989), tol=None):
+        """Dim 0 of every arg with args[0]'s row count is symbolic. With `on`
+        patched in, `gate` (module, function name) is called, one compiled
+        graph serves `sizes` and the guard set is the tree-off compile's.
+        Control: an evaluate_expr planted in `gate` shows in the guard set.
+        Returns the codes of the compile with `on` and what `gate` returned."""
+        rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
+        mod, name = gate
+        real, calls, captured, orig = getattr(mod, name), [], [], GraphLowering.codegen
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            captured.append(
+                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
+            )
+            return res
+
+        def counted(*a, **kw):
+            calls.append(real(*a, **kw))
+            return calls[-1]
+
+        def guarded(*a, **kw):
+            sv = V.graph.sizevars
+            syms = [s for s in sv.shape_env.var_to_val if str(s).startswith("s")]
+            if syms:
+                sv.evaluate_expr(sympy.Ge(syms[0], 12345))
+            return real(*a, **kw)
+
+        def run(patch, sizes=()):
+            full = [a.clone() for a in args]
+            for a in full:
+                if len(a) == rows:
+                    torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.reset()
+            with inductor_config.patch(patch or {}):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, *full)
+                self._close(out, fn(*args), tol)
+                graphs = counters["stats"]["unique_graphs"]
+                for n in sizes:
+                    part = [a[:n].contiguous() if len(a) == rows else a for a in args]
+                    self._close(cfn(*part), fn(*part), tol)
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+            return codes
+
+        with mock.patch.object(GraphLowering, "codegen", codegen):
+            run({"triton.schedule_tree_fusion": False})
+            with mock.patch.object(mod, name, counted):
+                codes = run(on, sizes)
+            self.assertTrue(calls)
+            self.assertEqual(captured[0], captured[1])
+            with mock.patch.object(mod, name, guarded):
+                run(on)
+            self.assertNotEqual(captured[1], captured[2])
+        return codes, calls
 
     @contextlib.contextmanager
     def _cheap_eager_finalize(self):
@@ -7111,6 +7168,24 @@ class TestScheduleTreeFusion(TestCase):
         ref = fn(x.float())
         self.assertEqual(out, ref, rtol=1e-2, atol=0.25, exact_dtype=False)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    @unittest.mock.patch.dict(os.environ, {"ST_MULTI_TEXT": "1"})
+    def test_multi_text_dynamic_rows(self):
+        # a second text takes the first's place only at static sizes: under a
+        # symbolic batch the node keeps one text, and asking adds no guard
+        B, H, S = 6, 4, 2048
+        scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
+        sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(scores, sinks):
+            sink = sinks.reshape(1, H, 1, 1).expand(scores.shape[0], H, S, 1)
+            x = torch.cat([scores, sink], -1).float()
+            return torch.softmax(x, -1)[..., :-1].to(scores.dtype)
+
+        gate, tol = (fusion, "_other_text"), dict(rtol=2e-2, atol=2e-2)
+        _, texts = self._no_guards(fn, (scores, sinks), gate, sizes=(5, 3, 2), tol=tol)
+        self.assertEqual(OrderedSet(texts), {(None, "one text: dynamic sizes")})
+
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_runner_up(self, launched):
         # ST_MULTI_TEXT: the forms that passed the decision behind the taken
@@ -12182,6 +12257,33 @@ class TestScheduleTreeFusion(TestCase):
             )
             self.assertTrue(any(p != ptr and "1024*" in ix for p, ix in stores), stores)
 
+    def test_wide_side_pieces_dynamic_rows(self):
+        # the pad's cut is along the static row: symbolic rows fuse the same
+        # kernel through one graph with no guard added
+        def fn(x):
+            return F.pad(x, (16, 16), value=0.0), x.sum(dim=1)
+
+        x = torch.randn(1024, 1456, device=GPU_TYPE)
+        on = {"triton.schedule_tree_wide_side_pieces": True}
+        codes, wide = self._no_guards(fn, (x,), (peel, "_wide_sides"), on)
+        self.assertTrue(any(wide))
+        self.assertEqual(len(kernel_names(codes)), 1)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_rotated_frame_dynamic_rows(self):
+        # the roll is along the static row: the reader is placed in the
+        # rotated frame under symbolic rows with no guard added
+        def fn(x):
+            y = torch.sin(x)
+            return y, torch.roll(y, 3, 1) * 2
+
+        x = torch.randn(1024, 96, device=GPU_TYPE)
+        on, gate = {"triton.schedule_tree_rotated_frame": True}, structure.Member
+        codes, rots = self._no_guards(fn, (x,), (gate, "rotated_reads"), on)
+        self.assertTrue(any(rots))
+        self.assertEqual(len(kernel_names(codes)), 1)
+
     def test_wide_side_pieces_behind_the_switch(self):
         x = torch.randn(1024, 1456, device=GPU_TYPE)
         ints = torch.randint(0, 7, x.shape, device=GPU_TYPE, dtype=torch.int32)
@@ -13288,6 +13390,24 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(shifted), 2)
         self.assertNotIn(None, shifted)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_masked_read_interval_dynamic_rows(self):
+        # the masks' intervals are read off static columns: symbolic rows
+        # fuse the same kernel through one graph with no guard added
+        def fn(x, cos, sin):
+            k = (x - x.amax(-1, keepdim=True))[:, :64]
+            r = k * cos + rotate_half(k) * sin
+            return k, r, r.sum(-1)
+
+        x = torch.randint(-8, 8, (4096, 128), device=GPU_TYPE).float()
+        cos = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        sin = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        gate, exact = (peel, "guards"), dict(rtol=0, atol=0)
+        codes, scans = self._no_guards(fn, (x, cos, sin), gate, tol=exact)
+        self.assertTrue(any(scans))
+        self.assertEqual(len(kernel_names(codes)), 1)
+
     @parametrize("narrow_first", (True, False))
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
@@ -14154,6 +14274,19 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("under the margin", dropped[1]["text"])
         declined = [r for r in recs if r.get("disposition") == "declined"]
         self.assertIn("op0 + op1", [r["name"] for r in declined])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_starved_list_dynamic_rows(self):
+        # the reduce extent is the symbolic row count: the cells are listed
+        # off its hint, through one graph with no guard added
+        def f(x):
+            y = torch.sin(x)
+            return y, y.sum(0)
+
+        x = torch.randn(8192, 768, device=GPU_TYPE, dtype=torch.bfloat16)
+        gate, tol = (cost, "larger_rblocks"), dict(rtol=1e-2, atol=0.5)
+        _, cells = self._no_guards(f, (x,), gate, tol=tol)
+        self.assertTrue(any(cells))
 
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_starved_static_list_lists_larger_reduce_blocks(self):

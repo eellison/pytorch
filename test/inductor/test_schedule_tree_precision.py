@@ -19,6 +19,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
+from torch._inductor.graph import GraphLowering
 from torch._inductor.schedule_tree import fusion, policy, precision, replan
 from torch._inductor.scheduler import FusedMixOrderReductions, MixOrderReduction
 from torch._inductor.test_case import run_tests, TestCase
@@ -662,12 +663,14 @@ class TestInternalEdge(TestCase):
                     mock.patch.object(precision, "enabled", lambda: False)
                 )
             stack.enter_context(inductor_config.patch({**TREE, **cfg}))
-            out, codes = run_and_get_code(torch.compile(fn, dynamic=dynamic), *args)
+            cfn = torch.compile(fn, dynamic=dynamic)
+            out, codes = run_and_get_code(cfn, *args)
         refused = [
             (r["why"], r.get("at")) for r in recs if r.get("disposition") == "legality"
         ]
         shadow = [(r.status, r.nodes) for r in fusion.shadow_log]
         return types.SimpleNamespace(
+            fn=cfn,
             ref=ref,
             out=out,
             ref_src="\n".join(ref_codes),
@@ -845,7 +848,30 @@ class TestInternalEdge(TestCase):
 
     def test_dynamic_shapes(self):
         x, w = _terms(65536, 64, torch.bfloat16)
-        r = self._run(_col_sum, (x, w), SEAM, dynamic=True)
+        guards, codegen, feed = [], GraphLowering.codegen, precision.feed
+
+        def capture(self_, *a, **kw):
+            res = codegen(self_, *a, **kw)
+            guards.append(sorted(str(g.expr) for g in self_.sizevars.shape_env.guards))
+            return res
+
+        def guarded(scheduler, buf, reader):
+            sv = V.graph.sizevars
+            sv.evaluate_expr(sympy.Ge(next(iter(sv.shape_env.var_to_val)), 12345))
+            return feed(scheduler, buf, reader)
+
+        with mock.patch.object(GraphLowering, "codegen", capture):
+            r = self._run(_col_sum, (x, w), SEAM, dynamic=True)
+            # the rule adds no guard (planner off, then on) and one graph
+            # serves other sizes; a guard planted in the rule's read shows
+            graphs = counters["stats"]["unique_graphs"]
+            for M, C in ((4099, 64), (1000, 48)):
+                r.fn(*_terms(M, C, torch.bfloat16))
+            self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+            with mock.patch.object(precision, "feed", guarded):
+                self._run(_col_sum, (x, w), SEAM, dynamic=True)
+        self.assertEqual(guards[0], guards[1])
+        self.assertNotEqual(guards[1], guards[3])
         self.assertEqual(r.feeds, [("buf2", "op3", "forwarded")])
         why = _refusal("buf2", torch.bfloat16, "op3", "op2_op3")
         self.assertGreater(len(r.refused), 0)
