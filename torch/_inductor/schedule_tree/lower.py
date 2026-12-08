@@ -694,8 +694,9 @@ class _Recorder(DefaultHandler):
             slots = {v: ixs for v, (_, _, ixs) in zip(self.leaf.syms, self.leaf.vars)}
             own = (index, slots)
         index = self.canon(index)
-        if gathered(index, lw.prog):
-            own = None
+        rotated = bool(self.leaf.member.rotations)
+        if rotated or gathered(index, lw.prog):
+            own = None  # the member's vars are not its slots' plain sums
         name = self.leaf.member.renamed_reads.get(name, name)
         lw.prog.reads.setdefault(self.leaf.name, OrderedSet()).add((name, index))
         chain = self.region.chain()
@@ -799,6 +800,12 @@ class _Recorder(DefaultHandler):
                 # is TritonKernel's (the tl.load text its CSE then drops)
                 self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
             return out
+        if rotated:
+            # the frame forwards the producer's own element or nothing: no
+            # read map is stated in body coordinates
+            raise NotImplementedError(
+                f"schedule_tree: {self.leaf.name} reads {name} off its rotated frame"
+            )
         value, _, _ = defined
         # a replay's loads run under the predicate in force: its value serves
         # that predicate's lanes only
@@ -833,6 +840,8 @@ class _Recorder(DefaultHandler):
         if entry is None:
             return f"{self.leaf.name} reads {name} without a proven edge"
         m = entry[0]
+        if m.rotations or self.leaf.member.rotations:
+            return f"{m.name} or {self.leaf.name} is in a rotated frame"
         if m.is_reduction or m.body is None:
             return f"{m.name} is not a pointwise member with a body"
         if any(m.body.has_op(op) for op in RANDOM_OPS):
@@ -1962,7 +1971,7 @@ class Lowering:
                 sympy.Symbol(f"v{i}_{m.name}", integer=True, nonnegative=True)
                 for i in range(len(m.vars))
             ]
-            leaf.subs = dict(zip(leaf.syms, leaf.exprs()))
+            leaf.subs = m.body_values(leaf.syms, leaf.exprs())
             self.leaves[key] = leaf
         return self.leaves[key]
 

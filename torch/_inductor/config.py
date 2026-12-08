@@ -2556,6 +2556,14 @@ class triton:
     schedule_tree_wide_side_pieces: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_WIDE_SIDE_PIECES", "0") == "1"
     )
+    # A pointwise member that reads another member's buffer through a roll
+    # ((digits + shift) mod extent) is placed in the rotated frame, where
+    # that read is the producer's own element and its value is forwarded
+    # (schedule_tree.structure.Rotation). Off: the pair declines on the
+    # opaque index as before and a disposition record names it.
+    schedule_tree_rotated_frame: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ROTATED_FRAME", "0") == "1"
+    )
     # Record only: at a tree kernel's first launch, read the bytes a thread of
     # the launched binary keeps in flight (schedule_tree.inflight) into the
     # launch row; one nvdisasm process a kernel. Nothing in the planner reads

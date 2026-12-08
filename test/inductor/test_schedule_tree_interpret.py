@@ -42,6 +42,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import ModularIndexing
 
 
 def _value(prog, dtype, dims):
@@ -1002,8 +1003,7 @@ class _WideGraph:
         return ["padded", "sum_out"]
 
 
-@instantiate_parametrized_tests
-class TestWideSidePieces(TestCase):
+class _RealizedCase(TestCase):
     def setUp(self):
         super().setUp()
         from torch._inductor.schedule_tree import cost, lower, realization
@@ -1013,9 +1013,6 @@ class TestWideSidePieces(TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(
             mock.patch.dict(os.environ, ST_FORCE_FORM="", ST_ATOM_LOOP="")
-        )
-        self.stack.enter_context(
-            config.patch("triton.schedule_tree_wide_side_pieces", True)
         )
         device = types.SimpleNamespace(multi_processor_count=132)
         self.stack.enter_context(
@@ -1042,6 +1039,119 @@ class TestWideSidePieces(TestCase):
         )
         self.stack.enter_context(
             mock.patch.object(lower, "l2_cache_bytes", return_value=50 * 2**20)
+        )
+
+    def _realize(self, kernel):
+        from torch._inductor.schedule_tree import realization
+
+        self.assertIsNone(kernel.error)
+        real, why = realization.realize_inductor(
+            kernel, [m.snode for m in kernel.members], None, inductor_only=False
+        )
+        self.assertEqual(why, "")
+        self.assertIsNotNone(real)
+        return real
+
+    def _run_values(self, prog, blocks, buffers):
+        dims = prog.dims
+        values, coords, addresses = {}, {}, {}
+        for axis, dim in enumerate(dims):
+            shape = [1] * len(dims)
+            shape[axis] = blocks[dim.name]
+            coords[dim] = torch.arange(blocks[dim.name]).reshape(shape)
+
+        def index(expr):
+            if expr.is_Integer:
+                return int(expr)
+            if expr.is_Symbol:
+                ix = next(ix for ix in prog.indices if ix.sym == expr)
+                return (coords[ix.dim] // int(ix.divisor)) % int(ix.length)
+            if expr.is_Add:
+                return sum(index(arg) for arg in expr.args)
+            if expr.is_Mul:
+                return math.prod(index(arg) for arg in expr.args)
+            if isinstance(expr, ModularIndexing):
+                base, div, mod = (index(arg) for arg in expr.args)
+                return (base // div) % mod
+            self.fail(f"unsupported index {expr}")
+
+        def run(stmts):
+            for st in stmts:
+                if isinstance(st, Loop):
+                    carry = [values[v] for v in st.inits]
+                    base = coords[st.dim]
+                    for start in range(0, int(st.dim.extent), blocks[st.dim.name]):
+                        coords[st.dim] = base + start
+                        values.update(zip(st.iter_args, carry))
+                        run(st.body)
+                        carry = [values[v] for v in st.yields]
+                    values.update(zip(st.results, carry))
+                    coords[st.dim] = base
+                elif isinstance(st, Mask):
+                    values[st.out] = coords[st.dim] < int(st.dim.extent)
+                elif isinstance(st, Op):
+                    args = [values[a] if isinstance(a, Value) else a for a in st.args]
+                    if st.name == "constant":
+                        value = torch.tensor(args[0], dtype=st.out.dtype)
+                    elif st.name == "index_expr":
+                        value = torch.as_tensor(index(args[0]), dtype=st.out.dtype)
+                    elif st.name == "to_dtype":
+                        value = args[0].to(args[1])
+                    else:
+                        name = "logical_and" if st.name == "and_" else st.name
+                        value = getattr(torch, name)(*args)
+                    values[st.out] = value
+                elif isinstance(st, Splat):
+                    shape = [blocks[d.name] if d in st.dims else 1 for d in dims]
+                    values[st.out] = torch.full(shape, st.value, dtype=st.out.dtype)
+                elif isinstance(st, Fold):
+                    self.assertEqual(st.rtype, "sum")
+                    acc = values[st.acc]
+                    value = acc + values[st.value]
+                    values[st.out] = (
+                        value
+                        if st.mask is None
+                        else torch.where(values[st.mask], value, acc)
+                    )
+                elif isinstance(st, Reduce):
+                    self.assertEqual(st.rtype, "sum")
+                    axes = tuple(dims.index(d) for d in st.axes)
+                    values[st.out] = values[st.value].sum(axes, keepdim=True)
+                elif isinstance(st, (Load, Store)):
+                    addr = torch.as_tensor(index(st.index), dtype=torch.int64)
+                    mask = torch.tensor(True) if st.mask is None else values[st.mask]
+                    if isinstance(st, Store):
+                        addr, mask, value = torch.broadcast_tensors(
+                            addr, mask, values[st.value]
+                        )
+                    else:
+                        addr, mask = torch.broadcast_tensors(addr, mask)
+                    addresses.setdefault(st, []).extend(addr[mask].tolist())
+                    buf = buffers[st.buf.name].view(-1)
+                    if isinstance(st, Load):
+                        value = torch.full(addr.shape, st.other, dtype=st.out.dtype)
+                        value[mask] = buf[addr[mask]]
+                        values[st.out] = value
+                    else:
+                        buf[addr[mask]] = value[mask].to(buf.dtype)
+                else:
+                    self.fail(f"unsupported statement {st}")
+
+        (grid,) = prog.grid
+        self.assertEqual(blocks[grid.dim.name], 1)
+        base = coords[grid.dim]
+        for row in range(int(grid.dim.extent)):
+            coords[grid.dim] = base + row
+            run(prog.body)
+        return addresses
+
+
+@instantiate_parametrized_tests
+class TestWideSidePieces(_RealizedCase):
+    def setUp(self):
+        super().setUp()
+        self.stack.enter_context(
+            config.patch("triton.schedule_tree_wide_side_pieces", True)
         )
 
     def _kernel(self, dtype=torch.float32, fill=0.0, width=16, rows=64):
@@ -1101,17 +1211,6 @@ class TestWideSidePieces(TestCase):
             partition = {col: spec} if name == "pad" and spec is not None else None
             members.append(structure.Member.from_scheduler_node(node, partition))
         return structure.Kernel(members)
-
-    def _realize(self, kernel):
-        from torch._inductor.schedule_tree import realization
-
-        self.assertIsNone(kernel.error)
-        real, why = realization.realize_inductor(
-            kernel, [m.snode for m in kernel.members], None, inductor_only=False
-        )
-        self.assertEqual(why, "")
-        self.assertIsNotNone(real)
-        return real
 
     @parametrize("width", (15, 16))
     @parametrize("looped", (False, True))
@@ -1452,96 +1551,6 @@ class TestWideSidePieces(TestCase):
             "pad: partition: a side piece of extent > 1 [0:16, 16:1472, 1472:1488]",
         )
 
-    def _run_values(self, prog, blocks, buffers):
-        dims = prog.dims
-        values, coords, addresses = {}, {}, {}
-        for axis, dim in enumerate(dims):
-            shape = [1] * len(dims)
-            shape[axis] = blocks[dim.name]
-            coords[dim] = torch.arange(blocks[dim.name]).reshape(shape)
-
-        def index(expr):
-            if expr.is_Integer:
-                return int(expr)
-            if expr.is_Symbol:
-                ix = next(ix for ix in prog.indices if ix.sym == expr)
-                return (coords[ix.dim] // int(ix.divisor)) % int(ix.length)
-            if expr.is_Add:
-                return sum(index(arg) for arg in expr.args)
-            if expr.is_Mul:
-                return math.prod(index(arg) for arg in expr.args)
-            self.fail(f"unsupported index {expr}")
-
-        def run(stmts):
-            for st in stmts:
-                if isinstance(st, Loop):
-                    carry = [values[v] for v in st.inits]
-                    base = coords[st.dim]
-                    for start in range(0, int(st.dim.extent), blocks[st.dim.name]):
-                        coords[st.dim] = base + start
-                        values.update(zip(st.iter_args, carry))
-                        run(st.body)
-                        carry = [values[v] for v in st.yields]
-                    values.update(zip(st.results, carry))
-                    coords[st.dim] = base
-                elif isinstance(st, Mask):
-                    values[st.out] = coords[st.dim] < int(st.dim.extent)
-                elif isinstance(st, Op):
-                    args = [values[a] if isinstance(a, Value) else a for a in st.args]
-                    if st.name == "constant":
-                        value = torch.tensor(args[0], dtype=st.out.dtype)
-                    elif st.name == "index_expr":
-                        value = torch.as_tensor(index(args[0]), dtype=st.out.dtype)
-                    elif st.name == "to_dtype":
-                        value = args[0].to(args[1])
-                    else:
-                        name = "logical_and" if st.name == "and_" else st.name
-                        value = getattr(torch, name)(*args)
-                    values[st.out] = value
-                elif isinstance(st, Splat):
-                    shape = [blocks[d.name] if d in st.dims else 1 for d in dims]
-                    values[st.out] = torch.full(shape, st.value, dtype=st.out.dtype)
-                elif isinstance(st, Fold):
-                    self.assertEqual(st.rtype, "sum")
-                    acc = values[st.acc]
-                    value = acc + values[st.value]
-                    values[st.out] = (
-                        value
-                        if st.mask is None
-                        else torch.where(values[st.mask], value, acc)
-                    )
-                elif isinstance(st, Reduce):
-                    self.assertEqual(st.rtype, "sum")
-                    axes = tuple(dims.index(d) for d in st.axes)
-                    values[st.out] = values[st.value].sum(axes, keepdim=True)
-                elif isinstance(st, (Load, Store)):
-                    addr = torch.as_tensor(index(st.index), dtype=torch.int64)
-                    mask = torch.tensor(True) if st.mask is None else values[st.mask]
-                    if isinstance(st, Store):
-                        addr, mask, value = torch.broadcast_tensors(
-                            addr, mask, values[st.value]
-                        )
-                    else:
-                        addr, mask = torch.broadcast_tensors(addr, mask)
-                    addresses.setdefault(st, []).extend(addr[mask].tolist())
-                    buf = buffers[st.buf.name].view(-1)
-                    if isinstance(st, Load):
-                        value = torch.full(addr.shape, st.other, dtype=st.out.dtype)
-                        value[mask] = buf[addr[mask]]
-                        values[st.out] = value
-                    else:
-                        buf[addr[mask]] = value[mask].to(buf.dtype)
-                else:
-                    self.fail(f"unsupported statement {st}")
-
-        (grid,) = prog.grid
-        self.assertEqual(blocks[grid.dim.name], 1)
-        base = coords[grid.dim]
-        for row in range(int(grid.dim.extent)):
-            coords[grid.dim] = base + row
-            run(prog.body)
-        return addresses
-
     @parametrize(
         "dtype,fill",
         (
@@ -1610,6 +1619,134 @@ class TestWideSidePieces(TestCase):
         expected = torch.nn.functional.pad(x, (16, 16), value=fill)
         self.assertEqual(buffers["padded"], expected)
         self.assertEqual(buffers["sum_out"], x.sum(dim=1))
+
+
+class _RollGraph(_WideGraph):
+    def __init__(self, dtype, sizes):
+        from torch._inductor import ir
+
+        super().__init__(dtype, 0)
+        self.buffers = {}
+        for name, size in sizes.items():
+            ty = torch.int64 if name in ("s", "out") else dtype
+            stride = ir.FlexibleLayout.contiguous_strides(size)
+            layout = ir.FixedLayout(torch.device("cpu"), ty, size, stride)
+            self.buffers[name] = ir.Buffer(name=name, layout=layout)
+
+    def get_output_names(self):
+        return ["h", "out"]
+
+
+@instantiate_parametrized_tests
+class TestRotatedFrame(_RealizedCase):
+    N, A, B, C, K = 2, 2, 3, 8, 2
+
+    def _kernel(self, dtype):
+        from torch._inductor.loop_body import LoopBody
+        from torch._inductor.schedule_tree import structure
+
+        n, a, b, c, k = self.N, self.A, self.B, self.C, self.K
+        rows = a * b
+        sizes = {"x": [n, rows, c], "r": [n, rows, c], "h": [n, rows, c]}
+        sizes.update(s=[n, rows], out=[n, b, a, c])
+        self.stack.enter_context(V.set_graph_handler(_RollGraph(dtype, sizes)))
+        d0, d1, d2, d3 = sympy.symbols("d0:4", integer=True, nonnegative=True)
+
+        def add(index, reduction_index):
+            q, ch = index
+            value = V.ops.bitwise_xor(
+                V.ops.load("x", c * q + ch), V.ops.load("r", c * q + ch)
+            )
+            return V.ops.store("h", c * q + ch, value)
+
+        def total(index, reduction_index):
+            (q,), (ch,) = index, reduction_index
+            value = V.ops.to_dtype(V.ops.load("h", c * q + ch), torch.int64)
+            value = V.ops.reduction(torch.int64, torch.int64, "sum", value)
+            return V.ops.store_reduction("s", q, value)
+
+        # out[i, w, g] = (3 * h - s) rolled by -k over its rows, windowed
+        def rolled(index, reduction_index):
+            i, w, g, ch = index
+            row = rows * i + ModularIndexing(b * g + w + k, 1, rows)
+            value = V.ops.to_dtype(V.ops.load("h", c * row + ch), torch.int64)
+            value = V.ops.mul(value, V.ops.constant(3, torch.int64))
+            value = V.ops.sub(value, V.ops.load("s", row))
+            return V.ops.store("out", ((i * b + w) * a + g) * c + ch, value)
+
+        window = [(d0, n), (d1, b), (d2, a), (d3, c)]
+        bodies = (
+            ("add", add, [(d0, n * rows), (d1, c)], [], "h", None),
+            ("total", total, [(d0, n * rows)], [(d1, c)], "s", "sum"),
+            ("rolled", rolled, window, [], "out", None),
+        )
+        members = []
+        for name, fn, pw, rd, output, rtype in bodies:
+            ivars, rvars = [v for v, _ in pw], [v for v, _ in rd]
+            with config.patch(constant_and_index_propagation=False):
+                body = LoopBody(fn, (ivars, rvars), dict(pw + rd), ivars, rvars)
+            out = mock.Mock()
+            out.get_name.return_value = output
+            out.get_mutations.return_value = []
+            out.get_aliases.return_value = []
+            node = mock.Mock(
+                _body=body,
+                mutation_renames={},
+                scheduler=types.SimpleNamespace(),
+                read_writes=types.SimpleNamespace(reads=[]),
+            )
+            node.get_name.return_value = name
+            node.is_reduction.return_value = rtype is not None
+            node.is_split_scan.return_value = False
+            node.get_outputs.return_value = [out]
+            node.node.get_reduction_type.return_value = rtype
+            members.append(structure.Member.from_scheduler_node(node, None))
+        return structure.Kernel(members)
+
+    @parametrize("dtype", (torch.int32, torch.bool))
+    def test_values_and_touches(self, dtype):
+        from torch._inductor.schedule_tree import loopir, lower, realization
+
+        n, a, b, c, k = self.N, self.A, self.B, self.C, self.K
+        rows = a * b
+        off = self._kernel(dtype)
+        self.assertIn("rolled reads h through an opaque index", off.error)
+        # mock nodes carry no Inductor group: the tree's own realization
+        shape = mock.patch.object(
+            realization, "_inductor_shape", return_value=(None, "")
+        )
+        with config.patch("triton.schedule_tree_rotated_frame", True), shape:
+            kernel = self._kernel(dtype)
+            real = self._realize(kernel)
+            prog = lower.lower("rolled", kernel, real)
+        self.assertEqual(loopir.verify(prog), [])
+
+        def walk(stmts):
+            for st in stmts:
+                yield st
+                if isinstance(st, Loop):
+                    yield from walk(st.body)
+
+        stmts = list(walk(prog.body))
+        loads = [st for st in stmts if isinstance(st, Load)]
+        self.assertEqual(sorted(st.buf.name for st in loads), ["r", "x"])
+        stores = {st.buf.name: st for st in stmts if isinstance(st, Store)}
+        self.assertEqual(sorted(stores), ["h", "out", "s"])
+        x = (torch.arange(n * rows * c).reshape(n, rows, c) % 7).to(dtype)
+        r = (torch.arange(n * rows * c).reshape(n, rows, c) % 5 % 3).to(dtype)
+        buffers = {"x": x, "r": r, "h": torch.empty_like(x)}
+        buffers["s"] = torch.empty(n, rows, dtype=torch.int64)
+        buffers["out"] = torch.empty(n, b, a, c, dtype=torch.int64)
+        grid = [g.dim for g in prog.grid]
+        blocks = {d.name: 1 if d in grid else c for d in prog.dims}
+        touched = self._run_values(prog, blocks, buffers)
+        self.assertEqual(sorted(touched[stores["out"]]), list(range(n * rows * c)))
+        self.assertEqual(sorted(touched[stores["h"]]), list(range(n * rows * c)))
+        h = x ^ r
+        self.assertEqual(buffers["h"], h)
+        self.assertEqual(buffers["s"], h.sum(-1))
+        y = torch.roll(3 * h.to(torch.int64) - h.sum(-1, keepdim=True), -k, dims=1)
+        self.assertEqual(buffers["out"], y.view(n, a, b, c).permute(0, 2, 1, 3))
 
 
 if __name__ == "__main__":

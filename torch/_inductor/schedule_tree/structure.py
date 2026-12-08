@@ -29,6 +29,7 @@ from typing import Any, NamedTuple
 
 import sympy
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
@@ -743,6 +744,46 @@ def joined_body(body: LoopBody) -> LoopBody:
     return body if joined is _UNJOINED else joined
 
 
+@dataclasses.dataclass(frozen=True)
+class Rotation:
+    """A digit group of a member's vars read at (composite + shift) mod
+    extent (a roll): `term` is the read's own index node. A member that takes
+    the frame lets the group's vars stand for the digits of that rotated
+    composite, where the producer's element sits; the body's own var is then
+    a digit of the composite rotated back (Member.body_values)."""
+
+    term: sympy.Expr
+    vars: tuple[sympy.Symbol, ...]  # outer to inner
+    weights: tuple[int, ...]
+    extent: int
+    shift: int
+
+
+def _rotation(e: sympy.Expr, ranges: dict[sympy.Symbol, sympy.Expr]) -> Rotation | None:
+    base, div, mod = e.args
+    if div != 1 or not isinstance(mod, sympy.Integer):
+        return None
+    shift, rest = base.as_coeff_Add()
+    digits = []
+    for t in sympy.Add.make_args(rest):
+        w, v = t.as_coeff_Mul()
+        n = sympy.sympify(ranges.get(v))
+        if n is None or not n.is_Integer or not w.is_Integer:
+            return None
+        if n != 1:  # a range-1 digit is always 0: in no group
+            digits.append((int(w), v))
+    digits.sort(key=lambda d: -d[0])
+    place = 1
+    for w, v in reversed(digits):
+        if w != place:
+            return None
+        place *= int(ranges[v])
+    if not digits or place != mod or not shift.is_Integer or not 0 < shift < mod:
+        return None
+    vars_, weights = tuple(v for _, v in digits), tuple(w for w, _ in digits)
+    return Rotation(e, vars_, weights, int(mod), int(shift))
+
+
 class Member:
     """One scheduler node as the structure layer sees it."""
 
@@ -832,6 +873,10 @@ class Member:
             acc.piece = self._pieces_of.get((buf, index))
             self._writes.append(acc)
         self.accesses: list[Access] = list(self._writes)
+        # the frame taken by the last link(): the rotated groups of this
+        # member's reads of the candidate kernel's buffers, or why not
+        self.rotations: list[Rotation] = []
+        self.rotation_error: str | None = None
         self.inconsistent: OrderedSet[str] = OrderedSet()
         self.read_bufs = OrderedSet(b for b, _ in reads)
         self.write_bufs = OrderedSet(b for b, _ in writes)
@@ -874,19 +919,108 @@ class Member:
         view = (buf, tuple(sorted(places, key=str)))
         return Access(buf, index, ts, full, c, is_w, view, ranges=box)
 
-    def link(self, linking: OrderedSet[str]) -> None:
+    def rotated_reads(self, written: OrderedSet[str]) -> list[Rotation]:
+        """The rotated digit groups in this member's reads of `written`
+        buffers (those other members of a candidate kernel write)."""
+        out: list[Rotation] = []
+        for buf, index in self._reads:
+            if buf not in written or index is WHOLE or _gathered(index):
+                continue
+            for e in sympy.sympify(index).atoms(ModularIndexing):
+                rot = _rotation(e, self.ranges)
+                if rot is not None and rot not in out:
+                    out.append(rot)
+        return out
+
+    def _take_frame(self, written: OrderedSet[str]) -> None:
+        from .loopir import RANDOM_OPS
+
+        rots = self.rotated_reads(written)
+        if not rots:
+            return
+        why = None
+        grouped = [v for r in rots for v in r.vars]
+        if self.is_reduction:
+            why = "is not pointwise"
+        elif self.partition:
+            why = "is partitioned"
+        elif self.mutates or self.alias_of or self.read_alias or self.read_real:
+            why = "mutates or aliases"
+        elif self.scatters:
+            why = "scatters"
+        elif self.body is not None and any(
+            self.body.has_op(op) for op in (*RANDOM_OPS, "load_seed")
+        ):
+            why = "draws random numbers"
+        elif any(2 * r.extent > torch.iinfo(torch.int32).max for r in rots):
+            why = "rotates a group past the index width"
+        elif len(OrderedSet(grouped)) != len(grouped):
+            why = "has a var in two rotated groups"
+        if why is None:
+            self.rotations = rots
+        else:
+            self.rotation_error = f"rotation: {self.name} {why}"
+
+    def body_values(
+        self, keys: list[sympy.Symbol], frame: list[sympy.Expr]
+    ) -> dict[sympy.Expr, sympy.Expr]:
+        """What the body's var symbols `keys` (in var order) stand for given
+        the vars' frame values: those values, except under a rotation, where
+        a group var is its digit of the composite rotated back and the
+        rotated term itself (spelled in `keys`) is the frame composite."""
+        subs: dict[sympy.Expr, sympy.Expr] = dict(zip(keys, frame))
+        at = {v: i for i, v in enumerate(self.vars)}
+        for rot in self.rotations:
+            digits = list(zip(rot.weights, rot.vars))
+            comp = sum((w * frame[at[v]] for w, v in digits), sympy.S.Zero)
+            subs[rot.term.xreplace(dict(zip(self.vars, keys)))] = comp
+            back = comp + (rot.extent - rot.shift)
+            for w, v in digits:
+                subs[keys[at[v]]] = ModularIndexing(back, w, self.ranges[v])
+        return subs
+
+    def _in_frame(self, index: sympy.Expr) -> tuple[sympy.Expr, bool]:
+        """`index` over the frame's vars, and whether it uses a group var's
+        body value (outside a rotated term): no structure, emitted as
+        written."""
+        index = sympy.sympify(index)
+        blank = {r.term: sympy.S.Zero for r in self.rotations}
+        group = OrderedSet(v for r in self.rotations for v in r.vars)
+        off = bool(index.xreplace(blank).free_symbols & group)
+        return index.xreplace(self.body_values(self.vars, self.vars)), off
+
+    def link(
+        self, linking: OrderedSet[str], written: OrderedSet[str] | None = None
+    ) -> None:
         """Parse the reads of linking buffers (written in the kernel, or read
         by several members: the only reads that can tie this member's node
-        vars to another's); every other read is opaque by construction."""
+        vars to another's); every other read is opaque by construction.
+        `written`: the buffers the kernel's members write; a rotated read of
+        another member's (a roll of its rows) puts this member in the rotated
+        frame, where that read is plain (Rotation; behind
+        schedule_tree_rotated_frame)."""
+        self.rotations, self.rotation_error = [], None
+        others = OrderedSet(written or ()) - self.write_bufs
+        if config.triton.schedule_tree_rotated_frame:
+            self._take_frame(others)
         reads: list[Access] = []
         for buf, index in self._reads:
             acc = None
+            off = False
+            if self.rotations and index is not WHOLE:
+                index, off = self._in_frame(index)
+            if off and buf in others:
+                self.rotation_error = (
+                    f"rotation: {self.name} reads {buf} off its rotated frame"
+                )
             if index is WHOLE:
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
             elif _gathered(index):
                 # a gather is opaque by construction: terms() would fold the
                 # data-dependent term into the constant and parse the rest
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True, True)
+            elif off:
+                acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
             else:
                 try:
                     acc = self._parse(buf, index, False)
@@ -899,7 +1033,12 @@ class Member:
             if acc is None:
                 acc = Access(buf, index, [], [], sympy.S.Zero, False, (), True)
             reads.append(acc)
-        self.accesses = reads + self._writes
+        writes = list(self._writes)
+        for i, a in enumerate(writes if self.rotations else ()):
+            index, off = self._in_frame(a.index)
+            if off:
+                writes[i] = Access(a.buf, index, [], [], sympy.S.Zero, True, (), True)
+        self.accesses = reads + writes
         views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
         for a in self.accesses:
             if not a.opaque and a.ranges is None:
@@ -1134,6 +1273,20 @@ def _piece_offset_error(
                         f"{own or 'nowhere'}, the atom's piece is {spec or 'none'} "
                         f"(main piece starts at {offset})"
                     )
+    return None
+
+
+def _rotation_error(m: Member, members: list[Member]) -> str | None:
+    """A member in a rotated frame holds its group's digits whole (no bound
+    in a mask), and its store, restated in the frame, is an address no
+    member of the kernel reads."""
+    for v in (v for r in m.rotations for v in r.vars):
+        if v in m.bounded:
+            return f"rotation: {m.name}.{v} is bounded"
+    outputs = OrderedSet(m.storage(b) for b in m.write_bufs)
+    for c in members:
+        if c is not m and any(c.storage(b) in outputs for b in c.read_bufs):
+            return f"rotation: {c.name} reads the output of rotated {m.name}"
     return None
 
 
@@ -1803,7 +1956,7 @@ class Kernel:
             b for m in members for b in m.read_bufs if m.storage(b) in mutated
         )
         for m in members:
-            m.link(linking)
+            m.link(linking, written)
         self.sizes = unify(members, self.cmp, self.split)
         # every move names itself: "Inductor + moves" is read off this list,
         # and a kernel with no moves must be Inductor's text (census rule)
@@ -1895,6 +2048,9 @@ class Kernel:
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
+            self.error = self.error or m.rotation_error
+            if m.rotations:
+                self.error = self.error or _rotation_error(m, self.members)
         self.error = self.error or (
             _main_alignment_error(self.members, self.cmp)
             if wide

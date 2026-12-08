@@ -17250,6 +17250,92 @@ loop vars {'l0': 64, 'l1': 1456} grid ['l0']
         self.assertIsNotNone(err)
         self.assertIn("writes P 2 times", err)
 
+    def test_rotated_frame(self):
+        # a roll of another member's rows reads (a digit group's composite +
+        # shift) mod the group's span. Behind the switch the reader's group
+        # vars stand for the digits of that rotated composite, where the
+        # producer's element sits, and every other use of a group var is its
+        # digit of the composite rotated back
+        n, a, b, c, k = 2, 2, 3, 4, 1
+        p0, p1, p2, p3 = sympy.symbols("p0:4", integer=True, nonnegative=True)
+        rows, row = a * b, b * p1 + p2
+        rolled = ModularIndexing(row + k, 1, rows)
+        store = ((p0 * b + p2) * a + p1) * c + p3
+        flat = c * d0 + d1
+
+        def kernel(h, s, extra=(), rtype=None, tail=()):
+            pw, rd = [(p0, n), (p1, a), (p2, b)], [(p3, c)]
+            reads = [("buf0", c * (rows * p0 + h) + p3), ("buf1", rows * p0 + s)]
+            out = [("out", store if rtype is None else (p0 * b + p2) * a + p1)]
+            reader = (pw, rd) if rtype else (pw + rd, [])
+            return Kernel(
+                [
+                    _node(
+                        "op0",
+                        [(d0, n * rows), (d1, c)],
+                        [],
+                        [("x", flat)],
+                        [("buf0", flat)],
+                    ),
+                    _node(
+                        "op1",
+                        [(d0, n * rows)],
+                        [(d1, c)],
+                        [("buf0", flat)],
+                        [("buf1", d0)],
+                        "sum",
+                    ),
+                    _node("op2", *reader, [*reads, *extra], out, rtype),
+                    *tail,
+                ]
+            )
+
+        off = kernel(rolled, rolled)
+        self.assertIn("op2 reads buf0 through an opaque index", off.error)
+        self.assertEqual(off.members[2].rotations, [])
+        with inductor_config.patch("triton.schedule_tree_rotated_frame", True):
+            k_on = kernel(rolled, rolled, extra=[("w", row)])
+            self.assertIsNone(k_on.error)
+            m = k_on.members[2]
+            (rot,) = m.rotations
+            self.assertEqual(rot, structure.Rotation(rolled, (p1, p2), (b, 1), rows, k))
+            by_buf = {acc.buf: acc for acc in m.accesses}
+            self.assertEqual(
+                [by_buf[buf].opaque for buf in ("buf0", "buf1")], [False] * 2
+            )
+            self.assertEqual(by_buf["buf0"].index, c * (rows * p0 + row) + p3)
+            self.assertTrue(by_buf["w"].opaque and by_buf["out"].opaque)
+            body = m.body_values(m.vars, m.vars)
+            touched = []
+            for f1, f2 in itertools.product(range(a), range(b)):
+                at = {p1: f1, p2: f2}
+                back = (b * f1 + f2 - k) % rows
+                own = {p1: back // b, p2: back % b}
+                self.assertEqual({v: body[v].xreplace(at) for v in own}, own)
+                self.assertEqual(body[rolled].xreplace(at), rolled.xreplace(own))
+                self.assertEqual(by_buf["w"].index.xreplace(at), back)
+                for f0, f3 in itertools.product(range(n), range(c)):
+                    touched.append(by_buf["out"].index.xreplace({**at, p0: f0, p3: f3}))
+            self.assertEqual(sorted(touched), list(range(n * rows * c)))
+
+            wider = ModularIndexing(row + k, 1, 2 * rows)
+            shift = sympy.Symbol("s0", integer=True, nonnegative=True)
+            for part in (wider, ModularIndexing(row + shift, 1, rows)):
+                err = kernel(part, part).error
+                self.assertIn("op2 reads buf0 through an opaque index", err)
+            other = ModularIndexing(row + k + 1, 1, rows)
+            reader = _node("op3", [(d0, n * rows * c)], [], [("out", d0)], [("z", d0)])
+            for made, why in (
+                (kernel(rolled, row), "op2 reads buf1 off its rotated frame"),
+                (kernel(rolled, other), "op2 has a var in two rotated groups"),
+                (kernel(rolled, rolled, rtype="sum"), "op2 is not pointwise"),
+                (
+                    kernel(rolled, rolled, tail=[reader]),
+                    "op3 reads the output of rotated op2",
+                ),
+            ):
+                self.assertEqual(made.error, f"rotation: {why}")
+
 
 class TestWindow(TestCase):
     def test_combine_dtype(self):

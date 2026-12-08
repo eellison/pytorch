@@ -5135,6 +5135,12 @@ def fuse_candidates(
     for m in members:
         if m.bad:
             return None, Decline(f"{m.name}: {m.bad}")
+    if not config.triton.schedule_tree_rotated_frame:
+        written = OrderedSet(b for m in members for b in m.write_bufs)
+        rolled = [m.name for m in members if m.rotated_reads(written - m.write_bufs)]
+        if rolled:
+            why = f"rotated reads {rolled}: schedule_tree_rotated_frame is off"
+            record_disposition("skipped", "+".join(rolled), why)
     device = snodes[0].get_device()
     if device is None:
         raise AssertionError(f"{snodes[0].get_name()}: no device")

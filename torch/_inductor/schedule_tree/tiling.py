@@ -209,14 +209,15 @@ def normalized_read_writes(
     reads: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
     writes: dict[sympy.Expr, OrderedSet[str]] = defaultdict(OrderedSet)
     for m in members:
-        subs = {}
+        values = []
         for v in m.vars:
             if v not in m.var_splits:
                 return None
             e = _var_expr(m, v, group_var)
             if e is None:
                 return None
-            subs[v] = e
+            values.append(e)
+        subs = m.body_values(m.vars, values)
         if m.body is None:
             return None
         # extract_normalized_read_writes's own per-node block, with the
