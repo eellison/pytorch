@@ -1149,10 +1149,11 @@ class Emitter:
                 k.record_op_trace("store", (s.buf.name, index, v, s.mode), {})
 
     def entering(self, code: IndentedBuffer, v: Any, shape: Any = None) -> Any:
-        """A value entering a reduction is broadcast once to the dense tile (a
-        fold: to its accumulator's shape, the dense tile in an Inductor-shaped
-        kernel), as TritonKernel.reduction does before masking and reducing: a
-        constant or a sub-tile value would otherwise reduce to a single lane."""
+        """A value entering a reduction that is narrower than the tile it
+        reduces over (a constant, a row) is broadcast to it once, a fold's to
+        its accumulator's shape: it would otherwise reduce to a single lane. A
+        value already on the tile enters as it is (TritonKernel.reduction
+        broadcasts every one; Triton drops the no-op)."""
         k = self.k
         if v in self.entered:
             return v
@@ -1162,6 +1163,9 @@ class Emitter:
                 return v
             shape = k.dense_size_list()
         shape = tuple(shape)
+        if v.shape is not None and tuple(map(str, v.shape)) == tuple(map(str, shape)):
+            self.entered.add(v)
+            return v
         expr = f"tl.broadcast_to({v}, [{', '.join(map(str, shape))}])"
         out = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
         self.entered.add(out)
