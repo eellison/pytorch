@@ -8053,6 +8053,58 @@ class TestScheduleTreeFusion(TestCase):
         self.assertNotIn("group", [why for _, _, why in said], said)
         self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
+    def test_equal_group_pair_inductor_scored_zero_is_tried(self):
+        # torchao's mx_mm.backward (mx_linear.py at 6794ef5bb2af) casts the
+        # output gradient and its transposed copy to MX, to_mx in FLOOR mode.
+        # Inductor fuses each cast and refuses the pair on "no shared data":
+        # the two read the gradient in different orders, a memory score of 0,
+        # so its fusion never compared their loops. Both nodes' group is
+        # (524288, 32) and the post-pass skipped the pair as one Inductor had
+        # already seen
+        def to_mx(data_hp, block_size=32):
+            shape = data_hp.shape
+            data_hp = data_hp.reshape(*shape[:-1], shape[-1] // block_size, block_size)
+            max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1)
+            data_hp, max_abs = data_hp.to(torch.float32), max_abs.to(torch.float32)
+            pow2 = ((max_abs.view(torch.int32) >> 23) & 0b11111111) - 127
+            scale = torch.clamp(pow2 - 8, min=-127, max=128) + 127
+            scale = torch.where(torch.isnan(max_abs), 255, scale.to(torch.uint8))
+            scale_fp32 = (scale.to(torch.int32) << 23).view(torch.float32)
+            data_lp = data_hp / torch.clamp(scale_fp32, min=2**-126)
+            if not torch._dynamo.is_compiling():
+                data_lp = torch.clamp(data_lp, min=-448.0, max=448.0)
+            data_lp = data_lp.to(torch.float8_e4m3fn).reshape(shape)
+            return scale.view(torch.float8_e8m0fnu).squeeze(-1), data_lp
+
+        def fn(grad):
+            grad_r = grad.reshape(-1, grad.shape[-1])
+            return to_mx(grad_r), to_mx(grad_r.t().contiguous())
+
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = [t for pair in fn(x) for t in pair]
+        for tree, kernels in ((False, 2), (True, 1)):
+            torch._dynamo.reset()
+            with inductor_config.patch({"triton.schedule_tree_fusion": tree}):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self.assertEqual(len(kernel_names(codes)), kernels)
+            for o, r in zip([t for pair in out for t in pair], ref):
+                self.assertEqual(o.view(torch.uint8), r.view(torch.uint8))
+
+    def test_equal_group_unscored_pair_dynamic_rows(self):
+        # the two block amaxes read x in different orders: Inductor's memory
+        # score of the pair is 0 at any batch, off hints, through one graph
+        # with no guard added
+        def fn(x):
+            B, M, N = x.shape
+            rows = x.reshape(B, M, N // 32, 32).abs().amax(-1)
+            return rows, x.transpose(1, 2).reshape(B, N, M // 32, 32).abs().amax(-1)
+
+        x = torch.randn(64, 256, 256, device=GPU_TYPE)
+        gate = (Scheduler, "score_fusion_memory")
+        codes, scores = self._no_guards(fn, (x,), gate, sizes=(7, 3, 2, 48))
+        self.assertIn(0, scores)
+        self.assertEqual(len(kernel_names(codes)), 1)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sink_backward_unaligned_lane_segments_row_kernel(self):
         # GPT-OSS attention-sink softmax backward (the weird catalog's

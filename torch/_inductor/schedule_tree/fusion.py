@@ -5961,8 +5961,17 @@ def _fuse_post_pass(
                 # mix-order node as one iteration
                 stock = [n for n in (a, b) if isinstance(n, FusedMixOrderReductions)]
                 if a.group == b.group and not (take_all or apart or stock):
-                    note_pair(a, b, "group")
-                    continue
+                    # nor did its turn reach the loops of a pair that shares
+                    # only buffers both sides read and that its memory score
+                    # puts at 0: it ended on "no shared data". The score reads
+                    # hints; its mix-order arm is off, that arm guards
+                    fed = a.get_buffer_names() & b.used_buffer_names()
+                    fed = fed or b.get_buffer_names() & a.used_buffer_names()
+                    if fed or scheduler.score_fusion_memory(
+                        a, b, allow_mix_order_reduction=False
+                    ):
+                        note_pair(a, b, "group")
+                        continue
                 if a.get_device() != b.get_device():
                     note_pair(a, b, "device")
                     continue
