@@ -6118,12 +6118,13 @@ def _walk_form(plan: Plan) -> AtomLoop | None:
     None when it has none or is itself the walked form. Neither form wins
     everywhere, so the walked text is such a node's second text (the other
     reduction form's where the walk declines) and the launch times the two.
-    ST_WALK_TEXT=0 is the probe switch that leaves every node the other
-    reduction form."""
+    ST_WALK_TEXT is the probe switch: a bound in WALK_REACH's place (how a
+    sweep times the form past it), 0 for the other reduction form alone."""
     walked = plan.kernel.atom_loop is not None or plan.real.inductor.atom_steps
-    if walked or os.environ.get("ST_WALK_TEXT") == "0":
+    reach = int(os.environ.get("ST_WALK_TEXT", WALK_REACH))
+    if walked or reach == 0:
         return None
-    form, looped = AtomLoop(WALK_REACH), [d.name for d in plan.real.looped]
+    form, looped = AtomLoop(reach), [d.name for d in plan.real.looped]
     reduced = [d for d in plan.real.dims if d.name.startswith("r")]
     tiles = [d.extent for d in reduced if d.name not in looped]
     return form if any(form.walks(n) for n in tiles) else None

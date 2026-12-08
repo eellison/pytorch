@@ -6642,7 +6642,7 @@ class TestScheduleTreeFusion(TestCase):
         # "check" on clones too; ST_WALK_TEXT=0 leaves the other reduction
         # form as the second. Controls: a tile of 16 has no padded lane and 48
         # (walked by the probe) is above fusion.WALK_REACH, so neither node
-        # has a walked text
+        # has a walked text; ST_WALK_TEXT=48 moves the bound and 48 gets one
         from torch._inductor.schedule_tree import launch
 
         define = r"(?:torch\._inductor\.schedule_tree\.launch\.alternate\(lambda: )?"
@@ -6690,6 +6690,8 @@ class TestScheduleTreeFusion(TestCase):
             alone = texts({"ST_ATOM_LOOP": str(n)}, n=n)
             self.assertEqual(alone != texts({}, n=n), walkable, n)
             self.assertEqual(texts({}, "on", n), texts({"ST_WALK_TEXT": "0"}, "on", n))
+            past = texts({"ST_WALK_TEXT": "48"}, "on", n)
+            self.assertEqual(alone[0] in past[1:], walkable, n)
 
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("launched", ["timed", "first", "other"])
@@ -7650,9 +7652,11 @@ class TestScheduleTreeFusion(TestCase):
             r"tl\.load\(in_ptr0 \+ \(tl\.broadcast_to\(\w+, \[1, R0_BLOCK\]\)\), (.+?), eviction_policy",
             src,
         )
-        self.assertEqual(len(gathered), 1, src)
-        self.assertRegex(gathered[0], r"^(xmask & \w+|\w+ & xmask)$")
-        self.assertNotIn("r0_mask", gathered[0])
+        # one load a text: the padded one and, under ST_MULTI_TEXT, the walked
+        self.assertTrue(gathered, src)
+        for mask in gathered:
+            self.assertRegex(mask, r"^(xmask & \w+|\w+ & xmask)$")
+            self.assertNotIn("r0_mask", mask)
         self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
         self._close(out, fn(*args), dict(rtol=1e-4, atol=1e-3))
 
