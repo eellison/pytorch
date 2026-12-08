@@ -1004,17 +1004,21 @@ class TestAcceptancePathsOnDevice(TestCase):
         self.assertEqual(r.refused[-1], ("op0", MOCKED, "plan"))
 
     def test_an_alternate_text_keeps_the_first(self):
-        # the multi-text probe seam: the second text is refused, the node
-        # keeps the text that passed and the record says why
+        # the multi-text probe seam: every form the slot offers (the flipped
+        # form, then the runners-up) is refused, the node keeps the text that
+        # passed and the record says why of each
         torch.manual_seed(0)
         x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
         x = x.to(memory_format=torch.channels_last)
         args = (x, torch.randn(48, device=GPU_TYPE), torch.randn(48, device=GPU_TYPE))
         path = (fusion, "_other_text")
         r = self._path(_layer_norm, args, path, TWO_TEXTS, **TAKE_ALL)
-        self.assertEqual(r.returned, [(None, f"one text: {MOCKED}")])
-        self.assertEqual(r.refused, [("op0", MOCKED, "plan")])
-        self.assertIn(("op0", f"one text: {MOCKED}", None), r.codegen)
+        self.assertGreater(len(r.returned), 0)
+        self.assertEqual(set(r.returned), {(None, f"one text: {MOCKED}")})
+        self.assertEqual(r.refused, [("op0", MOCKED, "plan")] * len(r.returned))
+        heads = ["one text: "] + ["runner-up: "] * (len(r.returned) - 1)
+        why = "; ".join(head + MOCKED for head in heads)
+        self.assertIn(("op0", why, None), r.codegen)
         self.assertEqual([status for status, _, _ in r.shadow], ["tree_fused"])
         self.assertEqual(len(r.kernels), 1)
         self.assertEqual(r.out, r.ref)
