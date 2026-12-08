@@ -3721,7 +3721,7 @@ class TestLoopIR(TestCase):
             body=[
                 loopir.Mask(s2, m2),
                 loopir.Barrier(buf, 32 * i0 + i2 + 1, m2),
-                loopir.Load(buf, 32 * i0 + i2 + 1, m2, 0.0, ld, False),
+                loopir.Load(buf, 32 * i0 + i2 + 1, m2, 0.0, ld),
             ],
         )
         prog.body = [loopir.Op("constant", (1.0, torch.float32), {}, c), l1, l2]
@@ -3769,7 +3769,7 @@ class TestLoopIR(TestCase):
             t.dims, t.dtype = (x,), torch.float32
         p0.dims, p0.dtype = (x,), torch.bool
         i = sympy.Symbol("i_l0")
-        m = loopir.Masked(p0, [loopir.Load(inp, i, None, 0.0, ld, False)], ld)
+        m = loopir.Masked(p0, [loopir.Load(inp, i, None, 0.0, ld)], ld)
         prog.body = [
             loopir.Op("constant", (1.0, torch.float32), {}, c),
             loopir.Op("gt", (c, c), {}, p0),
@@ -3861,7 +3861,7 @@ class TestLoopIR(TestCase):
         lp = loopir.Loop(r, [acc], [init], [], [carry], [res])
         lp.body = [
             loopir.Mask(r, mask),
-            loopir.Load(inp, i_r + 8192 * i_x, mask, 0.0, ld, True),
+            loopir.Load(inp, i_r + 8192 * i_x, mask, 0.0, ld),
             loopir.Scan("sum", ld, r, partial),
             loopir.LastLane(partial, r, last),
             loopir.Step(r, first),
@@ -3958,13 +3958,13 @@ class TestLoopIR(TestCase):
             loopir.Store(out, ind, v, None, "atomic_add"),
         ]
         self.assertEqual(loopir.verify(prog), [])
-        prog.body.append(loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
+        prog.body.append(loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g))
         self.assertTrue(
             any("read after" in p for p in loopir.verify(prog)),
             loopir.verify(prog),
         )
         prog.body.pop()
-        prog.body.insert(0, loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g, False))
+        prog.body.insert(0, loopir.Load(out, sympy.Symbol("i_l0"), None, 0.0, g))
         self.assertTrue(
             any("which the program loads" in p for p in loopir.verify(prog))
         )

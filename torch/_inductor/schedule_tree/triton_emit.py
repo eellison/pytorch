@@ -48,7 +48,6 @@ from ..runtime.runtime_utils import next_power_of_2
 from ..utils import IndentedBuffer, prefix_is_reduction, ScopedDict, triton_type
 from ..virtualized import V
 from .loopir import (
-    active_dims,
     Barrier,
     defs,
     Dim,
@@ -665,8 +664,7 @@ class Emitter:
         k = self.k
         for st in walk(stmts):
             if isinstance(st, Load):
-                with self.active(d.name for d in active_dims(self.p, st.in_reduction)):
-                    k.codegen_indexing(k.prepare_indexing(self.address(st)))
+                k.codegen_indexing(k.prepare_indexing(self.address(st)))
             elif isinstance(st, Store) and st.buf.role != "workspace" and k.parity:
                 with self.active(self.store_prefixes(st, None)):
                     k.codegen_indexing(k.prepare_indexing(self.address(st)))
@@ -925,10 +923,7 @@ class Emitter:
         dtype = V.graph.get_dtype(name)
         index = self.address(s)
         mask = None if s.mask is None else self.val[s.mask]
-        # as TritonKernel: outside nodes see only the grid trees; loads of the
-        # reduction (hoisted ones included) see every tree
-        with self.active(d.name for d in active_dims(self.p, s.in_reduction)):
-            self._load(code, s, ptr, name, dtype, index, mask)
+        self._load(code, s, ptr, name, dtype, index, mask)
 
     def _load(self, code, s, ptr, name, dtype, index, mask) -> None:
         k = self.k
@@ -979,16 +974,16 @@ class Emitter:
             # as TritonKernel.load: a constant index loads a scalar, broadcast below
             line, shape = f"tl.load({ptr} + ({index}))", ()
         else:
-            if k.is_broadcasted(address) or not coalesced:
+            # broadcast: the address spans fewer than the kernel's trees,
+            # wherever the load sits (TritonKernel judges it against the
+            # node's active trees, so a loop-invariant load of a reduction is
+            # broadcast and an epilogue's is not: the same value, two hints)
+            with self.active(d.name for d in self.p.dims):
+                broadcast = k.is_broadcasted(address)
+            if broadcast or not coalesced:
                 ep = ", eviction_policy='evict_last'"
-            elif (
-                s.in_reduction
-                and k.inside_reduction
-                and (
-                    k.persistent_reduction
-                    or k.range_trees[-1].is_loop
-                    or k.loop_prefixes
-                )
+            elif k.inside_reduction and (
+                k.persistent_reduction or k.range_trees[-1].is_loop or k.loop_prefixes
             ):
                 again = id(s) in self.loaded_later and (rindex or is_gathered)
                 ep = f", eviction_policy='{'evict_last' if again else 'evict_first'}'"
@@ -1044,20 +1039,10 @@ class Emitter:
         k.record_op_trace("load", (name, index), {}, v)  # as CSEProxy.load
 
     def store_prefixes(self, s: Store, spans: OrderedSet[Dim] | None) -> list[str]:
-        """The trees a store's address is spelled over. As TritonKernel: a
-        store inside the reduction sees every tree (an address that does not
-        span them all is broadcast, dense_indexing), a store outside it and a
-        reduction's own store the grid trees; a generalized kernel's store the
-        dims its value spans (`spans`, None before the value is known: every
-        active dim)."""
+        """The trees a store's address is spelled over: the dims its value
+        spans (`spans`, None before the value is known: every active dim), so
+        the pointer is as dense as the value and no denser."""
         k = self.k
-        if k.parity:
-            grid_only = s.reduction or not s.in_reduction
-            return [
-                d.name
-                for d in self.p.dims
-                if (d in self.p.grid_dims or not grid_only) and d.name in k.active
-            ]
         return [
             d.name
             for d in self.p.dims

@@ -145,7 +145,6 @@ class Load:  # masked-off lanes do not access memory and read `other`
     mask: Value | None
     other: Any
     out: Value
-    in_reduction: bool = True  # issued inside a reduction's iteration space
     loc: int = -1  # record position (Program.tick); the first out's id by default
 
     def __post_init__(self) -> None:
@@ -160,10 +159,6 @@ class Store:
     value: Value
     mask: Value | None
     mode: Any = None
-    reduction: bool = False  # a reduction node's own store (ops.store_reduction)
-    # issued inside a reduction's iteration space: the store's address sees
-    # every range tree (TritonKernel.inside_reduction), else the grid trees
-    in_reduction: bool = True
     loc: int = -1  # record position (Program.tick), set by the lowering
 
 
@@ -685,12 +680,6 @@ def reads(s: Any) -> tuple[Value, ...]:
     return ()
 
 
-def active_dims(prog: Program, all_trees: bool) -> list[Dim]:
-    """TritonKernel's active range trees for a statement: every tree inside
-    the reduction, the grid trees for an outside node (disable_reduction)."""
-    return [d for d in prog.dims if all_trees or d in prog.grid_dims]
-
-
 def gathered(expr: Any, prog: Program) -> bool:
     """The address reads a data-dependent (indirect) symbol."""
     return any(x in prog.indirect for x in expr.free_symbols)
@@ -1190,7 +1179,6 @@ __all__ = [
     "Program",
     "RType",
     "Reduce",
-    "active_dims",
     "gathered",
     "Scan",
     "Sort",

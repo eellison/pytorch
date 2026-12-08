@@ -1205,7 +1205,12 @@ _MERGED_LOADS = {"bn_bwd_epilogue": 1}
 # a read spelled with a dead `x // 128` term is broadcast over x, evict_last;
 # softmax_bwd_tiled_grid: `(x + 512*y) % 8` spelled over a composite is unit
 # stride in y on the program address, evict_first)
-_EVICTION_BY_IR = {"two_spellings", "tiling_overwrite", "softmax_bwd_tiled_grid"}
+_EVICTION_BY_IR = {
+    "two_spellings",
+    "tiling_overwrite",
+    "softmax_bwd_tiled_grid",
+    "red_plus_pw_outside",
+}
 # fixtures with ops.masked bodies Inductor spells through its shortcut (the
 # load carries `other`); the tree's one spelling adds a tl.where per body
 _MASKED_WHERE: dict[str, int] = {}
@@ -2385,8 +2390,9 @@ class TestScheduleTreeParity(TestCase):
         # LOOP_CLOSE_CSE.md's keep direction: `m * c` is a store's value
         # outside the reduction (TritonKernel.store's outside_loop_vars), so
         # Inductor keeps its CSE entry across the second loop and the last
-        # node's `m * c + v` hits it; the lowering re-records the mul per
-        # segment and the Emitter's text CSE must hit too (one mul line)
+        # node's `m * c + v` hits it: one mul line. The epilogue's load of c
+        # takes the hint rule (evict_last: broadcast against the kernel's
+        # trees), where Inductor's outside node writes none
         def fn(x, c):
             m = x.mean(-1, keepdim=True)
             y1 = m * c
@@ -2395,7 +2401,7 @@ class TestScheduleTreeParity(TestCase):
 
         x = torch.randn(512, 2048, device=GPU_TYPE)
         c = torch.randn(512, 1, device=GPU_TYPE)
-        self._parity(fn, (x, c))
+        self._parity(fn, (x, c), eviction_by_ir=True)
 
     def test_gather_bounds_check_hoisted(self):
         # Blenderbot's position embedding under a symbolic row count: the row
