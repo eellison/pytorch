@@ -38,6 +38,8 @@ from . import adjust, inflight
 log = logging.getLogger(__name__)
 
 INFLIGHT_KEY = "schedule_tree_inflight_read"
+# inductor_meta: the launch list compiles in stages (TreeAutotuner._compile_held)
+STAGED_KEY = "schedule_tree_staged"
 
 KINDS = {
     "pointwise": th.HeuristicType.POINTWISE,
@@ -61,6 +63,20 @@ def reading(launcher: Any) -> tuple[int, int] | None:
     if launcher.n_regs is None or launcher.n_spills is None:
         return None
     return launcher.n_regs, launcher.n_spills
+
+
+def staged(src: str) -> str:
+    """The kernel text with STAGED_KEY set in its inductor_meta."""
+    marker = "inductor_meta={"
+    if marker not in src:
+        raise ValueError("no inductor_meta in the kernel text")
+    return src.replace(marker, f"inductor_meta={{{STAGED_KEY!r}: True, ", 1)
+
+
+def _warps_above(config: Any, listed: Sequence[Any]) -> list[Any]:
+    """The entries of `listed` at `config`'s blocks and more warps."""
+    same = (c for c in listed if c.kwargs == config.kwargs)
+    return [c for c in same if c.num_warps > config.num_warps]
 
 
 def launched_binary(tuner: TreeAutotuner) -> bytes | None:
@@ -174,6 +190,16 @@ class TreeAutotuner(th.CachingAutotuner):
             self.configs, cache, info = cached
             self.autotune_cache_info = info
             self.save_cache_hook = cache and cache.save
+        # a staged list: the entries under an earlier entry of their blocks at
+        # more warps are held back from the first compile (_compile_held)
+        self.order: list[Any] = list(self.configs)
+        self.held: list[Any] = []
+        self.unbuilt: list[dict[str, Any]] = []  # held entries never compiled
+        if meta.get(STAGED_KEY) and not reemit:
+            order = self.order
+            held = [i for i, c in enumerate(order) if _warps_above(c, order[:i])]
+            self.held = [order[i] for i in held]
+            self.configs = [c for i, c in enumerate(order) if i not in held]
 
     def _dynamic_scale_rblock(self) -> None:
         """The runtime's post-compile step, under precompile's lock: the spill
@@ -183,6 +209,8 @@ class TreeAutotuner(th.CachingAutotuner):
         planner formed the tuner times the declared list."""
         if self.reemit:
             super()._dynamic_scale_rblock()
+        if self.held:
+            self._compile_held()
         if self.adjust_rows is None and self._spill_adjustable():
             self.adjust_rows = self._spill_adjust()
             if self.adjust_rows:
@@ -271,6 +299,38 @@ class TreeAutotuner(th.CachingAutotuner):
         log.debug("tree spill adjust %s: %s", self.fn.__name__, rows)
         return rows
 
+    def _compile_held(self) -> None:
+        """The held entries of a staged list, in list order. Fewer warps hold
+        more of the same blocks in each thread, so the compiled registers and
+        spills do not fall down a column of warps: an entry compiles only
+        when the entry over it (its blocks at the next more warps) compiled
+        at or under the tuner's spill line with registers under adjust.FAR
+        of the entry's own ceiling. Past either it would compile over the
+        line, where the tuner times nothing; it and the entries under it are
+        not compiled (`unbuilt`). An entry over one without a reading
+        compiles, as it does unstaged."""
+        held, self.held = self.held, []
+        props, meta = self.device_props, self.inductor_meta
+        line = meta.get("spill_threshold", adjust.SPILL_LINE)
+        sm, warp = props.regs_per_multiprocessor or 65536, props.warp_size or 32
+        at = {id(c): i for i, c in enumerate(self.order)}
+        for cfg in held:
+            above = _warps_above(cfg, self.order[: at[id(cfg)]])
+            over = min(above, key=lambda c: c.num_warps)
+            made = next((x for x in self.launchers if x.config is over), None)
+            got = made and reading(made)
+            room = adjust.FAR * adjust.ceiling(cfg.num_warps, sm, warp)
+            if made is None or (got and (got[1] > line or got[0] >= room)):
+                self.unbuilt.append(entry_of(cfg))
+            else:
+                self._compile_config(cfg)
+        last = len(self.order)
+        self.launchers.sort(key=lambda x: at.get(id(x.config), last))
+        self.compile_results.sort(key=lambda r: at.get(id(r.config), last))
+        log.debug(
+            "tree staged list %s: not compiled %s", self.fn.__name__, self.unbuilt
+        )
+
     def _cell(self, launcher: Any, move: str = "entry") -> adjust.Cell:
         got, props = reading(launcher), self.device_props
         per_sm, warp_size = props.regs_per_multiprocessor, props.warp_size
@@ -285,6 +345,11 @@ class TreeAutotuner(th.CachingAutotuner):
         cfg = copy.deepcopy(base)
         cfg.kwargs = {k: v for k, v in entry.items() if k not in CONFIG_ATTRS}
         cfg.num_warps, cfg.num_stages = entry["num_warps"], entry["num_stages"]
+        return self._compile_config(cfg)
+
+    def _compile_config(self, cfg: Any) -> Any:
+        """The launcher of `cfg` compiled beside the listed ones; None when
+        it does not compile or load."""
         self._ensure_kernel_loaded()
         try:
             result = self._precompile_config(cfg)

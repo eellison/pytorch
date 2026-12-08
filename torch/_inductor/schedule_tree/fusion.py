@@ -6872,8 +6872,10 @@ def _define_text_choice(
     args, larger = plan.emitter.k.args, WorkspaceArg.maximum
     if not wrapper.imports.contains(f"import {launch.__name__}"):
         wrapper.imports.writeline(f"import {launch.__name__}")
-    known = other.src in wrapper.src_to_kernel
-    name = backend.define_kernel(other.src, snodes, other.emitter.k)
+    # a second text's list compiles in stages (launch.TreeAutotuner._compile_held)
+    src = launch.staged(other.src)
+    known = src in wrapper.src_to_kernel
+    name = backend.define_kernel(src, snodes, other.emitter.k)
     other.emitter.k.kernel_name = name
     if not known:
         # a text only a TextChoice names: where its definition does not
@@ -6883,7 +6885,7 @@ def _define_text_choice(
             raise AssertionError(f"schedule_tree: {name} is not the last definition")
         define = line.kernel_body.strip()
         line.kernel_body = f"{launch.__name__}.alternate(lambda: {define})\n"
-    fallback.note_tree_kernel(name, other.src, [s.get_name() for s in snodes])
+    fallback.note_tree_kernel(name, src, [s.get_name() for s in snodes])
     check = os.environ.get("ST_MULTI_TEXT") == "check"
     cls = f"{launch.__name__}.{launch.TextChoice.__name__}"
     takes = other.takes or None

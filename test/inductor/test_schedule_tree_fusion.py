@@ -6963,19 +6963,20 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(launch.TextChoice, "_choose", spy),
             mock.patch.object(fusion, "record_disposition", record),
         ):
-            self.assertEqual(texts({}, "check"), [padded, walked])
+            self.assertEqual(texts({}, "check"), [padded, launch.staged(walked)])
         (why,) = [why for kind, why in said if kind == "codegen"]
         self.assertRegex(why, r"^walked: \w+ 12 by 4: second text$")
         (choice,) = choices
         self.assertEqual(choice.origin, "tuner")
         self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        walked = launch.staged(walked)
         self.assertNotIn(walked, texts({"ST_WALK_TEXT": "0"}, "on"))
         for n, walkable in ((16, False), (48, True)):
             alone = texts({"ST_ATOM_LOOP": str(n)}, n=n)
             self.assertEqual(alone != texts({}, n=n), walkable, n)
             self.assertEqual(texts({}, "on", n), texts({"ST_WALK_TEXT": "0"}, "on", n))
             past = texts({"ST_WALK_TEXT": "48"}, "on", n)
-            self.assertEqual(alone[0] in past[1:], walkable, n)
+            self.assertEqual(launch.staged(alone[0]) in past[1:], walkable, n)
 
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("launched", ["timed", "first", "other"])
@@ -7019,7 +7020,7 @@ class TestScheduleTreeFusion(TestCase):
             self.assertNotEqual(own, flipped)
             with mock.patch.object(launch.TextChoice, "_choose", spy):
                 out, code, both = texts({"ST_MULTI_TEXT": "check"})
-        self.assertEqual(both, [own, flipped])
+        self.assertEqual(both, [own, launch.staged(flipped)])
         self.assertEqual(
             code.count("launch.alternate(lambda: async_compile.triton("), 1
         )
@@ -7095,6 +7096,72 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual((dropped.origin, len(dropped.texts)), ("alt_failed", 1))
         (why,) = (r["dropped"] for r in dropped.record.values() if "dropped" in r)
         self.assertIn("No valid triton configs", why)
+
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
+    )
+    @parametrize("threads", [1, 4])
+    @parametrize("over", ["clean", "spilling"])
+    def test_multi_text_node_other_text_list_compiles_in_stages(self, threads, over):
+        # a second text's module carries launch.STAGED_KEY: an entry of its
+        # list under an earlier entry of its blocks at more warps is held
+        # from the first compile (in the compile pool too), then compiled
+        # after it, in the list's order, unless the entry over it reads over
+        # the tuner's spill line. The first text's list compiles whole
+        from torch._inductor.schedule_tree import adjust, launch
+
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(48, device=GPU_TYPE) for _ in range(2))
+
+        def fn(x, w, b):
+            m = x.mean((-1, -2)).float()
+            return F.layer_norm(m, (48,), w, b, 1e-6).to(torch.bfloat16)
+
+        staged, real, read = [], launch.TreeAutotuner._compile_held, launch.reading
+        entries = lambda xs: [launch.entry_of(getattr(x, "config", x)) for x in xs]  # noqa: E731
+
+        def faked(launcher):
+            return (64, adjust.SPILL_LINE + 1) if over == "spilling" else read(launcher)
+
+        def compile_held(tuner):
+            first, held = entries(tuner.launchers), entries(tuner.held)
+            with mock.patch.object(launch, "reading", faked):
+                real(tuner)
+            staged.append((tuner, first, held, entries(tuner.launchers)))
+
+        choices, choose = [], launch.TextChoice._choose
+
+        def spy(self, args, kwargs):
+            choices.append(self)
+            return choose(self, args, kwargs)
+
+        with (
+            inductor_config.patch(
+                {"triton.schedule_tree_mode": "take_all", "compile_threads": threads}
+            ),
+            mock.patch.object(launch.TextChoice, "_choose", spy),
+            mock.patch.object(launch.TreeAutotuner, "_compile_held", compile_held),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(fn, fullgraph=True)(x, w, b)
+        self.assertEqual(out, fn(x, w, b), rtol=2e-2, atol=2e-2)
+        (choice,) = choices
+        own, other = (text() for text in choice.thunks)
+        self.assertNotIn(launch.STAGED_KEY, own.inductor_meta)
+        self.assertTrue(other.inductor_meta[launch.STAGED_KEY])
+        ((tuner, first, held, built),) = staged
+        self.assertIs(tuner, other)
+        self.assertGreater(len(held), 0)
+        declared = other.declared
+        self.assertEqual(first, [e for e in declared if e not in held])
+        for entry in held:
+            blocks = {k: v for k, v in entry.items() if k != "num_warps"}
+            above = [e for e in first if e == {**blocks, "num_warps": e["num_warps"]}]
+            self.assertTrue(any(e["num_warps"] > entry["num_warps"] for e in above))
+        clean = over == "clean"
+        self.assertEqual(built, declared if clean else first)
+        self.assertEqual(other.unbuilt, [] if clean else held)
 
     @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "check"}
@@ -7247,11 +7314,11 @@ class TestScheduleTreeFusion(TestCase):
             _, both = texts({"ST_MULTI_TEXT": "1"})
             self.assertEqual((runners_up, whys), ([1], ["second text"]))
             self.assertEqual(both[0], own)
-            self.assertNotIn(uncut, both)
+            self.assertNotIn(launch.staged(uncut), both)
             env = {"ST_MULTI_TEXT": "check", "ST_RUNNER_UP_TEXT": "first"}
             out, both = texts(env)
         self.assertEqual((runners_up, whys), ([1], ["runner-up: second text"]))
-        self.assertEqual(both, [own, uncut])
+        self.assertEqual(both, [own, launch.staged(uncut)])
         self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
         choice = choices[-1]
         self.assertTrue(choice.check)
@@ -20358,6 +20425,92 @@ class TestSpillAdjust(TestCase):
         # an entry already in its alternate form has no flip left
         made, _ = self._run(True, second, [(255, 9), (255, 9)])
         self.assertEqual(made, [("acc_first", {**second, "ACC_FIRST": 1})])
+
+
+class TestStagedList(TestCase):
+    """launch.TreeAutotuner._compile_held: which held entries of a staged
+    list compile, on recorded readings; no compile, no device."""
+
+    def _run(self, listed, readings, failed=()):
+        """The entries compiled and the entries left out of the list
+        `listed` of (XBLOCK, warps) whose compiles read `readings`."""
+        from torch._inductor.schedule_tree import launch
+
+        ns = types.SimpleNamespace
+        order = [ns(kwargs={"XBLOCK": b}, num_warps=w, num_stages=1) for b, w in listed]
+        read = dict(zip(listed, readings))
+
+        def launcher(cfg):
+            got = read[cfg.kwargs["XBLOCK"], cfg.num_warps] or (None, None)
+            return ns(config=cfg, n_regs=got[0], n_spills=got[1])
+
+        def compile_config(cfg):
+            if (cfg.kwargs["XBLOCK"], cfg.num_warps) not in failed:
+                tuner.compile_results.append(ns(config=cfg))
+                tuner.launchers.append(launcher(cfg))
+
+        held = [c for i, c in enumerate(order) if launch._warps_above(c, order[:i])]
+        heads = [c for c in order if c not in held]
+        tuner = ns(
+            order=order,
+            held=held,
+            unbuilt=[],
+            launchers=[launcher(c) for c in heads],
+            compile_results=[ns(config=c) for c in heads],
+            inductor_meta={},
+            device_props=ns(regs_per_multiprocessor=65536, warp_size=32),
+            fn=ns(__name__="kernel"),
+            _compile_config=compile_config,
+        )
+        launch.TreeAutotuner._compile_held(tuner)
+        self.assertEqual(
+            [r.config for r in tuner.compile_results],
+            [x.config for x in tuner.launchers],
+        )
+        built = [
+            (x.config.kwargs["XBLOCK"], x.config.num_warps) for x in tuner.launchers
+        ]
+        return built, [(e["XBLOCK"], e["num_warps"]) for e in tuner.unbuilt]
+
+    def test_a_clean_column_compiles_whole_in_the_lists_order(self):
+        listed = [(64, 8), (64, 4), (32, 8), (64, 2), (64, 1), (32, 4)]
+        built, unbuilt = self._run(listed, [(100, 0)] * 6)
+        self.assertEqual((built, unbuilt), (listed, []))
+        # the tuner's line is the bound: at 16 spills the entry under compiles
+        built, unbuilt = self._run(listed[:2], [(100, 16), (100, 300)])
+        self.assertEqual((built, unbuilt), (listed[:2], []))
+
+    def test_nothing_compiles_under_an_entry_over_the_spill_line(self):
+        # the entry that reads over the line is itself compiled: it is what
+        # says the ones under it would be. Another column is not held by it
+        listed = [(64, 8), (64, 4), (64, 2), (64, 1), (32, 8), (32, 4)]
+        readings = [(128, 0), (255, 300), None, None, (90, 0), (120, 0)]
+        built, unbuilt = self._run(listed, readings)
+        self.assertEqual(unbuilt, [(64, 2), (64, 1)])
+        self.assertEqual(built, [(64, 8), (64, 4), (32, 8), (32, 4)])
+        built, unbuilt = self._run(listed[:4], [(255, 17), None, None, None])
+        self.assertEqual((built, unbuilt), ([(64, 8)], listed[1:4]))
+
+    def test_nothing_compiles_under_an_entry_near_its_register_ceiling(self):
+        # 243 registers of 255 at 4 warps, no spill: twice the block in each
+        # thread has no room left. 128 of 255 leaves room
+        listed = [(64, 8), (64, 4), (64, 1)]
+        built, unbuilt = self._run(listed, [(128, 0), (243, 0), None])
+        self.assertEqual((built, unbuilt), (listed[:2], [(64, 1)]))
+        # the ceiling is the held entry's own: 120 registers at 16 warps
+        # (their ceiling 128) leave 8 warps room under 255
+        listed = [(64, 16), (64, 8)]
+        built, unbuilt = self._run(listed, [(120, 0), (240, 0)])
+        self.assertEqual((built, unbuilt), (listed, []))
+
+    def test_an_entry_over_without_a_launcher_or_a_reading(self):
+        # no reading: the entry under compiles, as it does unstaged. An
+        # entry that did not compile has nothing under it compiled
+        listed = [(64, 8), (64, 4), (64, 2)]
+        built, unbuilt = self._run(listed, [None, (100, 0), (100, 0)])
+        self.assertEqual((built, unbuilt), (listed, []))
+        built, unbuilt = self._run(listed, [(100, 0)] * 3, failed=[(64, 4)])
+        self.assertEqual((built, unbuilt), ([(64, 8)], [(64, 2)]))
 
 
 class TestLevelRoles(TestCase):
