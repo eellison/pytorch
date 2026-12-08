@@ -164,11 +164,8 @@ def same_constant(a: Any, b: Any) -> bool:
 
 
 class _Recorder(DefaultHandler):
-    def __init__(
-        self, lw: Lowering, leaf: Leaf, region: Region, in_reduction: bool
-    ) -> None:
+    def __init__(self, lw: Lowering, leaf: Leaf, region: Region) -> None:
         self.lw, self.leaf, self.region = lw, leaf, region
-        self.in_reduction = in_reduction  # the leaf sits under a reduce loop
         self.recomputing = 0
 
     @property
@@ -429,7 +426,7 @@ class _Recorder(DefaultHandler):
                     self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
                 lw.note_syms(index)
                 out = lw.prog.value()
-                ld = Load(buf, index, mask, other, out, self.in_reduction)
+                ld = Load(buf, index, mask, other, out)
                 fresh["ld"] = ld
                 lw.loads[out] = (ld, self.pred)
                 self.place(region, ld)
@@ -484,7 +481,6 @@ class _Recorder(DefaultHandler):
         index: sympy.Expr,
         value: Any,
         mode: Any = None,
-        reduction: bool = False,
     ) -> None:
         index = self.canon(index)
         if self.recomputing:
@@ -538,20 +534,11 @@ class _Recorder(DefaultHandler):
                     raise NotImplementedError(
                         f"schedule_tree: unmasked store spans {d}"
                     )
-        st = Store(
-            buf,
-            index,
-            value,
-            mask,
-            mode,
-            reduction,
-            self.in_reduction,
-            loc=lw.prog.tick(),
-        )
+        st = Store(buf, index, value, mask, mode, loc=lw.prog.tick())
         self.region.stmts.append(st)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: Any) -> None:
-        self.store(name, index, value, reduction=True)
+        self.store(name, index, value)
 
     def reduction(self, dtype: Any, src_dtype: Any, rtype: str, value: Any) -> Any:
         # one reduction per (source dtype, type, value, reduced dims), as
@@ -1326,7 +1313,7 @@ class Lowering:
         for d in self.prog.dims:
             if d not in self.looped:
                 self.define_mask(d, root)
-        self._walk(self.kernel.root, root, False)
+        self._walk(self.kernel.root, root)
         for d in self.prog.dims:
             self.note_syms(d.extent)
         index_syms = OrderedSet(ix.sym for ix in self.prog.indices)
@@ -1338,13 +1325,13 @@ class Lowering:
             )
         return self.prog
 
-    def _walk(self, children: list[Any], region: Region, in_reduction: bool) -> None:
+    def _walk(self, children: list[Any], region: Region) -> None:
         for ch in children:
             if isinstance(ch, TreeLoop):
                 dim, lp = self.real.indices[ch.atom].dim, region.loop
                 if dim in self.looped and lp is not None and lp.dim is dim:
                     # another slot of the loop already open: no new loop
-                    self._walk(ch.children, region, True)
+                    self._walk(ch.children, region)
                 elif dim in self.looped:
                     # a seq dim, or the within-chunk slot of a chunked grid
                     # dim (the loop over the program's chunk)
@@ -1352,11 +1339,11 @@ class Lowering:
                     region.stmts.append(lp)
                     body = Region(lp.body, region, lp)
                     self.define_mask(dim, body)
-                    self._walk(ch.children, body, True)
+                    self._walk(ch.children, body)
                 else:  # tile atoms add a tensor axis, not a loop
-                    self._walk(ch.children, region, True)
+                    self._walk(ch.children, region)
             elif isinstance(ch, TreeLeaf):
-                self._leaf(self.leaf(ch.member), region, in_reduction)
+                self._leaf(self.leaf(ch.member), region)
             else:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
@@ -1369,11 +1356,11 @@ class Lowering:
             if not V.graph.sizevars.statically_known_equals(stride, rng):
                 raise NotImplementedError(f"{leaf.name}: {var} overruns its slots")
 
-    def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
+    def _leaf(self, leaf: Leaf, region: Region) -> None:
         n, body = leaf.member.n_iter, leaf.member.body
         if body is None:
             raise AssertionError(f"schedule_tree: {leaf.name} has no body")
-        with V.set_ops_handler(_Recorder(self, leaf, region, in_reduction)):
+        with V.set_ops_handler(_Recorder(self, leaf, region)):
             body(leaf.syms[:n], leaf.syms[n:])
 
     def recompute_exprs(

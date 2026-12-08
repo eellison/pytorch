@@ -41,10 +41,12 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    inspection are gone), G3-i (one record-time CSE scope per region chain;
    the segment-scoped op_cache and verify's segment rule are gone), G3-ii
    (a masked load's lanes are its address's dims' masks and the predicate;
-   the need_dense emulation and `_Recorder.invariant` are gone). G2c-2
-   dropped (names stay TritonKernel's). Next: G3-iii the in_reduction
-   emulation, then a full milestone; G2_PLAN.md section 7 lists what
-   remains after them.
+   the need_dense emulation and `_Recorder.invariant` are gone), G3-iii (a
+   statement's trees are the kernel's structure, a store as dense as its
+   value; the in_reduction / reduction flags, `active_dims` and the
+   grid-only store rule are gone). G2c-2 dropped (names stay
+   TritonKernel's). Next: a full milestone, then the G3-iv sweep of
+   G2_PLAN.md section 7b.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to
