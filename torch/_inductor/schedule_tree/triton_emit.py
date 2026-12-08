@@ -1158,6 +1158,22 @@ class Emitter:
             for buf, us in users.items():
                 buf.users = us
 
+    @contextlib.contextmanager
+    def _replay_reads_kept(self) -> Iterator[None]:
+        """A replay or a recomputed producer loads its inputs again, at any
+        point of the text and under any predicate: none of them is offered
+        as an output's storage in this kernel."""
+        sched = self.nodes[0].scheduler
+        named = {**sched.name_to_buf, **sched.name_to_donated_buffer}
+        saved = [(b, b.users) for n in self.p.recompute_reads if (b := named.get(n))]
+        for b, users in saved:
+            b.users = [dataclasses.replace(u, can_inplace=False) for u in users]
+        try:
+            yield
+        finally:
+            for b, users in saved:
+                b.users = users
+
     def source(self, body_only: bool = False) -> str:
         """The kernel's text; `body_only`: a combo sub-kernel, whose root
         buffer the ComboKernel assembler takes (TreeComboKernel), the
@@ -1170,12 +1186,12 @@ class Emitter:
                 # partial is never bound), so no input's storage can become it
                 finalized = OrderedSet(q.renamed or b for b, q in p.partials.items())
                 # a parity kernel takes Inductor's decisions on Inductor's deps
-                with self._ir_reads() if not k.parity else contextlib.nullcontext():
+                ir_reads = contextlib.nullcontext() if k.parity else self._ir_reads()
+                with self._replay_reads_kept(), ir_reads:
                     for n in self.nodes:
                         if not (n.get_buffer_names() & finalized):
                             n.decide_inplace_update()
-                # a recomputed producer reads its inputs again after the
-                # kernel's first loop: none may share storage with an output
+                # backstop: a replay-read buffer on either side of a reuse
                 aliased = OrderedSet(
                     name
                     for buf in k.args.inplace_buffers.values()

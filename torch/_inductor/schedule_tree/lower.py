@@ -398,6 +398,8 @@ class _Recorder(DefaultHandler):
         never an access): an Op on the buffer's Param, which the Emitter spells
         through CSEProxy with the index lifted to a load_seed_offset argument."""
         buf = self.lw.param(name, "in")
+        if self.recomputing:
+            self.lw.prog.recompute_reads.add(name)
         return self.lw.op(self.region, "load_seed", (buf,), {"offset": int(offset)})
 
     def _rand(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -438,6 +440,8 @@ class _Recorder(DefaultHandler):
             for whole in (args[1], args[5]):
                 if whole is not None:
                     self.lw.param(whole[0], "in")
+                    if self.recomputing:
+                        self.lw.prog.recompute_reads.add(whole[0])
         return self.lw.op(self.region, name, args, kwargs)
 
     def _bounds(self, v: Any) -> Any:
@@ -730,6 +734,9 @@ class _Recorder(DefaultHandler):
             defined = (None, None, defined_here[-1][2])
         if defined is None:
             buf = lw.param(name, "in")
+            if self.recomputing:
+                # also when the address is one the kernel already loaded
+                lw.prog.recompute_reads.add(name)
             dims = lanes = self.index_dims(index)
             if self.pred is not None and not index.is_number:
                 # TritonKernel.indexing's need_dense: under a load mask an index

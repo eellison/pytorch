@@ -13446,6 +13446,103 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(out, ref, rtol=0, atol=0)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_shifted_read_keeps_the_producers_input_out_of_place(self):
+        # alone, y takes the matmul result's storage in place; a replay of y
+        # at other columns reads that storage again
+        def fn(x, w, c):
+            y = (x @ w) * 2.0 + 1.0
+            return y, y[:, 32:64] * c
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        w = torch.randn(128, 128, device=GPU_TYPE)
+        args = (x, w, torch.randn(4096, 32, device=GPU_TYPE))
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref, off = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        torch._dynamo.reset()
+        plans, plan_kernel = [], fusion.plan_kernel
+
+        def planned(*a, **kw):
+            plan, why = plan_kernel(*a, **kw)
+            plans.append(plan)
+            return plan, why
+
+        with mock.patch.object(fusion, "plan_kernel", planned):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        code = "\n".join(codes)
+        self.assertIn("in_out_ptr", "\n".join(off))
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", code)), 1)
+        self.assertNotIn("in_out_ptr", code)
+        self.assertEqual(out, ref, rtol=0, atol=0)
+        reads = [list(p.emitter.p.recompute_reads) for p in plans if p is not None]
+        self.assertIn(["buf0"], reads)
+
+    @parametrize("mode", ("take_all", "additive"))
+    def test_replay_at_its_own_row_gives_up_the_reuse_not_the_kernel(self, mode):
+        # the pad's replay of y loads x at x's own row again, under the pad
+        # mask: one address to the single-index test. z does not take x's
+        # storage (it may take another buffer's) and the kernel stays fused
+        from torch._inductor.codegen.common import InplacedBuffer
+
+        def fn(a, w, b):
+            x = a @ w
+            y = x + b
+            q = F.pad(y[:, 32:64], (16, 0))
+            return y, x + q.sum(1, keepdim=True)
+
+        a = torch.randn(4096, 128, device=GPU_TYPE)
+        args = (a, torch.randn(128, 1, device=GPU_TYPE), torch.randn_like(a))
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(*args)
+        torch._dynamo.reset()
+        plans, plan_kernel = [], fusion.plan_kernel
+
+        def planned(*a, **kw):
+            plan, why = plan_kernel(*a, **kw)
+            plans.append(plan)
+            return plan, why
+
+        with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+            with mock.patch.object(fusion, "plan_kernel", planned):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        code = "\n".join(codes)
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", code)), 1)
+        # the emission that decides in-place reuses (planning emitters do not)
+        (e,) = [p.emitter for p in plans if p is not None and p.emitter.inplace]
+        self.assertIn("buf0", e.p.recompute_reads)
+        inplaced = e.k.args.inplace_buffers.values()
+        reuses = [b for b in inplaced if isinstance(b, InplacedBuffer)]
+        reused = OrderedSet(n for b in reuses for n in b.other_names)
+        self.assertEqual(reused & e.p.recompute_reads, OrderedSet())
+        self.assertEqual(out[0], ref[0], rtol=0, atol=0)
+        self.assertEqual(out[1], ref[1], rtol=1e-5, atol=1e-3)
+
+    @parametrize("op", ("rand", "bucketize"))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_replay_records_a_seed_or_whole_buffer_read(self, op):
+        # a replayed draw reads the seeds buffer again and a replayed
+        # bucketize its boundaries; neither is a Load of the kernel program
+        def fn(x, b, c):
+            y = x * torch.rand_like(x) if op == "rand" else torch.bucketize(x, b) * 2
+            return y, y[:, 32:64] * c
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        b = torch.linspace(-2, 2, 17, device=GPU_TYPE)
+        c = torch.randn(4096, 32, device=GPU_TYPE)
+        plans, plan_kernel = [], fusion.plan_kernel
+
+        def planned(*a, **kw):
+            plan, why = plan_kernel(*a, **kw)
+            plans.append(plan)
+            return plan, why
+
+        with mock.patch.object(fusion, "plan_kernel", planned):
+            _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, b, c)
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", "\n".join(codes))), 1)
+        (e,) = [p.emitter for p in plans if p is not None and p.emitter.inplace]
+        # x and the seeds or the boundaries (c is the reader's own input)
+        self.assertEqual(len(e.p.recompute_reads), 2)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_gather_index_from_in_kernel_producer(self):
         # the index tensor is computed in the kernel (ids + 1, clamped) and
         # read by the gather member at its own coordinates: an ordinary

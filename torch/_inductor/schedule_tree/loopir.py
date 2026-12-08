@@ -641,9 +641,9 @@ class Program:
     # buffer -> the members that read it back after a sibling region stored
     # it (the rounded value of a half buffer: precision.check)
     reloads: dict[str, OrderedSet[str]] = dataclasses.field(default_factory=dict)
-    # the buffers read by a producer recomputed in place of a read-back
-    # (Lowering.recompute_reloads): the emission refuses an in-place reuse
-    # that aliases one with a buffer the kernel writes
+    # the buffers a producer recomputed in place of a read-back reads
+    # (Lowering.recompute_reloads) and those a replay loads again: the
+    # emission offers none of them as the storage of a buffer the kernel writes
     recompute_reads: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
     _n: int = 0
 
