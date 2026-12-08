@@ -6190,6 +6190,9 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
             said.append(head + (why or "second text"))
             if plan.other is not None:
                 break
+        if plan.other is not None and _reused_buffers(plan.other.emitter.k):
+            note = "written by this node in every launch before it is read"
+            said[-1] += f" (in place: {note})"
         record_disposition("codegen", snodes[0].get_name(), "; ".join(said))
     if config.triton.schedule_tree_shadow_log:
         plan.planned_text = text_hash(node.plan.src)
@@ -6224,6 +6227,14 @@ def _walk_form(plan: Plan) -> AtomLoop | None:
     return form if any(form.walks(n) for n in tiles) else None
 
 
+def _reused_buffers(k: Any) -> list[str]:
+    """The buffers of every storage kernel `k` updates in place."""
+    from ..codegen.common import RemovedArg
+
+    groups = k.args.inplace_buffers.values()
+    return [b for g in groups if not isinstance(g, RemovedArg) for b in g.other_names]
+
+
 def _other_text(
     plan: Plan, ws_start: int, replan: Callable[[], tuple[Plan | None, str]]
 ) -> tuple[Plan | None, str]:
@@ -6235,12 +6246,13 @@ def _other_text(
     first call tunes and the wrapper is Python's, and only where it can take
     the first's place at the call: static sizes, the same workspaces
     (`ws_start`: the first id the codegen plan took) and finalizes, no in-place
-    update in either text
-    (a text may read an input after another text's store to the buffer that
-    reuses it), and buffers the first's call has or the launch can allocate
-    (`Plan.takes`): a buffer the first text removed, so one no other kernel
-    reads, that the second stores and reads back. The texts read the same
-    half-precision stores of the node back (precision.read_back)."""
+    update of a storage with a buffer another node wrote (a text may read an
+    input after another text's store to the buffer that reuses it; a storage
+    whose every buffer this node writes whole is written in every launch
+    before it is read), and buffers the first's call has or the launch can
+    allocate (`Plan.takes`): a buffer the first text removed, so one no other
+    kernel reads, that the second stores and reads back. The texts read the
+    same half-precision stores of the node back (precision.read_back)."""
     from ..codegen.common import WorkspaceArg
 
     graph = V.graph
@@ -6264,7 +6276,8 @@ def _other_text(
     if ws_other != ws_end:
         return None, "one text: the forms take different workspaces"
     calls = []
-    for emitter in (plan.emitter, other.emitter):
+    for of in (plan, other):
+        emitter = of.emitter
         if emitter is None:
             raise AssertionError("schedule_tree: plan was not emitted")
         k = emitter.k
@@ -6273,8 +6286,14 @@ def _other_text(
             sympy.sympify(x).free_symbols for x in sizes
         ):
             return None, "one text: dynamic sizes"
-        if k.args.inplace_buffers or k.inplaced_to_remove:
-            return None, "one text: an in-place update"
+        # a buffer updated in place holds another launch's store by the time
+        # a text launches: no text reads what it finds there only where this
+        # node writes every buffer of the storage, whole, before it reads it
+        writer = {b: m for m in of.kernel.members for b in m.write_bufs}
+        for b in _reused_buffers(k):
+            m = writer.get(b)
+            if m is None or b in m.mutates or b in m.alias_of or b in m.scatters:
+                return None, "one text: an in-place update"
         _, call_args, signature, arg_types = k.args.python_argdefs()
         # an argument is a buffer in a role: a mutated input is passed
         # twice, as what is read and as what is written

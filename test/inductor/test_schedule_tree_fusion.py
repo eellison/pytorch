@@ -7185,6 +7185,78 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(len(choice.record[text]["ms"]), 2)
 
     @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "check"}
+    )
+    @parametrize("writer", ["own", "another"])
+    @parametrize("launched", ["first", "other"])
+    def test_multi_text_node_in_place_update(self, writer, launched):
+        # the layer norm stores over the mean, a buffer this node writes
+        # whole in every launch: no text reads what another launch left
+        # there, so the node has two texts ("own"; the text the call does not
+        # launch runs on the call's buffers first). The product stores over
+        # the matmul's buffer, which a second launch would read after the
+        # first's store: that node keeps one text ("another")
+        from torch._C import _cuda_getCurrentRawStream as get_raw_stream
+        from torch._inductor.schedule_tree import launch
+
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.to(memory_format=torch.channels_last)
+        w, b = (torch.randn(48, device=GPU_TYPE) for _ in range(2))
+        a, u = torch.randn(64, 8, device=GPU_TYPE), torch.randn(8, 48, device=GPU_TYPE)
+
+        def fn(x, w, b, a, u):
+            m = x.mean((-1, -2)).float()
+            if writer == "own":
+                return F.layer_norm(m, (48,), w, b, 1e-6)
+            return F.layer_norm(m, (48,), w, b, 1e-6) * (a @ u), m
+
+        whys, choices, choose = [], [], launch.TextChoice._choose
+
+        def record(kind, name, why, **more):
+            if kind == "codegen":
+                whys.append(why)
+
+        def choose_spy(self, args, kwargs):
+            choose(self, args, kwargs)
+            choices.append(self)
+            i = {"first": 0, "other": 1}[launched]
+            take = self.takes[1 - i]
+            before = args if take is None else launch._taken(take, args)
+            self.thunks[1 - i]().run(*before, stream=get_raw_stream(0), **kwargs)
+            return i
+
+        # eager rounds the mean to bfloat16; a kernel keeps it in float32,
+        # planner off too, as eager does of a float32 x
+        ref, cfn = fn(x.float(), w, b, a, u), torch.compile(fn, fullgraph=True)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            planner_off = cfn(x, w, b, a, u)
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "record_disposition", record),
+            mock.patch.object(launch.TextChoice, "_choose", choose_spy),
+        ):
+            out, codes = run_and_get_code(cfn, x, w, b, a, u)
+        self.assertEqual(out, planner_off, rtol=1e-4, atol=1e-4)
+        self.assertEqual(out, ref, rtol=1e-4, atol=1e-4)
+        in_place = re.findall(r"(?m)^def triton_\w+\(in_out_ptr0, ", codes[0])
+        self.assertEqual(len(in_place), 2 if writer == "own" else 1)
+        if writer == "own":
+            note = "written by this node in every launch before it is read"
+            self.assertEqual(whys, [f"second text (in place: {note})"])
+            (choice,) = choices
+            self.assertTrue(choice.check)
+            self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        else:
+            # the flip, then each form that passed the decision behind it
+            why = "an in-place update"
+            (said,) = whys
+            flip, *runners = said.split("; ")
+            self.assertEqual(flip, f"one text: {why}")
+            self.assertEqual(set(runners), {f"runner-up: {why}"})
+            self.assertEqual((choices, codes[0].count("TextChoice")), ([], 0))
+
+    @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
     )
     def test_multi_text_node_keeps_one_text(self):
