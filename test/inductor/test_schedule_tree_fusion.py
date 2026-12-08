@@ -12383,6 +12383,26 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out, g(x), exact_dtype=True)
         self.assertNotRegex("\n".join(codes), r"= _\w+ \+ tmp\d+\n")
 
+    @parametrize("case", ["sum_int16", "sum_int8", "amax_int16"])
+    def test_reemitted_looped_narrow_int_accumulator(self, case):
+        # a re-emitted looped reduction carries in TritonKernel's accumulator
+        # type (int32 for a narrow signed int), like the chunk loop's carry
+        from torch._inductor.codegen.triton import triton_acc_type
+
+        rtype, dtype = case.split("_")[0], getattr(torch, case.split("_")[1])
+        torch.manual_seed(0)
+        x = torch.randint(-1, 2, (64, 65536), device=GPU_TYPE).to(dtype)
+
+        def f(x):
+            return x.sum(1, dtype=dtype) if rtype == "sum" else x.amax(1)
+
+        with inductor_config.patch({"triton.schedule_tree_emit_every_kernel": True}):
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self.assertEqual(out, f(x), exact_dtype=True)
+        # `_acc0` is the tree's name (TritonKernel's is `_tmp`)
+        init = r"_acc0 = tl\.full\(\[XBLOCK, R0_BLOCK\], -?\d+, "
+        self.assertRegex("\n".join(codes), init + re.escape(triton_acc_type(dtype)))
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them

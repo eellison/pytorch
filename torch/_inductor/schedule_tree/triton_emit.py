@@ -2619,7 +2619,10 @@ class Emitter:
         for o, v, dt in zip(outs, vals, out_dtypes):
             if dt is None:
                 raise AssertionError(f"reduce result {o} has no dtype")
-            self.val[o] = v if v.dtype == dt else V.ops.to_dtype(v, dt)
+            # a loop's collapsed result stays in TritonKernel's accumulator
+            # type (int32 for a narrow signed int): the store converts
+            keep = v.dtype in (dt, _acc_upcast(dt))
+            self.val[o] = v if keep else V.ops.to_dtype(v, dt)
             # a whole tree's reduce (every axis gone) crosses to a sibling tree
             # as a 0-d value, reduced along its axes in their order first
             self._scalarize(code, o, self.val[o])
