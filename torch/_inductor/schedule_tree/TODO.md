@@ -146,3 +146,17 @@ Branches below are on github.com/eellison/pytorch; side branches start from
     Inductor's halved 1024 block (29 registers); the same kernel static runs
     0.953x. Any lighter Inductor kernel can land there too. No runtime change
     in phase 3; raised with Elias.
+19. Narrow load then broadcast vs dense load, as a priced choice (from the
+    G3 milestone, Dec 8). A load under a predicate whose value misses a dim
+    of the kernel's tile can be loaded narrow (one row / column) and
+    broadcast after, or loaded on the dense tile (the pointer broadcast, as
+    Inductor's need_dense). Measured both ways on the corpus: narrow won
+    0.75x on dpa_product `..._repeat_sub_sum_view_676` (five instances) and
+    lost 1.25x on ads_prospector `..._var_mean_71` and 1.26x on mtml_ctr
+    `..._slice_sub_192` (the broadcast of a loaded tensor is a layout
+    conversion, inside the loop when the load is). The G3-ii amendment
+    fixed the dense tile for a value missing a grid dim (the row shape stays
+    for a value missing reduce dims alone, Inductor's reduction-invariant
+    rule). The realizer should price the two spellings per kernel (bytes
+    saved vs the conversion) instead of a fixed rule; `_view_676` is the
+    test case for the win, `var_mean_71` for the loss.

@@ -936,9 +936,21 @@ class Emitter:
         # dims) and the predicate. TritonKernel.indexing under a load mask
         # would take every active tree's mask and broadcast the address to
         # the dense tile (need_dense); it is asked with no load mask in force
+        # under a predicate, a value that misses a grid dim of the tile is
+        # loaded on the dense tile (the pointer broadcast, as TritonKernel's
+        # dense_indexing under a load mask): a row or column loaded narrow and
+        # broadcast after the load is a layout conversion (ads_prospector
+        # var_mean_71 1.25x, mtml_ctr slice_sub_192 1.26x at the G3 milestone);
+        # a value missing reduce dims alone keeps its row shape (Inductor's
+        # reduction-invariant rule, by the IR)
+        dense = pred is not None and any(
+            d not in s.out.dims for d in self.p.grid_dims if k.axis[d] is not None
+        )
         k._load_mask = None
         try:
-            indexing = k.indexing(index, override_mask=mask, block_ptr=False)
+            indexing = k.indexing(
+                index, override_mask=mask, block_ptr=False, dense_indexing=dense
+            )
         finally:
             k._load_mask = pred
         if pred is not None:
