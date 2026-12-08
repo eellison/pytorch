@@ -44,9 +44,11 @@ Branches below are on github.com/eellison/pytorch; side branches start from
    the need_dense emulation and `_Recorder.invariant` are gone), G3-iii (a
    statement's trees are the kernel's structure, a store as dense as its
    value; the in_reduction / reduction flags, `active_dims` and the
-   grid-only store rule are gone). G2c-2 dropped (names stay
-   TritonKernel's). Next: a full milestone, then the G3-iv sweep of
-   G2_PLAN.md section 7b.
+   grid-only store rule are gone), its amendment (a masked load missing a
+   grid dim on the dense tile), G3-iv (entering broadcasts only a value
+   narrower than the reduce tile). Milestone m2_g3 PASS (MILESTONE_G3.md).
+   Phase 3 done: agent_space/shadow/PHASE3_DONE.md lists what remains
+   parity-forced and who owns it.
 2. Realization-owned configs (`eellison/st-configs`). Tree-planned kernels
    generate their own config candidates (per-nest blocks, lane block >= one
    128-byte line, occupancy and register budget) and pass an explicit list to
