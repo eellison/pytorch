@@ -474,16 +474,7 @@ class _Recorder(DefaultHandler):
             # keyed on the canonical address, mask and `other`: one Load per
             # address per region chain
             key = ("load", buf, index, mask, type(other).__name__, other)
-            if index.is_number:
-                # a scalar load is kept per segment, as an op: TritonKernel
-                # keeps its broadcast across a loop close (outside_loop_vars),
-                # not the load line, so the next loop's body loads it again
-                seg = (region.scope, lw.segment(region, before), key, self.pred)
-                out = lw.op_cache.get(seg)
-                if out is None:
-                    out = lw.op_cache[seg] = make()
-            else:
-                out = self.cse(key, make, region)
+            out = self.cse(key, make, region)
             if reload and "ld" not in fresh:
                 # a repeated read-back of a stored buffer: one value (the
                 # record-time CSE), one more fence, as every ops.load of it
@@ -1085,14 +1076,9 @@ class Lowering:
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
         self.dim_mask: dict[Dim, Any] = {}  # per dim: its tail predicate, or None
-        # loads and reductions: (region, key) -> Value, visible from the region
-        # and the regions nested in it (a load issued outside a loop stays
-        # valid after it, Inductor's outside_loop_vars)
+        # loads and reductions, and ops: (region, key) -> Value, visible from
+        # the region and the regions nested in it
         self.cache: dict[tuple[Any, ...], Any] = {}
-        # ops: (region, segment, key) -> Value; a region is cut into segments
-        # at each Loop and an op made in segment k is visible in segment k and
-        # the loops nested in it only (Inductor invalidates every other CSE
-        # entry when a loop closes)
         self.op_cache: dict[tuple[Any, ...], Any] = {}
         # per loaded value: its Load and the ops.masked predicate it was
         # recorded under; per conjunction: its two parts (the masked fold)
@@ -1139,26 +1125,6 @@ class Lowering:
         dim order; a per-program scalar dim (no axis) is implicit."""
         return tuple(d for d in self.prog.dims if d in span and d in self.vector)
 
-    @staticmethod
-    def segment(region: Region, before: Region | None = None) -> int:
-        """Index of the segment a statement appended to `region` sits in (the
-        number of its loops so far), or of one inserted ahead of the loop whose
-        body is `before`."""
-        n = 0
-        for s in region.stmts:
-            if before is not None and s is before.loop:
-                break
-            if isinstance(s, Loop):
-                n += 1
-        return n
-
-    def visible(self, region: Region) -> list[tuple[Region, int]]:
-        """(region, segment) pairs an op recorded in `region` may reuse: the
-        region's current segment and, per ancestor, the segment holding the
-        chain's loop."""
-        chain = region.chain()
-        return [(r, self.segment(r, c)) for r, c in zip(chain, chain[1:] + [None])]
-
     def op(
         self,
         region: Region,
@@ -1169,7 +1135,7 @@ class Lowering:
     ) -> Any:
         """Record an op in `region` (ahead of the loop whose body is `before`,
         for an op hoisted out of the region being recorded) with record-time
-        CSE over the region chain, segment-scoped."""
+        CSE over the region chain."""
         kwargs = kwargs or {}
         # keyed on the predicate in force and kept per enclosing level
         # (TritonCSE.augment_key: nothing outside a masked body is a hit
@@ -1181,8 +1147,8 @@ class Lowering:
             key = None
         scope = (before or region).scope
         if key is not None:
-            for r, seg in reversed(self.visible(scope)):
-                hit = self.op_cache.get((r, seg, key))
+            for r in reversed(scope.chain()):
+                hit = self.op_cache.get((r, key))
                 if hit is not None:
                     return hit
         out = self.prog.value()
@@ -1193,7 +1159,7 @@ class Lowering:
         else:
             region.before(before, stmt)
         if key is not None:
-            self.op_cache[(region.scope, self.segment(region.scope, before), key)] = out
+            self.op_cache[(region.scope, key)] = out
         span: OrderedSet[Dim] = OrderedSet()
         for a in args:
             if isinstance(a, sympy.Expr):
