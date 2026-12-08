@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import gc
 import itertools
 import logging
@@ -6079,10 +6080,18 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     plan.interp_sides = list(node.plan.interp_sides)
     plan.forced_finalize = node.plan.forced_finalize
     if os.environ.get("ST_MULTI_TEXT"):
-        plan.other, why = _other_text(
-            plan, ws_start, lambda: plan_or_decline(*args, **kwargs, flip_form=True)
-        )
-        record_disposition("codegen", snodes[0].get_name(), why or "second text")
+        walk, said = _walk_form(plan), []
+        forms: list[dict[str, Any]] = [{"flip_form": True}]
+        if walk is not None:
+            forms.insert(0, {"atom_loop": walk})
+        for form in forms:
+            replan = functools.partial(plan_or_decline, *args, **{**kwargs, **form})
+            plan.other, why = _other_text(plan, ws_start, replan)
+            head = "walked: " if "atom_loop" in form else ""
+            said.append(head + (why or "second text"))
+            if plan.other is not None:
+                break
+        record_disposition("codegen", snodes[0].get_name(), "; ".join(said))
     if config.triton.schedule_tree_shadow_log:
         plan.planned_text = text_hash(node.plan.src)
     before, after = node.plan.emitter, plan.emitter
@@ -6090,16 +6099,39 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)
 
 
+# the bound the walk was timed against the padded tile at (ST_ATOM_LOOP=31 on
+# H100, st-astra/q_walk_small_dim.md): the evidence's reach, not a scored cut
+WALK_REACH = 31
+
+
+def _walk_form(plan: Plan) -> AtomLoop | None:
+    """The atom-loop form of a plan holding a padded tile within WALK_REACH (a
+    reduce dim of constant extent off the powers of two that no loop opens),
+    None when it has none or is itself the walked form. Neither form wins
+    everywhere, so the walked text is such a node's second text (the other
+    reduction form's where the walk declines) and the launch times the two.
+    ST_WALK_TEXT=0 is the probe switch that leaves every node the other
+    reduction form."""
+    walked = plan.kernel.atom_loop is not None or plan.real.inductor.atom_steps
+    if walked or os.environ.get("ST_WALK_TEXT") == "0":
+        return None
+    form, looped = AtomLoop(WALK_REACH), [d.name for d in plan.real.looped]
+    reduced = [d for d in plan.real.dims if d.name.startswith("r")]
+    tiles = [d.extent for d in reduced if d.name not in looped]
+    return form if any(form.walks(n) for n in tiles) else None
+
+
 def _other_text(
     plan: Plan, ws_start: int, replan: Callable[[], tuple[Plan | None, str]]
 ) -> tuple[Plan | None, str]:
     """ST_MULTI_TEXT (st-astra/DESIGN_multi_text.md): a fused node's second
-    text, `replan`'s (the codegen plan with the other reduction form), or
-    why the node keeps one. The launch times the second against `plan`'s on
-    the first call, so it is made only where a first call tunes and the
-    wrapper is Python's, and only where it can take the first's place at
-    the call: static sizes, the same workspaces (`ws_start`: the first id
-    the codegen plan took) and finalizes, no in-place update in either text
+    text, `replan`'s (the codegen plan in its walked form, _walk_form, or with
+    the other reduction form), or why the node keeps one. The launch times the
+    second against `plan`'s on the first call, so it is made only where a
+    first call tunes and the wrapper is Python's, and only where it can take
+    the first's place at the call: static sizes, the same workspaces
+    (`ws_start`: the first id the codegen plan took) and finalizes, no in-place
+    update in either text
     (a text may read an input after another text's store to the buffer that
     reuses it), and buffers the first's call has or the launch can allocate
     (`Plan.takes`): a buffer the first text removed, so one no other kernel

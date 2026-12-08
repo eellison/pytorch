@@ -6635,6 +6635,52 @@ class TestScheduleTreeFusion(TestCase):
                 why = "forced form persistent: a tile of 131072 elements"
                 self.assertTrue(any(why in d for d in declines), declines)
 
+    def test_padded_tile_node_offers_the_walked_text(self):
+        # ST_MULTI_TEXT: a kernel holding 12 as a padded tile of 16
+        # lanes offers the walked text (what ST_ATOM_LOOP at the tile's extent
+        # emits alone) as its second and the first call times the two, under
+        # "check" on clones too; ST_WALK_TEXT=0 leaves the other reduction
+        # form as the second. Controls: a tile of 16 has no padded lane and 48
+        # (walked by the probe) is above fusion.WALK_REACH, so neither node
+        # has a walked text
+        from torch._inductor.schedule_tree import launch
+
+        define = r"(?:torch\._inductor\.schedule_tree\.launch\.alternate\(lambda: )?"
+        kernels = rf"(?m)^triton_\w+ = {define}async_compile\.triton\('(\w+)', '''([\s\S]*?)'''"
+
+        def fn(x):
+            s = x.sum(-1)
+            return s * 2, s.amax(-1)
+
+        def texts(env, multi="", n=12):
+            x = torch.randn(1024, n, 64, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {**env, "ST_MULTI_TEXT": multi}):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
+            found = re.findall(kernels, codes[0])
+            return [body.replace(sub, "NAME") for sub, body in found]
+
+        choices, choose = [], launch.TextChoice._choose
+
+        def spy(self, args, kwargs):
+            choices.append(self)
+            return choose(self, args, kwargs)
+
+        (padded,) = texts({})
+        (walked,) = texts({"ST_ATOM_LOOP": "12"})
+        self.assertNotEqual(padded, walked)
+        with mock.patch.object(launch.TextChoice, "_choose", spy):
+            self.assertEqual(texts({}, "check"), [padded, walked])
+        (choice,) = choices
+        self.assertEqual(choice.origin, "tuner")
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        self.assertNotIn(walked, texts({"ST_WALK_TEXT": "0"}, "on"))
+        for n, walkable in ((16, False), (48, True)):
+            alone = texts({"ST_ATOM_LOOP": str(n)}, n=n)
+            self.assertEqual(alone != texts({}, n=n), walkable, n)
+            self.assertEqual(texts({}, "on", n), texts({"ST_WALK_TEXT": "0"}, "on", n))
+
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @parametrize("launched", ["timed", "first", "other"])
     def test_multi_text_node_times_both_forms(self, launched):
