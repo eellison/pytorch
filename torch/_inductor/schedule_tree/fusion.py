@@ -6088,6 +6088,11 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
             replan = functools.partial(plan_or_decline, *args, **{**kwargs, **form})
             plan.other, why = _other_text(plan, ws_start, replan)
             head = "walked: " if "atom_loop" in form else ""
+            if plan.other is not None:
+                extents = {d.name: d.extent for d in plan.other.real.dims}
+                steps = plan.other.real.inductor.atom_steps.items()
+                head += "".join(f"{a} {extents[a]} by {n}: " for a, n in steps)
+            why = why.removeprefix("one text: ") if head else why
             said.append(head + (why or "second text"))
             if plan.other is not None:
                 break
@@ -6099,8 +6104,11 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     _emit(snodes, plan, backend, "tree_fused", idempotent=same)
 
 
-# the bound the walk was timed against the padded tile at (ST_ATOM_LOOP=31 on
-# H100, st-astra/q_walk_small_dim.md): the evidence's reach, not a scored cut
+# Provisional (st-astra/INHERITED.md): the bound the walk was timed against the
+# padded tile at (ST_ATOM_LOOP=31 on H100). Past it every persistent reduction
+# of a constant extent off the powers of two would pay a second compile and
+# four timed launches at first call over a range nobody timed; it says nothing
+# about where the walk wins. Collected rows of the walked form past 31 replace it.
 WALK_REACH = 31
 
 

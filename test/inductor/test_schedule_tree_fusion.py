@@ -6670,8 +6670,18 @@ class TestScheduleTreeFusion(TestCase):
         (padded,) = texts({})
         (walked,) = texts({"ST_ATOM_LOOP": "12"})
         self.assertNotEqual(padded, walked)
-        with mock.patch.object(launch.TextChoice, "_choose", spy):
+        said = []
+
+        def record(kind, name, why, **more):
+            said.append((kind, why))
+
+        with (
+            mock.patch.object(launch.TextChoice, "_choose", spy),
+            mock.patch.object(fusion, "record_disposition", record),
+        ):
             self.assertEqual(texts({}, "check"), [padded, walked])
+        (why,) = [why for kind, why in said if kind == "codegen"]
+        self.assertRegex(why, r"^walked: \w+ 12 by 4: second text$")
         (choice,) = choices
         self.assertEqual(choice.origin, "tuner")
         self.assertEqual(len(OrderedSet(choice.texts)), 2)
