@@ -7039,6 +7039,78 @@ class TestScheduleTreeFusion(TestCase):
         (why,) = (r["dropped"] for r in dropped.record.values() if "dropped" in r)
         self.assertIn("No valid triton configs", why)
 
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "check"}
+    )
+    @parametrize(
+        "dtype,shape,first,other",
+        [
+            (torch.bfloat16, (1024, 12, 64), "forwards", "rounded"),
+            (torch.float32, (1024, 12, 64), "forwards", "exact"),
+            (torch.bfloat16, (64, 8192, 12), "rounded", "rounded"),
+        ],
+    )
+    def test_multi_text_node_reads_half_stores_alike(self, dtype, shape, first, other):
+        # which text launches is a timing's outcome, so a pair is refused where
+        # one text reads the node's bfloat16 sum back from memory (rounded) and
+        # the other forwards it in float32. The same pair in float32 (the read
+        # back is exact) and a bfloat16 pair whose texts both read the sum back
+        # keep two texts, cross-checked at the first call
+        from torch._inductor.schedule_tree import precision
+
+        x = torch.randn(*shape, device=GPU_TYPE, dtype=dtype)
+
+        def fn(x):
+            s = x.sum(-1)
+            return s, s - s.mean(-1, keepdim=True)
+
+        whys, pairs, other_text = [], [], fusion._other_text
+
+        def record(kind, name, why, **more):
+            if kind == "codegen":
+                whys.append(why)
+
+        def read(prog):
+            rounded = precision.read_back(prog)
+            return "rounded" if rounded else "exact" if prog.reloads else "forwards"
+
+        def spy(plan, ws_start, replan):
+            made = []
+
+            def keep():
+                other, why = replan()
+                if other is not None:
+                    a, b = plan.emitter.p, other.emitter.p
+                    same = precision.read_back(a) == precision.read_back(b)
+                    made.append(((read(a), read(b)), same))
+                return other, why
+
+            took, why = other_text(plan, ws_start, keep)
+            pairs.extend((*pair, took is not None) for pair in made)
+            return took, why
+
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "record_disposition", record),
+            mock.patch.object(fusion, "_other_text", spy),
+        ):
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        # the walked pair first; whatever form takes the slot reads alike
+        alike = (first, other) != ("forwards", "rounded")
+        self.assertEqual(pairs[0], ((first, other), alike, alike))
+        taken = [same for _, same, took in pairs if took]
+        self.assertEqual(taken, [True] * code.count("launch.alternate("))
+        (why,) = whys
+        walked = why.split("; ")[0]
+        if alike:
+            self.assertRegex(walked, r"^walked: .*second text$")
+        else:
+            refused = r"^walked: buf\d+ reaches op\d+ rounded in one form only$"
+            self.assertRegex(walked, refused)
+        # the float32 sum, to a step of the stored bfloat16 one
+        ref = fn(x.float())
+        self.assertEqual(out, ref, rtol=1e-2, atol=0.25, exact_dtype=False)
+
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_runner_up(self, launched):
         # ST_MULTI_TEXT: the forms that passed the decision behind the taken

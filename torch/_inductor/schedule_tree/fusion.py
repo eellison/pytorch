@@ -6239,7 +6239,8 @@ def _other_text(
     (a text may read an input after another text's store to the buffer that
     reuses it), and buffers the first's call has or the launch can allocate
     (`Plan.takes`): a buffer the first text removed, so one no other kernel
-    reads, that the second stores and reads back."""
+    reads, that the second stores and reads back. The texts read the same
+    half-precision stores of the node back (precision.read_back)."""
     from ..codegen.common import WorkspaceArg
 
     graph = V.graph
@@ -6291,6 +6292,7 @@ def _other_text(
                 "buffers": list(zip(call_args, roles, arg_types)),
                 "numels": numels,
                 "removed": k.removed_buffers,
+                "read_back": precision.read_back(emitter.p),
                 "workspaces": k.args.workspace_args,
                 "finalizes": [
                     (q.buf, r, v) for q, r, v in emitter.partial_reduces(str)
@@ -6325,6 +6327,13 @@ def _other_text(
     members = [[m.name for m in p.kernel.members] for p in (plan, other)]
     if outside[0] != outside[1] or members[0] != members[1]:
         return None, "one text: the forms' reads or writes outside the node differ"
+    # which text launches is a timing's outcome, so the result may not hang
+    # on it: a half store one text reads back rounded and the other forwards
+    # at compute precision differs by a step of the dtype
+    a, b = own["read_back"], alt["read_back"]
+    if a != b:
+        buf, member = next(e for e in a + b if e not in a or e not in b)
+        return None, f"one text: {buf} reaches {member} rounded in one form only"
     if alt["buffers"] != own["buffers"] or alt["numels"] != own["numels"]:
         tuples = ("".join(f"{x}, " for x in xs) for xs in (buffers, alt["numels"]))
         other.takes = "(({}), ({}))".format(*tuples)

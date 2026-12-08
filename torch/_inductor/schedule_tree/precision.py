@@ -175,6 +175,16 @@ def _edge(scheduler: Scheduler, buf: str, reader: str, verb: str) -> str | None:
     return f"{REASON}: {buf} ({dtype}) {verb} {reader}, {fed} in Inductor's kernel {kernel}"
 
 
+def read_back(prog: Program) -> list[tuple[str, str]]:
+    """The (half buffer, member) reads of `prog` that take a store of the
+    kernel back from memory: the member gets the rounded value there, the
+    fp32 one in a text of the same node that forwards the store."""
+    if not enabled():
+        return []
+    reloads = prog.reloads.items()
+    return sorted((buf, r) for buf, readers in reloads if _half(buf) for r in readers)
+
+
 def cut(
     scheduler: Scheduler, bufs: Iterable[str], inside: Iterable[str] = ()
 ) -> str | None:
