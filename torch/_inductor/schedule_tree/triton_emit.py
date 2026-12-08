@@ -783,9 +783,9 @@ class Emitter:
 
     def masked(self, env: Env, s: Masked) -> None:
         """TritonKernel.mask_loads: the body's statements see the predicate
-        as `_load_mask` (their CSE key, need_dense, the integer-index mask and
-        the `other` of a scalar load); `_load_other` stays None, `other` is
-        each Load's own. The where that follows the region drops the
+        as `_load_mask` (their CSE key, the integer-index mask and the `other`
+        of a scalar load; a Load's own indexing clears it); `_load_other`
+        stays None, `other` is each Load's own. The where that follows the region drops the
         predicate from the result's mask_vars, as TritonKernel.masked does;
         a folded region (the load is the value) drops it here."""
         k, pv = self.k, self.val[s.pred]
@@ -937,22 +937,22 @@ class Emitter:
         unspec = should_unwrap_unspec_arg(name)
         pred = k._load_mask
         tree_mask = k.tree_env is not None and k.tree_env.is_tree_mask(mask)
-        if (
-            pred is not None
-            and not scalar
-            and not unspec
-            and (mask is None or tree_mask)
-        ):
-            # under an ops.masked predicate TritonKernel.indexing takes its
-            # own need_dense / reduction-invariant path (a layout spelling)
-            # and adds the predicate to the range-tree masks of the address;
-            # the masks it picks must be the program's lanes
-            indexing = k.indexing(
-                index, block_ptr=False, allow_reduction_invariant_indexing=True
-            )
-            self._check_lanes(s, name, index, mask, pred, indexing)
-        else:
+        # the lanes are the program's: the Load's own mask (its address's
+        # dims) and the predicate. TritonKernel.indexing under a load mask
+        # would take every active tree's mask and broadcast the address to
+        # the dense tile (need_dense); it is asked with no load mask in force
+        k._load_mask = None
+        try:
             indexing = k.indexing(index, override_mask=mask, block_ptr=False)
+        finally:
+            k._load_mask = pred
+        if pred is not None:
+            # by name, so the line sorts them as TritonKernel's mask_str does
+            # (a tree-mask conjunction is one string: "r0_mask & xmask")
+            names = [n for m in indexing.mask_vars for n in str(m).split(" & ")]
+            # a gathered index made under the predicate carries it already
+            mask_vars = OrderedSet([*(n for n in names if n != str(pred)), pred])
+            indexing = dataclasses.replace(indexing, mask_vars=mask_vars)
         rindex = indexing.has_rindex()
         # as TritonKernel: `other` only when a reduction index or a predicate
         # beyond the range trees' own masks is involved
@@ -998,7 +998,11 @@ class Emitter:
             shape = indexing.expand_shape or TritonSymbols.get_block_shape(
                 indexing.index
             )
+            # the value's tile: the address's, broadcast by its masks (a
+            # predicate of unknown shape makes it the dense tile)
             shape = k._broadcast_shape_with_masks(shape, indexing.mask_vars)
+            if shape is None:
+                shape = tuple(k.dense_size_list())
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
@@ -1038,19 +1042,6 @@ class Emitter:
         self.val[s.out] = v
         k.trace_ptr[name] = ptr
         k.record_op_trace("load", (name, index), {}, v)  # as CSEProxy.load
-
-    def _check_lanes(self, s, name, index, mask, pred, indexing) -> None:
-        """TritonKernel.indexing's masks for a load under a predicate against
-        the program's lanes(mask, pred). A disagreement is an Emitter
-        inference contradicting the IR, an error rather than a decline."""
-        want = OrderedSet(str(mask).split(" & ")) if mask is not None else OrderedSet()
-        want.add(str(pred))
-        got = OrderedSet(str(m) for m in indexing.mask_vars)
-        if got != want:
-            raise AssertionError(
-                f"schedule_tree: load {name}[{index}]: TritonKernel.indexing masks "
-                f"{sorted(got)} vs program {sorted(want)}"
-            )
 
     def store_prefixes(self, s: Store, spans: OrderedSet[Dim] | None) -> list[str]:
         """The trees a store's address is spelled over. As TritonKernel: a

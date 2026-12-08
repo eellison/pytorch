@@ -34,7 +34,6 @@ from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
     _acc_upcast,
-    active_dims,
     Barrier,
     default_other,
     Dim,
@@ -358,23 +357,6 @@ class _Recorder(DefaultHandler):
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
 
-    def invariant(self, dims: list[Dim]) -> bool:
-        """TritonKernel._reduction_invariant_indexing_shape: inside the
-        reduction, a masked load whose address and predicate do not depend on
-        the reduction coordinate keeps its [XBLOCK, 1] shape and no reduction
-        mask; a fixed-size (tile) reduction axis can be left out only when its
-        extent is provably positive, a loop runs no body when empty."""
-        if not self.in_reduction:
-            return False
-        span = OrderedSet(dims) | self.lw.span_of(self.pred)
-        reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
-        if any(d in span for d in reduced):
-            return False
-        sv = V.graph.sizevars
-        return all(
-            d in self.lw.looped or sv.statically_known_gt(d.extent, 0) for d in reduced
-        )
-
     def masked(self, mask: Any, body: Any, other: Any) -> Any:
         """ops.masked as a Masked region: its body records under the
         conjoined predicate (new mask first, as TritonKernel.mask_loads), its
@@ -431,29 +413,11 @@ class _Recorder(DefaultHandler):
         if defined is None:
             buf = lw.param(name, "in")
             dims = self.index_dims(index)
-            if self.pred is not None and not index.is_number:
-                # TritonKernel.indexing's need_dense: under a load mask an index
-                # whose own symbols (a gathered value's symbol is not one) do
-                # not span every active tree takes all their masks (a tree with
-                # no tail still counts: Inductor keys on its range trees, not
-                # on their masks), unless the address and the predicate are
-                # reduction-invariant, which sees the gathered values' dims as
-                # Inductor's block shapes do. The broadcast that goes with it
-                # is the Emitter's (TritonKernel.indexing's) spelling, not data.
-                # The trees in scope here are the grid / tile dims and the seq
-                # dims of the enclosing loops: a sibling loop nest's dim is no
-                # tree of this region, and its mask is not defined here
-                open_loops = OrderedSet(l.dim for l in self.region.loops)
-                active = [
-                    d
-                    for d in active_dims(lw.prog, self.in_reduction)
-                    if not lw.is_loop(d) or d in open_loops
-                ]
-                direct = lw.prog.index_dims(index, indirect=False)
-                if any(d not in direct for d in active) and not self.invariant(dims):
-                    dims = active
-            # the range-tree masks only: the predicate is the region's
-            mask = self.mask_for(dims)
+            # the range-tree masks of the dims the value spans: the address's
+            # and the predicate's (a dense predicate makes a dense tile, every
+            # lane of which the mask then covers); the predicate itself is the
+            # region's: lanes(mask, pred) is what the load touches
+            mask = self.mask_for(list(OrderedSet(dims) | lw.span_of(self.pred)))
             span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
             region, before = self.anchor(index, span)
 

@@ -85,6 +85,11 @@ def _eval_index(expr: str, temps: bool = False) -> str | None:
     return "idx" + str(tuple(vals))
 
 
+_LOAD_LANES = re.compile(
+    r"^(tl\.load\(\w+ \+ \(idx\([^)]*\)\)), ([\w &]+)((?:, .*)?)\)$"
+)
+
+
 def _name_key(name: str) -> list[Any]:
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
 
@@ -273,8 +278,11 @@ def canonicalize_kernel(src: str) -> tuple[str, list[str], int, int, int, int]:
                 and md
             ):
                 targets, rhs = raw_targets.group(1).split(", "), md.group(2)
-                # the hint is not part of the value (and differs by design, G2a)
+                # the hint is not part of the value (and differs by design, G2a);
+                # nor are a load's masks and dense marker: a lane difference
+                # is the load line's own hunk, not every consumer's
                 key = re.sub(r", eviction_policy='\w+'", "", rhs)
+                key = _LOAD_LANES.sub(r"\1, MASK\3)", key.replace(" dense", ""))
                 digest = hashlib.sha256(key.encode()).hexdigest()[:8]
                 new = []
                 for i, name in enumerate(targets):
@@ -1360,6 +1368,7 @@ class TestScheduleTreeParity(TestCase):
         eviction_by_ir=False,
         masked_where=0,
         masked_merged=0,
+        masked_lanes=0,
     ):
         out0, k0, codes0, _ = self._run(fn, args, False, dynamic)
         out1, k1, codes1, shadow = self._run(fn, args, True, dynamic)
@@ -1391,6 +1400,7 @@ class TestScheduleTreeParity(TestCase):
         permuted = 0
         hinted = 0
         wheres = 0
+        lanes = 0
         for nodes, (name0, _, s0) in k0.items():
             name1, _, s1 = k1[nodes]
             if permuted_sizes:
@@ -1427,6 +1437,14 @@ class TestScheduleTreeParity(TestCase):
                 # the hint is the IR's, one per address: Inductor's text rule
                 # gave the member spellings of one address different hints
                 hinted += self._eviction_only_class(res, msg)
+                continue
+            if masked_lanes and res["semantic"]:
+                # a masked load's lanes are its address's dims' masks and the
+                # predicate (G3-ii): Inductor's need_dense spelled every active
+                # tree's mask and a dense broadcast of the address. The same
+                # loads, each plus side's masks a subset of its minus side's
+                self.assertTrue(res["head"], msg)
+                lanes += self._lanes_class(res, msg)
                 continue
             if masked_where and res["semantic"]:
                 # one ops.masked spelling (G3a): where Inductor's shortcut put
@@ -1471,6 +1489,8 @@ class TestScheduleTreeParity(TestCase):
                 masked_where,
                 "tl.where lines added by the single masked spelling",
             )
+        if masked_lanes:
+            self.assertEqual(lanes, masked_lanes, "masked loads whose lanes narrowed")
         w0 = [canonicalize_wrapper(c) for c in codes0]
         w1 = [canonicalize_wrapper(c) for c in codes1]
         if permuted_sizes:
@@ -1491,6 +1511,28 @@ class TestScheduleTreeParity(TestCase):
                 self.assertNotEqual(a, b, msg)
                 self.assertEqual(strip(a), strip(b), msg)
                 n += 1
+        return n
+
+    def _lanes_class(self, res, msg):
+        """Every hunk line is a tl.load; minus and plus pair by address (the
+        dense marker and the masks aside), the plus masks a subset of the
+        minus masks. Returns the number of loads whose lanes narrowed."""
+        load = re.compile(
+            r"^\S+ = tl\.load\((\w+ \+ \(idx\([^)]*\))( dense)?\), ([\w &]+)(.*)$"
+        )
+        n = 0
+        for m, p in res["semantic"]:
+            mm = [load.match(l) for l in m]
+            pp = [load.match(l) for l in p]
+            self.assertTrue(all(mm) and all(pp) and len(mm) == len(pp), msg)
+            by_addr = {x.group(1) + x.group(4): x for x in mm}
+            for y in pp:
+                x = by_addr.pop(y.group(1) + y.group(4), None)
+                self.assertIsNotNone(x, msg)
+                was, now = set(x.group(3).split(" & ")), set(y.group(3).split(" & "))
+                self.assertTrue(now <= was and y.group(2) is None, msg)
+                n += 1
+            self.assertFalse(by_addr, msg)
         return n
 
     def _merged_load_class(self, s0, s1, res, msg):
@@ -1650,12 +1692,12 @@ class TestScheduleTreeParity(TestCase):
         x = torch.randn(64, 7, 7, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         m = torch.randn(1, 1, 1, 2560, device=GPU_TYPE)
         torch._dynamo.mark_dynamic(x, 0)  # _parity marks g; x must match it
-        self._parity(fn, (g, x, m), dynamic=True)
+        self._parity(fn, (g, x, m), dynamic=True, masked_lanes=1)
 
     def test_static_split_reduction_masked_broadcast_read(self):
         # a split reduction whose masked body also reads a per-channel operand:
-        # under the body's predicate that non-dense load takes every tree's
-        # mask (TritonKernel.indexing's need_dense)
+        # under the body's predicate Inductor's need_dense gives that load
+        # every tree's mask and a dense address; the tree its own lanes
         def fn(g, x, m):
             return (g * (x.float() - m)).sum((0, 2, 3))
 
@@ -1663,7 +1705,7 @@ class TestScheduleTreeParity(TestCase):
         x = torch.randn(128, 192, 71, 71, device=GPU_TYPE, dtype=torch.bfloat16)
         x = x.to(memory_format=torch.channels_last)
         m = torch.randn(1, 192, 1, 1, device=GPU_TYPE)
-        self._parity(fn, (g, x, m))
+        self._parity(fn, (g, x, m), masked_lanes=1)
 
     @parametrize("name", ["avg_pool", "max_pool", "pad_value"])
     def test_masked_where_fold(self, name):
@@ -2029,23 +2071,23 @@ class TestScheduleTreeParity(TestCase):
         self._parity(fn, args, dynamic=name == "dyn", permuted_sizes=name == "dyn")
 
     def test_masked_dense_broadcast_no_tail(self):
-        # inception's cat kernel: under the cat-branch predicate a per-column
-        # load whose address spans only x is broadcast to the dense tile
-        # (need_dense) although the y tree has no tail (its mask is a constant
-        # True): Inductor keys on its range trees, not on their masks
+        # inception's cat kernel: under the cat-branch predicate Inductor
+        # broadcasts a per-column load whose address spans only x to the
+        # dense tile (need_dense) although the y tree has no tail; the tree
+        # keeps the address's own shape and masks
         a, b = (
             torch.randn(1024, 384, device=GPU_TYPE),
             torch.randn(1024, 384, device=GPU_TYPE),
         )
         s1, s2 = torch.randn(384, device=GPU_TYPE), torch.randn(384, device=GPU_TYPE)
         fn = lambda a, b, s1, s2: torch.cat([a * s1, b * s2], 1).t().contiguous()  # noqa: E731
-        self._parity(fn, (a, b, s1, s2))
+        self._parity(fn, (a, b, s1, s2), masked_lanes=2)
 
     def test_masked_reduction_invariant_row_broadcast(self):
         # ghostnet's cat + mean kernel: inside the reduction, a per-channel
         # load under the cat-branch predicate is reduction-invariant, so
-        # Inductor keeps its row shape and spells the address as
-        # tl.broadcast_to(x0, [XBLOCK, 1]) (_reduction_invariant_indexing_shape)
+        # Inductor keeps its row shape, spelled tl.broadcast_to(x0, [XBLOCK, 1])
+        # (_reduction_invariant_indexing_shape); the tree writes no broadcast
         N, C, H = 8, 32, 28
         a = torch.randn(N, C, H, H, device=GPU_TYPE, dtype=torch.bfloat16)
         b = torch.randn(N, C, H, H, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -2059,7 +2101,7 @@ class TestScheduleTreeParity(TestCase):
             t = t.to(torch.bfloat16)
             return t, t.float().mean((2, 3))
 
-        self._parity(fn, (a, b, m1, s1, m2, s2))
+        self._parity(fn, (a, b, m1, s1, m2, s2), masked_lanes=4)
 
     def test_store_dense_broadcast_single_row(self):
         # GPT2's loss kernel (xnumel 1): a store inside the reduction whose
@@ -2321,9 +2363,8 @@ class TestScheduleTreeParity(TestCase):
         # pytorch_unet's cat of a channels-last input with a gathered
         # upsample branch, two output layouts (a y/x kernel over channels and
         # pixels): the gather's own index spans y only, so TritonKernel
-        # broadcasts it to the dense tile under the cat's predicate; the
-        # gathered values' dims do not count for that decision (they do for
-        # the reduction-invariant one)
+        # broadcasts it to the dense tile under the cat's predicate with every
+        # tree's mask; the tree's loads keep their own lanes
         cl = torch.channels_last
         a = torch.randn(1, 64, 20, 31, device=GPU_TYPE, dtype=torch.bfloat16).to(
             memory_format=cl
@@ -2338,7 +2379,7 @@ class TestScheduleTreeParity(TestCase):
             y = y.to(torch.bfloat16)
             return y.contiguous(), y
 
-        self._parity(fn, (a, b, c, i0, i1))
+        self._parity(fn, (a, b, c, i0, i1), masked_lanes=3)
 
     def test_outside_store_value_kept_across_loop_close(self):
         # LOOP_CLOSE_CSE.md's keep direction: `m * c` is a store's value
