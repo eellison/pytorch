@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import dataclasses
 import itertools
 import weakref
@@ -32,6 +33,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
+from .. import config
 from ..dependencies import StarDep
 from ..loop_body import LoopBody, MemoryUsageType
 from ..virtualized import V
@@ -527,9 +529,9 @@ class Partition:
     """A var cut into pieces at boundaries: `cuts` ascending from 0 to the
     var's range, piece i the sub-range [cuts[i], cuts[i+1]). The largest
     piece (`main`) is the member's var in the kernel (its range the piece's
-    extent, the piece's start in the member's addresses: Leaf.exprs); every other
-    piece is a replay of the body with the var bound to a constant (extent
-    1; a larger side piece, its own Dim, is not lowered yet). `live`, per
+    extent, the piece's start in the member's addresses: Leaf.exprs).
+    Scalar sides replay the body with the var bound to a constant; wide
+    sides have private placements. `live`, per
     piece: the loads (buffer, index name) the piece reads (a move that
     decided a load is dead on a piece, by its predicates, leaves it out);
     None: every load. The split move's digits are the uniform case of this
@@ -554,6 +556,10 @@ class Partition:
 
     def sides(self) -> list[int]:
         return [i for i in range(len(self.pieces)) if i != self.main]
+
+    @property
+    def wide(self) -> bool:
+        return any(self.pieces[i][1] - self.pieces[i][0] != 1 for i in self.sides())
 
     def alive(self, i: int, key: tuple[str | None, str]) -> bool:
         return self.live is None or key in self.live[i]
@@ -584,6 +590,10 @@ class Access:
     # no members, left opaque so it ties no vars): the cost model's
     # coalescing reads them; structure, legality and unification do not
     priced: list[Term] = dataclasses.field(default_factory=list)
+    # A wide side's local box; None uses the member's main ranges.
+    ranges: dict[sympy.Symbol, sympy.Expr] | None = dataclasses.field(
+        default=None, repr=False
+    )
 
 
 def _offset_outside(
@@ -761,6 +771,9 @@ class Member:
         # extent (the caller rewrote the accesses); (buf, index) -> piece
         self.partition: dict[sympy.Symbol, Partition] = dict(partition or {})
         self._pieces_of = dict(pieces_of or {})
+        self.wide_sides = config.triton.schedule_tree_wide_side_pieces and any(
+            spec.wide for spec in self.partition.values()
+        )
         # read name -> the storage it stands for, where they differ: an
         # earlier mutation's name of a mutated storage, or a view of a base
         # buffer (`read_alias`: the names resolved through an alias; a read of
@@ -835,11 +848,19 @@ class Member:
         self.writes: dict[str, OrderedSet[str]] = {}
 
     def _parse(self, buf: str, index: sympy.Expr, is_w: bool) -> Access:
-        ts, c = terms(index, self.vars, self.ranges, self.cmp)
+        box = None
+        if self.wide_sides:
+            piece = self._pieces_of.get((buf, index))
+            for v, spec in self.partition.items():
+                if piece is not None and spec.wide and piece in spec.sides():
+                    lo, hi = spec.pieces[piece]
+                    box = {**self.ranges, v: sympy.Integer(hi - lo)}
+        ranges = self.ranges if box is None else box
+        ts, c = terms(index, self.vars, ranges, self.cmp)
         wide = [
             t
             for t in ts
-            if not self.cmp.leq(t.hi if t.hi is not None else self.ranges[t.var], t.lo)
+            if not self.cmp.leq(t.hi if t.hi is not None else ranges[t.var], t.lo)
         ]
         if any(
             self.cmp.eq(a.stride, b.stride) for a, b in itertools.combinations(wide, 2)
@@ -847,12 +868,11 @@ class Member:
             # two terms at one stride (an unfold's i + j: overlapping windows)
             # are not splits of the buffer: no structure, emitted as written;
             # legality refuses any in-kernel reader of such a write
-            return Access(buf, index, [], [], sympy.S.Zero, is_w, (), True)
-        full = _full_terms(ts, c, self.ranges, self.cmp)
+            return Access(buf, index, [], [], sympy.S.Zero, is_w, (), True, ranges=box)
+        full = _full_terms(ts, c, ranges, self.cmp)
         places = [(str(t.var), t.lo, t.hi, t.stride) for t in full]
-        return Access(
-            buf, index, ts, full, c, is_w, (buf, tuple(sorted(places, key=str)))
-        )
+        view = (buf, tuple(sorted(places, key=str)))
+        return Access(buf, index, ts, full, c, is_w, view, ranges=box)
 
     def link(self, linking: OrderedSet[str]) -> None:
         """Parse the reads of linking buffers (written in the kernel, or read
@@ -882,7 +902,7 @@ class Member:
         self.accesses = reads + self._writes
         views: dict[str, OrderedSet[tuple[Any, ...]]] = {}
         for a in self.accesses:
-            if not a.opaque:
+            if not a.opaque and a.ranges is None:
                 views.setdefault(a.buf, OrderedSet()).add(a.view)
         self.inconsistent = OrderedSet(b for b, vs in views.items() if len(vs) > 1)
 
@@ -896,8 +916,7 @@ class Member:
         writes by index, reduction type, mutations, aliases and store modes;
         `bad` names what the tree has no spelling for. `partition`: var ->
         Partition; the member's accesses are the main piece's (the var offset
-        by the piece start) plus each side piece's live accesses at its
-        constant."""
+        by the piece start) plus each side piece's live accesses over its box."""
         # `window`: a pointwise body combining a window of loads of one buffer
         # is a reduction over the window (window.py); for the members of a
         # fusion candidate, not for a node priced or emitted as Inductor runs it
@@ -912,11 +931,17 @@ class Member:
         bad: str | None = None
         if len(partition) > 1:
             partition, bad = {}, f"partition: {len(partition)} vars of one member"
-        for spec in partition.values():
-            if any(
-                hi - lo != 1 for i, (lo, hi) in enumerate(spec.pieces) if i != spec.main
-            ):
+        for v, spec in partition.items():
+            if not spec.wide:
+                continue
+            if not config.triton.schedule_tree_wide_side_pieces:
                 partition, bad = {}, f"partition: a side piece of extent > 1 {spec}"
+            elif snode.is_reduction() or body.reduce_vars or v not in body.iter_vars:
+                partition, bad = {}, "partition: wide sides require a pointwise member"
+            elif spec.live is None or any(spec.live[i] for i in spec.sides()):
+                partition, bad = {}, "partition: a wide side piece has a live load"
+            elif body.has_op("load_seed") or body.has_op("bucketize"):
+                partition, bad = {}, "partition: wide sides have an untracked read"
         # a side piece has extent 1 along its cut var only: cut on one of
         # several reduction vars its value still spans the others, and the
         # side lowering folds it onto the main result unreduced
@@ -945,7 +970,8 @@ class Member:
             for i in spec.sides():
                 if is_read and not spec.alive(i, key):
                     continue
-                out.append(index.subs(v, spec.pieces[i][0]))
+                lo = spec.pieces[i][0]
+                out.append(index.subs(v, v + lo if spec.wide else lo))
                 pieces_of[(buf, out[-1])] = i
             return out
 
@@ -1041,6 +1067,11 @@ class Member:
         )
         m.renamed_reads = renames
         m.bad = m.bad or bad
+        if any(spec.wide for spec in partition.values()):
+            if m.mutates or m.alias_of or m.read_alias:
+                m.bad = m.bad or "partition: wide side member mutates or aliases"
+            if m.scatters:
+                m.bad = m.bad or "partition: wide side member scatters"
         if ambiguous is not None:
             m.bad = m.bad or f"ambiguous alias of {ambiguous}"
         if rtype is not None and rtype not in _SUPPORTED_REDUCTIONS:
@@ -1103,6 +1134,37 @@ def _piece_offset_error(
                         f"{own or 'nowhere'}, the atom's piece is {spec or 'none'} "
                         f"(main piece starts at {offset})"
                     )
+    return None
+
+
+def _main_alignment_error(members: list[Member], cmp: Cmp) -> str | None:
+    from .legality import check_edge
+
+    reads: dict[str, list[tuple[Member, Access]]] = {}
+    for m in sorted(members, key=lambda m: m.name):
+        if m.bounded:
+            return f"partition: main alignment has a bounded domain in {m.name}"
+        for a in m.accesses:
+            if not a.is_write and a.ranges is None:
+                reads.setdefault(m.storage(a.buf), []).append((m, a))
+    for buf, accesses in sorted(reads.items()):
+        for (m, a), (n, b) in itertools.combinations(accesses, 2):
+            if m is n:
+                continue
+            for p, w, c, r in ((m, a, n, b), (n, b, m, a)):
+                if w.buf in p.read_alias or r.buf in c.read_alias:
+                    return f"partition: main alignment through an alias of {buf}"
+                producer, consumer = copy.copy(p), copy.copy(c)
+                producer.accesses = [dataclasses.replace(w, is_write=True)]
+                consumer.accesses = [r]
+                # Only addressed atoms are slots; every slot must be pinned.
+                producer.parallel = []
+                producer.reduced = p.loop_atoms
+                err, _ = check_edge(
+                    consumer, producer, w.buf, OrderedSet(), cmp, read_buf=r.buf
+                )
+                if err:
+                    return f"partition: main alignment via {buf}: {err}"
     return None
 
 
@@ -1379,7 +1441,7 @@ def unify(
         (m, a)
         for m in members
         for a in m.accesses
-        if a.buf in written or a.buf not in m.inconsistent
+        if a.ranges is None and (a.buf in written or a.buf not in m.inconsistent)
     ]
     for _, a in acc:
         pts.setdefault(a.buf, _Points(None))
@@ -1531,6 +1593,8 @@ def unify(
                 atoms.append(a_)
             (m.parallel if i < m.n_iter else m.reduced).extend(reversed(atoms))
         for a in m.accesses:
+            if a.ranges is not None:
+                continue
             atoms_: OrderedSet[str] = OrderedSet()
             for t in a.terms:
                 ch = chains[(m.name, t.var)]
@@ -1554,14 +1618,23 @@ class Loop:
     children: list[Any] = dataclasses.field(default_factory=list)
 
 
+@dataclasses.dataclass(frozen=True)
+class Piece:
+    var: sympy.Symbol
+    index: int
+    extent: int
+    atom: str
+
+
 @dataclasses.dataclass
 class Leaf:
     member: Member
+    piece: Piece | None = dataclasses.field(default=None, repr=False)
 
 
 def leaves(t: Any) -> list[Member]:
     if isinstance(t, Leaf):
-        return [t.member]
+        return [t.member] if t.piece is None else []
     return [m for c in t.children for m in leaves(c)]
 
 
@@ -1683,6 +1756,7 @@ class Kernel:
         self.atom_loop = atom_loop
         self.flip_form = flip_form
         self.error: str | None = None
+        self.side_pieces: dict[str, list[Piece]] = {}
         # the held move: a split whose inner atoms stay inside the program as
         # loops; the outer atom joins the grid and members that do not
         # iterate it are replicated along it
@@ -1695,6 +1769,30 @@ class Kernel:
             if V.graph.sizevars.statically_known_lt(chunk, m.ranges[m.vars[i]]):
                 self.split[(n, i)] = chunk  # a whole held var needs no split
         self.refined: OrderedSet[tuple[str, int]] = OrderedSet(refined or ())
+        wide = [m for m in members if m.wide_sides]
+        if wide:
+            self.members = members
+            self.sizes = {}
+            self.grid = []
+            self.root = []
+            self.moves = []
+            self.finalize = {}
+            self.chunked = None
+            self.wanted_split = {}
+            self.error = next((f"{m.name}: {m.bad}" for m in members if m.bad), None)
+            if self.error:
+                return
+            for m in wide:
+                outputs = OrderedSet([m.storage(b) for b in m.write_bufs])
+                for c in members:
+                    if c is not m and any(c.storage(b) in outputs for b in c.read_bufs):
+                        self.error = (
+                            f"partition: {c.name} reads output of wide member {m.name}"
+                        )
+                        return
+            if chunked is not None:
+                self.error = "partition: wide sides under a chunked root"
+                return
         written = OrderedSet(b for m in members for b in m.write_bufs)
         readers = collections.Counter(b for m in members for b in m.read_bufs)
         linking = written | OrderedSet(b for b, n in readers.items() if n >= 2)
@@ -1722,7 +1820,7 @@ class Kernel:
                 atom = m.atoms_of(v)[-1]
                 prev = self.pieces.setdefault(atom, spec)
                 # one atom has one extent: a second main piece is refused
-                if prev.pieces[prev.main] != spec.pieces[spec.main]:
+                if not wide and prev.pieces[prev.main] != spec.pieces[spec.main]:
                     self.error = self.error or (
                         f"partition: atom {atom} has main piece {prev} and "
                         f"{spec} ({m.name}.{v})"
@@ -1748,6 +1846,13 @@ class Kernel:
                 break
             aligned += more
         self.moves += [f"size_default:{n}{arm}" for n, arm in aligned]
+        if wide:
+            self.pieces = {
+                m.atoms_of(v)[-1]: spec
+                for m in members
+                for v, spec in m.partition.items()
+                if v in m.var_splits
+            }
         self.members = _topo(members)
         self.finalize: dict[str, str] = {}  # grid-reduced atom -> finalize kind
         # (row atoms in flat order, chunk) and the input it was keyed by
@@ -1790,7 +1895,11 @@ class Kernel:
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
-        self.error = self.error or _piece_offset_error(self.members, self.pieces)
+        self.error = self.error or (
+            _main_alignment_error(self.members, self.cmp)
+            if wide
+            else _piece_offset_error(self.members, self.pieces)
+        )
         writers: dict[str, str] = {}
         for m in self.members:
             for b in m.write_bufs:
@@ -1803,6 +1912,21 @@ class Kernel:
             self.grid: list[str] = []
             self.root: list[Any] = []
             return
+        side_axes: OrderedSet[str] = OrderedSet()
+        for m in sorted(wide, key=lambda m: m.name):
+            for v, spec in m.partition.items():
+                if not spec.wide:
+                    continue
+                if len(m.atoms_of(v)) != 1:
+                    self.error = "partition: a split wide side axis"
+                    return
+                side_axes.update(m.atoms_of(v))
+                pieces = self.side_pieces.setdefault(m.name, [])
+                for i in spec.sides():
+                    lo, hi = spec.pieces[i]
+                    atom = f"p{sum(len(ps) for ps in self.side_pieces.values())}"
+                    pieces.append(Piece(v, i, hi - lo, atom))
+                    self.sizes[atom] = sympy.Integer(hi - lo)
         for name_, atoms in levels.items():
             m = self.by_name[name_]
             for atom in atoms:
@@ -1902,7 +2026,7 @@ class Kernel:
         grid: list[str] = []
         for m in self.members:
             for a in m.parallel + m.grid_reduced:
-                if a in grid or a in rows or a in inner:
+                if a in grid or a in rows or a in inner or a in side_axes:
                     continue
                 if all(admits(o, a) for o in self.members):
                     grid.append(a)
@@ -1947,6 +2071,9 @@ class Kernel:
         sibling sub-nests under it (their own atoms, the rows removed), the
         column members last, under the last sub-nest of their own atoms
         (the planner's node schedule: node1's side ahead of the partials)."""
+        if self.side_pieces:
+            self.error = "partition: wide sides under a chunked root"
+            return self.root
         rows = list(self.chunked_atoms())
         cols = [m for m in self.members if m.grid_reduced]
         groups: list[tuple[list[str], list[Member]]] = []
@@ -1999,6 +2126,24 @@ class Kernel:
         self.scatter_proofs = {}
         self.alias_disjoint = {}
         self.error = None
+        if self.side_pieces:
+            if self.chunked is not None:
+                self.error = "partition: wide sides under a chunked root"
+            elif any(m.replicated for m in self.members):
+                self.error = "partition: wide sides with replicated members"
+            elif any(m.grid_reduced for m in self.members):
+                self.error = "partition: wide sides with grid reductions"
+            elif root is not None:
+                self.error = "partition: wide sides with an explicit root"
+            elif any(
+                a in grid
+                for m in self.members
+                for piece in self.side_pieces.get(m.name, [])
+                for a in [piece.atom, *m.atoms_of(piece.var)]
+            ):
+                self.error = "partition: a wide side axis in the launch grid"
+            if self.error:
+                return
         if root is not None:
             self.root = root
         else:
@@ -2007,6 +2152,13 @@ class Kernel:
                 if self.error:
                     return
         self.error = self._verify()
+        if self.error or not self.side_pieces:
+            return
+        for m in self.members:
+            for piece in self.side_pieces.get(m.name, []):
+                self.error = self._insert(m, piece)
+                if self.error:
+                    return
 
     @property
     def by_name(self) -> dict[str, Member]:
@@ -2032,7 +2184,21 @@ class Kernel:
         kind = "a pure" if m.rtype is None and len(fed) == len(prods) else "an"
         return f"{m.name} is {kind} epilogue of {fed[0]} (reads {prods[fed[0]]})"
 
-    def _insert(self, c: Member) -> str | None:
+    def _insert(self, c: Member, piece: Piece | None = None) -> str | None:
+        if piece is not None:
+            if self.chunked is not None:
+                return "partition: wide sides under a chunked root"
+            if c.replicated:
+                return "partition: wide sides with replicated members"
+            skip = OrderedSet(self.grid) | OrderedSet(c.atoms_of(piece.var))
+            path = [a for a in c.loop_atoms if a not in skip] + [piece.atom]
+            tail = self.root
+            for a in path:
+                loop = Loop(a)
+                tail.append(loop)
+                tail = loop.children
+            tail.append(Leaf(c, piece))
+            return None
         prods = OrderedSet(self.producers(c))
         # the atom-loop form's order: the levels it can walk go outside or
         # inside the member's other loops. Outside, the member does not enter
@@ -2113,7 +2279,8 @@ class Kernel:
 
         def walk(t: Any, path: list[str]) -> None:
             if isinstance(t, Leaf):
-                out.append((t.member, path))
+                if t.piece is None:
+                    out.append((t.member, path))
             else:
                 for ch in t.children:
                     walk(ch, path + [t.atom])
@@ -2130,8 +2297,9 @@ class Kernel:
 
         def walk(t: Any, loops: list[Any]) -> None:
             if isinstance(t, Leaf):
-                pos[t.member.name] = len(pos)
-                path[t.member.name] = loops
+                if t.piece is None:
+                    pos[t.member.name] = len(pos)
+                    path[t.member.name] = loops
             else:
                 for ch in t.children:
                     walk(ch, loops + [t])
@@ -2312,6 +2480,9 @@ class Kernel:
                     s += f" red@grid={m.grid_reduced}"
                 if m.replicated:
                     s += f" replicated={m.replicated}"
+                if t.piece is not None:
+                    p = t.piece
+                    s += f" piece={p.var}:{p.index}[{p.extent}]@{p.atom}"
                 lines.append("  " * d + s + ")")
             else:
                 kind = ""
@@ -2394,6 +2565,8 @@ def _disjoint_views(m: Member, a: str, o: Member, b: str, cmp: Cmp) -> int | Non
 
 def contiguous_atom(m: Member, a: Access) -> str | None:
     """The atom of the stride-1 split of an access, if any."""
+    if a.ranges is not None:
+        return None
     for t in a.terms:
         if t.stride == 1 and (t.var, t.lo) in m.split_atom:
             return m.split_atom[(t.var, t.lo)]
@@ -2406,6 +2579,8 @@ def min_strides(members: list[Member]) -> dict[str, sympy.Expr]:
     cmp = Cmp()
     for m in members:
         for a in m.accesses:
+            if a.ranges is not None:
+                continue
             for t in a.terms:
                 hi = t.hi if t.hi is not None else m.ranges[t.var]
                 for p, _ in m.var_splits.get(t.var, []):

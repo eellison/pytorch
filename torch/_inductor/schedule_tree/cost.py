@@ -981,7 +981,8 @@ def _nests(kernel: Kernel, keep: Callable[[Any], bool] | None = None) -> dict[st
 
     def walk(t: Any, chain: tuple[Any, ...]) -> None:
         if isinstance(t, Leaf):
-            out[t.member.name] = chain
+            if t.piece is None:
+                out[t.member.name] = chain
             return
         if keep is None:
             link: tuple[Any, ...] = (*chain, id(t))

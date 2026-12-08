@@ -18,6 +18,7 @@ seed the planner refines the atom with.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import math
@@ -28,6 +29,7 @@ import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import Max
 
 from .. import config
 from ..codegen.simd import CantSplit, mix_order_split_size
@@ -155,6 +157,8 @@ class InductorPlan:
     # here once; every site that asks "whose list is this" reads it, none
     # tests the mode
     reemit: bool = False
+    # the private atoms of the kernel's wide side pieces
+    wide_side_pieces: tuple[str, ...] = dataclasses.field(default=(), repr=False)
 
 
 @dataclasses.dataclass
@@ -519,6 +523,8 @@ def realize_inductor(
     be Inductor's) an Inductor-shaped kernel Inductor itself emits otherwise
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
+    if kernel.side_pieces:
+        return _realize_generalized(kernel, snodes, chunked_only, generalized)
     shape, _ = _inductor_shape(kernel)
     if shape is None or kernel.pieces or generalized:
         # a partitioned kernel's extents are the pieces', not the nodes' features
@@ -1071,6 +1077,8 @@ def _realize_generalized(
     rows as grid levels); any other tree shape takes Inductor's rules per
     level. `chunked_only` (the planner's pair, stage 1) requires the fact;
     that pair is a re-emitted node (InductorPlan.reemit)."""
+    if kernel.side_pieces and (kernel.chunked is not None or kernel.split):
+        return None, "partition: wide sides with a chunked realization"
     if kernel.chunked is not None:
         shape = _chunked_shape(kernel)
         if shape is None:
@@ -1248,6 +1256,47 @@ def _level_roles(
     return roles
 
 
+def _placement_paths(kernel: Kernel) -> list[tuple[Member, list[str]]]:
+    """Access views for realization; the logical members stay unchanged."""
+    placed: list[tuple[Member, list[str]]] = []
+
+    def walk(children: list[Any], path: list[str]) -> None:
+        for child in children:
+            if isinstance(child, Loop):
+                walk(child.children, [*path, child.atom])
+                continue
+            m, piece = child.member, child.piece
+            if m.name in kernel.side_pieces:
+                m = copy.copy(m)
+                spec = next(iter(m.partition.values()))
+                index = spec.main if piece is None else piece.index
+                m.accesses = [a for a in m.accesses if a.piece in (None, index)]
+                if piece is not None:
+                    m.accesses = [a for a in m.accesses if a.piece == index]
+                    box = m.accesses[0].ranges
+                    if box is None:
+                        raise AssertionError("expected a wide side access box")
+                    m.ranges = dict(box)
+                    m.accesses = [
+                        dataclasses.replace(a, ranges=None) for a in m.accesses
+                    ]
+                    old = m.atoms_of(piece.var)
+                    m.var_splits = {
+                        **m.var_splits,
+                        piece.var: [(sympy.S.One, m.ranges[piece.var])],
+                    }
+                    m.split_atom = {
+                        k: a for k, a in m.split_atom.items() if k[0] != piece.var
+                    }
+                    m.split_atom[(piece.var, sympy.S.One)] = piece.atom
+                    m.parallel = [a for a in m.parallel if a not in old] + [piece.atom]
+                m.read_bufs = OrderedSet(a.buf for a in m.accesses if not a.is_write)
+            placed.append((m, path))
+
+    walk(kernel.root, [])
+    return placed
+
+
 def _realize_generalized_levels(
     kernel: Kernel, snodes: list[Any], lane_inputs: bool = False
 ) -> tuple[Realization | Split | None, str]:
@@ -1286,6 +1335,10 @@ def _realize_generalized_levels(
     sv = V.graph.sizevars
     members = kernel.members
     placed = kernel.paths()
+    private = OrderedSet(p.atom for ps in kernel.side_pieces.values() for p in ps)
+    if private:
+        placed = _placement_paths(kernel)
+        members = [m for m, _ in placed]
     nests: dict[tuple[str, ...], None] = {}
     for _, path in placed:
         nests.setdefault(tuple(path), None)
@@ -1318,7 +1371,9 @@ def _realize_generalized_levels(
         chunked[a][1] if a in chunked else kernel.sizes[a] for a in grid
     )
     runion = sympy_product(kernel.sizes[a] for a in union if a not in lo_atoms)
-    nodes = [m.snode for m in members]
+    if private:
+        runion = Max(*(sympy_product(kernel.sizes[a] for a in path) for path in paths))
+    nodes = [m.snode for m in kernel.members]
     device = V.graph.get_current_device_or_throw()
     lane = _lane_atom(members, lane_inputs)
     lane_atom, lane_elem, lane_aligned = lane if lane is not None else (None, 0, True)
@@ -1380,7 +1435,13 @@ def _realize_generalized_levels(
         chunk = math.prod(int(kernel.sizes[a]) for a in path if a in lo_atoms)
         nests.append((path, nest_live, chunk))
 
+    if private and len(levels) > 4:
+        return None, "partition: wide sides exceed four realization levels"
+    for a in private:
+        if next_power_of_2(int(kernel.sizes[a])) > TRITON_MAX_BLOCK["R0_"]:
+            return None, "partition: a wide side tile exceeds TRITON_MAX_BLOCK"
     roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
+    roles_atom.update(dict.fromkeys(private, "tile"))
     own_tiles = all(r == "tile" for r in roles_atom.values())
     forced = _forced_form(snodes, own_tiles, kernel.flip_form) if levels else None
     tag = ""
@@ -1392,10 +1453,13 @@ def _realize_generalized_levels(
             if role == "tile" and (why := _no_tile(kernel.sizes, nests)):
                 return None, tag + why
             roles_atom = dict.fromkeys(roles_atom, role)
+            roles_atom.update(dict.fromkeys(private, "tile"))
     # the atom-loop form: a second realization of the same tree, asked for by
     # the candidate or forced where it applies by the probe switch
     form = kernel.atom_loop or (forced or {}).get("atom_loop")
     steps_atom: dict[str, int] = {}
+    if private and form is not None:
+        return None, "partition: wide sides with an atom-loop form"
     if form is not None:
         steps_atom = _atom_loop_steps(form, levels, placed, lo_atoms, kernel.sizes)
         probe = (forced or {}).get("atom_loop")
@@ -1491,7 +1555,8 @@ def _realize_generalized_levels(
     # is a split seed the caller refines with (as a grid boundary is); a
     # boundary between levels changes nothing, the levels are the trees
     grid_numel = sympy_product(kernel.sizes[a] for a in grid)  # the nodes' own
-    for path in paths:
+    # Node bodies span whole partitions; placements retain the atom tiling.
+    for path in [] if private else paths:
         under = [m for m, p in placed if p == path[: len(p)]]
         rpath = [a for a in path if a not in lo_atoms]
         rnumel = sympy_product(kernel.sizes[a] for a in rpath)
@@ -1534,7 +1599,7 @@ def _realize_generalized_levels(
         scalar = False
         kernel.moves.append(f"x_kept:{next(iter(grid))}")
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
-    if not scalar and not chunked:
+    if not scalar and not chunked and not private:
         selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
         if selected is not None:
             (tiling, scores), _ = selected
@@ -1639,6 +1704,9 @@ def _realize_generalized_levels(
         for p, r in roles.items()
         if r == "tile" and not persistent
     }
+    tile_blocks.update(
+        {r_prefix[a]: next_power_of_2(int(kernel.sizes[a])) for a in private}
+    )
     tile_blocks.update(steps)
     min_blocks = {f"{p.upper()}BLOCK": chunk for p, chunk in pinned.items()}
     lane_info = None
@@ -1780,6 +1848,7 @@ def _realize_generalized_levels(
         forced_form=forced,
         atom_steps=steps,
         configs=configs,
+        wide_side_pieces=tuple(private),
     )
     looped = OrderedSet(d for p, d in dims.items() if roles.get(p) == "seq")
     grid = [GridDim(dims[p], pinned.get(p)) for _, p in sorted(_launch_axes(layout))]

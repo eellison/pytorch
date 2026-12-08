@@ -11668,6 +11668,55 @@ class TestScheduleTreeFusion(TestCase):
             )
             self.assertTrue(any(p != ptr and "1024*" in ix for p, ix in stores), stores)
 
+    def test_wide_side_pieces_behind_the_switch(self):
+        x = torch.randn(1024, 1456, device=GPU_TYPE)
+        ints = torch.randint(0, 7, x.shape, device=GPU_TYPE, dtype=torch.int32)
+        cases = [
+            (False, x, 0.0, (16, 16), None),
+            (True, x, 0.0, (16, 16), None),
+            (True, ints, 3, (16, 16), None),
+            (True, x > 0, True, (16, 16), None),
+            (True, x, float("inf"), (16, 16), None),
+            (True, x, float("nan"), (3, 29), None),
+            (True, x, 2.5, (3, 29), "looped"),
+            (True, ints, 3, (16, 0), "looped"),
+        ]
+        record = fusion.record_disposition
+        for wide, value, fill, pad, form in cases:
+
+            def fn(x):
+                return F.pad(x, pad, value=fill), x.sum(dim=1)
+
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            said = []
+
+            def record_disposition(kind, name, why, **more):
+                said.append((kind, why))
+                record(kind, name, why, **more)
+
+            with (
+                inductor_config.patch({"triton.schedule_tree_wide_side_pieces": wide}),
+                mock.patch.object(fusion, "record_disposition", record_disposition),
+                mock.patch.dict(os.environ, {"ST_FORCE_FORM": form} if form else {}),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn), value)
+            self.assertEqual(out, fn(value), rtol=1e-4, atol=1e-4)
+            off = [w for k, w in said if k == "skipped" and "pieces is off" in w]
+            self.assertEqual(len(off), 0 if wide else 1, said)
+            kernels = re.findall(r"def triton_\w+\(", codes[0])
+            self.assertEqual(len(kernels), 1 if wide else 2)
+            if wide:
+                self.assertEqual([w for k, w in said if k == "declined"], [], said)
+                taken = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+                self.assertEqual(len(taken), 1, fusion.shadow_log)
+            if form == "looped":
+                # only the main piece's store is under the loop
+                lines = [ln for ln in codes[0].splitlines() if "tl.store(" in ln]
+                depth = [len(ln) - len(ln.lstrip()) for ln in lines]
+                sides = sum(p > 0 for p in pad)
+                self.assertEqual(depth, [8] + [4] * (1 + sides), codes[0])
+
     def test_peel_sink_backward_row_kernel(self):
         # the sink attention backward (scores from q @ k^T, p @ v): the row
         # sum over S+1 (dP zero past S) is cut to S and shares its domain
@@ -16630,6 +16679,257 @@ split node var op1.d1 -> (l1[469], l0[64])
                 ln for ln in inspect.getsource(mod).splitlines() if banned.search(ln)
             ]
             self.assertEqual(hits, [], name)
+
+    def _wide_pad(self):
+        from torch._inductor.loop_body import LoopBody
+        from torch._inductor.schedule_tree import peel
+
+        def pad(index, reduction_index):
+            row, col = index
+            value = V.ops.index_expr(col, torch.int64)
+            pred = V.ops.logical_and(V.ops.ge(value, 16), V.ops.lt(value, 1472))
+            value = V.ops.masked(
+                pred, lambda: V.ops.load("x", 1456 * row + col - 16), 0.0
+            )
+            return V.ops.store("padded", 1488 * row + col, value)
+
+        with inductor_config.patch(constant_and_index_propagation=False):
+            body = LoopBody(pad, ([d0, d1], []), {d0: 64, d1: 1488}, [d0, d1], [])
+        spec = peel.scan(body, d1, 1488, wide=True)
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec.cuts, [0, 16, 1472, 1488])
+        output = mock.Mock()
+        output.get_name.return_value = "padded"
+        output.get_mutations.return_value = []
+        output.get_aliases.return_value = []
+        snode = mock.Mock(
+            _body=body,
+            mutation_renames={},
+            scheduler=types.SimpleNamespace(),
+            read_writes=types.SimpleNamespace(reads=[]),
+        )
+        snode.get_name.return_value = "pad"
+        snode.is_reduction.return_value = False
+        snode.is_split_scan.return_value = False
+        snode.get_outputs.return_value = [output]
+        return snode, spec
+
+    @parametrize("wide", (False, True))
+    @parametrize("reader", ("none", "direct", "alias", "whole"))
+    def test_wide_piece_boxes_and_kernel_refusal(self, wide, reader):
+        snode, spec = self._wide_pad()
+        with inductor_config.patch({"triton.schedule_tree_wide_side_pieces": wide}):
+            member = Member.from_scheduler_node(snode, {d1: spec})
+            if not wide:
+                self.assertEqual(
+                    member.bad,
+                    "partition: a side piece of extent > 1 [0:16, 16:1472, 1472:1488]",
+                )
+                self.assertEqual(member.partition, {})
+                self.assertEqual(member.ranges, {d0: 64, d1: 1488})
+                self.assertTrue(all(a.ranges is None for a in member.accesses))
+                plain = Member.from_scheduler_node(snode)
+                self.assertEqual(member.accesses, plain.accesses)
+                self.assertFalse(member.wide_sides)
+                k = Kernel([member])
+                self.assertEqual(k.error, f"pad: {member.bad}")
+                self.assertEqual(k.sizes, {"l0": 64, "l1": 1488})
+                self.assertEqual((k.grid, k.root), ([], []))
+                return
+            self.assertIsNone(member.bad)
+            member.link(OrderedSet(["x"]))
+            reads = [a for a in member.accesses if not a.is_write]
+            self.assertEqual([(a.buf, a.index) for a in reads], [("x", 1456 * d0 + d1)])
+            writes = {a.piece: a for a in member.accesses if a.is_write}
+            self.assertEqual(sorted(writes), [0, 1, 2])
+            for i, (lo, hi) in enumerate(spec.pieces):
+                access = writes[i]
+                self.assertEqual(access.index, 1488 * d0 + d1 + lo)
+                self.assertEqual(access.ranges or member.ranges, {d0: 64, d1: hi - lo})
+                self.assertEqual(
+                    {t.var: t.stride for t in access.terms}, {d0: 1488, d1: 1}
+                )
+            row_sum = _node(
+                "sum",
+                [(d0, 64)],
+                [(d1, 1456)],
+                [("x", 1456 * d0 + d1)],
+                [("sum_out", d0)],
+                "sum",
+            )
+            members = [member, row_sum]
+            reason = None
+            if reader != "none":
+                buf = "view" if reader == "alias" else "padded"
+                index = WHOLE if reader == "whole" else 1488 * d0 + d1
+                consumer = _node(
+                    "reader",
+                    [(d0, 64), (d1, 1488)],
+                    [],
+                    [(buf, index)],
+                    [("out", 1488 * d0 + d1)],
+                )
+                if reader == "alias":
+                    consumer.read_real["view"] = "padded"
+                    consumer.read_alias.add("view")
+                members.append(consumer)
+                reason = "partition: reader reads output of wide member pad"
+            with (
+                inductor_config.patch("triton.schedule_tree_wide_side_pieces", False),
+                mock.patch.object(structure, "unify", wraps=structure.unify) as unify,
+            ):
+                self.assertEqual(Kernel(members).error, reason)
+                if reader == "none":
+                    unify.assert_called_once()
+                else:
+                    unify.assert_not_called()
+
+    @parametrize("reverse", (False, True))
+    @inductor_config.patch("triton.schedule_tree_wide_side_pieces", True)
+    def test_wide_main_alignment_and_placements(self, reverse):
+        snode, spec = self._wide_pad()
+        pad = Member.from_scheduler_node(snode, {d1: spec})
+        row_sum = _node(
+            "sum",
+            [(d0, 64)],
+            [(d1, 1456)],
+            [("x", 1456 * d0 + d1)],
+            [("sum_out", d0)],
+            "sum",
+        )
+        members = [pad, row_sum]
+        k = Kernel(members[::-1] if reverse else members)
+        reason = None
+        self.assertEqual(k.error, reason)
+        (row,) = pad.atoms_of(d0)
+        (col,) = pad.atoms_of(d1)
+        self.assertEqual(row_sum.atoms_of(d1), [col])
+        self.assertEqual(k.sizes[col], 1456)
+        self.assertEqual(k.grid, [row])
+        self.assertEqual(len(k.root), 3)
+        main, *sides = k.root
+        self.assertEqual(main.atom, col)
+        self.assertEqual(
+            sorted(leaf.member.name for leaf in main.children), ["pad", "sum"]
+        )
+        self.assertTrue(all(leaf.piece is None for leaf in main.children))
+        expected = members[::-1] if reverse else members
+        self.assertEqual(k.members, expected)
+        self.assertEqual(len(k.by_name), 2)
+        self.assertEqual(len(k.paths()), 2)
+        self.assertEqual(
+            [m.name for m in structure.leaves(structure.Loop(row, k.root))],
+            [m.name for m in k.members],
+        )
+        pieces = k.side_pieces["pad"]
+        self.assertEqual([p.index for p in pieces], [0, 2])
+        private = OrderedSet(p.atom for p in pieces)
+        self.assertEqual(len(private), 2)
+        self.assertFalse(private & OrderedSet(k.grid))
+        self.assertFalse(private & OrderedSet(k.pieces))
+        self.assertFalse(private & OrderedSet(structure.min_strides(k.members)))
+        for side, piece in zip(sides, pieces):
+            self.assertEqual(side.atom, piece.atom)
+            self.assertEqual(piece.extent, 16)
+            self.assertEqual(k.sizes[piece.atom], 16)
+            self.assertEqual(len(side.children), 1)
+            (leaf,) = side.children
+            self.assertIs(leaf.member, pad)
+            self.assertIs(leaf.piece, piece)
+        shown = k.show()
+        self.assertEqual(shown.count("pad (pw;"), 3)
+        self.assertEqual(shown.count("sum (sum;"), 1)
+        self.assertEqual(shown.count("piece=d1:"), 2)
+        k.replan(k.grid)
+        self.assertEqual(k.error, reason)
+        self.assertEqual(k.show(), shown)
+        for side, piece in zip(k.root[1:], pieces):
+            self.assertIs(side.children[0].piece, piece)
+        k.replan(k.grid, k.root)
+        self.assertEqual(k.error, "partition: wide sides with an explicit root")
+
+    @parametrize("reverse", (False, True))
+    @inductor_config.patch("triton.schedule_tree_wide_side_pieces", True)
+    def test_wide_main_alignment_checks_every_read(self, reverse):
+        snode, spec = self._wide_pad()
+        pad = Member.from_scheduler_node(snode, {d1: spec})
+        row_sum = _node(
+            "sum",
+            [(d0, 64)],
+            [(d1, 1456)],
+            [("x", 1456 * d0 + d1)],
+            [("sum_out", d0)],
+            "sum",
+        )
+        shifted = _node(
+            "shifted",
+            [(d0, 64), (d1, 1456)],
+            [],
+            [("x", 1456 * d0 + d1), ("x", 1456 * d0 + d1 + 1)],
+            [("shift_out", 1456 * d0 + d1)],
+        )
+        members = [pad, row_sum, shifted]
+        k = Kernel(members[::-1] if reverse else members)
+        self.assertTrue(
+            k.error and k.error.startswith("partition: main alignment via x:"),
+            k.error,
+        )
+        self.assertIn("shifted reads x past atom", k.error)
+        self.assertEqual(shifted.atoms_of(d1), pad.atoms_of(d1))
+        self.assertEqual(k.root, [])
+
+    @parametrize("mode", ("chunked", "replicated", "grid"))
+    @inductor_config.patch("triton.schedule_tree_wide_side_pieces", True)
+    def test_wide_piece_unsupported_placements(self, mode):
+        snode, spec = self._wide_pad()
+        pad = Member.from_scheduler_node(snode, {d1: spec})
+        k = Kernel([pad])
+        self.assertIsNone(k.error)
+        grid = list(k.grid)
+        if mode == "chunked":
+            k.chunked = (grid, 16)
+            k._chunked_root()
+            reason = "partition: wide sides under a chunked root"
+            self.assertEqual(k.error, reason)
+        elif mode == "replicated":
+            pad.replicated = grid
+            reason = "partition: wide sides with replicated members"
+        else:
+            grid += pad.atoms_of(d1)
+            reason = "partition: a wide side axis in the launch grid"
+        k.replan(grid)
+        self.assertEqual(k.error, reason)
+
+    @parametrize("wide", (False, True))
+    def test_wide_switch_keeps_unpartitioned_structure(self, wide):
+        with inductor_config.patch("triton.schedule_tree_wide_side_pieces", wide):
+            members = [
+                _node(
+                    "pw",
+                    [(d0, 64), (d1, 1456)],
+                    [],
+                    [("x", 1456 * d0 + d1)],
+                    [("out", 1456 * d0 + d1)],
+                ),
+                _node(
+                    "sum",
+                    [(d0, 64)],
+                    [(d1, 1456)],
+                    [("x", 1456 * d0 + d1)],
+                    [("sum_out", d0)],
+                    "sum",
+                ),
+            ]
+            k = Kernel(members)
+            self.assertIsNone(k.error)
+            self.assertExpectedInline(
+                k.show(),
+                """\
+loop vars {'l0': 64, 'l1': 1456} grid ['l0']
+  loop l1[1456]:
+    pw (pw; par=['l0', 'l1'] red=[])
+    sum (sum; par=['l0'] red=['l1'])""",
+            )
 
     def test_partition_piece_shares_the_atom(self):
         # a 1025-wide row cut at 1024: the main piece is the member's var and

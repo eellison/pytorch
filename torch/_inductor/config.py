@@ -2549,6 +2549,13 @@ class triton:
     schedule_tree_accumulate_forwarding: bool = (
         os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_ACCUMULATE_FORWARDING", "0") == "1"
     )
+    # A pointwise member's var cut at its body's comparisons with side pieces
+    # of any extent that are constant fills (a pad's main piece rides another
+    # member's loop over the shared input; schedule_tree.peel). Off: the cut
+    # is not proposed and a disposition record names it.
+    schedule_tree_wide_side_pieces: bool = (
+        os.environ.get("TORCHINDUCTOR_SCHEDULE_TREE_WIDE_SIDE_PIECES", "0") == "1"
+    )
     # Record only: at a tree kernel's first launch, read the bytes a thread of
     # the launched binary keeps in flight (schedule_tree.inflight) into the
     # launch row; one nvdisasm process a kernel. Nothing in the planner reads

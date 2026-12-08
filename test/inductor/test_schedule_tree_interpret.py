@@ -3,9 +3,19 @@
 expectations are computed by hand from the IR's meaning, not by the
 interpreter's formulas, so the two cannot agree on one bug."""
 
+import ast
+import contextlib
+import importlib
+import math
+import os
+import re
+import types
+from unittest import mock
+
 import sympy
 
 import torch
+from torch._inductor import config
 from torch._inductor.schedule_tree import interpret as I
 from torch._inductor.schedule_tree.loopir import (
     Dim,
@@ -20,10 +30,18 @@ from torch._inductor.schedule_tree.loopir import (
     Param,
     Program,
     Reduce,
+    Splat,
     Store,
     Value,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch._inductor.virtualized import V
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
+from torch.utils._ordered_set import OrderedSet
 
 
 def _value(prog, dtype, dims):
@@ -923,6 +941,675 @@ class TestScheduleTreeInterpretCheck(TestCase):
         self.assertEqual(facts.accesses[0].executions, 128)
         self.assertGreaterEqual(facts.accesses[0].unique, 7)
         self.assertEqual(facts.accesses[0].provenance, "unknown")
+
+
+class _WideGraph:
+    def __init__(self, dtype, width, rows=64):
+        from torch._inductor import ir
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        self.sizevars = SizeVarAllocator(ShapeEnv())
+        self.removed_buffers = OrderedSet()
+        self.inplaced_to_remove = OrderedSet()
+        self.unaligned_buffers = OrderedSet()
+        self.graph_inputs = {}
+        self.constants = {}
+        self.is_inference = True
+        self.is_backward = False
+        self.cpp_wrapper = False
+        self.fx_wrapper = False
+        self.aot_mode = False
+        self.graph_id = 0
+        self.wrapper_code = mock.Mock()
+        self.scheduler = types.SimpleNamespace(
+            mutation_real_name={},
+            mutation_renames={},
+            name_to_buf={},
+            removed_operations=OrderedSet(),
+            can_buffer_be_removed_through_fusion=lambda *args: False,
+            get_buffer_layout=lambda name: self.buffers[name].layout,
+        )
+        self.buffers = {}
+        total = torch.float32 if dtype.is_floating_point else torch.int64
+        for name, ty, size, stride in (
+            ("x", dtype, [rows, 1456], [1456, 1]),
+            ("padded", dtype, [rows, 1456 + 2 * width], [1456 + 2 * width, 1]),
+            ("sum_out", total, [rows], [1]),
+        ):
+            layout = ir.FixedLayout(torch.device("cpu"), ty, size, stride)
+            self.buffers[name] = ir.Buffer(name=name, layout=layout)
+
+    def get_dtype(self, name):
+        return self.buffers[name].get_dtype()
+
+    def get_buffer(self, name):
+        return self.buffers[name]
+
+    def get_numel(self, name):
+        return sympy.prod(self.buffers[name].get_size())
+
+    def try_get_buffer(self, name):
+        return self.buffers.get(name)
+
+    def is_unspec_arg(self, name):
+        return False
+
+    def get_current_device_or_throw(self):
+        return torch.device("cuda", 0)
+
+    def get_output_names(self):
+        return ["padded", "sum_out"]
+
+
+@instantiate_parametrized_tests
+class TestWideSidePieces(TestCase):
+    def setUp(self):
+        super().setUp()
+        from torch._inductor.schedule_tree import cost, lower, realization
+
+        importlib.import_module("torch._inductor.lowering")
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(
+            mock.patch.dict(os.environ, ST_FORCE_FORM="", ST_ATOM_LOOP="")
+        )
+        self.stack.enter_context(
+            config.patch("triton.schedule_tree_wide_side_pieces", True)
+        )
+        device = types.SimpleNamespace(multi_processor_count=132)
+        self.stack.enter_context(
+            mock.patch.object(
+                realization.DeviceProperties, "create", return_value=device
+            )
+        )
+        self.stack.enter_context(
+            mock.patch.object(realization, "get_warp_size", return_value=32)
+        )
+        features = self.stack.enter_context(
+            mock.patch.object(realization, "SIMDKernelFeatures")
+        )
+        features.return_value.select_index_dtype.return_value = torch.int64
+        self.features = features
+        self.stack.enter_context(
+            mock.patch.object(
+                cost,
+                "device_constants",
+                return_value=types.SimpleNamespace(
+                    k=types.SimpleNamespace(warp_outstanding_bytes=4096)
+                ),
+            )
+        )
+        self.stack.enter_context(
+            mock.patch.object(lower, "l2_cache_bytes", return_value=50 * 2**20)
+        )
+
+    def _kernel(self, dtype=torch.float32, fill=0.0, width=16, rows=64):
+        from torch._inductor.loop_body import LoopBody
+        from torch._inductor.schedule_tree import peel, structure
+
+        graph = _WideGraph(dtype, width, rows)
+        self.stack.enter_context(V.set_graph_handler(graph))
+        row, col = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+        size = 1456 + 2 * width
+
+        def pad(index, reduction_index):
+            r, c = index
+            value = V.ops.index_expr(c, torch.int64)
+            pred = V.ops.logical_and(
+                V.ops.ge(value, width), V.ops.lt(value, 1456 + width)
+            )
+            value = V.ops.masked(
+                pred, lambda: V.ops.load("x", 1456 * r + c - width), fill
+            )
+            return V.ops.store("padded", size * r + c, value)
+
+        def row_sum(index, reduction_index):
+            (r,), (c,) = index, reduction_index
+            value = V.ops.load("x", 1456 * r + c)
+            total = graph.get_dtype("sum_out")
+            value = V.ops.to_dtype(value, total)
+            value = V.ops.reduction(total, total, "sum", value)
+            return V.ops.store_reduction("sum_out", r, value)
+
+        with config.patch(constant_and_index_propagation=False):
+            body = LoopBody(
+                pad, ([row, col], []), {row: rows, col: size}, [row, col], []
+            )
+            summed = LoopBody(
+                row_sum, ([row], [col]), {row: rows, col: 1456}, [row], [col]
+            )
+        spec = peel.scan(body, col, size, wide=True) if width else None
+        members = []
+        bodies = (("pad", body, "padded", None), ("sum", summed, "sum_out", "sum"))
+        for name, loop_body, output, rtype in bodies:
+            out = mock.Mock()
+            out.get_name.return_value = output
+            out.get_mutations.return_value = []
+            out.get_aliases.return_value = []
+            node = mock.Mock(
+                _body=loop_body,
+                mutation_renames={},
+                scheduler=types.SimpleNamespace(),
+                read_writes=types.SimpleNamespace(reads=[]),
+            )
+            node.get_name.return_value = name
+            node.is_reduction.return_value = rtype is not None
+            node.is_split_scan.return_value = False
+            node.get_outputs.return_value = [out]
+            node.node.get_reduction_type.return_value = rtype
+            partition = {col: spec} if name == "pad" and spec is not None else None
+            members.append(structure.Member.from_scheduler_node(node, partition))
+        return structure.Kernel(members)
+
+    def _realize(self, kernel):
+        from torch._inductor.schedule_tree import realization
+
+        self.assertIsNone(kernel.error)
+        real, why = realization.realize_inductor(
+            kernel, [m.snode for m in kernel.members], None, inductor_only=False
+        )
+        self.assertEqual(why, "")
+        self.assertIsNotNone(real)
+        return real
+
+    @parametrize("width", (15, 16))
+    @parametrize("looped", (False, True))
+    def test_layout(self, width, looped):
+        from torch._inductor.schedule_tree import realization
+
+        kernel = self._kernel(width=width)
+        with (
+            config.patch("triton.persistent_reductions", not looped),
+            mock.patch.object(realization, "_inductor_shape") as shape,
+            mock.patch.object(realization, "_inductor_tree") as rebuild,
+            mock.patch.object(realization, "select_tiling") as select,
+        ):
+            real = self._realize(kernel)
+        shape.assert_not_called()
+        rebuild.assert_not_called()
+        select.assert_not_called()
+        pad = kernel.members[0]
+        main = real.indices[pad.atoms_of(pad.vars[1])[0]].dim
+        sides = [real.indices[p.atom].dim for p in kernel.side_pieces["pad"]]
+        self.assertEqual([int(d.extent) for d in [main, *sides]], [1456, width, width])
+        self.assertEqual(len(OrderedSet(d.name for d in [main, *sides])), 3)
+        self.assertEqual(main.name, "r0_")
+        self.assertEqual(main in real.looped, looped)
+        self.assertTrue(all(d not in real.looped for d in sides))
+        self.assertEqual([real.inductor.tile_blocks[d.name] for d in sides], [16, 16])
+        self.assertTrue(all(real.tails[d.name] for d in sides))
+        nests = real.inductor.configs.nests
+        self.assertEqual([n.tile for n in nests], [1 if looped else 2048, 16, 16])
+        self.assertEqual([n.loops for n in nests], [("r0_",) if looped else (), (), ()])
+        self.assertEqual(self.features.call_args.args[2], 1456)
+        placed = realization._placement_paths(kernel)
+        self.assertEqual(
+            [realization.loaded_tiles([m]) for m, _ in placed], [1, 1, 0, 0]
+        )
+        for (m, _), piece in zip(placed[2:], kernel.side_pieces["pad"]):
+            self.assertEqual(realization._lane_atom([m])[0], piece.atom)
+        self.assertEqual(
+            [realization.access_bytes(m, a) for m, _ in placed[2:] for a in m.accesses],
+            [64 * width * 4, 64 * width * 4],
+        )
+
+    def test_forced_loop_keeps_side_tiles(self):
+        kernel = self._kernel()
+        with mock.patch.dict(os.environ, ST_FORCE_FORM="looped"):
+            real = self._realize(kernel)
+        self.assertEqual([d.name for d in real.looped], ["r0_"])
+        self.assertEqual(real.inductor.tile_blocks, {"r1_": 16, "r2_": 16})
+
+    @parametrize("shape", ("levels", "chunked", "atom_loop", "forced_atom_loop"))
+    def test_refusal(self, shape):
+        from torch._inductor.schedule_tree import realization, structure
+
+        kernel = self._kernel()
+        if shape == "levels":
+            kernel.root = [
+                structure.Loop("extra0", [structure.Loop("extra1", kernel.root)])
+            ]
+            kernel.sizes.update(extra0=sympy.Integer(2), extra1=sympy.Integer(2))
+            reason = "partition: wide sides exceed four realization levels"
+        elif shape == "chunked":
+            kernel.chunked = (kernel.grid, 16)
+            reason = "partition: wide sides with a chunked realization"
+        else:
+            if shape == "atom_loop":
+                kernel.atom_loop = structure.AtomLoop(2048, 16, "tree")
+            else:
+                self.stack.enter_context(
+                    mock.patch.dict(os.environ, ST_ATOM_LOOP="2048:16:outer")
+                )
+            reason = "partition: wide sides with an atom-loop form"
+        real, why = realization.realize_inductor(kernel, [], None)
+        self.assertIsNone(real)
+        self.assertEqual(why, reason)
+
+    def _emit(self, real, prog):
+        from torch._inductor.runtime.hints import DeviceProperties, ReductionHint
+        from torch._inductor.schedule_tree import triton_emit
+
+        features = mock.Mock(numel=1024, reduction_numel=1456)
+        features.select_index_dtype.return_value = "tl.int64"
+        features.is_reduction.return_value = True
+        features.get_reduction_hint.return_value = ReductionHint.DEFAULT
+        features.get_mutations.return_value = OrderedSet()
+        features.contains_op.return_value = False
+        features.strict_reduction_rblock.return_value = None
+        features.has_strict_multirow_reduction.return_value = False
+        real.inductor.kernel_kwargs["features"] = features
+        device = DeviceProperties("cuda", 0, 132, 90, warp_size=32)
+        frozen = (
+            {"XBLOCK": 1, "R0_BLOCK": 128, "num_warps": 4, "num_stages": 1}
+            if real.looped
+            else None
+        )
+        with (
+            mock.patch.object(DeviceProperties, "create", return_value=device),
+            mock.patch(
+                "torch.utils._triton.triton_hash_with_backend", return_value="text"
+            ),
+        ):
+            emitter = triton_emit.Emitter(prog, [], real, frozen=frozen)
+            src = emitter.source().replace("Placeholder.KERNEL_NAME", "triton_wide")
+        return emitter, src
+
+    @parametrize("width", (15, 16))
+    @parametrize("looped", (False, True))
+    @parametrize(
+        "dtype,fill",
+        (
+            (torch.float32, 0.0),
+            (torch.int32, 3),
+            (torch.bool, True),
+            (torch.float32, float("inf")),
+            (torch.float32, float("nan")),
+        ),
+    )
+    def test_emission(self, width, looped, dtype, fill):
+        from torch._inductor.runtime import hints
+        from torch._inductor.schedule_tree import fusion, invariants, launch, lower
+        from torch._inductor.wrapper_benchmark import get_kernel_category_by_source_code
+
+        kernel = self._kernel(dtype, fill, width, rows=1024)
+        with config.patch("triton.persistent_reductions", not looped):
+            real = self._realize(kernel)
+        prog = lower.lower("wide", kernel, real)
+        emitter, src = self._emit(real, prog)
+        module = ast.parse(src)
+        (fn,) = [n for n in module.body if isinstance(n, ast.FunctionDef)]
+        self.assertEqual(fn.name, "triton_wide")
+        loops = [n for n in ast.walk(fn) if isinstance(n, ast.For)]
+        self.assertEqual(len(loops), int(looped))
+        stores = [
+            n
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Expr)
+            and isinstance(n.value, ast.Call)
+            and ast.unparse(n.value.func) == "tl.store"
+        ]
+        self.assertEqual(len(stores), 4)
+        self.assertEqual(src.count("tl.load("), 1)
+        assigns = {
+            n.targets[0].id: n.value
+            for n in fn.body
+            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+        }
+        sides = [real.indices[p.atom].dim for p in kernel.side_pieces["pad"]]
+        for dim in sides:
+            prefix, block = dim.name, f"{dim.name.upper()}BLOCK"
+            self.assertEqual(src.count(f"{block}: tl.constexpr = 16"), 1)
+            self.assertNotIn(block, [a.arg for a in fn.args.args])
+            self.assertIn(f"{prefix}index = tl.arange(0, {block})", src)
+            self.assertIn(f"{prefix}mask = {prefix}index < {prefix}numel", src)
+            (store,) = [n for n in stores if f"{prefix}mask" in ast.unparse(n)]
+            self.assertIn(store, fn.body)
+            self.assertIn("xmask", ast.unparse(store))
+            self.assertIn("x0", ast.unparse(store.value.args[0]))
+            value = assigns[store.value.args[1].id]
+            self.assertEqual(ast.unparse(value.func), "tl.full")
+            if looped:
+                self.assertGreater(store.lineno, loops[0].end_lineno)
+        if looped:
+            self.assertEqual(loops[0].target.id, "r0_offset")
+            self.assertEqual(
+                ast.unparse(loops[0].iter),
+                "tl.range(0, r0_numel, R0_BLOCK)",
+            )
+            self.assertGreater(1456 / emitter.k.frozen_config["R0_BLOCK"], 1)
+        self.assertEqual((emitter.k.num_load, emitter.k.num_store), (1, 4))
+        self.assertEqual(
+            invariants.check(
+                kernel, real, prog, src, kernel.members, torch.device("cuda")
+            ),
+            [],
+        )
+        kind = "reduction" if looped else "persistent_reduction"
+        self.assertEqual(get_kernel_category_by_source_code(src), kind)
+        (decorator,) = [d for d in fn.decorator_list if isinstance(d, ast.Call)]
+        meta = {
+            kw.arg: eval(
+                compile(ast.Expression(kw.value), "<metadata>", "eval"),
+                {
+                    **vars(hints),
+                    "__file__": "wide.py",
+                },
+            )
+            for kw in decorator.keywords
+        }
+        signature = meta["triton_meta"]["signature"]
+        numels, arg_types = [], []
+        emitter.k.add_numel_to_call_args("triton_wide", numels, arg_types)
+        self.assertEqual(numels, [d.extent for d in prog.dims])
+        self.assertEqual(
+            [n for n in signature if n.endswith("numel")],
+            [f"{d.name}numel" for d in prog.dims],
+        )
+        for dim in sides:
+            block = f"{dim.name.upper()}BLOCK"
+            self.assertNotIn(block, signature)
+            self.assertTrue(all(block not in c for c in meta["configs"]))
+            self.assertEqual(meta["size_hints"][dim.name], 16)
+        with mock.patch.object(launch.th, "cached_autotune") as tune:
+            launch.kernel(kind, **meta)
+        self.assertEqual(tune.call_args.args[0]["x"], 1)
+        self.assertEqual(tune.call_args.kwargs["inductor_meta"]["num_store"], 4)
+        self.assertEqual(prog.params[1].shape, [1024, 1456 + 2 * width])
+        with V.set_kernel_handler(emitter.k):
+            call = fusion._launch_of(emitter.k, src, torch.device("cuda", 0))
+        self.assertEqual(call.extra, list(map(str, numels)))
+        padded = call.values[call.args.index("padded")]
+        self.assertIn(f"[1024, {1456 + 2 * width}]", padded)
+        plan = fusion.Plan(kernel, real, {}, emitter, src)
+        self.assertEqual(fusion._finalize_statements(plan), {})
+        self.assertEqual(
+            [c for c in emitter.k.launch_list if "R1_BLOCK" in c or "R2_BLOCK" in c],
+            [],
+        )
+
+    def test_cost_keeps_the_main_placement(self):
+        from torch._inductor.schedule_tree import cost, lower
+
+        kernel = self._kernel(rows=1024)
+        with config.patch("triton.persistent_reductions", False):
+            real = self._realize(kernel)
+        prog = lower.lower("wide", kernel, real)
+        emitter, _ = self._emit(real, prog)
+        cfg = emitter.k.frozen_config
+        exe = I.execution_of(prog, real, cfg)
+        numels = {p.name: V.graph.get_numel(p.name) for p in prog.params}
+        interpreted = I.interpret(prog, exe, numels)
+        loads = [a for a in interpreted.accesses if a.kind == "load"]
+        stores = [a for a in interpreted.accesses if a.kind == "store"]
+        self.assertEqual(len(loads), 1)
+        self.assertEqual([a.trips for a in stores], [12, 1, 1, 1])
+        with (
+            mock.patch.object(
+                cost, "device_constants", return_value=cost.Device(132, 50 * 2**20)
+            ),
+            mock.patch(
+                "torch.utils._triton.triton_hash_with_backend", return_value="text"
+            ),
+        ):
+            facts = cost.kernel_facts("wide", kernel, real, V.graph.scheduler)
+            priced = cost.cost_at(facts, cfg)
+        self.assertEqual(facts.nest_of["pad"], facts.nest_of["sum"])
+        self.assertEqual(priced.loads["x"][0], loads[0].bytes)
+        for name in ("padded", "sum_out"):
+            moved = sum(a.bytes for a in stores if a.buf == name)
+            self.assertEqual(priced.stores[name][0], moved)
+        self.assertEqual(priced.trips, loads[0].trips)
+        self.assertEqual(priced.reread_bytes, 0)
+
+    @parametrize("scalar", (False, True))
+    def test_row_value_side_store(self, scalar):
+        from torch._inductor.schedule_tree import lower
+
+        kernel = self._kernel(rows=1024)
+        with config.patch("triton.persistent_reductions", False):
+            real = self._realize(kernel)
+        real.inductor.no_x_dim = scalar
+        prog = lower.lower("wide", kernel, real)
+        row = next(ix for ix in prog.indices if ix.dim in prog.grid_dims)
+        value = _value(prog, torch.float32, prog.grid_dims)
+        prog.body.insert(0, Op("index_expr", (row.sym, torch.float32), {}, value))
+        for st in prog.body:
+            if isinstance(st, Store) and st.buf.name == "padded":
+                st.value = value
+        _, src = self._emit(real, prog)
+        self.assertIn("(x0).to(tl.float32)", src)
+        row = re.search(r"(tmp\d+) = \(x0\)\.to\(tl\.float32\)", src).group(1)
+        if scalar:
+            row = re.search(rf"(tmp\d+) = {row}\.item\(\)", src).group(1)
+        for mask in ("r1_mask", "r2_mask"):
+            self.assertRegex(src, rf"tl\.store\(out_ptr0 .*, {row}, {mask} & xmask\)")
+
+    @parametrize("shape", ("combo", "partials", "chunked", "non_fixed", "nested"))
+    def test_emission_refusal(self, shape):
+        from torch._inductor.schedule_tree import lower, triton_emit
+
+        kernel = self._kernel()
+        with config.patch("triton.persistent_reductions", False):
+            real = self._realize(kernel)
+        prog = lower.lower("wide", kernel, real)
+        if shape == "combo":
+            real.inductor.combo = True
+            reason = "partition: wide sides in a combo kernel"
+        elif shape == "partials":
+            prog.partials["padded"] = mock.Mock()
+            reason = "partition: wide sides with partials"
+        elif shape == "chunked":
+            prog.grid[0].chunk = 16
+            reason = "partition: wide sides with a chunked grid"
+        elif shape == "non_fixed":
+            real.inductor.tile_blocks.clear()
+            reason = "partition: non-fixed private tiles"
+        else:
+            side = next(
+                st
+                for st in prog.body
+                if isinstance(st, Store) and st.buf.name == "padded"
+            )
+            prog.body.remove(side)
+            lp = next(st for st in prog.body if isinstance(st, Loop))
+            lp.body.append(side)
+            reason = "partition: private tile under a sequential loop"
+        with (
+            mock.patch.object(triton_emit, "Adapter") as adapter,
+            self.assertRaisesRegex(NotImplementedError, reason),
+        ):
+            triton_emit.Emitter(prog, [], real)
+        adapter.assert_not_called()
+
+    def test_switch_off(self):
+        from torch._inductor.schedule_tree import lower, realization
+
+        texts, layouts, emitted = [], [], []
+        for wide in (False, True):
+            with config.patch("triton.schedule_tree_wide_side_pieces", wide):
+                kernel = self._kernel(width=0)
+                with mock.patch.object(realization, "select_tiling", return_value=None):
+                    real, why = realization.realize_inductor(
+                        kernel, [], None, generalized=True
+                    )
+                self.assertEqual(why, "")
+                self.assertFalse(real.inductor.wide_side_pieces)
+                prog = lower.lower("plain", kernel, real)
+                texts.append(prog.text())
+                emitted.append(self._emit(real, prog)[1])
+                layouts.append(
+                    (real.inductor.tiling, real.tails, realization.tensor_axes(real))
+                )
+        self.assertEqual(texts[0], texts[1])
+        self.assertEqual(layouts[0], layouts[1])
+        self.assertEqual(emitted[0], emitted[1])
+        with config.patch("triton.schedule_tree_wide_side_pieces", False):
+            kernel = self._kernel()
+        self.assertEqual(
+            kernel.error,
+            "pad: partition: a side piece of extent > 1 [0:16, 16:1472, 1472:1488]",
+        )
+
+    def _run_values(self, prog, blocks, buffers):
+        dims = prog.dims
+        values, coords, addresses = {}, {}, {}
+        for axis, dim in enumerate(dims):
+            shape = [1] * len(dims)
+            shape[axis] = blocks[dim.name]
+            coords[dim] = torch.arange(blocks[dim.name]).reshape(shape)
+
+        def index(expr):
+            if expr.is_Integer:
+                return int(expr)
+            if expr.is_Symbol:
+                ix = next(ix for ix in prog.indices if ix.sym == expr)
+                return (coords[ix.dim] // int(ix.divisor)) % int(ix.length)
+            if expr.is_Add:
+                return sum(index(arg) for arg in expr.args)
+            if expr.is_Mul:
+                return math.prod(index(arg) for arg in expr.args)
+            self.fail(f"unsupported index {expr}")
+
+        def run(stmts):
+            for st in stmts:
+                if isinstance(st, Loop):
+                    carry = [values[v] for v in st.inits]
+                    base = coords[st.dim]
+                    for start in range(0, int(st.dim.extent), blocks[st.dim.name]):
+                        coords[st.dim] = base + start
+                        values.update(zip(st.iter_args, carry))
+                        run(st.body)
+                        carry = [values[v] for v in st.yields]
+                    values.update(zip(st.results, carry))
+                    coords[st.dim] = base
+                elif isinstance(st, Mask):
+                    values[st.out] = coords[st.dim] < int(st.dim.extent)
+                elif isinstance(st, Op):
+                    args = [values[a] if isinstance(a, Value) else a for a in st.args]
+                    if st.name == "constant":
+                        value = torch.tensor(args[0], dtype=st.out.dtype)
+                    elif st.name == "index_expr":
+                        value = torch.as_tensor(index(args[0]), dtype=st.out.dtype)
+                    elif st.name == "to_dtype":
+                        value = args[0].to(args[1])
+                    else:
+                        name = "logical_and" if st.name == "and_" else st.name
+                        value = getattr(torch, name)(*args)
+                    values[st.out] = value
+                elif isinstance(st, Splat):
+                    shape = [blocks[d.name] if d in st.dims else 1 for d in dims]
+                    values[st.out] = torch.full(shape, st.value, dtype=st.out.dtype)
+                elif isinstance(st, Fold):
+                    self.assertEqual(st.rtype, "sum")
+                    acc = values[st.acc]
+                    value = acc + values[st.value]
+                    values[st.out] = (
+                        value
+                        if st.mask is None
+                        else torch.where(values[st.mask], value, acc)
+                    )
+                elif isinstance(st, Reduce):
+                    self.assertEqual(st.rtype, "sum")
+                    axes = tuple(dims.index(d) for d in st.axes)
+                    values[st.out] = values[st.value].sum(axes, keepdim=True)
+                elif isinstance(st, (Load, Store)):
+                    addr = torch.as_tensor(index(st.index), dtype=torch.int64)
+                    mask = torch.tensor(True) if st.mask is None else values[st.mask]
+                    if isinstance(st, Store):
+                        addr, mask, value = torch.broadcast_tensors(
+                            addr, mask, values[st.value]
+                        )
+                    else:
+                        addr, mask = torch.broadcast_tensors(addr, mask)
+                    addresses.setdefault(st, []).extend(addr[mask].tolist())
+                    buf = buffers[st.buf.name].view(-1)
+                    if isinstance(st, Load):
+                        value = torch.full(addr.shape, st.other, dtype=st.out.dtype)
+                        value[mask] = buf[addr[mask]]
+                        values[st.out] = value
+                    else:
+                        buf[addr[mask]] = value[mask].to(buf.dtype)
+                else:
+                    self.fail(f"unsupported statement {st}")
+
+        (grid,) = prog.grid
+        self.assertEqual(blocks[grid.dim.name], 1)
+        base = coords[grid.dim]
+        for row in range(int(grid.dim.extent)):
+            coords[grid.dim] = base + row
+            run(prog.body)
+        return addresses
+
+    @parametrize(
+        "dtype,fill",
+        (
+            (torch.float32, 0.0),
+            (torch.int32, 3),
+            (torch.bool, True),
+            (torch.float32, float("-inf")),
+            (torch.float32, float("nan")),
+        ),
+    )
+    @parametrize("reverse", (False, True))
+    def test_values_and_touches(self, dtype, fill, reverse):
+        from torch._inductor.schedule_tree import loopir, lower, realization, structure
+
+        kernel = self._kernel(dtype, fill)
+        if reverse:
+            kernel = structure.Kernel(kernel.members[::-1])
+        with config.patch("triton.persistent_reductions", False):
+            real = self._realize(kernel)
+        with mock.patch.object(lower._Recorder, "begin_piece") as replay:
+            prog = lower.lower("wide", kernel, real)
+        replay.assert_not_called()
+        self.assertEqual(loopir.verify(prog), [])
+        (loop,) = [st for st in prog.body if isinstance(st, Loop)]
+        loads = [st for st in loop.body if isinstance(st, Load)]
+        self.assertEqual(len(loads), 1)
+        (load,) = loads
+        self.assertEqual(load.out.dtype, dtype)
+        main = [
+            st for st in loop.body if isinstance(st, Store) and st.buf.name == "padded"
+        ]
+        self.assertEqual(len(main), 1)
+        self.assertIs(main[0].value, load.out)
+        sides = [
+            st for st in prog.body if isinstance(st, Store) and st.buf.name == "padded"
+        ]
+        self.assertEqual(len(sides), 2)
+        blocks = {"x": 1, loop.dim.name: 128, **real.inductor.tile_blocks}
+        axes = realization.tensor_axes(real)
+        exe = I.Execution(
+            blocks=blocks,
+            axes=[d.name for d in real.dims if axes[d.name] is not None],
+            extents={d.name: int(d.extent) for d in real.dims},
+            programs=64,
+        )
+        facts = I.interpret(prog, exe, {"x": 93184, "padded": 95232, "sum_out": 64})
+        padded = [a for a in facts.accesses if a.kind == "store" and a.buf == "padded"]
+        self.assertEqual([a.executions for a in padded], [93184, 1024, 1024])
+        self.assertEqual([a.trips for a in padded], [12, 1, 1])
+        self.assertEqual(
+            [(a.buf, a.executions) for a in facts.accesses if a.kind == "load"],
+            [("x", 93184)],
+        )
+        x = (torch.arange(93184).reshape(64, 1456) % 7).to(dtype)
+        buffers = {
+            "x": x,
+            "padded": torch.empty(64, 1488, dtype=dtype),
+            "sum_out": torch.empty(64, dtype=V.graph.get_dtype("sum_out")),
+        }
+        touched = self._run_values(prog, blocks, buffers)
+        stores = [main[0], *sides]
+        self.assertEqual([len(touched[st]) for st in stores], [93184, 1024, 1024])
+        all_stores = [a for st in stores for a in touched[st]]
+        self.assertEqual(sorted(all_stores), list(range(64 * 1488)))
+        self.assertEqual(sorted(touched[load]), list(range(93184)))
+        expected = torch.nn.functional.pad(x, (16, 16), value=fill)
+        self.assertEqual(buffers["padded"], expected)
+        self.assertEqual(buffers["sum_out"], x.sum(dim=1))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Schedule tree + member LoopBodys -> loopir.Program.
 
-Lowering walks the tree and runs every member body once under a recording
+Lowering walks the tree and runs every placement once under a recording
 ops handler. The only decisions made here are structural: where a
 reduction's result lives (tile reduce vs. carried across a sequential loop),
 split-reduction partials, the masks (one i1 value per dim
@@ -73,6 +73,7 @@ from .structure import (
     Loop as TreeLoop,
     Member,
     normalize_index,
+    Piece,
     splittable,
     storage_of,
 )
@@ -145,6 +146,7 @@ class Leaf:
     # value in the program's indices (exprs())
     syms: list[sympy.Symbol] = dataclasses.field(default_factory=list)
     subs: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(default_factory=dict)
+    piece: Piece | None = dataclasses.field(default=None, repr=False)
 
     @property
     def name(self) -> str:
@@ -169,7 +171,12 @@ class Leaf:
                 expr, stride = expr + ix.sym * stride, stride * ix.length
             # a partitioned var's slots count from its own main piece's start
             spec = self.member.partition.get(v)
-            out.append(expr if spec is None else expr + spec.offset)
+            if self.piece is not None and v == self.piece.var:
+                if spec is None:
+                    raise AssertionError(f"missing partition for {v}")
+                out.append(expr + spec.pieces[self.piece.index][0])
+            else:
+                out.append(expr if spec is None else expr + spec.offset)
         return out
 
 
@@ -1702,7 +1709,7 @@ class Lowering:
         self.recompute_value: Any = None
         # a leaf under recompute (by id): its atoms' values at the read's coordinates
         self.coords: dict[int, dict[str, sympy.Expr]] = {}
-        self.leaves: dict[str, Leaf] = {}
+        self.leaves: dict[str | tuple[str, Piece], Leaf] = {}
         self.params: dict[str, Param] = {}
         self.syms: OrderedSet[sympy.Symbol] = OrderedSet()
         self.dim_mask: dict[Dim, Any] = {}  # per dim: its tail predicate, or None
@@ -1906,8 +1913,9 @@ class Lowering:
                     x for x in e.free_symbols if not symbol_is_type(x, SymT.INDIRECT)
                 )
 
-    def leaf(self, m: Member) -> Leaf:
-        if m.name not in self.leaves:
+    def leaf(self, m: Member, piece: Piece | None = None) -> Leaf:
+        key = m.name if piece is None else (m.name, piece)
+        if key not in self.leaves:
             # one slot per grid-reduced level: the atoms of one chunked dim
             # (the chunked-rows kernel's row digits) share the program's
             # chunk slot; a plain grid dim's atom is its own slot
@@ -1921,12 +1929,16 @@ class Lowering:
             vars_ = []
             own = self.real.member_indices
             for v in m.vars:
+                if piece is not None and v == piece.var:
+                    ix = self.real.indices[piece.atom]
+                    vars_.append((v, sympy.Integer(piece.extent), [ix]))
+                    continue
                 ixs = self.chunked_slots(
                     [own.get((m.name, a), self.real.indices[a]) for a in m.atoms_of(v)],
                     m.ranges[v],
                 )
                 vars_.append((v, m.ranges[v], ixs))
-            leaf = Leaf(m, vars_, partials)
+            leaf = Leaf(m, vars_, partials, piece=piece)
             # a lane slot's dim holding an atom the member reduces inside the
             # program (a chunked dim's rows) stays a reduce axis
             lanes = OrderedSet(
@@ -1940,8 +1952,8 @@ class Lowering:
                 for i in range(len(m.vars))
             ]
             leaf.subs = dict(zip(leaf.syms, leaf.exprs()))
-            self.leaves[m.name] = leaf
-        return self.leaves[m.name]
+            self.leaves[key] = leaf
+        return self.leaves[key]
 
     def name_like_inductor(self) -> None:
         """Order the program's indices as Inductor names its entries (the
@@ -2062,6 +2074,8 @@ class Lowering:
     def run(self) -> Program:
         for m in self.kernel.members:
             self.bound(self.leaf(m))
+            for piece in self.kernel.side_pieces.get(m.name, []):
+                self.bound(self.leaf(m, piece))
         # one address, one spelling: a whole-dim slot is written in the dim's
         # split chain where the program has one (Inductor's
         # _reuse_load_index_basis rewrites the flat coordinate the same way
@@ -2110,7 +2124,7 @@ class Lowering:
                 else:  # tile atoms add a tensor axis, not a loop
                     self._walk(ch.children, region, True)
             elif isinstance(ch, TreeLeaf):
-                self._leaf(self.leaf(ch.member), region, in_reduction)
+                self._leaf(self.leaf(ch.member, ch.piece), region, in_reduction)
             else:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
@@ -2134,6 +2148,8 @@ class Lowering:
         rec = _Recorder(self, leaf, region, in_reduction)
         with V.set_ops_handler(rec):
             body(leaf.syms[:n], leaf.syms[n:])
+            if leaf.name in self.kernel.side_pieces:
+                return
             # a partitioned var: the main piece above, then the body once
             # per side piece with the var a constant, in piece order
             for var, spec in leaf.member.partition.items():

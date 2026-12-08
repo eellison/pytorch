@@ -858,6 +858,8 @@ class Adapter(TritonKernel):
     def codegen_static_numels(self, code: IndentedBuffer) -> None:
         super().codegen_static_numels(code)
         for name, block in self._tile_constants().items():
+            if self.real.inductor.wide_side_pieces and self.persistent_reduction:
+                continue  # TritonKernel already declared the persistent blocks.
             code.writeline(f"{name}: tl.constexpr = {block}")
 
     def heuristics_decorator(
@@ -999,6 +1001,41 @@ class Emitter:
         frozen: dict[str, Any] | None = None,
         refused: list[dict[str, int]] | None = None,
     ) -> None:
+        if real.inductor.wide_side_pieces:
+            if real.inductor.combo:
+                raise NotImplementedError("partition: wide sides in a combo kernel")
+            if prog.partials:
+                raise NotImplementedError("partition: wide sides with partials")
+            if any(g.chunk is not None for g in prog.grid):
+                raise NotImplementedError("partition: wide sides with a chunked grid")
+            sides = real.inductor.wide_side_pieces
+            private = OrderedSet(real.indices[a].dim for a in sides)
+            if (
+                not real.inductor.generalized
+                or not private
+                or any(
+                    d in prog.grid_dims
+                    or prog.is_loop(d)
+                    or not isinstance(d.extent, (int, sympy.Integer))
+                    or real.inductor.tile_blocks.get(d.name)
+                    != next_power_of_2(int(d.extent))
+                    for d in private
+                )
+            ):
+                raise NotImplementedError("partition: non-fixed private tiles")
+            for lp in walk(prog.body):
+                if not isinstance(lp, Loop):
+                    continue
+                for st in walk(lp.body):
+                    dims = OrderedSet(
+                        d for v in (*defs(st), *reads(st)) for d in v.dims
+                    )
+                    if isinstance(st, (Load, Store)):
+                        dims.update(prog.index_dims(st.index))
+                    if private & dims:
+                        raise NotImplementedError(
+                            "partition: private tile under a sequential loop"
+                        )
         self.p = prog
         # TritonKernel's outside_loop_vars: the CSE entries a loop close keeps
         # (every load's final var, a store's value outside the reduction, a

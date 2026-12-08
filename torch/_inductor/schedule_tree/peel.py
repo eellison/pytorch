@@ -19,6 +19,7 @@ import sympy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
+from .. import config
 from . import fusion
 from .structure import joined_body, Partition
 
@@ -199,12 +200,16 @@ def _loads(body: LoopBody) -> list[tuple[Any, tuple[str | None, str], list[Any]]
     return out
 
 
-def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
+def scan(
+    body: LoopBody, var: sympy.Symbol, n: int, wide: bool = False
+) -> Partition | None:
     """The pieces of `var` (range `n`) in `body`, or None when there is
-    nothing to peel (no breakpoint) or the pieces are not v1's shape (every
-    piece but the largest of extent 1)."""
+    nothing to peel (no breakpoint) or the pieces are not the asked shape:
+    every piece but the largest of extent 1, or (`wide`) a side piece of
+    larger extent, cut at the body's own comparisons, every side piece
+    without a load (a constant fill)."""
     points = _breakpoints(body, var, n)
-    if not points:
+    if not points and not wide:
         # no piecewise read (a realized cat, a plain 2^k + small row): the
         # largest power of two below the range is the piece boundary
         pow2 = 1 << (n.bit_length() - 1)
@@ -215,7 +220,8 @@ def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
     cuts = [0] + sorted(points) + [n]
     pieces = list(itertools.pairwise(cuts))
     main = max(range(len(pieces)), key=lambda i: pieces[i][1] - pieces[i][0])
-    if any(hi - lo != 1 for i, (lo, hi) in enumerate(pieces) if i != main):
+    sides = [i for i in range(len(pieces)) if i != main]
+    if any(pieces[i][1] - pieces[i][0] != 1 for i in sides) != wide:
         return None
     loads = _loads(body)
     live: list[OrderedSet[tuple[str | None, str]]] = []
@@ -225,6 +231,8 @@ def scan(body: LoopBody, var: sympy.Symbol, n: int) -> Partition | None:
             if all(_truth(p, body, var, piece) is not False for p in preds):
                 keep.add(key)
         live.append(keep)
+    if wide and any(live[i] for i in sides):
+        return None
     return Partition([sympy.Integer(c) for c in cuts], main, live)
 
 
@@ -265,13 +273,47 @@ def candidates(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
             specs.setdefault(s.get_name(), {})[v] = spec
             if i >= n_iter and _pays(int(spec.extent), n):
                 flips.add(n)
-    if not flips:
-        return {}
     out: dict[str, dict[sympy.Symbol, Partition]] = {}
-    for name, d in specs.items():
+    for name, d in specs.items() if flips else ():
         kept = {v: sp for v, sp in d.items() if int(sp.cuts[-1]) in flips}
         if kept:
             out[name] = kept
+    wide = _wide_sides(snodes)
+    if wide and not config.triton.schedule_tree_wide_side_pieces:
+        why = f"wide side pieces {wide}: schedule_tree_wide_side_pieces is off"
+        fusion.record_disposition("skipped", "+".join(wide), why)
+        wide = {}
+    for name, d in wide.items():
+        out.setdefault(name, d)
+    return out
+
+
+def _wide_sides(snodes: list[Any]) -> dict[str, dict[sympy.Symbol, Partition]]:
+    """The cut of a pointwise member's var whose side pieces are constant
+    fills of any extent (a pad over a row), when a load of its main piece
+    reads a buffer another node of the candidate also reads: the main piece
+    can then ride that node's loop over the buffer and the two share the
+    load. Whether the placed accesses do align is the kernel's to prove."""
+    out: dict[str, dict[sympy.Symbol, Partition]] = {}
+    for s in snodes:
+        body = getattr(s, "_body", None)
+        if body is None or s.is_reduction():
+            continue
+        body = joined_body(body)
+        renames = s.mutation_renames
+        others = OrderedSet(
+            d.name for o in snodes if o is not s for d in o.read_writes.reads
+        )
+        for v in body.iter_vars:
+            rng = body.var_ranges[v]
+            if not isinstance(rng, (int, sympy.Integer)) or int(rng) < 2:
+                continue
+            spec = scan(body, v, int(rng), wide=True)
+            if spec is None or spec.live is None:
+                continue
+            bufs = [renames.get(b, b) for b, _ in spec.live[spec.main] if b]
+            if any(b in others for b in bufs):
+                out.setdefault(s.get_name(), {})[v] = spec
     return out
 
 
