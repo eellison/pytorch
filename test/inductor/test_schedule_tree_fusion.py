@@ -12207,6 +12207,43 @@ class TestScheduleTreeFusion(TestCase):
         )
         self.assertTrue(any("MixOrderReductionGrid" in c for c in codes))
 
+    @parametrize(
+        "rtype,dtype",
+        [
+            ("sum", torch.int8),
+            ("sum", torch.uint8),
+            ("sum", torch.int16),
+            ("prod", torch.int16),
+        ],
+    )
+    def test_mix_order_chunked_narrow_int_carry(self, rtype, dtype):
+        # tl.sum widens a sub-32-bit int: the chunk loop's carry is declared
+        # in TritonKernel's accumulator type and the chunk is cast to it
+        from torch._inductor.codegen.triton import triton_acc_type
+
+        torch.manual_seed(0)
+        m = torch.rand(65536, 64, device=GPU_TYPE)
+        x = (m < 5e-5).to(dtype) + (rtype == "prod")
+        if dtype.is_signed:
+            x = torch.where(m > 1 - 2e-4, -1, x).to(dtype)
+
+        def f(x):
+            s = getattr(x, rtype)(0, dtype=dtype)
+            return x.float().sum(1), s, s.to(torch.int32) * 3 + 1
+
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(f), x)
+        self.assertTrue(
+            any(r.realizer == "inductor-chunked" for r in fusion.shadow_log)
+        )
+        ref = f(x)
+        self.assertGreater(ref[1].unique().numel(), 1)
+        self.assertEqual(out, ref, exact_dtype=True)
+        acc, code = triton_acc_type(dtype), "\n".join(codes)
+        ident, fn = (0, "tl.sum") if rtype == "sum" else (1, "triton_helpers.prod")
+        self.assertIn(f"accum0 = tl.full([R0_BLOCK], {ident}, {acc})", code)
+        self.assertRegex(code, re.escape(fn) + r"\(tmp\d+, 0\)\.to\(" + re.escape(acc))
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them

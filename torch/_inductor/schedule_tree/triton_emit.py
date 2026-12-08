@@ -73,6 +73,7 @@ from .adjust import META_KEY as SPILL_ADJUST_KEY, REFUSED_KEY
 from .configs import candidates, ConfigInputs, REGS_PER_THREAD
 from .cost import REFUSED_TAIL
 from .loopir import (
+    _acc_upcast,
     active_dims,
     Barrier,
     defs,
@@ -2497,7 +2498,13 @@ class Emitter:
             (v,), (out,), axis = vals, outs, self.k.axis[chunked]
             fn = get_triton_reduction_function(s.rtype)
             shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
-            res = k.cse.generate(code, f"{fn}({v}, {axis})", dtype=v.dtype, shape=shape)
+            expr, dt = f"{fn}({v}, {axis})", v.dtype
+            if not dt.is_floating_point and dt.itemsize < 4:
+                # TritonKernel's scalar loop: tl.sum widens sub-32-bit ints,
+                # the chunk is cast to the loop-carried accumulator type
+                dt = _acc_upcast(out.dtype)
+                expr = f"{expr}.to({triton_type(dt)})"
+            res = k.cse.generate(code, expr, dtype=dt, shape=shape)
             self.val[out] = res
             self.entered.add(res)
             return

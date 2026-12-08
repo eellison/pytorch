@@ -1544,7 +1544,11 @@ class _Recorder(DefaultHandler):
         else:
             dtype = out_dtypes[0]
             acc0 = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-            accd, idents = (acc0,), (ir.Reduction.default_accumulator(rtype, acc0),)
+            if prog.chunk_of(lp.dim) is not None:
+                # TritonKernel.splat: the accumulator's type (upcast_acc_dtype,
+                # int32 for a narrow signed int) holds the source's identity
+                acc0 = _acc_upcast(dtype)
+            accd, idents = (acc0,), (ir.Reduction.default_accumulator(rtype, dtype),)
         n = len(accd)
         body = next(r for r in self.region.chain() if r.loop is lp)
         inside = body.loops
