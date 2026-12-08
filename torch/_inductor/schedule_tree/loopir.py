@@ -551,6 +551,13 @@ def _acc_upcast(dtype: torch.dtype) -> torch.dtype:
     return dtype
 
 
+def or_of_bool_sum(rtype: str | None, src_dtype: Any, dtype: Any) -> str | None:
+    """The reduction type the tree emits: a bool sum is a logical or.
+    TritonKernel's int1 accumulator adds with wraparound (two True values in
+    one lane cancel); the C++ backend spells this sum with `|` too."""
+    return "any" if rtype == "sum" and src_dtype == dtype == torch.bool else rtype
+
+
 def _value_index(dtype: torch.dtype) -> tuple[torch.dtype, torch.dtype]:
     return _acc_upcast(dtype), torch.int64
 

@@ -52,6 +52,7 @@ from .loopir import (
     Mask,
     Masked,
     Op,
+    or_of_bool_sum,
     Param,
     Partial,
     Program,
@@ -1039,6 +1040,11 @@ class _Recorder(DefaultHandler):
         # counted per call, as CSEProxy.reduction counts num_reduction; a
         # grid-reduced member's reduction is a partial accumulate there
         # (the planner's converted node), not a reduction
+        if rtype != (emitted := or_of_bool_sum(rtype, src_dtype, dtype)):
+            out = self.reduction(dtype, src_dtype, emitted, value)
+            # a wrapper finalize of its partials stays torch's own sum
+            self.lw.rtype_of[out] = rtype
+            return out
         if self.partitioned and not self.nested:
             return self._partitioned_reduction(dtype, src_dtype, rtype, value)
         if not self.leaf.partial_over:

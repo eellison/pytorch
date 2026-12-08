@@ -61,6 +61,7 @@ from .loopir import (
     Loop,
     Masked,
     Op,
+    or_of_bool_sum,
     Program,
     reads,
     Reduce,
@@ -773,6 +774,14 @@ def _absorbed(node: BaseSchedulerNode) -> list[SchedulerNode]:
     return list(node.absorbed) if isinstance(node, ScheduleTreeFusedNode) else []
 
 
+def _emitted_rtype(buf: ir.ComputedBuffer) -> str | None:
+    # a bool sum's re-split second stage is an any (_two_stage): still a pair
+    red = buf.data
+    if not isinstance(red, ir.Reduction):
+        return None
+    return or_of_bool_sum(red.reduction_type, red.src_dtype, red.dtype)
+
+
 def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
     """The second-stage reduction over a lowering-split partial, when the tree
     can take it over: it is the partial's only user, reads nothing else, and
@@ -794,7 +803,7 @@ def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
         not isinstance(f, SchedulerNode)
         or not isinstance(f.node, ir.ComputedBuffer)
         or f.node._split_size is not None
-        or f.node.get_reduction_type() != snode.node.get_reduction_type()
+        or _emitted_rtype(f.node) != _emitted_rtype(snode.node)
         or len(f.get_outputs()) != 1
         or type(f.node.layout)
         not in (ir.FixedLayout, ir.FlexibleLayout, ir.NonOwningLayout)
@@ -909,7 +918,8 @@ def _two_stage(
             inner_fn=lambda index, rindex: loader([rindex[0], *index]),
             ranges=ranges,
             reduction_ranges=[parts],
-            reduction_type=rtype,
+            # Inductor emits this stage: its bool sum adds in int1
+            reduction_type=or_of_bool_sum(rtype, inter_dtype, dst_dtype),
             src_dtype=inter_dtype,
             reduction_hint=hint,
         )

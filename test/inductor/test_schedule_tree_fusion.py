@@ -12353,6 +12353,36 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn(f"accum0 = tl.full([R0_BLOCK], {ident}, {acc})", code)
         self.assertRegex(code, re.escape(fn) + r"\(tmp\d+, 0\)\.to\(" + re.escape(acc))
 
+    @parametrize("name", ["all_true", "dense", "small"])
+    def test_bool_sum_is_logical_or(self, name):
+        # all_true and dense are rows where planner off differs from eager
+        # (small is persistent and equal): TritonKernel adds a bool sum in an
+        # int1 accumulator, two True values in one lane cancel. The tree's
+        # chunked node form (both stages) and its re-emitted kernels or it
+        torch.manual_seed(0)
+        shape = (8, 64) if name == "small" else (65536, 64)
+        x = torch.rand(shape, device=GPU_TYPE) < (0.5 if name == "dense" else 2.0)
+
+        def f(x):
+            s = x.sum(0, dtype=torch.bool)
+            return x.float().sum(1), s, s.to(torch.int32) * 3 + 1
+
+        def g(x):
+            return x.sum(0, dtype=torch.bool)
+
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(f), x)
+        self.assertEqual(out, f(x), exact_dtype=True)
+        if name != "small":
+            realizers = [r.realizer for r in fusion.shadow_log]
+            self.assertIn("inductor-chunked", realizers)
+            self.assertIn("accum0 | ", "\n".join(codes))
+        torch._dynamo.reset()
+        with inductor_config.patch({"triton.schedule_tree_emit_every_kernel": True}):
+            out, codes = run_and_get_code(torch.compile(g), x)
+        self.assertEqual(out, g(x), exact_dtype=True)
+        self.assertNotRegex("\n".join(codes), r"= _\w+ \+ tmp\d+\n")
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them
