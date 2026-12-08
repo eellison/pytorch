@@ -714,6 +714,7 @@ class _Recorder(DefaultHandler):
             # complete by now, so keep it and read it back, a barrier ahead
             # of every read (TritonKernel's invalidated_stores)
             reload = True
+            lw.prog.reloads.setdefault(name, OrderedSet()).add(self.leaf.name)
         elif len(defined_here) == 1:
             defined = defined_here[0]
         elif defined_here:

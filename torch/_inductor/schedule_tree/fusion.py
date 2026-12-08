@@ -51,7 +51,7 @@ from ..scheduler import (
 )
 from ..utils import aggregate_origins, Placeholder, sympy_product
 from ..virtualized import V
-from . import cost, fallback, invariants
+from . import cost, fallback, invariants, precision
 from .configs import lane_floor, persistent_programs
 from .loopir import (
     defs,
@@ -1457,6 +1457,14 @@ def plan_kernel(
         metrics.generated_kernel_count = count
         if ws_start is not None:
             V.graph.workspace_id = itertools.count(ws_start)
+    # every acceptance path plans here: not a check config can turn off
+    narrow = precision.check(scheduler, snodes, renames, emitter.p)
+    if narrow is not None:
+        # a candidate refused at select does not get here
+        names = [s.get_name() for s in snodes]
+        log.warning("schedule_tree: %s refused where it is lowered: %s", names, narrow)
+        record_disposition("legality", names[0], narrow, at="plan")
+        return None, Decline(narrow, "illegal")
     bad = invariants.check(kernel, real, emitter.p, src, members, device)
     if bad:
         return None, Decline("invariant: " + "; ".join(bad), "invariant")
@@ -2149,6 +2157,14 @@ def select(
     with cost.shadow_programs():
         base_programs = _repriced(scheduler, base, base_sources)
     pairs = OrderedSet(s.get_name() for s in pending or ())
+    # the wrapper form binds each pending finalize's buffer rounded: refused
+    # here, ahead of the price, the forced mode and the arbiter, when a
+    # reader took the unrounded value in Inductor's kernel; the node form
+    # (the finalize stays a node, with that reader) is still priced
+    narrow = precision.cut(
+        scheduler, [f.get_outputs()[0].get_name() for f in (pending or {}).values()]
+    )
+    refused = 0
     for cand, rz in realized:
         if (gap := unconfigured(rz.real)) is not None:
             notes.append(f"{cand}: {gap}")
@@ -2188,11 +2204,19 @@ def select(
                 form = ("wrapper", f"{c} does not realize")
                 if r is not None:
                     form = finalize_form(c, r, pending)
+                if narrow is not None and form[0] != "mo2":
+                    continue
                 o = o.node_form() if form[0] == "mo2" else o
                 t = (o, cost.fusion_decision(base, o, dev), form)
                 if bypass:
                     return t
                 priced.append(t)
+            if not priced:
+                return (
+                    options[0][0],
+                    cost.fusion_decision(base, kc, dev),
+                    ("refused", ""),
+                )
             stock = [t for t in priced if t[0].chunk == stock_chunk]
             if stock and not picks:
                 # what the price alone would have launched, for the offline table
@@ -2206,6 +2230,11 @@ def select(
             return next((t for t in priced if t[1].profitable), priced[0])
 
         option, decision, form = decide()
+        if narrow is not None and form[0] == "refused":
+            notes.append(f"{cand}: {narrow}")
+            refused += 1
+            record_disposition("legality", str(cand), narrow, at="select")
+            continue
         # the per-program chain's verdict, recorded beside the decision's
         # own while the term is off (the held-out run reads it out of sample)
         with cost.shadow_chain():
@@ -2231,6 +2260,9 @@ def select(
         key=lambda x: (prefer is not None and prefer not in str(x.cand), x.rank)
     )
     text = f"sides {bytes_base / 2**20:.1f} MB in {len(base)} kernels [{'; '.join(base_lines)}] vs {' | '.join(notes)}"
+    # no candidate reached the price: the decline is the rule's, not the price's
+    if 0 < refused == len(realized):
+        return scored, Decline(text, "illegal")
     return scored, text
 
 
@@ -5149,7 +5181,8 @@ def fuse_candidates(
             scheduler, snodes, renames, realized, scored, bool(pending)
         )
     if not scored:
-        return None, Decline(f"estimate: {text}; {'; '.join(whys)}", "policy")
+        kind = "illegal" if kind_of(text) == "illegal" else "policy"
+        return None, Decline(f"estimate: {text}; {'; '.join(whys)}", kind)
     _arbiter_state()["passing"] += len(scored)
     if arbiter_on:
         return _arbitrated(
@@ -5378,7 +5411,10 @@ def _pair_key(
         for s in snodes
     )
     split = tuple(len(_members(n)) for n in sides)
-    return (canon, tuple(bufs), nodes, split, str(a.get_device()))
+    # how Inductor's kernels feed a finalize's readers is not in the bodies
+    outs = [f.get_outputs()[0].get_name() for _, f in pending]
+    narrow = tuple(precision.cut(scheduler, [out]) is not None for out in outs)
+    return (canon, tuple(bufs), nodes, split, str(a.get_device()), narrow)
 
 
 def try_fuse(
@@ -5463,13 +5499,14 @@ def try_fuse(
     )
     why = cache.get("last_why", "")
     # a decline that reads an access's absolute offset (a read past an
-    # atom's extent, a negative offset) is the pair's own, not its shape's
-    if result is None and key is not None and not OFFSET_DECLINES.search(why):
+    # atom's extent, a negative offset) or how Inductor's kernels feed a
+    # half edge is the pair's own, not its shape's
+    if result is None and key is not None and not OWN_DECLINES.search(why):
         memo[key] = (f"{a.get_name()} + {b.get_name()}", why)
     return result
 
 
-OFFSET_DECLINES = re.compile(r"past atom|negative offset")
+OWN_DECLINES = re.compile(f"past atom|negative offset|{precision.REASON}")
 
 
 def _stock_pair_members(*nodes: BaseSchedulerNode) -> list[BaseSchedulerNode]:
@@ -5550,6 +5587,9 @@ def _try_fuse(
                 log.debug("schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), e)
                 cache["last_why"] = str(e)
                 return None
+        # Inductor's kernels for the half edges, before the bodies change
+        precision.warm(scheduler, [s for n in (a, b) for s in _members(n)])
+        precision.warm(scheduler, [f for _, f in pending])
         restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
         trial = dict(renames)
         for s, f in pending:
@@ -6346,6 +6386,12 @@ def codegen_node_via_tree(
             frozen=frozen_for_nodes(snodes),
             reemit=not take_all,
         )
+        if plan is None and take_all and precision.REASON in why:
+            # the retile narrowed an edge: Inductor's own tiling stays in the set
+            frozen = frozen_for_nodes(snodes)
+            plan, why = plan_or_decline(
+                scheduler, snodes, codegen=True, inductor_only=True, frozen=frozen
+            )
         if (
             take_all
             and plan is not None
