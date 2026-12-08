@@ -6253,7 +6253,7 @@ def _other_text(
     allocate (`Plan.takes`): a buffer the first text removed, so one no other
     kernel reads, that the second stores and reads back. The texts read the
     same half-precision stores of the node back (precision.read_back)."""
-    from ..codegen.common import WorkspaceArg
+    from ..codegen.common import WorkspaceArg, WorkspaceZeroMode
 
     graph = V.graph
     if graph.cpp_wrapper or graph.fx_wrapper or graph.aot_mode:
@@ -6314,14 +6314,27 @@ def _other_text(
                 "read_back": precision.read_back(emitter.p),
                 "workspaces": k.args.workspace_args,
                 "finalizes": [
-                    (q.buf, r, v) for q, r, v in emitter.partial_reduces(str)
+                    (q.buf, q.rtype, q.dtype, q.ws.dtype, v)
+                    for q, _, v in emitter.partial_reduces(str)
                 ],
             }
         )
     own, alt = calls
-    for what in ("workspaces", "finalizes"):
-        if own[what] != alt[what]:
-            return None, f"one text: the forms' {what} differ"
+    # the texts may size a workspace differently (the call allocates the
+    # larger) and each reduces its partials by its own expression (the launch
+    # reduces as the launched text does, _define_text_choice): the same
+    # workspaces otherwise and the same buffers finalized by the same reduce
+    own_ws, alt_ws = own["workspaces"], alt["workspaces"]
+    unsized = [[dataclasses.replace(w, count=0) for w in ws] for ws in (own_ws, alt_ws)]
+    if unsized[0] != unsized[1]:
+        return None, "one text: the forms' workspaces differ"
+    if own["finalizes"] != alt["finalizes"]:
+        return None, "one text: the forms' finalizes differ"
+    zeroed = [w.zero_mode != WorkspaceZeroMode.UNINITIALIZED for w in own_ws]
+    if any(zeroed) and own_ws != alt_ws:
+        # zeroed once a call at the larger size: a text would launch on what
+        # the other's timing left
+        return None, "one text: a zeroed workspace"
     names, buffers = [[a[0] for a in c["buffers"]] for c in calls], []
     for arg in alt["buffers"]:
         name = arg[0]
@@ -6732,9 +6745,9 @@ def _emit(
     kernel_name = backend.define_kernel(plan.src, snodes, kernel)
     kernel.kernel_name = kernel_name
     fallback.note_tree_kernel(kernel_name, plan.src, [s.get_name() for s in snodes])
-    call_name = kernel_name
+    call_name, own_reduces = kernel_name, False
     if plan.other is not None and plan.other.emitter is not None:
-        call_name = _define_text_choice(snodes, kernel_name, plan.other, backend)
+        call_name, own_reduces = _define_text_choice(snodes, kernel_name, plan, backend)
     record_shadow(
         lambda: _shadow_tree_record(snodes, plan, kernel_name, status, idempotent)
     )
@@ -6748,7 +6761,7 @@ def _emit(
                 snode.mark_run()
     backend.codegen_comment(snodes, kernel_name)
     with V.graph.wrapper_code.kernel_profile_scope(kernel_name, snodes):
-        emitter.call_kernel(call_name)
+        emitter.call_kernel(call_name, own_reduces)
     if config.nan_asserts:
         kernel.codegen_nan_check()
     if config.warn_mix_layout:
@@ -6760,16 +6773,24 @@ def _emit(
 
 
 def _define_text_choice(
-    snodes: list[BaseSchedulerNode], first: str, other: Plan, backend: Any
-) -> str:
-    """Define `other`'s kernel beside the kernel `first` and, under the name
-    returned, the launch.TextChoice the node's call runs: each text is its
-    own module, compile, autotune cache entry and tuner, as a text emitted
-    alone is."""
+    snodes: list[BaseSchedulerNode], first: str, plan: Plan, backend: Any
+) -> tuple[str, bool]:
+    """Define the kernel of `plan.other` beside `plan`'s, `first`, and, under
+    the name returned, the launch.TextChoice the node's call runs: each text
+    is its own module, compile, autotune cache entry and tuner, as a text
+    emitted alone is. The call allocates each workspace at the larger text's
+    size. Returned True: the texts reduce their partials by different
+    expressions, the choice holds each text's and the call's finalize lines
+    ask it."""
+    from ..codegen.common import WorkspaceArg
     from ..codegen.wrapper import KernelDefinitionLine
     from . import launch
 
-    wrapper = V.graph.wrapper_code
+    other = plan.other
+    if plan.emitter is None or other is None or other.emitter is None:
+        raise AssertionError("schedule_tree: a text was not emitted")
+    emitters, wrapper = (plan.emitter, other.emitter), V.graph.wrapper_code
+    args, larger = plan.emitter.k.args, WorkspaceArg.maximum
     if not wrapper.imports.contains(f"import {launch.__name__}"):
         wrapper.imports.writeline(f"import {launch.__name__}")
     known = other.src in wrapper.src_to_kernel
@@ -6787,11 +6808,19 @@ def _define_text_choice(
     check = os.environ.get("ST_MULTI_TEXT") == "check"
     cls = f"{launch.__name__}.{launch.TextChoice.__name__}"
     takes = other.takes or None
-    body = f"{cls}(lambda: {first}, lambda: {name}, takes=[{takes}], check={check})\n"
+    sizes = zip(args.workspace_args, other.emitter.k.args.workspace_args)
+    args.workspace_args = [a if a == b else larger(a, b) for a, b in sizes]
+    sv, finalizes = wrapper.codegen_python_sizevar, ""
+    own, alt = ([r for _, r, _ in e.partial_reduces(sv)] for e in emitters)
+    if own != alt:
+        ws = ", ".join(w.outer_name for w in args.workspace_args)
+        per_text = ("".join(f"lambda {ws}: {r}, " for r in rs) for rs in (own, alt))
+        finalizes = ", finalizes=[({}), ({})]".format(*per_text)
+    body = f"{cls}(lambda: {first}, lambda: {name}, takes=[{takes}], check={check}{finalizes})\n"
     if body not in wrapper.src_to_kernel:
         wrapper.src_to_kernel[body] = f"{first}_texts"
         wrapper.define_kernel(f"{first}_texts", body)
-    return wrapper.src_to_kernel[body]
+    return wrapper.src_to_kernel[body], own != alt
 
 
 def _grid_reduced_vars(plan: Plan) -> dict[str, Any]:

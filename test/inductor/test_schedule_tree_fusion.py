@@ -7257,6 +7257,74 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual((choices, codes[0].count("TextChoice")), ([], 0))
 
     @mock.patch.dict(
+        os.environ,
+        {
+            "ST_FUSION_DECISION_BYPASS": "1",
+            "ST_MULTI_TEXT": "check",
+            "ST_RUNNER_UP_TEXT": "first",
+        },
+    )
+    @parametrize("launched", ["first", "other"])
+    def test_multi_text_node_own_reduces(self, launched):
+        # the split text leaves 256 partials of the total and the x-kept text
+        # one a row, in one workspace the call allocates at the larger size.
+        # The wrapper's finalize reduces as the launched text does: the text
+        # the call does not launch runs on the call's buffers first, so its
+        # partials are what a reduce of the wrong text would read
+        from torch._C import _cuda_getCurrentRawStream as get_raw_stream
+        from torch._inductor.schedule_tree import launch
+
+        N, C = 4096, 16
+        x = torch.randn(N, C, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.rand(C, device=GPU_TYPE) + 0.5
+
+        def fn(x, w):
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (xf.abs() * r * w).to(x.dtype).sum()
+
+        whys, choices, choose = [], [], launch.TextChoice._choose
+
+        def record(kind, name, why, **more):
+            if kind == "codegen":
+                whys.append(why)
+
+        def choose_spy(self, args, kwargs):
+            choose(self, args, kwargs)
+            choices.append(self)
+            i = {"first": 0, "other": 1}[launched]
+            take = self.takes[1 - i]
+            before = args if take is None else launch._taken(take, args)
+            self.thunks[1 - i]().run(*before, stream=get_raw_stream(0), **kwargs)
+            return i
+
+        ref, cfn = fn(x, w), torch.compile(fn, fullgraph=True)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            planner_off = cfn(x, w)
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(fusion, "record_disposition", record),
+            mock.patch.object(launch.TextChoice, "_choose", choose_spy),
+        ):
+            out, codes = run_and_get_code(cfn, x, w)
+        # the total is stored as bfloat16: a step of it
+        self.assertEqual(out, planner_off, rtol=1e-2, atol=1e-4)
+        self.assertEqual(out, ref, rtol=1e-2, atol=1e-4)
+        note = "written by this node in every launch before it is read"
+        self.assertEqual(whys, [f"runner-up: second text (in place: {note})"])
+        (choice,) = choices
+        self.assertEqual([len(fs) for fs in choice.finalizes], [1, 1])
+        for text in choice.texts:
+            rec = choice.record[text]
+            self.assertEqual((len(rec["ms"]), len(rec["reduce_ms"])), (2, 2))
+        (define,) = re.findall(r"(?m)^\w+_texts = .*$", codes[0])
+        self.assertEqual(re.findall(r"\.view\((\d+), 1\)", define), ["256", str(N)])
+        self.assertRegex(codes[0], rf"workspace_\d+ = empty_strided_cuda\(\({N}, \)")
+        finalize = r"(?m)^ +buf\d+ = \w+_texts\.finalize\(0, workspace_\d+\)$"
+        self.assertRegex(codes[0], finalize)
+
+    @mock.patch.dict(
         os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_MULTI_TEXT": "1"}
     )
     def test_multi_text_node_keeps_one_text(self):

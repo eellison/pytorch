@@ -1453,18 +1453,22 @@ class Emitter:
                     out.add(g)
         return out
 
-    def call_kernel(self, name: str) -> None:
+    def call_kernel(self, name: str, own_reduces: bool = False) -> None:
         self.k.call_kernel(name, deallocate_ws=False)
-        self.finalize_partials()
+        self.finalize_partials(name if own_reduces else None)
         self.k.deallocate_workspaces()
 
-    def finalize_partials(self) -> None:
+    def finalize_partials(self, choice: str | None = None) -> None:
         """The cross-program half of a split reduction: reduce the per-program
-        partials in the wrapper (as the mix-order path does)."""
+        partials in the wrapper (as the mix-order path does). `choice`: the
+        launch.TextChoice the call ran, where its texts reduce their partials
+        by different expressions; it reduces as the launched text does."""
         wrapper = V.graph.wrapper_code
-        for part, reduced, through_view in self.partial_reduces(
-            wrapper.codegen_python_sizevar
-        ):
+        workspaces = ", ".join(w.outer_name for w in self.k.args.workspace_args)
+        reduces = self.partial_reduces(wrapper.codegen_python_sizevar)
+        for i, (part, reduced, through_view) in enumerate(reduces):
+            if choice is not None:
+                reduced = f"{choice}.finalize({i}, {workspaces})"
             if through_view:
                 # a view into another buffer's storage (a cat destination):
                 # write through it; copy_ converts from the workspace dtype

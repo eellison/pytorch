@@ -388,6 +388,12 @@ class TextChoice:
     first call, in every process (no choice is stored: a warm autotune cache
     skips each text's tuning, not the comparison), so no later call compiles
     or tunes.
+    `finalizes`: where the texts reduce their partials by different
+    expressions, per text one callable per finalized buffer, the call's
+    workspaces to the buffer's value. A text is then timed as its launch and
+    its own reduces, and the wrapper's finalize lines ask `finalize`, which
+    reduces as the launched text does: the launch that follows the choice is
+    the last store to the workspaces.
     `check`: the first call also launches every text on clones of what it
     writes and raises where they differ."""
 
@@ -400,10 +406,14 @@ class TextChoice:
         *texts: Callable[[], TreeAutotuner],
         takes: Sequence[Takes | None] = (),
         check: bool = False,
+        finalizes: Sequence[Sequence[Callable[..., Any]]] = (),
     ):
         self.thunks = texts
         self.takes = [None, *takes, *[None] * (len(texts) - 1 - len(takes))]
         self.check = check
+        self.finalizes = finalizes
+        # the launched text's reduces
+        self.reduces: Sequence[Callable[..., Any]] = ()
         self.lock = threading.Lock()
         self.chosen: TreeAutotuner | None = None
         self.take: Takes | None = None
@@ -425,10 +435,17 @@ class TextChoice:
             with self.lock:
                 if self.chosen is None:
                     i = self._choose(args, kwargs)
+                    if self.finalizes:
+                        self.reduces = self.finalizes[i]
                     self.take, self.chosen = self.takes[i], self.thunks[i]()
         if self.take is not None:
             args = _taken(self.take, args)
         return self.chosen.run(*args, stream=stream, **kwargs)
+
+    def finalize(self, at: int, *workspaces: Any) -> Any:
+        """The node's `at`-th finalized buffer, reduced from the call's
+        workspaces as the launched text reduces its partials."""
+        return self.reduces[at](*workspaces)
 
     def _choose(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> int:
         """The index of the text to launch."""
@@ -441,6 +458,7 @@ class TextChoice:
         if first.triton_interpret or first._plugins:
             return 0
         tuned, own = [], {}
+        reduces = dict(zip(map(id, texts), self.finalizes or [()] * len(texts)))
         for i, (text, take) in enumerate(zip(texts, self.takes)):
             if isinstance(text, NotBuilt):
                 self.record[f"text {i}, not built"] = {"dropped": text.why}
@@ -485,13 +503,18 @@ class TextChoice:
             )
             tuned.append(text)
         if self.check and len(tuned) > 1:
-            tuned = self._check(tuned, dict(zip(map(id, texts), self.takes)), args)
+            takes = dict(zip(map(id, texts), self.takes))
+            tuned = self._check(tuned, takes, reduces, args)
         for text in tuned + tuned[::-1] if len(tuned) > 1 else []:
             rec = self.record[text.kernel_hash]
             if "dropped" in rec:
                 continue
             try:
                 ms = text.bench(text.launchers[0], *own[id(text)], **kwargs)
+                if fs := reduces[id(text)]:
+                    reduce_ms = self._bench_reduces(text, fs, own[id(text)])
+                    rec.setdefault("reduce_ms", []).append(reduce_ms)
+                    ms += reduce_ms
             except Exception as e:
                 if text is first:
                     raise
@@ -511,6 +534,20 @@ class TextChoice:
         log.debug("tree launch %s of %s: %s", self.choice, self.texts, self.record)
         return texts.index(chosen)
 
+    def _bench_reduces(
+        self, text: TreeAutotuner, fs: Sequence[Callable[..., Any]], args: Sequence[Any]
+    ) -> float:
+        """ms of a text's reduces of the partials its launch on `args` left,
+        timed as CachingAutotuner.bench times the launch."""
+        workspaces, device = _workspaces(text, args), text.device_props.type
+        how = {} if device == "cpu" else {"rep": 40, "is_vetted_benchmarking": True}
+
+        def reduce() -> None:
+            for f in fs:
+                f(*workspaces)
+
+        return th.benchmarker.benchmark(fn=reduce, device=device, **how)
+
     def _drop(self, text: TreeAutotuner, e: Exception) -> None:
         rec = self.record[text.kernel_hash]
         log.warning("tree launch: text %s dropped", rec["kernel"], exc_info=e)
@@ -520,41 +557,47 @@ class TextChoice:
         self,
         tuned: list[TreeAutotuner],
         takes: dict[int, Takes | None],
+        reduces: dict[int, Sequence[Callable[..., Any]]],
         args: tuple[Any, ...],
     ) -> list[TreeAutotuner]:
         """Every text's tuned config on clones of the call's buffers the
         first text writes (its outputs and workspaces, by argument name),
-        each compared with the first text's where the text stores it too.
-        Returns `tuned` less the texts, other than the first, that did not
-        launch (dropped)."""
+        each compared with the first text's where the text stores it too;
+        where the texts reduce their partials differently (`reduces`), a
+        workspace is compared as each text reduces its clone. Returns `tuned`
+        less the texts, other than the first, that did not launch (dropped)."""
         from ..compile_fx import clone_preserve_strides
 
         first = tuned[0]
         device = first.get_device_interface()
         stream = device.get_raw_stream(device.current_device())
         names = first.fn.arg_names[: len(args)]
-        written = [n.startswith(("out_ptr", "in_out_ptr", "ws_ptr")) for n in names]
+        stores = ("out_ptr", "in_out_ptr", "ws_ptr")
+        written = [n.startswith(stores) for n in names]
+        # a workspace the texts reduce differently is compared as reduced
+        raw = [n.startswith(stores[: 2 if self.finalizes else 3]) for n in names]
         outs: list[list[Any]] = []
         for text in tuned:
             take = takes[id(text)]
             clones = [
                 clone_preserve_strides(a) if w else a for a, w in zip(args, written)
             ]
+            reduced = [None] * len(reduces[id(text)])
             try:
                 own = clones if take is None else _taken(take, clones)
                 text.reset_to_zero_args(*own)
                 text.launchers[0](*own, stream=stream)
+                reduced = [f(*_workspaces(text, own)) for f in reduces[id(text)]]
             except Exception as e:
                 if text is first:
                     raise
                 self._drop(text, e)
                 clones = [None] * len(args)
             kept = range(len(args)) if take is None else take[0]
-            outs.append([c if i in kept else None for i, c in enumerate(clones)])
+            stored = [c if raw[i] and i in kept else None for i, c in enumerate(clones)]
+            outs.append(stored + reduced)
         for text, out in zip(tuned[1:], outs[1:]):
-            pairs = [
-                (o, f) for o, f, w in zip(out, outs[0], written) if w and o is not None
-            ]
+            pairs = [(o, f) for o, f in zip(out, outs[0]) if o is not None]
             try:
                 for o, f in pairs:
                     tol = dict(self.TOL)
@@ -616,6 +659,11 @@ def alternate(define: Callable[[], Any]) -> Any:
 # TextChoice.takes: (buffers: an index into the call's arguments or an
 # allocation, numels)
 Takes = tuple[Sequence[int | Callable[[], Any]], Sequence[int]]
+
+
+def _workspaces(text: TreeAutotuner, args: Sequence[Any]) -> list[Any]:
+    """A text's workspaces among its arguments, in its signature's order."""
+    return [a for n, a in zip(text.fn.arg_names, args) if n.startswith("ws_ptr")]
 
 
 def _taken(take: Takes, args: Sequence[Any]) -> tuple[Any, ...]:
