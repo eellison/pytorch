@@ -630,8 +630,7 @@ def _shadow_tree_record(
     if scheduler is not None:
         try:
             dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
-            costs = cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
-            added = len(cost.added_configs(kernel_name, plan.kernel, real, scheduler))
+            costs, added = cost.listed_costs(kernel_name, plan.kernel, real, scheduler)
             model = [
                 {
                     "config": dict(k.config),

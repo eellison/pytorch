@@ -1834,8 +1834,11 @@ def kernel_costs(
     from a sibling nest. The kernel is priced under every candidate of its
     autotune list (`_emitted_configs`: blocks, warps, and with them its
     launch, tile, step and amplification), one cost per candidate in the
-    list's order (`kernel_facts`, `cost_at`), then the cells a starved list
-    also carries (`less_starved_cells`); `kernel_cost` takes the fastest."""
+    list's order (`kernel_facts`, `cost_at`), then, when the latency term
+    prices every listed cell as starved (`starvation`), the larger reduce
+    blocks the take lists too (`larger_rblocks`; behind any other list
+    they are listed and not priced: `listed_costs`); `kernel_cost` takes the
+    fastest."""
     facts = kernel_facts(name, kernel, real, scheduler)
     dev = facts.dev
     # `select` prices one kernel under the live terms and under each shadow's,
@@ -1856,7 +1859,8 @@ def kernel_costs(
     if hit is not None and hit[0] is kernel and not watched:
         return [dataclasses.replace(k, name=name) for k in hit[1]]
     costs = [cost_at(facts, c) for c in facts.configs]
-    costs += less_starved_cells(facts, costs)
+    if all(starvation(k, dev) > 1 for k in costs):
+        costs += larger_rblocks(facts, costs)
     real.priced[memo_key] = (kernel, [dataclasses.replace(k) for k in costs])
     if os.environ.get("ST_COST_DEBUG") and len(costs) > 1:
         ranked = sorted(costs, key=lambda k: time_bytes(k, dev))
@@ -1953,17 +1957,17 @@ ONE_PICK_KEYS = (
 )
 
 
-def less_starved_cells(facts: KernelFacts, costs: list[KernelCost]) -> list[KernelCost]:
-    """The cells a take lists behind Inductor's static list when the latency
-    term prices every listed cell as starved (`starvation`): at the first
-    entry's other blocks and warps, the smallest reduce block the term stops
-    pricing as starved, when one exists, and the one covering the reduce
-    extent in one step (Inductor's own cap on a reduce block), or the largest
-    under it the generator's per-thread step budget allows (the invariant's
-    reading: every block, step_live). The term is flat once a step passes what
-    its warps keep outstanding, so it cannot order the two, and a starved cell
-    is not always the slower one: the tuner times them with the list. Only
-    cells failing no guard the first entry passes. None where the list is not
+def larger_rblocks(facts: KernelFacts, costs: list[KernelCost]) -> list[KernelCost]:
+    """The cells a take lists behind Inductor's static list: at the first
+    entry's other blocks and warps, the smallest larger reduce block the
+    latency term does not price as starved (`starvation`), when one exists,
+    and the one covering the reduce extent in one step (Inductor's own cap on
+    a reduce block), or the largest under it the generator's per-thread step
+    budget allows (the invariant's reading: every block, step_live). The term
+    is flat once a step passes what its warps keep outstanding, so it cannot
+    order them or the entry, and a starved cell is not always the slower one:
+    the tuner times them with the list. Only cells failing no guard the first
+    entry passes, and none the list already holds. None where the list is not
     Inductor's to add to (a re-emitted node, a node priced alone, a list of
     the tree's own generator), the list is Inductor's one pick (deterministic
     mode), the reduce block is the kernel's own (pinned, strict) or the first
@@ -1975,7 +1979,7 @@ def less_starved_cells(facts: KernelFacts, costs: list[KernelCost]) -> list[Kern
     f, plan, dev = facts, facts.plan, facts.dev
     if f.unlisted or f.real.alone or plan.reemit or plan.strict_rblock is not None:
         return []
-    if not rides_inductor(f.real) or any(starvation(k, dev) <= 1 for k in costs):
+    if not rides_inductor(f.real):
         return []
     meta = TritonKernel.inductor_meta_common()
     if any(meta.get(k) for k in ONE_PICK_KEYS):
@@ -2003,7 +2007,7 @@ def less_starved_cells(facts: KernelFacts, costs: list[KernelCost]) -> list[Kern
     held = [g.split(" ", 1)[0] for g in guards(first, dev)]
     out: list[KernelCost] = []
     for k in (fed, walked[-1] if walked else None):
-        if k is None or any(k is x for x in out):
+        if k is None or k.config in [x.config for x in costs + out]:
             continue
         if all(g.split(" ", 1)[0] in held for g in guards(k, dev)):
             out.append(k)
@@ -2048,10 +2052,10 @@ def launched(
 def launch_order(
     costs: list[KernelCost], added: int, dev: Device, reemit: bool = False
 ) -> list[KernelCost]:
-    """The priced cells in the order the emitter lists them: the list's cells
-    no guard refuses, the `added` cells (`added_configs`), then the first
-    REFUSED_TAIL refused cells of the list. The list stands as it is, the
-    added cells behind it, when a guard refuses all of it or none of it."""
+    """The listed cells (`listed_costs`) in the emitter's order: the list's
+    cells no guard refuses, the `added` cells, then the first REFUSED_TAIL
+    refused cells of the list. The list stands as it is, the added cells
+    behind it, when a guard refuses all of it or none of it."""
     base = costs[: len(costs) - added]
     bad = [] if reemit else [k for k in base if guards(k, dev)]
     if not 0 < len(bad) < len(base):
@@ -2070,13 +2074,30 @@ def refused_configs(
     return [k.config for k in costs if not any(k is x for x in kept)]
 
 
+def listed_costs(
+    name: str, kernel: Kernel, real: Realization, scheduler: Any
+) -> tuple[list[KernelCost], int]:
+    """The kernel's cells as the emitter lists them and how many of them
+    follow its list: the priced ones (`kernel_costs`) and, behind a list the
+    price does not read as starved, the same larger reduce blocks
+    (`larger_rblocks`). Whether an entry is starved is the price's
+    estimate, so it does not decide what the tuner times; those cells are
+    listed and recorded and enter no price."""
+    facts = kernel_facts(name, kernel, real, scheduler)
+    costs = kernel_costs(name, kernel, real, scheduler)
+    listed = len(facts.configs)
+    if len(costs) == listed:
+        costs = costs + larger_rblocks(facts, costs)
+    return costs, len(costs) - listed
+
+
 def added_configs(
     name: str, kernel: Kernel, real: Realization, scheduler: Any
 ) -> list[dict[str, int]]:
-    """The configs `kernel_costs` prices behind the kernel's list
-    (`less_starved_cells`): the emitter lists them too."""
-    listed = len(kernel_facts(name, kernel, real, scheduler).configs)
-    return [k.config for k in kernel_costs(name, kernel, real, scheduler)[listed:]]
+    """The configs the emitter lists behind the kernel's list
+    (`listed_costs`)."""
+    costs, added = listed_costs(name, kernel, real, scheduler)
+    return [k.config for k in costs[len(costs) - added :]]
 
 
 def _device_of(kernel: Kernel) -> torch.device:

@@ -712,7 +712,7 @@ class Adapter(TritonKernel):
         self.launch_list: list[dict[str, Any]] | None = None
         # the listed configs a guard refuses (cost.refused_configs): listed last
         self.refused: list[dict[str, int]] = []
-        # the cells the cost model prices behind the list (cost.added_configs)
+        # the cells listed behind the list (cost.added_configs)
         self.added: list[dict[str, int]] = []
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):

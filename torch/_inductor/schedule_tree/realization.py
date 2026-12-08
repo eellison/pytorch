@@ -183,7 +183,7 @@ class Realization:
     baseline_programs: int | None = None
     # priced as Inductor emits the node alone (fusion._cost_alone): the list
     # is Inductor's, without the cells the tree lists on a take
-    # (cost.less_starved_cells)
+    # (cost.larger_rblocks)
     alone: bool = False
     # `cost.kernel_costs`' memo: its key -> (the kernel priced, the costs)
     priced: dict[tuple[Any, ...], tuple[Any, list[Any]]] = dataclasses.field(

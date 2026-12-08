@@ -14133,7 +14133,7 @@ class TestScheduleTreeFusion(TestCase):
             log = inductor_config.patch({"triton.schedule_tree_arbiter_log": path})
             # the refused node form is the route recorded: its one starved
             # cell alone (test_starved_static_list_lists_larger_reduce_blocks)
-            with log, mock.patch.object(cost, "less_starved_cells", lambda *a: []):
+            with log, mock.patch.object(cost, "larger_rblocks", lambda *a: []):
                 out = torch.compile(f, fullgraph=True)(x)
             self.assertTrue(os.path.exists(path), "no arbiter record written")
             with open(path) as fh:
@@ -14177,7 +14177,7 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(8192, 768, device=GPU_TYPE, dtype=torch.bfloat16)
         wide = torch.sin(x.float())
         dev = cost.device_constants(x.device)
-        real_cells = cost.less_starved_cells
+        real_cells = cost.larger_rblocks
         seen = []
 
         def cells(facts, costs):
@@ -14190,7 +14190,7 @@ class TestScheduleTreeFusion(TestCase):
             del seen[:]
             with (
                 inductor_config.patch({"force_disable_caches": True, **patch}),
-                mock.patch.object(cost, "less_starved_cells", cells),
+                mock.patch.object(cost, "larger_rblocks", cells),
             ):
                 out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
             # the fused sum reads sin before its bf16 store rounds it, where
@@ -14237,6 +14237,62 @@ class TestScheduleTreeFusion(TestCase):
         recs, emitted = lists(cells, deterministic=True)
         self.assertEqual((recs, emitted), ({}, {}))
         self.assertEqual([t[2] for t in seen if t[2]], [])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_fed_static_list_lists_larger_reduce_blocks(self):
+        # The fuse of a bf16 copy into the split column sum of it rides
+        # Inductor's static list, one cell (XBLOCK 64, R0_BLOCK 8 at 4 warps)
+        # that the latency term does not price as starved. That reading is the price's
+        # estimate and the tuner's to check: the take lists the same two
+        # larger reduce blocks behind the entry and records them, and the
+        # form is priced on the entry alone. Control: without the cells the
+        # list is the entry and the decision text is the same
+        from torch._inductor.schedule_tree import cost
+
+        def f(x):
+            y = x.permute(0, 2, 1, 3).clone().view(8192, 1024)
+            return y, y.sum(0, dtype=torch.float32)
+
+        x = torch.randn(16, 512, 16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = x.permute(0, 2, 1, 3)
+        ref = f(x)
+        dev = cost.device_constants(x.device)
+        real_cells = cost.larger_rblocks
+        seen = []
+
+        def cells(facts, costs):
+            seen.append((facts, list(costs), real_cells(facts, costs)))
+            return seen[-1][2]
+
+        def take(cells):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            del seen[:]
+            with (
+                inductor_config.patch({"force_disable_caches": True}),
+                mock.patch.object(cost, "larger_rblocks", cells),
+            ):
+                out = torch.compile(f, fullgraph=True)(x)
+            self.assertEqual(out[0], ref[0])
+            self.assertEqual(out[1], ref[1], atol=1e-2, rtol=1e-3)
+            (rec,) = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+            return rec
+
+        rec = take(cells)
+        listed = rec.fingerprint["launch_configs"]
+        hit = [t for t in seen if [k.config for k in t[1] + t[2]] == listed]
+        facts, costs, added = hit[0]
+        self.assertEqual(len(costs), 1)
+        self.assertEqual(cost.starvation(costs[0], dev), 1)
+        self.assertEqual([m["config"] for m in rec.model], listed)
+        blocks = [c["R0_BLOCK"] for c in listed]
+        self.assertEqual(listed, [{**listed[0], "R0_BLOCK": b} for b in blocks])
+        self.assertEqual(blocks, [8, 16, facts.extents["r0_"]])
+
+        control = take(lambda *a: [])
+        self.assertEqual(control.fingerprint["launch_configs"], listed[:1])
+        self.assertEqual([m["config"] for m in control.model], listed[:1])
+        self.assertEqual(control.estimate, rec.estimate)
 
     @inductor_config.patch(
         {
