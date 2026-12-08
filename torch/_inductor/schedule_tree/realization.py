@@ -181,6 +181,10 @@ class Realization:
     # it (the row softmax's normalize runs under the rows' programs in
     # Inductor's kernel too)
     baseline_programs: int | None = None
+    # priced as Inductor emits the node alone (fusion._cost_alone): the list
+    # is Inductor's, without the cells the tree lists on a take
+    # (cost.less_starved_cells)
+    alone: bool = False
     # `cost.kernel_costs`' memo: its key -> (the kernel priced, the costs)
     priced: dict[tuple[Any, ...], tuple[Any, list[Any]]] = dataclasses.field(
         default_factory=dict, init=False, repr=False, compare=False

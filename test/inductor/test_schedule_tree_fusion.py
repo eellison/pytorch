@@ -13681,6 +13681,8 @@ class TestScheduleTreeFusion(TestCase):
         # why and is cut). Control: the declined pair of the test above
         import json
 
+        from torch._inductor.schedule_tree import cost
+
         def f(x):
             y = torch.sin(x)
             return y, y.sum(0)
@@ -13688,7 +13690,10 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(8192, 768, device=GPU_TYPE, dtype=torch.bfloat16)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "arbiter.jsonl")
-            with inductor_config.patch({"triton.schedule_tree_arbiter_log": path}):
+            log = inductor_config.patch({"triton.schedule_tree_arbiter_log": path})
+            # the refused node form is the route recorded: its one starved
+            # cell alone (test_starved_static_list_lists_larger_reduce_blocks)
+            with log, mock.patch.object(cost, "less_starved_cells", lambda *a: []):
                 out = torch.compile(f, fullgraph=True)(x)
             self.assertTrue(os.path.exists(path), "no arbiter record written")
             with open(path) as fh:
@@ -13709,6 +13714,89 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("under the margin", dropped[1]["text"])
         declined = [r for r in recs if r.get("disposition") == "declined"]
         self.assertIn("op0 + op1", [r["name"] for r in declined])
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_starved_static_list_lists_larger_reduce_blocks(self):
+        # sum_42c689cc9c14's shape again. The fuse of the output into the
+        # split column sum rides Inductor's static list, one cell
+        # (XBLOCK 64, R0_BLOCK 8 at 4 warps) that the latency term prices as
+        # starved, and the latency guard refused the form on it. The take now
+        # lists, behind that cell and at its XBLOCK and warps, the smallest
+        # reduce block the term stops pricing as starved and the block
+        # covering the reduce extent: the form is priced on what it
+        # launches, taken, and the tuner times all three. Controls: without
+        # the cells the form is refused as before, a side priced as Inductor
+        # emits it alone gets none, and neither does Inductor's one pick
+        # under deterministic mode
+        from torch._inductor.schedule_tree import cost
+
+        def f(x):
+            y = torch.sin(x)
+            return y, y.sum(0)
+
+        x = torch.randn(8192, 768, device=GPU_TYPE, dtype=torch.bfloat16)
+        wide = torch.sin(x.float())
+        dev = cost.device_constants(x.device)
+        real_cells = cost.less_starved_cells
+        seen = []
+
+        def cells(facts, costs):
+            seen.append((facts, list(costs), real_cells(facts, costs)))
+            return seen[-1][2]
+
+        def lists(cells, **patch):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            del seen[:]
+            with (
+                inductor_config.patch({"force_disable_caches": True, **patch}),
+                mock.patch.object(cost, "less_starved_cells", cells),
+            ):
+                out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
+            # the fused sum reads sin before its bf16 store rounds it, where
+            # eager sums the rounded values: the fp32 sum rounded once
+            self.assertEqual(out[0], torch.sin(x))
+            self.assertEqual(out[1].float(), wide.sum(0), atol=0.5, rtol=1e-2)
+            recs = {
+                r.kernel_name: r for r in fusion.shadow_log if r.status == "tree_fused"
+            }
+            pat = r"configs=(\[.*?\]),\n[^@]*@triton\.jit\ndef (\w+)\("
+            heads = re.findall(pat, "\n".join(codes), re.DOTALL)
+            return recs, {n: ast.literal_eval(c) for c, n in heads if n in recs}
+
+        recs, emitted = lists(cells)
+        self.assertEqual(
+            len(emitted), 1, [(r.status, r.why) for r in fusion.shadow_log]
+        )
+        (name, listed), rec = next(iter(emitted.items())), next(iter(recs.values()))
+        facts, costs, added = next(t for t in seen if t[2] and len(t[0].members) == 2)
+        self.assertEqual(listed, [k.config for k in costs + added])
+        self.assertEqual(rec.fingerprint["launch_configs"], listed)
+        self.assertEqual([m["config"] for m in rec.model], listed)
+        first = listed[0]
+        self.assertEqual(len(costs), 1)
+        self.assertGreater(cost.starvation(costs[0], dev), 1)
+        self.assertIn("latency", " ".join(cost.guards(costs[0], dev)))
+        blocks = [c["R0_BLOCK"] for c in listed]
+        self.assertEqual(listed, [{**first, "R0_BLOCK": b} for b in blocks])
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(blocks, sorted(blocks))
+        # the first added cell is the smallest block that is not starved, the
+        # last covers the reduce extent
+        self.assertEqual(cost.starvation(added[0], dev), 1)
+        at_half = cost.cost_at(facts, {**first, "R0_BLOCK": blocks[1] // 2})
+        self.assertGreater(cost.starvation(at_half, dev), 1)
+        self.assertEqual(blocks[-1], facts.extents["r0_"])
+        self.assertEqual([cost.guards(k, dev) for k in added], [[], []])
+        alone = [t for t in seen if t[0].real.alone and "R0_BLOCK" in t[1][0].config]
+        self.assertTrue(alone and all(cost.starvation(t[1][0], dev) > 1 for t in alone))
+        self.assertEqual([t[2] for t in alone], [[]] * len(alone))
+
+        recs, emitted = lists(lambda *a: [])
+        self.assertEqual((recs, emitted), ({}, {}))
+        recs, emitted = lists(cells, deterministic=True)
+        self.assertEqual((recs, emitted), ({}, {}))
+        self.assertEqual([t[2] for t in seen if t[2]], [])
 
     @inductor_config.patch(
         {

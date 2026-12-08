@@ -627,9 +627,7 @@ def _shadow_tree_record(
         try:
             dev = cost.device_constants(snodes[0].get_device() or torch.device("cpu"))
             costs = cost.kernel_costs(kernel_name, plan.kernel, real, scheduler)
-            kept = cost.launched(costs, dev, ip.reemit)
-            # every launched cell in launch order: the refused ones last
-            tail = [k for k in costs if all(k is not x for x in kept)]
+            added = len(cost.added_configs(kernel_name, plan.kernel, real, scheduler))
             model = [
                 {
                     "config": dict(k.config),
@@ -650,7 +648,7 @@ def _shadow_tree_record(
                     "bytes": {b: n for b, (n, _) in {**k.loads, **k.stores}.items()},
                     "domains": domains,
                 }
-                for k in kept + tail[: cost.REFUSED_TAIL]
+                for k in cost.launch_order(costs, added, dev, ip.reemit)
             ]
         except Exception:
             log.debug(
@@ -1444,16 +1442,16 @@ def plan_kernel(
                 str(Placeholder.KERNEL_NAME), kernel, real, renames, recompute_reloads
             )
             refused: list[dict[str, int]] = []
+            added: list[dict[str, int]] = []
             if combo is None:
                 try:
                     name = snodes[0].get_name()
                     refused = cost.refused_configs(name, kernel, real, scheduler)
+                    added = cost.added_configs(name, kernel, real, scheduler)
                 except Exception:
                     log.debug("schedule_tree: no guard read", exc_info=True)
             config = frozen and frozen.config
-            emitter = Emitter(
-                prog, snodes, real, inplace=codegen, frozen=config, refused=refused
-            )
+            emitter = Emitter(prog, snodes, real, codegen, config, refused, added)
             if combo is None:
                 src = emitter.source()
             else:
@@ -1542,6 +1540,7 @@ def _cost_alone(
                 cache[id(node)] = (None, why)
                 return cache[id(node)]
             k, r = rz.kernel, rz.real
+            r.alone = True
         cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
         cache[("real", id(node))] = r
         cache[("kr", id(node))] = (k, r)
@@ -5100,6 +5099,7 @@ def _record_stock_prices(
                 if rz is None:
                     rec.why = str(why)
                     continue
+                rz.real.alone = True
                 kr = (rz.kernel, rz.real)
             costs = cost.kernel_costs(n.get_name(), kr[0], kr[1], scheduler)
             dev = cost.device_constants(n.get_device() or torch.device("cpu"))

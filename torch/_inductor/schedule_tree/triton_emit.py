@@ -712,6 +712,8 @@ class Adapter(TritonKernel):
         self.launch_list: list[dict[str, Any]] | None = None
         # the listed configs a guard refuses (cost.refused_configs): listed last
         self.refused: list[dict[str, int]] = []
+        # the cells the cost model prices behind the list (cost.added_configs)
+        self.added: list[dict[str, int]] = []
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -899,11 +901,12 @@ class Adapter(TritonKernel):
             self.real, device, len(loads), n_red, buffers, body
         )
         refused = [c for c in configs if c in self.refused]
+        tail: list[dict[str, Any]] = []
         if 0 < len(refused) < len(configs):
             # a guard is an estimate: the first cells it refuses follow the
             # feasible ones and are still compiled and timed
             tail = refused[:REFUSED_TAIL]
-            configs = [c for c in configs if c not in refused] + tail
+            configs = [c for c in configs if c not in refused]
             if tail:
                 inductor_meta[REFUSED_KEY] = len(tail)
         if heuristic != self._get_heuristic() or not configs:
@@ -911,6 +914,8 @@ class Adapter(TritonKernel):
                 f"schedule_tree: no launch list for a {self._get_heuristic()} "
                 f"kernel: the planner's is {heuristic} {configs} ({why})"
             )
+        # the list stands as it is, in its order; the added cells follow it
+        configs = configs + [c for c in self.added if c not in configs + tail] + tail
         self.launch_list = configs
         if plan.configs is not None and self.inside_reduction:
             # the fingerprint: the generator's list and Inductor's, whatever
@@ -1000,6 +1005,7 @@ class Emitter:
         inplace: bool = False,
         frozen: dict[str, Any] | None = None,
         refused: list[dict[str, int]] | None = None,
+        added: list[dict[str, int]] | None = None,
     ) -> None:
         if real.inductor.wide_side_pieces:
             if real.inductor.combo:
@@ -1049,6 +1055,7 @@ class Emitter:
         # text (inductor_meta["frozen_config"]) for the codegen emission
         self.k.frozen_config = frozen
         self.k.refused = list(refused or [])
+        self.k.added = list(added or [])
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
