@@ -1688,9 +1688,11 @@ class Candidate:
     # the members' partitions the candidate is made on (a move's cut,
     # PARTITION_PROPOSER): None, the members whole
     partition: dict[str, dict[Any, Partition]] | None = None
-    # the realization keeps x on the single grid atom the group is reduced
-    # across (Kernel.x_kept); proposed beside the default form and ranked
-    # by the price like any other form
+    # the realization keeps x on the single grid atom where the default form
+    # is one row a program (Kernel.x_kept): beside a chunkless grid_reduce
+    # candidate, and beside a plain fuse the default realization built
+    # persistent and scalar (the looped nest with x kept measured behind its
+    # scalar form where the price put it first); ranked by the price
     x_kept: bool = False
     # the realization walks the tree's small padded tile levels in steps
     # (Kernel.atom_loop): a second form of the same tree
@@ -1712,7 +1714,7 @@ class Candidate:
         if self.atom_loop is not None:
             cut += f", {self.atom_loop}"
         if self.kind == "fuse":
-            return "fuse" + cut
+            return ("fuse (x kept)" if self.x_kept else "fuse") + cut
         if self.kind == "held":
             return f"held {self.held}{cut}"
         if self.chunked is None and self.split is None:
@@ -5165,8 +5167,9 @@ def fuse_candidates(
     proposals.append((None, members))
     arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
     for part, ms in proposals:
-        for cand in propose(ms):
-            cand = dataclasses.replace(cand, partition=part)
+        cands = [dataclasses.replace(c, partition=part) for c in propose(ms)]
+        while cands:
+            cand = cands.pop(0)
             rz, why = realize_or_decline(scheduler, snodes, cand)
             if rz is None:
                 if cand.x_kept and kind_of(why) != "internal":
@@ -5176,6 +5179,10 @@ def fuse_candidates(
                     return None, Decline("; ".join(whys), "internal")
                 continue
             realized.append((cand, rz))
+            # a plain fuse built persistent, one row a program: its x-kept form, last
+            one_row = rz.real.inductor.persistent and rz.real.inductor.no_x_dim
+            if cand.kind == "fuse" and not cand.x_kept and one_row:
+                cands.append(dataclasses.replace(cand, x_kept=True))
     if not realized:
         return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
     if scan is not None and any(unconfigured(rz.real) is None for _, rz in realized):

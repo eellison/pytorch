@@ -634,6 +634,21 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(o.float(), r.float(), **tol)
 
     @contextlib.contextmanager
+    def _scalar_fuse(self):
+        """The decision is shown a plain fuse in its default form only (no
+        x-kept twin of a one-row-a-program realization)."""
+        select = fusion.select
+
+        def forms(scheduler, base, realized, *a, **kw):
+            realized = [
+                r for r in realized if not (r[0].kind == "fuse" and r[0].x_kept)
+            ]
+            return select(scheduler, base, realized, *a, **kw)
+
+        with mock.patch.object(fusion, "select", forms):
+            yield
+
+    @contextlib.contextmanager
     def _members(self):
         """The members the post-pass builds while the block runs, as
         (name, [ranges]); `joined` names the members built from a joined
@@ -732,9 +747,22 @@ class TestScheduleTreeFusion(TestCase):
             pooled = y.mean((2, 3)) if red == "mean" else y.amax((2, 3))
             return pooled, var.flatten(), mean.flatten()
 
+        seen, select = [], fusion.select
+
+        def forms(scheduler, base, realized, *a, **kw):
+            seen.extend(str(r[0]) for r in realized)
+            return select(scheduler, base, realized, *a, **kw)
+
         fusion.shadow_log.clear()
-        with inductor_config.patch({"triton.schedule_tree_mode": "additive"}):
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "additive"}),
+            mock.patch.object(fusion, "select", forms),
+        ):
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w, b)
+        # 3a94's persistent kernel is offered its x-kept form, 19ff's looped
+        # one is not
+        if hw == 7:
+            self.assertEqual("fuse (x kept)" in seen, n == 32, seen)
         self._close(out, fn(x, w, b), dict(rtol=2e-2, atol=5e-2))
         fused = [r.kernel_name for r in fusion.shadow_log if r.status == "tree_fused"]
         self.assertEqual(len(fused), 1, [(r.status, r.why) for r in fusion.shadow_log])
@@ -5674,19 +5702,20 @@ class TestScheduleTreeFusion(TestCase):
         return fn, (x, torch.rand(512, device=GPU_TYPE) + 0.5)
 
     @contextlib.contextmanager
-    def _lanes_only(self, configs=None, patch=None, seen=None, x_kept=True):
+    def _lanes_only(self, configs=None, patch=None, seen=None, x_kept=True, fuse=False):
         """Only grid_reduce's lanes form is proposed and taken (one partial
         per grid element, summed by the wrapper), in its x-kept form unless
         `x_kept` is False, every buffer the wrapper
         allocates NaN-filled; `configs` replaces the kernel's emitted list.
         `seen` gets what the autotuner timed, as (config, time, GPU IR), and
-        the config it launched."""
+        the config it launched. `fuse`: the plain fuse instead, the decision
+        shown only its scalar or its x-kept form."""
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
         from torch._inductor.schedule_tree import triton_emit
 
         guards = torch._C._dynamo.guards
         alloc = getattr(guards, f"_empty_strided_{GPU_TYPE}")
-        lists, propose = triton_emit.config_lists, fusion.propose
+        lists, propose, select = triton_emit.config_lists, fusion.propose, fusion.select
         bench, launch = CachingAutotuner.benchmark_all_configs, CachingAutotuner.run
         seen = {} if seen is None else seen
 
@@ -5695,9 +5724,15 @@ class TestScheduleTreeFusion(TestCase):
             return t.fill_(math.nan) if t.is_floating_point() else t
 
         def lanes(members):
+            if fuse:
+                return [c for c in propose(members) if c.kind == "fuse"]
             cands = [c for c in propose(members) if c.kind == "grid_reduce"]
             cands = [c for c in cands if c.split is None and c.chunked is None]
             return [c for c in cands if c.x_kept == x_kept]
+
+        def forms(scheduler, base, realized, *a, **kw):
+            realized = [r for r in realized if r[0].x_kept == x_kept]
+            return select(scheduler, base, realized, *a, **kw)
 
         def listed(real, *a):
             own, theirs, emitted = lists(real, *a)
@@ -5730,6 +5765,7 @@ class TestScheduleTreeFusion(TestCase):
             inductor_config.patch(mode),
             mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
             mock.patch.object(fusion, "propose", lanes),
+            mock.patch.object(fusion, "select", forms),
             mock.patch.object(triton_emit, "config_lists", listed),
             mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
             mock.patch.object(CachingAutotuner, "benchmark_all_configs", timed),
@@ -5946,6 +5982,181 @@ class TestScheduleTreeFusion(TestCase):
             _, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
         self.assertIn("'no_x_dim': True", codes[0])
         self.assertIn("tl.store(ws_ptr + (", codes[0])
+
+    def _norm_copy(self, rows, dtype=torch.float32):
+        """A row norm and a pointwise on half of its columns (the indexer's
+        LayerNorm + copy): fused, one grid atom under a tile, no member
+        reduced across the grid."""
+
+        def fn(x, w, b):
+            k = F.layer_norm(x.float(), (128,), w, b, 1e-6).to(x.dtype)
+            return k, k[:, 64:] * 2.0
+
+        x = torch.randn(rows, 128, device=GPU_TYPE, dtype=dtype)
+        return fn, (x, *(torch.randn(128, device=GPU_TYPE) for _ in range(2)))
+
+    def _fused_list(self, code, x_kept):
+        """The emitted list of the one kernel of `code`, in the asked form:
+        the x-kept text takes XBLOCK as a parameter (the launcher refuses a
+        block above 1 otherwise) and holds x as the leading tensor dim."""
+        self.assertEqual(code.count("def triton_"), 1)
+        self.assertIn(f"'no_x_dim': {not x_kept}", code)
+        (params,) = re.findall(r"^def triton_\w+\((.*)\):$", code, re.MULTILINE)
+        self.assertEqual("XBLOCK : tl.constexpr" in params, x_kept)
+        self.assertEqual("tl.arange(0, XBLOCK)[:, None, None]" in code, x_kept)
+        (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", code, re.MULTILINE)
+        return ast.literal_eval(emitted)
+
+    def test_fuse_x_kept_is_a_second_form(self):
+        # x kept beside a plain fuse the default realization built one row a
+        # program, no member reduced across the grid: both forms realize and
+        # reach the decision, the price ranks them (either first under a
+        # controlled price), each lowers alone, and a fuse whose default form
+        # keeps x gets no second form
+        fn, args = self._norm_copy(4096)
+        realize, select, decide = (
+            fusion.realize_or_decline,
+            fusion.select,
+            cost.fusion_decision,
+        )
+        seen, ranked = [], []
+
+        def realized(scheduler, snodes, cand=None, **kw):
+            rz, why = realize(scheduler, snodes, cand, **kw)
+            if cand is not None and rz is not None:
+                reduced = any(m.grid_reduced for m in rz.members)
+                seen.append((str(cand), rz.real.inductor.no_x_dim, reduced))
+            return rz, why
+
+        def selected(*a, **kw):
+            scored, text = select(*a, **kw)
+            ranked.append([str(s.cand) for s in scored])
+            return scored, text
+
+        def priced(bonus):
+            def decision(base, kc, dev):
+                d = decide(base, kc, dev)
+                kept = "x kept" in kc.name
+                return dataclasses.replace(d, saved=d.saved + bonus) if kept else d
+
+            return decision
+
+        def run(fn, args, bonus=0.0):
+            del seen[:], ranked[:]
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+                mock.patch.multiple(
+                    fusion, realize_or_decline=realized, select=selected
+                ),
+                mock.patch.object(cost, "fusion_decision", priced(bonus)),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+            return codes[0]
+
+        both = [("fuse", True, False), ("fuse (x kept)", False, False)]
+        self._fused_list(run(fn, args, 1e12), True)
+        self.assertEqual(seen, both)
+        self.assertEqual(ranked, [["fuse (x kept)", "fuse"]])
+        self._fused_list(run(fn, args, -1e12), False)
+        self.assertEqual(seen, both)
+        self.assertEqual(ranked, [["fuse"]])
+        for x_kept in (False, True):
+            torch._dynamo.reset()
+            with self._lanes_only(x_kept=x_kept, fuse=True):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-3))
+            blocks = OrderedSet(c["XBLOCK"] for c in self._fused_list(codes[0], x_kept))
+            self.assertEqual(max(blocks) > 1, x_kept)
+
+        def pointwise(x, w, b):
+            return x + w, (x + w) * b
+
+        run(pointwise, args)
+        self.assertNotIn("x kept", str(seen))
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_fuse_x_kept_launches_every_block(self, dtype):
+        # the x-kept form of a plain fuse at every listed config alone and at
+        # a block the list does not name, the launched config read back from
+        # the tuner (a refused text falls back to the planner off: two
+        # kernels), on a row count no block divides and one below the block;
+        # one row is no grid atom, so there is no x to keep and no second form
+        tol = (
+            dict(rtol=2e-2, atol=2e-2)
+            if dtype is torch.bfloat16
+            else dict(rtol=1e-3, atol=1e-3)
+        )
+
+        def run(rows, configs=None):
+            fn, args = self._norm_copy(rows, dtype)
+            seen = {}
+            torch._dynamo.reset()
+            with self._lanes_only(configs, seen=seen, fuse=True):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, fn(*args), tol)
+            if configs:
+                self.assertEqual(seen["launched"], configs[0])
+            return self._fused_list(codes[0], True), codes[0]
+
+        emitted, _ = run(4099)
+        self.assertGreater(len(OrderedSet(c["XBLOCK"] for c in emitted)), 1)
+        for c in [*emitted, {"XBLOCK": 64, "num_warps": 8, "num_stages": 1}]:
+            listed, code = run(4099, [c])
+            self.assertEqual(listed, [c])
+            # every row-dependent load and store is under the x tail mask
+            self.assertIn("xmask = xindex < xnumel", code)
+            rows = [ln for ln in code.splitlines() if "*x0)" in ln and "tl." in ln]
+            self.assertEqual(len(rows), 4)
+            for ln in rows:
+                self.assertIn("xmask", ln)
+        run(5, [{"XBLOCK": 8, "num_warps": 2, "num_stages": 1}])
+        fn, args = self._norm_copy(1, dtype)
+        torch._dynamo.reset()
+        with self._lanes_only(fuse=True):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self._close(out, fn(*args), tol)
+        self.assertEqual(codes[0].count("def triton_"), 2)
+
+    def test_fuse_x_kept_dynamic_rows(self):
+        # symbolic rows through one compiled graph of the x-kept plain fuse
+        # at a block above 1: fewer rows than the block and a prime count, the
+        # runtime xnumel kept, the same guard set as with the tree off
+        fn, (x, w, b) = self._norm_copy(4096)
+        tol = dict(rtol=1e-3, atol=1e-3)
+        captured = []
+        orig = GraphLowering.codegen
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            captured.append(
+                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
+            )
+            return res
+
+        def run(configs=None, patch=None, sizes=(7, 3, 2, 3989)):
+            full = x.clone()
+            torch._dynamo.mark_dynamic(full, 0)
+            torch._dynamo.reset()
+            with self._lanes_only(configs, patch, fuse=True):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, full, w, b)
+                self._close(out, fn(x, w, b), tol)
+                graphs = counters["stats"]["unique_graphs"]
+                for rows in sizes:
+                    part = x[:rows].contiguous()
+                    self._close(cfn(part, w, b), fn(part, w, b), tol)
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+            return codes[0]
+
+        with mock.patch.object(GraphLowering, "codegen", codegen):
+            run(patch={"triton.schedule_tree_fusion": False}, sizes=())
+            code = run([{"XBLOCK": 8, "num_warps": 2, "num_stages": 1}])
+        self.assertEqual(captured[0], captured[1])
+        self._fused_list(code, True)
+        self.assertNotRegex(code, r"\n    xnumel = ")
+        self.assertIn("xmask = xindex < xnumel", code)
 
     def test_grid_reduced_keeps_x_dynamic_rows(self):
         # symbolic rows through one compiled graph at every listed config and
@@ -11553,8 +11764,10 @@ class TestScheduleTreeFusion(TestCase):
             return y * p.sum(-1)[:, None, None]
 
         args = [torch.randn(s, device=GPU_TYPE) for s in [(768, 9), (768, 9, 128)]]
+        # the x-kept form has no 0-d accumulator: the scalar form alone is shown
         with mock.patch.object(triton_emit.Emitter, "entering", entering):
-            self._peel_case(fn, args, peeled=False)
+            with self._scalar_fuse():
+                self._peel_case(fn, args, peeled=False)
         self.assertIn("a ['1', '8', '1'] value into a [] accumulator", raised[0])
 
     @parametrize("op", ["sum", "amax", "var"])

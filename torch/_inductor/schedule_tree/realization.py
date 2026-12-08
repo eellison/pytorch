@@ -1324,10 +1324,10 @@ def _realize_generalized_levels(
       nothing to the state;
     - a single grid dim is scalar (Inductor's XBLOCK = 1 idiom) when some
       tree is a tile and the grid atom is not the lane; `kernel.x_kept`
-      (a candidate form, legal only here and only when a member's reduce
-      level is placed across the programs) keeps x instead: a program holds
-      XBLOCK lanes of partials and XBLOCK is the config list's; no grid atom
-      is x with numel 1 and one program;
+      (a candidate form, legal only here) keeps x instead: a program holds
+      XBLOCK rows of the grid atom (every tile value gets x as its leading
+      dim) and XBLOCK is the config list's; no grid atom is x with numel 1
+      and one program;
     - dims and tails from range_tree_layout and TritonKernel's constant-mask
       rule; a looped kernel's tile blocks are body constants, its lane tree
       keeps a full-line floor (inductor_meta["min_blocks"]), and the configs
@@ -1594,8 +1594,8 @@ def _realize_generalized_levels(
     )
     scalar = any_tile and len(grid) <= 1 and not chunked and lane_atom not in grid
     if kernel.x_kept:
-        if not (scalar and grid and any(m.grid_reduced for m in members)):
-            return None, "x kept: not a scalar grid a member is reduced across"
+        if not (scalar and grid):
+            return None, "x kept: not a scalar grid"
         scalar = False
         kernel.moves.append(f"x_kept:{next(iter(grid))}")
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
