@@ -261,6 +261,30 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         off = cmp.sv.simplify(r0 - w0)
         if off.free_symbols & OrderedSet(csyms):
             return f"{c.name} reads {buf} at a non-static offset {off}", maps
+        # a read the body's masks keep to an interval of a var is proven on
+        # the interval: the split symbol is its low end plus a symbol over
+        # the interval's extent, and the decode below runs on that symbol.
+        # Not on a shared atom (the program's own coordinate is pinned on the
+        # true offset), and for a positive coefficient only (the low end is
+        # then the address minimum). box: split symbol -> (low end, extent)
+        box: dict[sympy.Symbol, tuple[int, int]] = {}
+        guard = c.read_guards.get((rd.buf, rd.index), {})
+        for sym, coef in coefs.items():
+            v, pl = csyms[sym]
+            if v not in guard or c.split_atom[(v, pl)] in shared:
+                continue
+            q = sympy.sympify(dict(c.var_splits[v])[pl])
+            pl = sympy.sympify(pl)
+            if not (pl.is_Integer and q.is_Integer and cmp.leq(1, coef)):
+                continue
+            # the split's digit over the interval: an interval only when the
+            # digits above it do not change
+            digits = int(q) // int(pl)
+            first, last = guard[v][0] // int(pl), (guard[v][1] - 1) // int(pl)
+            if first // digits != last // digits or last - first + 1 == digits:
+                continue
+            box[sym] = (first % digits, last - first + 1)
+            off = cmp.sv.simplify(off + coef * box[sym][0])
         if not cmp.leq(0, off):
             return f"{c.name} reads {buf} at a negative offset {off}", maps
         # per-slot offset and extent: the offset decomposed over the write
@@ -313,6 +337,9 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
             hi = slot_off[atom]
             for sym, k in slot_terms[atom]:
                 v, pl = csyms[sym]
+                if sym in box:
+                    hi = hi + k * (box[sym][1] - 1)
+                    continue
                 hi = hi + k * (cmp.div(dict(c.var_splits[v])[pl], pl) - 1)
             return hi
 
@@ -349,7 +376,12 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
             if atom not in shared and atom not in p.reduced:
                 continue
             ts = slot_terms[atom]
-            pinned = cmp.eq(slot_off[atom], 0) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
+            # the consumer's own lane on an interval is its low end plus the
+            # interval's symbol
+            low = box[ts[0][0]][0] if len(ts) == 1 and ts[0][0] in box else 0
+            pinned = (
+                cmp.eq(slot_off[atom], low) and len(ts) == 1 and cmp.eq(ts[0][1], 1)
+            )
             same_split = pinned and c.split_atom[csyms[ts[0][0]]] == atom
             if atom in shared:
                 if not pinned:
@@ -378,6 +410,11 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
                 parts_flat += [
                     (c.split_atom[csyms[sym]], k * rel) for sym, k in slot_terms[a_]
                 ]
+                # back from the interval's symbol to the split symbol, in
+                # this slot's units
+                for sym, k in slot_terms[a_]:
+                    if sym in box:
+                        off_flat = off_flat - k * rel * box[sym][0]
                 rel = cmp.sv.simplify(rel * n_)
             for l, div in zip(group, rels):
                 _, n_, a_ = slots[l]

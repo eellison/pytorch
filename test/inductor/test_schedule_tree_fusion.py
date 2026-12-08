@@ -92,7 +92,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_H100
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 
 
@@ -209,6 +209,22 @@ def t7_mla(x, ln_w, ln_b, cos, sin, split=(64, 192)):
     normed = (x - mean) / torch.sqrt(var + 1e-5) * ln_w + ln_b
     k_rot, k_pass = torch.split(normed.unsqueeze(1), list(split), dim=-1)
     return k_rot * cos + k_rot * sin, k_pass * 2
+
+
+def rotate_half(x):
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def indexer_keys(h, ln_w, ln_b, cos, sin, rope=64):
+    # the MLA indexer as its origin spells it: the rotation reads the
+    # normalized row 32 columns to either side through a cat
+    k = F.layer_norm(h, (h.shape[-1],), ln_w, ln_b, 1e-6).unsqueeze(2)
+    k_rot, k_pass = torch.split(k, [rope, h.shape[-1] - rope], dim=-1)
+    cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
+    k_rot = (k_rot * cos) + (rotate_half(k_rot) * sin)
+    return torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
 
 def blockwise_weight_quant(w):
@@ -12901,6 +12917,126 @@ class TestScheduleTreeFusion(TestCase):
         w, b = torch.randn(128, device=GPU_TYPE), torch.randn(128, device=GPU_TYPE)
         self._check(fn, (x, w, b), 1, 1)
 
+    def _shifted_load_preds(self, shifts):
+        """The distinct predicates the recorded programs' loads at a constant
+        column shift in `shifts` sit under (None: under no ops.masked)."""
+        from torch._inductor.schedule_tree import triton_emit
+
+        def shift(index):
+            plain = index.replace(
+                lambda e: isinstance(e, Identity), lambda e: e.args[0]
+            )
+            return plain.as_coeff_Add()[0]
+
+        scan = triton_emit.Emitter.loads_in_scope
+        return OrderedSet(
+            pred
+            for r in fusion.shadow_log
+            if r.program is not None
+            for ld, (_, pred) in scan(r.program.body, (None, None))
+            if shift(ld.index) in shifts
+        )
+
+    @parametrize(
+        "name,dtype,emulate",
+        [
+            ("fp32", torch.float32, False),
+            ("bf16", torch.bfloat16, False),
+            ("bf16_emulate", torch.bfloat16, True),
+        ],
+        name_fn=lambda name, *_: name,
+    )
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_indexer_origin_spelling(self, name, dtype, emulate):
+        # the cat's two masked reads of the normalized row, 32 columns to
+        # either side, are proven on the columns their masks keep and the
+        # normalization is replayed there: one kernel for Inductor's three
+        # (the price is not this test's subject). Like any fused chain it
+        # keeps the normalized value at compute precision, so it is held to
+        # eager as Inductor's kernels are, not to their bits
+        torch.manual_seed(0)
+        shapes = ((8, 4096, 128), (128,), (128,), (8, 4096, 64), (8, 4096, 64))
+        args = [torch.randn(*s, device=GPU_TYPE, dtype=dtype) for s in shapes]
+        eager = indexer_keys(*args).float()
+        with inductor_config.patch({"emulate_precision_casts": emulate}):
+            with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+                off = torch.compile(indexer_keys, fullgraph=True)(*args)
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            cfn = torch.compile(indexer_keys, fullgraph=True)
+            out, codes = run_and_get_code(cfn, *args)
+        self.assertEqual(len(kernel_names(codes)), 1)
+        ours, theirs = (out.float() - eager).abs(), (off.float() - eager).abs()
+        if emulate:
+            n_ours, n_theirs = (ours > 0).sum().item(), (theirs > 0).sum().item()
+            self.assertLessEqual(abs(n_ours - n_theirs), 10)
+            self.assertLessEqual(ours.max().item(), 2 * theirs.max().item())
+        else:
+            for lo, hi in ((0, 32), (32, 64), (64, 128)):
+                a, b = ours[..., lo:hi].max().item(), theirs[..., lo:hi].max().item()
+                self.assertLessEqual(a, b, (lo, hi))
+            self.assertLessEqual((ours > 0).sum(), 1.3 * (theirs > 0).sum())
+        # every load at a shifted column sits under its mask
+        shifted = self._shifted_load_preds((-32, 32))
+        self.assertEqual(len(shifted), 2)
+        self.assertNotIn(None, shifted)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_masked_shifted_read_with_two_readers(self):
+        # k is an output, so it is a buffer the kernel stores and the rotation
+        # reads it 32 columns to either side (inlined into its reader, the
+        # shifted read would be of the input, which needs no proof). The
+        # rotated value has two readers, the output and its row sum; all
+        # values are small integers, so the kernel is held to eager's bits
+        def fn(x, cos, sin):
+            k = (x - x.amax(-1, keepdim=True))[:, :64]
+            r = k * cos + rotate_half(k) * sin
+            return k, r, r.sum(-1)
+
+        x = torch.randint(-8, 8, (4096, 128), device=GPU_TYPE).float()
+        cos = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        sin = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        self._check(fn, (x, cos, sin), 1, 1, tol=dict(rtol=0, atol=0))
+        shifted = self._shifted_load_preds((-32, 32))
+        self.assertEqual(len(shifted), 2)
+        self.assertNotIn(None, shifted)
+
+    @parametrize("narrow_first", (True, False))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_one_shifted_address_under_two_masks(self, narrow_first):
+        # out[j] = where(j >= 64, k[j - 32], 0) + where(j >= 32, k[j - 32], 0)
+        # with k an output, so a stored buffer: one address under two masks is
+        # proven where either runs (columns 32 and up) and each replay loads
+        # under its own mask. Small integers: a load reused under the narrower
+        # mask changes bits
+        def fn(x):
+            k = x - x.amax(-1, keepdim=True)
+            narrow, wide = F.pad(k[:, 32:64], (64, 0)), F.pad(k[:, :64], (32, 0))
+            return k, narrow + wide if narrow_first else wide + narrow
+
+        x = torch.randint(-8, 8, (4096, 128), device=GPU_TYPE).float()
+        self._check(fn, (x,), 1, 1, tol=dict(rtol=0, atol=0))
+        shifted = self._shifted_load_preds((-32,))
+        self.assertEqual(len(shifted), 2)
+        self.assertNotIn(None, shifted)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_pad_past_the_row_is_read_under_its_mask(self):
+        # sum_6119d597d188's shape: a row statistic applied to its row, the
+        # result padded along the row. The pad reads g at its own column
+        # under j < 1027, the columns g has; judged on the pad's whole range
+        # the read ran past the row and the pair was refused
+        def fn(x, y):
+            g = x - torch.exp(y) * x.sum(1, keepdim=True)
+            return F.pad(g, (0, 3)), g
+
+        x = torch.randn(2048, 1027, device=GPU_TYPE)
+        self._check(fn, (x, torch.randn_like(x)), 1, 1)
+
     @parametrize("shift", (3, 32))
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_shifted_read_of_a_random_draw(self, shift):
@@ -13504,19 +13640,21 @@ class TestScheduleTreeFusion(TestCase):
 
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_post_pass_declined_pair_is_recorded(self):
-        # sum_6119d597d188's shape: a row statistic applied to its row, the
-        # result padded along the row. The pad reads g past its columns, so
-        # the pair is not fused, and the reason is in the arbiter's records
-        # (it was only in the debug log)
+        # a row statistic applied to its row, the result gathered along the
+        # row through a tensor index, so the pair is not fused, and the reason
+        # is in the arbiter's records (it was only in the debug log). The pad
+        # this test held is proven on its mask's columns now
+        # (test_pad_past_the_row_is_read_under_its_mask)
         import json
 
-        def f(x, y):
+        def f(x, y, idx):
             g = x - torch.exp(y) * x.sum(1, keepdim=True)
-            return F.pad(g, (0, 3)), g
+            return g[:, idx] * 2, g
 
         args = (
             torch.randn(2048, 1027, device=GPU_TYPE),
             torch.randn(2048, 1027, device=GPU_TYPE),
+            torch.randint(0, 1027, (1030,), device=GPU_TYPE),
         )
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "arbiter.jsonl")
@@ -13529,7 +13667,7 @@ class TestScheduleTreeFusion(TestCase):
         declined = [r for r in recs if r.get("disposition") == "declined"]
         self.assertEqual([r["name"] for r in declined], ["op0_op1 + op2"])
         self.assertEqual(declined[0]["kind"], "disposition")
-        self.assertIn("past atom", declined[0]["why"])
+        self.assertIn("gathered index", declined[0]["why"])
         # no candidate got a yes, so none is recorded as dropped after one
         self.assertEqual([r for r in recs if r.get("disposition") == "dropped"], [])
 
@@ -14837,6 +14975,166 @@ class TestScheduleTreeLegality(TestCase):
         write = d0 if len(pw) == 1 else 511 * d0 + d1
         k = self._scan(_node("op1", pw, [], [("y", index)], [("z", write)]))
         self.assertIn("along op0's scanned atom l1 at another lane", k.error or "")
+
+    def _masked_reader(self, read, guard, cols=64):
+        # a [2048, 128] producer under a row reduction (the row is the grid,
+        # the column is in no program's coordinate) and a reader over `cols`
+        # columns whose masks keep its read of y to `guard`
+        x = 128 * d0 + d1
+        pw = [(d0, 2048), (d1, 128)]
+        mean = _node("op0", pw[:1], pw[1:], [("x", x)], [("m", d0)], "sum")
+        producer = _node("op1", pw, [], [("x", x), ("m", d0)], [("y", x)])
+        writes = [("z", cols * d0 + d1)]
+        reader = _node("op2", [(d0, 2048), (d1, cols)], [], [("y", read)], writes)
+        reader.read_guards = {("y", read): guard}
+        return self._kernel([mean, producer, reader])
+
+    @parametrize(
+        "name,shift,guard,cols,expect",
+        [
+            ("minus32_from_32", -32, (32, 64), 64, -32),
+            ("minus32_from_31", -32, (31, 64), 64, "at a negative offset -1"),
+            ("minus32_unmasked", -32, None, 64, "at a negative offset -32"),
+            ("minus32_in_its_loop", -32, (32, 64), 128, "at a negative offset -32"),
+            ("plus96_below_32", 96, (0, 32), 64, 96),
+            ("plus96_below_33", 96, (0, 33), 64, "past atom l1 of op1"),
+            ("plus224_below_32", 224, (0, 32), 64, "past atom l0 of op1"),
+        ],
+        name_fn=lambda name, *_: name,
+    )
+    def test_masked_read_is_proven_on_its_interval(
+        self, name, shift, guard, cols, expect
+    ):
+        # the address is proven on the columns the masks keep the read to,
+        # not on the reader's whole range, and the producer is replayed at
+        # the mapped column. One column more declines, and so does a reader
+        # in the producer's column loop: a shared atom is read at the
+        # program's own coordinate
+        read = 128 * d0 + d1 + shift
+        k = self._masked_reader(read, {d1: guard} if guard else {}, cols)
+        if isinstance(expect, str):
+            self.assertIn(expect, k.error or "")
+            return
+        self.assertIsNone(k.error, k.error)
+        off, parts, _, mod = k.read_maps[("op2", "y")][1][read]["l1"]
+        self.assertEqual((off, [c for _, c in parts], mod), (expect, [1], None))
+        self.assertIn("recompute:op2.y", k.moves)
+
+    @parametrize("shift", (-32, 0))
+    def test_masked_read_of_a_scan_keeps_its_lane(self, shift):
+        # masks that keep the read to lanes 32 and up do not move the lane a
+        # scan is read at: 32 lanes back would recompute the scan, the own
+        # lane stays the identity
+        read = 512 * d0 + d1 + shift
+        pw = [(d0, 32), (d1, 512)]
+        reader = _node("op1", pw, [], [("y", read)], [("z", 512 * d0 + d1)])
+        reader.read_guards = {("y", read): {d1: (32, 512)}}
+        k = self._scan(reader)
+        if shift:
+            self.assertIn("along op0's scanned atom l1 at another lane", k.error or "")
+            return
+        self.assertIsNone(k.error, k.error)
+        rmaps = k.read_maps[("op1", "y")][1]
+        self.assertTrue(all(identity_map(rm) for rm in rmaps.values()))
+        self.assertNotIn("recompute:op1.y", k.moves)
+
+    @parametrize("shift", (-2, -1))
+    def test_masked_read_of_a_strided_write(self, shift):
+        # y[2 * i] is written; y[2 * j - 2] under j >= 1 is element j - 1, in
+        # the write slot's units. One address on is between the strides
+        pw = [(d0, 2048), (d1, 64)]
+        producer = _node(
+            "op0", pw, [], [("x", 64 * d0 + d1)], [("y", 128 * d0 + 2 * d1)]
+        )
+        read = 128 * d0 + 2 * d1 + shift
+        pw = [(d0, 2048), (d1, 32)]
+        reader = _node("op1", pw, [], [("y", read)], [("z", 32 * d0 + d1)])
+        reader.read_guards = {("y", read): {d1: (1, 32)}}
+        k = self._kernel([producer, reader])
+        if shift == -1:
+            self.assertIn("between the write's strides (offset 1)", k.error or "")
+            return
+        self.assertIsNone(k.error, k.error)
+        off, parts, _, mod = k.read_maps[("op1", "y")][1][read]["l1"]
+        self.assertEqual((off, [c for _, c in parts], mod), (-1, [1], None))
+
+    @parametrize(
+        "name,shift,guard,expect",
+        [
+            ("next_slot", 16, (48, 64), (-48, 1)),
+            ("last_slot", 208, (0, 48), (16, 3)),
+            ("past_the_last_slot", 208, (0, 49), "past atom l1 of op0"),
+        ],
+        name_fn=lambda name, *_: name,
+    )
+    def test_masked_read_carries_into_a_private_slot(self, name, shift, guard, expect):
+        # a [2048, 4, 64] producer read at column v + shift of its first
+        # slot by a [2048, 64] reader: on the masked columns the carry into
+        # the 4-wide slot is one constant, in each slot's units
+        pw = [(d0, 2048), (d1, 4), (d2, 64)]
+        x = 256 * d0 + 64 * d1 + d2
+        producer = _node("op0", pw, [], [("x", x)], [("y", x)])
+        read = 256 * d0 + d2 + shift
+        pw = [(d0, 2048), (d2, 64)]
+        reader = _node("op1", pw, [], [("y", read)], [("z", 64 * d0 + d2)])
+        reader.read_guards = {("y", read): {d2: guard}}
+        k = self._kernel([producer, reader])
+        if isinstance(expect, str):
+            self.assertIn(expect, k.error or "")
+            return
+        self.assertIsNone(k.error, k.error)
+        rm = k.read_maps[("op1", "y")][1][read]
+        self.assertEqual((rm["l2"][0], rm["l1"][:2]), (expect[0], (expect[1], [])))
+        self.assertTrue(all(mod is None for _, _, _, mod in rm.values()))
+
+    @parametrize(
+        "name,expect",
+        [
+            ("masked", (32, 64)),
+            ("negated", (0, 32)),
+            ("two_masks", (32, 64)),
+            ("int8_wrap", None),
+            ("int64", (0, 10)),
+            ("never", None),
+            ("unmasked", None),
+        ],
+        name_fn=lambda name, *_: name,
+    )
+    def test_read_guards_from_the_masks(self, name, expect):
+        # peel.guards: the columns a load's masks keep it to. The same
+        # address under two masks: where either runs. A compare through a
+        # cast that does not hold the values (100 + column wraps in int8
+        # from column 28), a mask that never runs and no mask: no entry,
+        # the whole range
+        from torch._inductor.loop_body import LoopBody
+        from torch._inductor.schedule_tree import peel
+
+        def col(c, dtype=torch.int64, plus=0):
+            return V.ops.index_expr(c + plus, dtype)
+
+        preds = {
+            "masked": lambda c: [V.ops.ge(col(c), 32)],
+            "negated": lambda c: [V.ops.logical_not(V.ops.ge(col(c), 32))],
+            "two_masks": lambda c: [V.ops.ge(col(c), 48), V.ops.ge(col(c), 32)],
+            "int8_wrap": lambda c: [V.ops.lt(col(c, torch.int8, 100), 110)],
+            "int64": lambda c: [V.ops.lt(col(c, torch.int64, 100), 110)],
+            "never": lambda c: [V.ops.ge(col(c), 64)],
+            "unmasked": lambda c: [None],
+        }[name]
+
+        def fn(index, reduction_index):
+            row, c = index
+            load = lambda: V.ops.load("x", 64 * row + c - 32)  # noqa: E731
+            value = 0.0
+            for pred in preds(c):
+                piece = load() if pred is None else V.ops.masked(pred, load, 0.0)
+                value = V.ops.add(value, piece)
+            return V.ops.store("y", 64 * row + c, value)
+
+        with inductor_config.patch(constant_and_index_propagation=False):
+            body = LoopBody(fn, ([d0, d1], []), {d0: 64, d1: 64}, [d0, d1], [])
+        found = peel.guards(body)
+        self.assertEqual(list(found.values()), [{d1: expect}] if expect else [])
 
     def test_reduction_write_has_no_reduced_slot(self):
         # a reduction's store addresses its parallel splits only

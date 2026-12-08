@@ -16,6 +16,7 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
@@ -63,11 +64,22 @@ def _index_of(arg: Any, body: LoopBody) -> sympy.Expr | None:
     return arg if isinstance(arg, sympy.Expr) else None
 
 
+def _fits(dtype: Any, lo: int, hi: int) -> bool:
+    """Whether a cast to `dtype` keeps every integer of [lo, hi]: a narrower
+    dtype wraps or rounds, and the interval is not known past it."""
+    if not isinstance(dtype, torch.dtype) or dtype == torch.bool:
+        return False
+    if dtype.is_floating_point:
+        return max(abs(lo), abs(hi)) <= 1 / torch.finfo(dtype).eps
+    return torch.iinfo(dtype).min <= lo and hi <= torch.iinfo(dtype).max
+
+
 def _node_interval(
     node: Any, body: LoopBody, var: sympy.Symbol, piece: tuple[int, int] | None
 ) -> tuple[int, int] | None:
     """[lo, hi] of an integer-valued node over `piece` of `var`; None when
-    the node is not an index expression or constant affine in the var alone."""
+    the node is not an index expression or constant affine in the var alone,
+    or is cast to a dtype that does not hold the interval."""
     if not hasattr(node, "target"):
         if isinstance(node, (int, bool)):
             return int(node), int(node)
@@ -85,27 +97,30 @@ def _node_interval(
         if ab is None:
             return None
         a, b = ab
-        if a == 0:
-            return b, b
-        if piece is None:
+        if a != 0 and piece is None:
             return None
-        lo, hi = piece
-        vals = (a * lo + b, a * (hi - 1) + b)
-        return min(vals), max(vals)
+        ends = (b, b) if a == 0 else (a * piece[0] + b, a * (piece[1] - 1) + b)
+        iv = min(ends), max(ends)
+        return iv if _fits(node.args[2], *iv) else None
     if node.target == "to_dtype":
-        return _node_interval(node.args[1], body, var, piece)
+        iv = _node_interval(node.args[1], body, var, piece)
+        return iv if iv is not None and _fits(node.args[2], *iv) else None
     return None
 
 
 def _truth(
     node: Any, body: LoopBody, var: sympy.Symbol, piece: tuple[int, int]
 ) -> bool | None:
-    """Three-valued truth of a boolean node on `piece`."""
+    """Three-valued truth of a node on `piece`. Only values that are 0 or 1
+    are judged (a comparison, a 0 / 1 constant, their casts and
+    combinations): on those the bitwise and_ / or_ are the logical ops and a
+    cast keeps the value. Anything else is unknown."""
     if not hasattr(node, "target"):
         return bool(node) if isinstance(node, bool) else None
     t = node.target
     if t == "constant":
-        return bool(node.args[1]) if isinstance(node.args[1], (bool, int)) else None
+        v = node.args[1]
+        return bool(v) if isinstance(v, (bool, int)) and v in (0, 1) else None
     if t == "to_dtype":
         return _truth(node.args[1], body, var, piece)
     if t in CMP:
@@ -197,6 +212,38 @@ def _loads(body: LoopBody) -> list[tuple[Any, tuple[str | None, str], list[Any]]
                 walk(body.subblocks[node.target].graph, preds + [node.args[0]])
 
     walk(body.root_block.graph, [])
+    return out
+
+
+def guards(
+    body: LoopBody,
+) -> dict[tuple[str | None, str], dict[sympy.Symbol, tuple[int, int]]]:
+    """Per load (buffer, index name) and var, the hull [lo, hi) of the var's
+    pieces on which some chain of masked predicates the load sits under is
+    not decided False: the load runs nowhere else. A var the masks do not
+    narrow, or narrow to nothing, has no entry (unknown = the whole range)."""
+    out: dict[tuple[str | None, str], dict[sympy.Symbol, tuple[int, int]]] = {}
+    loads = _loads(body)
+    for var, size in body.var_ranges.items():
+        if not sympy.sympify(size).is_Integer:
+            continue
+        n = int(size)
+        points = _breakpoints(body, var, n)
+        if not points:
+            continue
+        pieces = list(itertools.pairwise([0] + sorted(points) + [n]))
+        for key in OrderedSet(k for _, k, _ in loads):
+            chains = [preds for _, k, preds in loads if k == key]
+            live = [
+                piece
+                for piece in pieces
+                if any(
+                    all(_truth(p, body, var, piece) is not False for p in preds)
+                    for preds in chains
+                )
+            ]
+            if live and (live[0][0], live[-1][1]) != (0, n):
+                out.setdefault(key, {})[var] = (live[0][0], live[-1][1])
     return out
 
 

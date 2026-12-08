@@ -829,6 +829,12 @@ class Member:
         # body load name -> the name the read stands for (the scheduler's
         # mutation_renames of this node): the lowering maps ops.load through it
         self.renamed_reads: dict[str, str] = {}
+        # (buffer, index) of a read -> var -> [lo, hi), the interval of the
+        # var the body's masks keep the read to (peel.guards); a var without
+        # an entry is not narrowed. Legality proves the read on it.
+        self.read_guards: dict[
+            tuple[str, sympy.Expr], dict[sympy.Symbol, tuple[int, int]]
+        ] = {}
         # written buffer -> the graph buffer whose storage it overwrites
         # (Inductor's mutation_real_name); its old value is read under the
         # real name, its new value under the written name
@@ -1114,6 +1120,13 @@ class Member:
                 pieces_of[(buf, out[-1])] = i
             return out
 
+        from . import peel  # peel imports this module
+
+        scanned = {} if partition else peel.guards(body)
+        # a read spelled under several index names is narrowed on a var only
+        # when every spelling is (the hull of their intervals)
+        read_guards: dict[tuple[str, sympy.Expr], dict[sympy.Symbol, tuple[int, int]]]
+        read_guards = {}
         reads, writes = [], []
         for mtype, lst in body.memory_usage.items():
             for entry in lst:
@@ -1121,6 +1134,16 @@ class Member:
                 key = (entry.buffer_name, entry.index_name)
                 if mtype == MemoryUsageType.LOAD:
                     name = renames.get(entry.buffer_name, entry.buffer_name)
+                    g = scanned.get(key, {})
+                    old = read_guards.get((name, index))
+                    if old is None:
+                        read_guards[(name, index)] = dict(g)
+                    else:
+                        read_guards[(name, index)] = {
+                            v: (min(old[v][0], g[v][0]), max(old[v][1], g[v][1]))
+                            for v in old
+                            if v in g
+                        }
                     for idx in by_piece(name, index, key, True):
                         if (name, idx) not in reads:
                             reads.append((name, idx))
@@ -1205,6 +1228,7 @@ class Member:
             pieces_of=pieces_of,
         )
         m.renamed_reads = renames
+        m.read_guards = {k: g for k, g in read_guards.items() if g}
         m.bad = m.bad or bad
         if any(spec.wide for spec in partition.values()):
             if m.mutates or m.alias_of or m.read_alias:
