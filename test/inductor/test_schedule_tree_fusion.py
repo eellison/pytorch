@@ -13516,6 +13516,64 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(out[0], ref[0], rtol=0, atol=0)
         self.assertEqual(out[1], ref[1], rtol=1e-5, atol=1e-3)
 
+    @parametrize("key", ("storage", "name", "no_withhold"))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_replay_read_through_an_alias_name_keeps_the_storage(self, key):
+        # the replay's load of x is recorded under a view's name: x's storage
+        # is withheld all the same, where a compare of names lets z take it
+        from torch._inductor.codegen.common import InplacedBuffer
+        from torch._inductor.schedule_tree import triton_emit
+
+        def fn(a, w, b):
+            x = a @ w
+            y = x + b
+            q = F.pad(y[:, 32:64], (16, 0))
+            return y, x + q.sum(1, keepdim=True)
+
+        a = torch.randn(4096, 128, device=GPU_TYPE)
+        args = (a, torch.randn(128, 1, device=GPU_TYPE), torch.randn_like(a))
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(*args)
+        torch._dynamo.reset()
+        aliases = types.SimpleNamespace(get_inputs_that_alias_output=lambda: ["buf0"])
+        view = types.SimpleNamespace(node=aliases, users=[])
+        source, reused = triton_emit.Emitter.source, []
+
+        def through_view(self, *a, **kw):
+            reads = self.p.recompute_reads
+            if not (self.inplace and "buf0" in reads):
+                return source(self, *a, **kw)
+            renamed = OrderedSet("view0" if n == "buf0" else n for n in reads)
+            bufs = mock.patch.dict(self.nodes[0].scheduler.name_to_buf, view0=view)
+            with bufs, mock.patch.object(self.p, "recompute_reads", renamed):
+                text = source(self, *a, **kw)
+            inplaced = self.k.args.inplace_buffers.values()
+            reuses = [b for b in inplaced if isinstance(b, InplacedBuffer)]
+            reused.append(OrderedSet(n for b in reuses for n in b.other_names))
+            return text
+
+        emitter = triton_emit.Emitter
+        patches = [mock.patch.object(emitter, "source", through_view)]
+        if key == "name":
+            patches.append(mock.patch.object(triton_emit, "storage_of", lambda n, s: n))
+        if key == "no_withhold":
+            off = contextlib.nullcontext
+            patches.append(mock.patch.object(emitter, "_replay_reads_kept", off))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            if key == "no_withhold":
+                with self.assertRaisesRegex(Exception, r"in-place reuse of \['buf0'\]"):
+                    torch.compile(fn, fullgraph=True)(*args)
+                return
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", "\n".join(codes))), 1)
+        (names,) = reused
+        self.assertEqual("buf0" in names, key == "name")
+        if key == "storage":
+            self.assertEqual(out[0], ref[0], rtol=0, atol=0)
+            self.assertEqual(out[1], ref[1], rtol=1e-5, atol=1e-3)
+
     @parametrize("op", ("rand", "bucketize"))
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_replay_records_a_seed_or_whole_buffer_read(self, op):

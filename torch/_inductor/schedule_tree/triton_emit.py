@@ -108,7 +108,7 @@ from .loopir import (
 )
 from .realization import tensor_axes
 from .split_tile import LANES, split_lanes
-from .structure import Cmp, FINALIZE_OPS
+from .structure import Cmp, FINALIZE_OPS, storage_of
 
 
 log = logging.getLogger(__name__)
@@ -1161,11 +1161,13 @@ class Emitter:
     @contextlib.contextmanager
     def _replay_reads_kept(self) -> Iterator[None]:
         """A replay or a recomputed producer loads its inputs again, at any
-        point of the text and under any predicate: none of them is offered
-        as an output's storage in this kernel."""
+        point of the text and under any predicate: no name of a storage one
+        of them stands for is offered as an output's storage in this kernel."""
         sched = self.nodes[0].scheduler
         named = {**sched.name_to_buf, **sched.name_to_donated_buffer}
-        saved = [(b, b.users) for n in self.p.recompute_reads if (b := named.get(n))]
+        kept = OrderedSet(storage_of(n, sched) for n in self.p.recompute_reads)
+        held = [b for n, b in named.items() if kept and storage_of(n, sched) in kept]
+        saved = [(b, b.users) for b in held]
         for b, users in saved:
             b.users = [dataclasses.replace(u, can_inplace=False) for u in users]
         try:
@@ -1191,16 +1193,16 @@ class Emitter:
                     for n in self.nodes:
                         if not (n.get_buffer_names() & finalized):
                             n.decide_inplace_update()
-                # backstop: a replay-read buffer on either side of a reuse
-                aliased = OrderedSet(
-                    name
-                    for buf in k.args.inplace_buffers.values()
-                    if not isinstance(buf, RemovedArg)
-                    for name in buf.other_names
-                )
-                if p.recompute_reads & aliased:
+                # backstop: a replay-read storage on either side of a reuse
+                sched = self.nodes[0].scheduler
+                kept = OrderedSet(storage_of(n, sched) for n in p.recompute_reads)
+                inplaced = k.args.inplace_buffers.values()
+                reuses = [b for b in inplaced if not isinstance(b, RemovedArg)]
+                names = OrderedSet(n for b in reuses for n in b.other_names)
+                hit = sorted(n for n in names if storage_of(n, sched) in kept)
+                if hit:
                     raise NotImplementedError(
-                        f"schedule_tree: in-place reuse of {sorted(p.recompute_reads & aliased)}, read by a recomputed producer"
+                        f"schedule_tree: in-place reuse of {hit}, read by a recomputed producer"
                     )
             for ix in p.indices:
                 e = self.tree_of[ix.dim].lookup(ix.divisor, ix.length)
