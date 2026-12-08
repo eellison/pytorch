@@ -1535,7 +1535,9 @@ class TestScheduleTreeParity(TestCase):
                 x = by_addr.pop(y.group(1) + y.group(4), None)
                 self.assertIsNotNone(x, msg)
                 was, now = set(x.group(3).split(" & ")), set(y.group(3).split(" & "))
-                self.assertTrue(now <= was and y.group(2) is None, msg)
+                self.assertTrue(
+                    now <= was and (y.group(2) is None or y.group(2) == x.group(2)), msg
+                )
                 n += 1
             self.assertFalse(by_addr, msg)
         return n
@@ -1992,8 +1994,12 @@ class TestScheduleTreeParity(TestCase):
         if name.endswith("dyn"):
             torch._dynamo.mark_dynamic(seq, 0)
         fns = {"plain": plain, "sorter": sorter, "red": red}
+        # red: the epilogue's x-only loads take the hint rule (G3-iii)
         self._parity(
-            fns[name.split("_")[0]], (v, seq, table), dynamic=name.endswith("dyn")
+            fns[name.split("_")[0]],
+            (v, seq, table),
+            dynamic=name.endswith("dyn"),
+            eviction_by_ir=name.startswith("red"),
         )
 
     @parametrize("name", ["simple", "chained"])
@@ -2076,17 +2082,17 @@ class TestScheduleTreeParity(TestCase):
         self._parity(fn, args, dynamic=name == "dyn", permuted_sizes=name == "dyn")
 
     def test_masked_dense_broadcast_no_tail(self):
-        # inception's cat kernel: under the cat-branch predicate Inductor
-        # broadcasts a per-column load whose address spans only x to the
-        # dense tile (need_dense) although the y tree has no tail; the tree
-        # keeps the address's own shape and masks
+        # inception's cat kernel: under the cat-branch predicate a per-column
+        # load whose value misses the y grid dim is loaded on the dense tile
+        # (the pointer broadcast, as Inductor's need_dense) although the y
+        # tree has no tail: Inductor's text
         a, b = (
             torch.randn(1024, 384, device=GPU_TYPE),
             torch.randn(1024, 384, device=GPU_TYPE),
         )
         s1, s2 = torch.randn(384, device=GPU_TYPE), torch.randn(384, device=GPU_TYPE)
         fn = lambda a, b, s1, s2: torch.cat([a * s1, b * s2], 1).t().contiguous()  # noqa: E731
-        self._parity(fn, (a, b, s1, s2), masked_lanes=2)
+        self._parity(fn, (a, b, s1, s2))
 
     def test_masked_reduction_invariant_row_broadcast(self):
         # ghostnet's cat + mean kernel: inside the reduction, a per-channel
@@ -2284,7 +2290,13 @@ class TestScheduleTreeParity(TestCase):
             "pointwise_then_welford": pointwise_then_welford,
             "reload_twice": reload_twice,
         }
-        self._parity(fns[name], (x, res, w, b, c, d))
+        # epilogue_root_member: the root pointwise's x-only loads take the
+        # hint rule after the reduction (G3-iii)
+        self._parity(
+            fns[name],
+            (x, res, w, b, c, d),
+            eviction_by_ir=name == "epilogue_root_member",
+        )
 
     @parametrize(
         "name",
@@ -3167,7 +3179,10 @@ print("NO ASSERT")
         x = torch.randn(32, 64, 56, 56, device=GPU_TYPE)
         w, b = torch.randn(64, device=GPU_TYPE), torch.randn(64, device=GPU_TYPE)
         rm, rv = torch.zeros(64, device=GPU_TYPE), torch.ones(64, device=GPU_TYPE)
-        self._parity(fn, (x, w, b, rm.clone(), rv.clone()), dynamic=dynamic)
+        # the epilogue's running-stat loads take the hint rule (G3-iii)
+        self._parity(
+            fn, (x, w, b, rm.clone(), rv.clone()), dynamic=dynamic, eviction_by_ir=True
+        )
 
     def test_dynamic_argreduce_flat_lane(self):
         # argmin over a sliced (s0 - 1, 4, 4) buffer with no logical index:
