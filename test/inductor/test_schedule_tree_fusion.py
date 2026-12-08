@@ -437,6 +437,18 @@ def fill_copy_col_sums(x, y, m):
     return p, t.sum(0), (t * t).sum(0), buf.float() * 2.0 + 1.0
 
 
+# the second copy's source over (m, buf) and the rows it writes, by the index
+# its read of buf goes through (_overwrite_reading_itself)
+SELF_READS = {
+    "flip_rows": (lambda m, buf: m.flip(0) + buf.flip(0), 1024),
+    "flip_cols": (lambda m, buf: m.flip(1) + buf.flip(1), 1024),
+    "transpose": (lambda m, buf: m.t() + buf.t(), 1024),
+    "roll": (lambda m, buf: m + buf.roll(1, 0), 1024),
+    "row_ahead": (lambda m, buf: m[1:] + buf[1:], 1023),
+    "same": (lambda m, buf: m + buf, 1024),
+}
+
+
 def _fill_copy_args(rows=65536, cols=64):
     x, y = (torch.rand(rows, cols, device=GPU_TYPE) + 0.5 for _ in range(2))
     m = (torch.rand(1, cols, 1, device=GPU_TYPE) + 0.5).to(torch.bfloat16)
@@ -12707,6 +12719,58 @@ class TestScheduleTreeFusion(TestCase):
     def test_no_inplace_over_live_column_read(self):
         fusion.shadow_log.clear()
         self.assertEqual(self._padded_row_backward(True), 0)
+
+    def _overwrite_reading_itself(self, read):
+        """A buffer written by a pointwise and overwritten twice through
+        as_strided, the second copy's source reading the buffer through
+        SELF_READS[read]; under take_all, so no price hides a decline."""
+        src, rows = SELF_READS[read]
+
+        def fn(a, m):
+            buf = a + 64.0
+            buf.as_strided((1024, 1024), (1024, 1)).copy_(m)
+            buf.as_strided((rows, 1024), (1024, 1)).copy_(src(m, buf))
+            return buf * 2.0
+
+        args = tuple(torch.rand(1024, 1024, device=GPU_TYPE) + 0.5 for _ in range(2))
+        fusion.shadow_log.clear()
+        with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+            out = torch.compile(fn, fullgraph=True)(*args)
+        return out, fn(*args)
+
+    @parametrize(
+        "read, why",
+        [
+            ("flip_rows", "fits no write slot"),
+            ("flip_cols", "fits no write slot"),
+            ("transpose", "through a different split"),
+            ("roll", "through an opaque index"),
+            ("row_ahead", "past atom"),
+        ],
+    )
+    def test_overwrite_reading_itself_at_another_index_is_declined(self, read, why):
+        # Inductor writes this buffer in place (the last kernel's call names
+        # it as input and output) while other programs still read old rows,
+        # and its values are wrong in some compiles: no value is asserted
+        # here. The planner's part is the record: the node with the self-read
+        # is declined at legality for the read's index and is in no kernel of
+        # the planner's, so no take inherits that write.
+        self._overwrite_reading_itself(read)
+        (rec,) = [r for r in fusion.shadow_log if r.status == "fallback"]
+        self.assertEqual(rec.kind, "illegal", rec.why)
+        self.assertRegex(rec.why, rf"^op\d+ reads buf\d+.*{why}")
+        reader = rec.why.split()[0]
+        self.assertIn(reader, rec.nodes)
+        for r in fusion.shadow_log:
+            self.assertTrue(r is rec or not OrderedSet(r.nodes) & OrderedSet(rec.nodes))
+
+    def test_overwrite_reading_itself_at_the_write_index_is_taken(self):
+        out, ref = self._overwrite_reading_itself("same")
+        self.assertEqual(
+            [(r.status, r.nodes) for r in fusion.shadow_log],
+            [("tree_fused", ["op0", "op1"]), ("tree", ["op2", "op3", "op4"])],
+        )
+        self.assertEqual(out, ref)
 
     def test_stacked_rmsnorm_bwd(self):
         # 8191 rows x 96 columns, bf16: the post-pass's chunked kernel (512
