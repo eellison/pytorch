@@ -35,6 +35,11 @@ class Metrics:
     kernel: str
     wide_converts: int = 0  # ttg.convert_layout of a tensor of WIDE+ elements
     widest_convert: int = 0  # elements
+    # the wide conversions whose result a tt.store writes: Triton lays a load
+    # by the longest per-thread run any access of its order has (8 elements of
+    # an f16 read) and a store by its own 128 bits (4 of f32), so a kernel
+    # reading a narrower type than it stores converts every stored tile
+    store_converts: int = 0
     converts: int = 0
     local_allocs: int = 0  # ttg.local_alloc
     reduces: int = 0  # tt.reduce + tt.scan + tt.sort (shared memory users)
@@ -56,11 +61,13 @@ class Metrics:
             if any(re.search(pat, self.kernel) for pat in whitelist):
                 return []
         out = []
-        # one wide conversion is a transposed store's or a column reduce's
-        # (Inductor's own kernels have it); two or more, or one with the
-        # shared-memory traffic of a per-element conversion, is the mbl shape
+        # a wide conversion a store writes is the store's own and one more is
+        # a column reduce's (Inductor's own kernels have both); two or more of
+        # the rest, or any with the shared-memory traffic of a per-element
+        # conversion, is the mbl shape
         excess = self.st_shared > SHARED_STORES_PER_REDUCE * max(1, self.reduces)
-        if self.wide_converts >= 2 or (self.wide_converts and excess):
+        loose = self.wide_converts - self.store_converts
+        if loose >= 2 or (self.wide_converts and excess):
             out.append(
                 f"wide convert_layout x{self.wide_converts} (widest {self.widest_convert} elements, st.shared {self.st_shared})"
             )
@@ -137,6 +144,7 @@ def _tensor_numel(text: str) -> int:
 
 def metrics_of(kernel: str, ttgir: str, ptx: str) -> Metrics:
     m = Metrics(kernel)
+    stored = OrderedSet(re.findall(r"\btt\.store %[^,\s]+, (%[^,\s]+)", ttgir))
     for line in ttgir.splitlines():
         if "ttg.convert_layout" in line:
             m.converts += 1
@@ -144,6 +152,7 @@ def metrics_of(kernel: str, ttgir: str, ptx: str) -> Metrics:
             if n >= WIDE:
                 m.wide_converts += 1
                 m.widest_convert = max(m.widest_convert, n)
+                m.store_converts += line.split("=")[0].strip() in stored
     m.local_allocs = len(re.findall(r"\bttg\.local_alloc\b", ttgir))
     m.reduces = len(re.findall(r"\btt\.(reduce|scan|sort)\b", ttgir))
     layouts = {

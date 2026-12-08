@@ -538,6 +538,21 @@ class TestScheduleTreeScalarBridge(TestCase):
         self.assertLessEqual(m.st_shared, 16)
         self.assertEqual(m.hits(), [])
 
+    @parametrize("stored", [True, False])
+    def test_audit_wide_convert_a_store_writes_is_the_stores(self, stored):
+        # a fused softmax reading f16 and storing f32 in each of its two
+        # loops (fuzz mix seed 0 once taken, a 16x128x2 tile at 16 warps):
+        # Triton converts each stored tile from the read's layout, as it does
+        # in Inductor's own cast kernel; the same two conversions feeding
+        # anything else stay a hit
+        conv = "%{0} = ttg.convert_layout %t{0} : tensor<16x128x2xf32, #blocked1> -> tensor<16x128x2xf32, #blocked>"
+        store = "tt.store %p{0}, %{1}, %m : tensor<16x128x2x!tt.ptr<f32>, #blocked>"
+        lines = [conv.format(d) for d in (4, 7)]
+        lines += [store.format(d, d if stored else f"t{d}") for d in (4, 7)]
+        m = triton_audit.metrics_of("k", "\n".join(lines), "")
+        self.assertEqual((m.wide_converts, m.store_converts), (2, 2 * stored))
+        self.assertEqual(bool(m.hits()), not stored)
+
     @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     def test_constant_stays_a_splat(self):
         # a cat fused into the column sum over it (bb:sum_e936): its range
