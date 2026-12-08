@@ -31,8 +31,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 FALLBACK_COUNTER = "schedule_tree_fallbacks"
+
+
+class OrderError(AssertionError):
+    """The planner's schedule has a kernel ahead of a writer it reads: a
+    planner bug that gives a wrong result where it is not caught, so it is a
+    compile error with or without schedule_tree_strict, never a retry."""
+
+
 # compiler control flow and a cancelled compile job are no lowering failure
-_PASS_THROUGH = (ShortenTraceback, SkipFrame, CancelledError)
+_PASS_THROUGH = (ShortenTraceback, SkipFrame, CancelledError, OrderError)
 
 
 @dataclasses.dataclass

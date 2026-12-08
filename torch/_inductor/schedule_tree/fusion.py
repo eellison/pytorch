@@ -5657,6 +5657,12 @@ def _fuse_post_pass(
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     forced_finalize = _forced_finalize()
+    # what each node follows, before a plan recomputes any member's reads
+    entry_deps = {
+        s.get_name(): OrderedSet(d.name for d in s.unmet_dependencies)
+        for n in nodes
+        for s in n.get_nodes()
+    }
     finalizes = {s: f for n in nodes for s in n.get_nodes() if (f := split_finalize(s))}
     # a pair declined in one scan is declined in the next while both nodes
     # are the same objects and their members' pending finalizes the same:
@@ -5857,9 +5863,10 @@ def _fuse_post_pass(
             record_disposition("baseline preserved", n.get_name(), why, **more)
     if fused_any:
         if forced_finalize == "node":
-            nodes = _force_node_finalize(scheduler, nodes)
+            nodes = _force_node_finalize(scheduler, nodes, entry_deps)
         nodes = sorted(nodes, key=lambda x: x.min_order)
         nodes = scheduler.topological_sort_schedule(nodes)
+        _check_order(scheduler, nodes, entry_deps)
         scheduler.prune_redundant_deps(nodes)
     if scan is not None:
         scan.close()
@@ -5915,8 +5922,55 @@ def _node_form_split(node: ScheduleTreeFusedNode) -> tuple[SchedulerNode, int] |
     return s, int(rows) // int(chunk)
 
 
+def _check_order(
+    scheduler: Scheduler,
+    nodes: list[BaseSchedulerNode],
+    entry_deps: dict[str, OrderedSet[str]],
+) -> None:
+    """Legality of the order the post-pass ships, whatever made it wrong:
+    every name a node reads (under its mutation renames) and every name it
+    depended on when the pass began (before a plan recomputed any member's
+    reads) is a graph input or has its writer in the schedule, no later than
+    the node. Inside a tree kernel the wrapper writes an absorbed finalize's
+    output after the launch, so a member is ahead of it. Conservative: an
+    entry dependency that became redundant during the pass still counts.
+    The takes are committed by now and their undo is gone, so a violation is
+    an OrderError, which the planner-off retry lets through."""
+    leaves = [
+        (s, (i, any(s is f for f in _absorbed(n))))
+        for i, n in enumerate(nodes)
+        for s in n.get_nodes()
+    ]
+    at = {s.get_name(): here for s, here in leaves}
+    bad = []
+    for s, here in leaves:
+        name = s.get_name()
+        deps = OrderedSet(
+            s.mutation_renames.get(d.name, d.name) for d in s.read_writes.reads
+        )
+        for dep in deps | OrderedSet(entry_deps.get(name, ())):
+            if dep in scheduler.available_buffer_names:
+                continue
+            buf = scheduler.name_to_buf.get(dep)
+            there = at.get(buf.defining_op_name()) if buf is not None else None
+            if there is None:
+                bad.append(f"{name} reads {dep}, which no node in the schedule writes")
+            elif there > here:
+                by = " by its wrapper finalize" if there[1] else ""
+                bad.append(
+                    f"{name} in kernel {here[0]} reads {dep}, written in kernel {there[0]}{by}"
+                )
+    if bad:
+        why = "; ".join(bad)
+        raise fallback.OrderError(
+            f"schedule_tree: order: {why} (the test is conservative: a dependency that became redundant still counts)"
+        )
+
+
 def _force_node_finalize(
-    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+    scheduler: Scheduler,
+    nodes: list[BaseSchedulerNode],
+    entry_deps: dict[str, OrderedSet[str]],
 ) -> list[BaseSchedulerNode]:
     """ST_FORCE_FINALIZE=node, a probe switch: every kernel the post-pass
     took with a wrapper finalize is rebuilt in the node form, the
@@ -5950,6 +6004,7 @@ def _force_node_finalize(
             if d.name in scheduler.name_to_buf
         ]
         pnode = split_reduction_in_scheduler(scheduler, s, parts)
+        entry_deps[pnode.get_name()] = entry_deps[s.get_name()]
         # the partial reads what the member read; the member reads the partial
         for b in read:
             b.users = [

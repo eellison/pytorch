@@ -13961,6 +13961,69 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn((StarDep, name), deps)
         self._close(out, fn(x, w), dict(rtol=1e-3, atol=1e-2))
 
+    def test_order_check_raises_on_a_kernel_ahead_of_a_writer(self):
+        # the check alone: with the recompute dropping the renames again, the
+        # joined kernel sorts ahead of the copy. The pass raises, and the
+        # planner-off retry lets the error through (not strict here)
+        seam = {"ST_FUSION_DECISION_BYPASS": "1"}
+        with (
+            inductor_config.patch({"triton.schedule_tree_strict": False}),
+            mock.patch.dict(os.environ, seam),
+            mock.patch.object(fusion, "_keeping_deps", lambda snode, f: f()),
+            self.assertRaisesRegex(Exception, "schedule_tree: order: op.* reads buf"),
+        ):
+            torch.compile(fill_copy_col_sums)(*_fill_copy_args())
+        self.assertEqual(counters["inductor"][fallback.FALLBACK_COUNTER], 0)
+
+    def test_order_check_sees_what_the_snapshot_and_the_reads_each_miss(self):
+        # the two halves of the check, each alone on the same wrong order:
+        # the entry snapshot (the members' reads no longer name the copy) and
+        # the reads under the members' renames (no snapshot)
+        seam = {"ST_FUSION_DECISION_BYPASS": "1"}
+        check = fusion._check_order
+        for half in ("snapshot", "reads"):
+
+            def one_half(scheduler, nodes, entry_deps, half=half):
+                if half == "reads":
+                    return check(scheduler, nodes, {})
+                for s in (s for n in nodes for s in n.get_nodes()):
+                    s.mutation_renames = {}
+                return check(scheduler, nodes, entry_deps)
+
+            torch._dynamo.reset()
+            with (
+                mock.patch.dict(os.environ, seam),
+                mock.patch.object(fusion, "_keeping_deps", lambda snode, f: f()),
+                mock.patch.object(fusion, "_check_order", one_half),
+                self.assertRaisesRegex(Exception, "schedule_tree: order: op"),
+            ):
+                torch.compile(fill_copy_col_sums)(*_fill_copy_args())
+
+    def test_order_check_puts_a_member_ahead_of_its_kernels_finalize(self):
+        # the wrapper writes an absorbed finalize's output after the launch:
+        # a member that reads it (planted here) is not served by its kernel
+        seam = {"ST_FUSION_DECISION_BYPASS": "1"}
+        check = fusion._check_order
+        raised = []
+
+        def planted(scheduler, nodes, entry_deps):
+            check(scheduler, nodes, entry_deps)
+            node = next(n for n in nodes if getattr(n, "absorbed", None))
+            member, out = node.members[0], node.absorbed[0].get_outputs()[0]
+            entry_deps = {**entry_deps, member.get_name(): [out.get_name()]}
+            try:
+                check(scheduler, nodes, entry_deps)
+            except fallback.OrderError as e:
+                raised.append(str(e))
+
+        with (
+            mock.patch.dict(os.environ, seam),
+            mock.patch.object(fusion, "_check_order", planted),
+        ):
+            torch.compile(fill_copy_col_sums)(*_fill_copy_args())
+        self.assertEqual(len(raised), 1, raised)
+        self.assertIn("by its wrapper finalize", raised[0])
+
     @parametrize("seam", ({"ST_FUSION_DECISION_BYPASS": "1"}, SINK_ROW_SEAM))
     def test_joined_kernel_launches_after_the_copy(self, seam):
         args = _fill_copy_args()
