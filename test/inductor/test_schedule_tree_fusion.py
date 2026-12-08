@@ -12669,6 +12669,125 @@ class TestScheduleTreeFusion(TestCase):
         w = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         self._check(blockwise_weight_quant, (w,), 1, 1, tol=dict(rtol=0.5, atol=0.0))
 
+    @parametrize("narrow_first", (True, False))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_replay_under_two_predicates(self, narrow_first):
+        # one member reads one address of the normalized row at a shift under
+        # two pad masks (columns < 24, columns < 32). A replay loads on the
+        # lanes of the mask in force; reused under the wider mask it left
+        # columns 24..31 undefined (off by up to 5.6 at fc6c658690ce, narrow
+        # mask first): the replayed value is cached per predicate
+        def fn(x, w, b):
+            mean = x.mean(-1, keepdim=True)
+            var = ((x - mean) ** 2).mean(-1, keepdim=True)
+            y = (x - mean) / torch.sqrt(var + 1e-5) * w + b
+            narrow, wide = F.pad(y[:, 32:56], (0, 24)), F.pad(y[:, 32:64], (0, 16))
+            return narrow + wide if narrow_first else wide + narrow
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        w, b = torch.randn(128, device=GPU_TYPE), torch.randn(128, device=GPU_TYPE)
+        self._check(fn, (x, w, b), 1, 1)
+
+    @parametrize("shift", (3, 32))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_shifted_read_of_a_random_draw(self, shift):
+        # a replay of y at another address draws again: the stored value only
+        # when both draws are on one stream. Shift 32: both on Inductor's
+        # four-per-round stream (rand4x_rows), one kernel, bitwise the
+        # flag-off compile. Shift 3: the replay's offsets start off a multiple
+        # of four and fell to tl.rand, one value per round, beside the stored
+        # rand4x (126558 of 131072 elements differed at fc6c658690ce): the
+        # Emitter refuses the text and the reader is a kernel of its own
+        def fn(x, c):
+            y = x * torch.rand_like(x)
+            return y, y[:, shift : shift + 32] * c
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        c = torch.randn(4096, 32, device=GPU_TYPE)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            torch.manual_seed(0)
+            ref = torch.compile(fn, fullgraph=True)(x, c)
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        with self._declines() as declines:
+            (y, z), codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, c)
+        self.assertEqual(z, y[:, shift : shift + 32] * c)
+        kernels = len(re.findall(r"def triton_\w+\(", "\n".join(codes)))
+        if shift == 32:
+            self.assertEqual(kernels, 1)
+            self.assertTrue(torch.equal(y, ref[0]) and torch.equal(z, ref[1]))
+        else:
+            self.assertEqual(kernels, 2)
+            why = "a replayed ops.rand is not on the stored draw's stream"
+            self.assertTrue(any(why in d for d in declines), declines)
+
+    @parametrize("shift", (3, 32))
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_shifted_reduction_read_of_a_random_draw(self, shift):
+        # the reader is a reduction: its replay of y draws inside the
+        # reduction's tile, with the producer's four-per-round flag. Shift 32:
+        # one kernel, the replay on the stored draw's stream (another stream
+        # is off by the order of the sum itself). Shift 3: refused as above
+        def fn(x):
+            y = x * torch.rand_like(x)
+            return y, y[:, shift : shift + 32].sum(1)
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        with self._declines() as declines:
+            (y, total), codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        want = y[:, shift : shift + 32].sum(1)
+        self._close((total,), (want,), dict(rtol=1e-4, atol=1e-4))
+        kernels = len(re.findall(r"def triton_\w+\(", "\n".join(codes)))
+        self.assertEqual(kernels, 1 if shift == 32 else 2)
+        why = "a replayed ops.rand is not on the stored draw's stream"
+        self.assertEqual(any(why in d for d in declines), shift == 3, declines)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @inductor_config.patch(constant_and_index_propagation=False)
+    def test_shifted_read_of_a_draw_past_a_scalar_stream_offset(self):
+        # the stream offset is the address plus a scalar the index does not
+        # absorb (index propagation off). rand4x floors it with a run's base
+        # and rand4x_rows' one-element branch does not, so the replay of r in
+        # the walked 31 columns was another stream (max diff 1.99 without the
+        # refusal): no replay past a scalar offset
+        philox, device = torch.ops.rngprims.philox_rand, torch.device(GPU_TYPE, 0)
+
+        def fn(seed, zero):
+            _, advance = philox([1], seed, zero, None, device, torch.float32)
+            r, _ = philox([4096, 128], seed, advance, None, device, torch.float32)
+            return r, r[:, 32:63] * 2.0
+
+        seed, zero = torch.tensor(7, device=device), torch.tensor(0, device=device)
+        with mock.patch.dict(os.environ, {"ST_ATOM_LOOP": "31"}):
+            with self._declines() as declines:
+                compiled = torch.compile(fn, fullgraph=True)
+                (r, z), codes = run_and_get_code(compiled, seed, zero)
+        self.assertEqual(z, r[:, 32:63] * 2.0)
+        self.assertEqual(len(re.findall(r"def triton_\w+\(", "\n".join(codes))), 2)
+        why = "a replayed ops.rand is not on the stored draw's stream"
+        self.assertTrue(any(why in d for d in declines), declines)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    def test_shifted_read_of_a_producer_of_a_mutated_input(self):
+        # x is overwritten in the kernel after y read it: a replay of y that
+        # ran after the overwrite would read the new x (right at fc6c658690ce
+        # by placement, with no check)
+        def fn(x, w, b, c):
+            y = x * w + b
+            x.add_(1.0)
+            return y, y[:, 32:64] * c
+
+        x = torch.randn(4096, 128, device=GPU_TYPE)
+        w, b = torch.randn(128, device=GPU_TYPE), torch.randn(128, device=GPU_TYPE)
+        c = torch.randn(4096, 32, device=GPU_TYPE)
+        ref_x = x.clone()
+        ref = fn(ref_x, w, b, c)
+        with self._declines() as declines:
+            out = torch.compile(fn, fullgraph=True)(x, w, b, c)
+        self._close(out, ref, dict(rtol=1e-5, atol=1e-5))
+        self.assertEqual(x, ref_x)
+        self.assertTrue(any("the kernel overwrites" in d for d in declines), declines)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_gather_index_from_in_kernel_producer(self):
         # the index tensor is computed in the kernel (ids + 1, clamped) and
@@ -14845,6 +14964,54 @@ class TestScheduleTreeLegality(TestCase):
         _, rmaps = k.read_maps[("op1", "y")]
         (rm,) = rmaps.values()
         self.assertEqual(sorted(str(off) for off, _, _, _ in rm.values()), ["0", "8"])
+
+    def _shifted_reader(self, producers):
+        # op1 reads columns [8, 5304) of op0's y, as test_padded_write_subrange
+        reader = _node(
+            "op1",
+            [(d0, 204), (d1, 5296)],
+            [],
+            [("y", 5312 * d0 + d1 + 8)],
+            [("z", 5296 * d0 + d1)],
+        )
+        return self._kernel([*producers, reader])
+
+    @parametrize("two_hop", (False, True))
+    def test_shifted_read_refuses_a_producer_reading_a_mutated_storage(self, two_hop):
+        # a read at other coordinates runs the producer's body again there
+        # (and the pointwise members it reads from): the stored value only
+        # when the body reads memory nothing in the kernel overwrites
+        pw, x, y = [(d0, 204), (d1, 5304)], ("x", 5304 * d0 + d1), ("y", 5312 * d0 + d1)
+        x2, w = ("x2", 5304 * d0 + d1), ("w", 5304 * d0 + d1)
+        mutation = Member("op2", dict(pw), 2, [x], [x2], None, mutates={"x2": "x"})
+        if two_hop:
+            producers = [_node("op3", pw, [], [x], [w]), _node("op0", pw, [], [w], [y])]
+        else:
+            producers = [_node("op0", pw, [], [x], [y])]
+        k = self._shifted_reader([*producers, mutation])
+        why = f"{'op3' if two_hop else 'op0'} reads x, which the kernel overwrites"
+        self.assertEqual(k.error, f"op1 reads y at other coordinates: {why}")
+
+    def test_shifted_read_replays_a_producer_reading_a_fused_reduction(self):
+        # the row's reduction is not replayed (its result is forwarded): a
+        # producer reading it stays a function of its address, though the
+        # kernel overwrites what the reduction read
+        pw, x, v = [(d0, 204), (d1, 5304)], ("x", 5304 * d0 + d1), ("v", 5304 * d0 + d1)
+        row = _node("op2", [(d0, 204)], [(d1, 5304)], [v], [("m", d0)], "sum")
+        op0 = _node("op0", pw, [], [x, ("m", d0)], [("y", 5312 * d0 + d1)])
+        v2 = ("v2", 5304 * d0 + d1)
+        mutation = Member("op3", dict(pw), 2, [v], [v2], None, mutates={"v2": "v"})
+        k = self._shifted_reader([row, op0, mutation])
+        self.assertIsNone(k.error, k.error)
+        self.assertIn("recompute:op1.y", k.moves)
+
+    def test_shifted_read_of_a_store_with_a_mode(self):
+        # no reader of a buffer stored with a mode is fused, at any coordinates
+        pw, mode = [(d0, 204), (d1, 5304)], {"y": "atomic_add"}
+        x, y = ("x", 5304 * d0 + d1), ("y", 5312 * d0 + d1)
+        op0 = Member("op0", dict(pw), 2, [x], [y], None, store_modes=mode)
+        k = self._shifted_reader([op0])
+        self.assertEqual(k.error, "op1 reads y, a scatter of op0")
 
     def test_padded_write_flat_dense_merges(self):
         # the dense counterpart of the flat consumer: both slots merge

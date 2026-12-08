@@ -2341,12 +2341,39 @@ class Kernel:
                     return err
                 self.read_maps[(c.name, buf)] = (by[pn], maps)
                 if any(not identity_map(rm) for rm in maps.values()):
+                    why = self._replay_refusal(by[pn])
+                    if why:
+                        return f"{c.name} reads {buf} at other coordinates: {why}"
                     self.moves.append(f"recompute:{c.name}.{buf}")
         return (
             self._verify_aliases()
             or self._verify_scatters()
             or self._verify_mutations(pos)
         )
+
+    def _replay_refusal(self, p: Member) -> str | None:
+        """Why a read of p's buffer at other coordinates than p stores at
+        cannot run p's body again there (the lowering's replay, which also
+        replays the pointwise members p reads from; a reduction's result is
+        never replayed). A replay is the stored value only when the body
+        reads memory nothing in the kernel overwrites: a mutated storage
+        holds its old value only until the mutation's store. (A buffer stored
+        with a mode has no reader in the kernel at all: _verify_scatters; a
+        replayed random draw is the Emitter's to check, which knows the
+        stream each draw is spelled on: Emitter.draw.)"""
+        overwritten = OrderedSet(st for m in self.members for st in m.mutates.values())
+        seen: OrderedSet[str] = OrderedSet()
+        todo = [p]
+        while todo:
+            q = todo.pop()
+            if q.name in seen or q.is_reduction:
+                continue
+            seen.add(q.name)
+            stale = [b for b in q.read_bufs if q.storage(b) in overwritten]
+            if stale:
+                return f"{q.name} reads {stale[0]}, which the kernel overwrites"
+            todo.extend(self.by_name[n] for n in self.producers(q))
+        return None
 
     def _verify_scatters(self) -> str | None:
         """What replaces the dense-write rule for a scatter (a write through a

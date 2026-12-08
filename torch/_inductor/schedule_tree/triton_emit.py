@@ -1065,6 +1065,8 @@ class Emitter:
         # Loads of a buffer the program loads again later (the eviction rule)
         self.loaded_later: OrderedSet[int] = OrderedSet()
         self.producer: dict[Value, Any] | None = None  # value -> defining statement
+        # seed -> [a replayed draw seen, a draw off the four-per-round helpers seen]
+        self.draws: dict[Any, list[bool]] = {}
         self.ptr: dict[Param, str] = {}  # param -> kernel argument name
         self.sub: dict[sympy.Symbol, sympy.Symbol] = {}
         self.workspace: dict[
@@ -1775,6 +1777,7 @@ class Emitter:
             # TritonOverrides.rand would fall back to one value per round
             tile = self.rand_tile(s)
             if tile is not None:
+                self.draw(s, True)
                 rows, lane, dense, inner_axis = tile
                 seed, off = args[0], args[1]
                 shape = ", ".join(map(str, off.shape))
@@ -1810,6 +1813,8 @@ class Emitter:
                     shape=tuple(off.shape),
                 )
                 return
+        if s.name in ("rand", "randn"):
+            self.draw(s, False)
         if s.kwargs.get("full"):
             # ops.masked's other (a constant), as TritonKernel.masked
             v = args[1]
@@ -1888,6 +1893,27 @@ class Emitter:
             # along a thread's elements and the loads under it go scalar
             self._scalarize(self.k.compute, s.out, self.val[s.out])
 
+    def draw(self, s: Op, helper: bool) -> None:
+        """A replayed draw (the lowering's second run of a producer's body,
+        at the reader's address) is the stored value only when both are
+        spelled on one stream. rand4x over a rand_tile and rand4x_rows give
+        element o component o % 4 of round o // 4 under any block and config;
+        TritonOverrides.rand gives that or tl.rand's one value per round, by
+        the kernel's shape and block. So a seed that has a replayed draw has
+        every draw of this text on the helpers, or the text is refused (the
+        planner declines the fuse; every emission of a plan checks again)."""
+        if self.producer is None:
+            self.producer = {v: st for st in walk(self.p.body) for v in defs(st)}
+        seed = self.producer.get(s.args[0])
+        loaded = isinstance(seed, Op) and seed.name == "load_seed"
+        key = (seed.args[0].name, seed.kwargs["offset"]) if loaded else None
+        seen = self.draws.setdefault(key, [False, False])
+        seen[0] |= bool(s.kwargs.get("replay"))
+        seen[1] |= not helper
+        if all(seen):
+            why = f"a replayed ops.{s.name} is not on the stored draw's stream"
+            raise NotImplementedError(f"schedule_tree: {why}")
+
     def rand_tile(self, s: Op) -> tuple[str, str, bool, int] | None:
         """A random op's tile as (rows, lane, dense, lane_axis): rows and lane
         are products of block names, when each row of its stream offsets is
@@ -1920,6 +1946,10 @@ class Emitter:
                     a for a in st.args if not (isinstance(a, Value) and not a.dims)
                 ]
                 if len(spanned) != 1 or not isinstance(spanned[0], Value):
+                    return None
+                if s.kwargs.get("replay"):
+                    # a run's helper floors the scalar with its base, a lone
+                    # element's does not: no replay past one (Emitter.draw)
                     return None
                 v = spanned[0]
             elif st.name in ("index_expr", "value_expr"):

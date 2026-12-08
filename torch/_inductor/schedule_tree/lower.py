@@ -415,6 +415,10 @@ class _Recorder(DefaultHandler):
             # an Inductor-shaped kernel has Inductor's own trees, where
             # TritonOverrides.rand already decides as Inductor does
             kwargs = {**kwargs, "draws4x": inductor_draws_4x(self.leaf.member)}
+        if name in ("rand", "randn") and self.recomputing:
+            # a second draw of a value the producer's own leaf stores: the
+            # Emitter keeps the two on one stream (Emitter.draw)
+            kwargs = {**kwargs, "replay": True}
         return self.lw.op(self.region, name, args, kwargs)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -796,7 +800,9 @@ class _Recorder(DefaultHandler):
                 self.place(region, Barrier(buf, index, mask, loc=lw.prog.tick()))
             return out
         value, _, _ = defined
-        key = (name, index)
+        # a replay's loads run under the predicate in force: its value serves
+        # that predicate's lanes only
+        key = (name, index, self.pred)
         if key in lw.recomputed:
             return self.forwarded(name, lw.recomputed[key])
         producer, exprs, identity, coords = lw.recompute_exprs(self.leaf, name, index)
@@ -1710,7 +1716,7 @@ class Lowering:
         # index expressions and constants by Value, for a partition's
         # predicate folding (only a partitioned member's replays read it)
         self.expr_of: dict[Any, Any] = {}
-        self.recomputed: dict[tuple[str, sympy.Expr], Any] = {}
+        self.recomputed: dict[tuple[str, sympy.Expr, Any], Any] = {}
         self.recompute_value: Any = None
         # a leaf under recompute (by id): its atoms' values at the read's coordinates
         self.coords: dict[int, dict[str, sympy.Expr]] = {}
