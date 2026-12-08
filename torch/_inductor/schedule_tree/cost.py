@@ -101,7 +101,13 @@ GUARDS = ("amplification", "occupancy", "latency", "state")
 # the guards a measurement may overrule under the arbiter (measurement_required):
 # each stands for a fact of the compiled kernel that its timing shows (bytes in
 # flight, register pressure); with the arbiter off they veto like the others
+# (but for LATENCY_OVERRIDE)
 MEASURED_GUARDS = ("latency", "state")
+# the devices whose latency refusal the price overrides (Decision.overridden):
+# over an H100's 24 timed latency calls the veto missed 7 wins and a price
+# under the margin took 16 with one loss (st-astra/LEAD_PLAN.md, Dec 8 02:14);
+# a B200 keeps the veto until it has its own calls
+LATENCY_OVERRIDE = ("H100",)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -624,6 +630,9 @@ class Decision:
     # logged in the text: the one quantity the ledger fits the band on and
     # cost.unsure gates on
     ratio: float | None = None
+    # the latency guard alone refuses and the price, under the margin on a
+    # LATENCY_OVERRIDE device, overrides it: the refusal stays in `failed`
+    overridden: bool = False
 
     @property
     def profitable(self) -> bool:
@@ -632,7 +641,7 @@ class Decision:
         bytes + saved >= MARGIN x (bytes + added). The candidate's bytes
         enter because a launch saved on a 300 MB kernel is within the
         margin, the model's error, of reshaping that kernel."""
-        if self.failed:
+        if self.failed and not self.overridden:
             return False
         return self.bytes + self.saved >= MARGIN * (self.bytes + self.added)
 
@@ -646,6 +655,7 @@ class Decision:
             f"saved {self.saved / 2**20:.1f} MB, added {self.added / 2**20:.1f} MB"
             + (f", ratio {self.ratio:.3f}" if self.ratio is not None else "")
             + (f", fails {', '.join(self.failed)}" if self.failed else "")
+            + (" (overridden by the price)" if self.overridden else "")
             + (
                 f", under the margin of its {self.bytes / 2**20:.0f} MB"
                 if not self.failed and not self.profitable
@@ -658,8 +668,9 @@ class Decision:
 def measurement_required(d: Decision) -> list[str]:
     """The guards refusing a decision that only MEASURED_GUARDS refuse: under
     the arbiter it is timed against its sides, a valid winning comparison
-    takes it and anything else keeps the sides. [] when no guard refuses it
-    or another guard does too."""
+    takes it and anything else keeps the sides (an overridden latency refusal
+    too: the arbiter still times it and writes its row). [] when no guard
+    refuses it or another guard does too."""
     names = [f.split(" ", 1)[0] for f in d.failed]
     return names if names and all(n in MEASURED_GUARDS for n in names) else []
 
@@ -736,6 +747,10 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
             f"occupancy ({cand.programs} programs: x{w:.2f} waves of {dev.sms} SMs,"
             f" the sides' worst x{worst:.2f})",
         )
+    names = [f.split(" ", 1)[0] for f in decision.failed]
+    decision.overridden = (
+        names == ["latency"] and not short and dev.k.device in LATENCY_OVERRIDE
+    )
     # the predicted time ratio (predicted_ratio's definition): each side at its
     # bytes or its round trips plus the launches the candidate saves; the
     # candidate at its bytes or round trips plus what it adds

@@ -10924,7 +10924,11 @@ class TestScheduleTreeFusion(TestCase):
         starved = kernel(1056, {"x": 32}, {"z": 32}, realized_warps=1, step_bytes=1024)
         self.assertLess(cost.predicted_ratio(base, starved, dev), band[0])
         self.assertEqual(cost.unsure(base, starved, dev), [])
-        self.assertIn("latency", cost.unsure_terms(base, starved, dev))
+        # the slow round's latency refusal flips it where the guard vetoes; an
+        # H100's is overridden by this price (cost.LATENCY_OVERRIDE)
+        b200 = dataclasses.replace(dev, k=cost.B200)
+        self.assertIn("latency", cost.unsure_terms(base, starved, b200))
+        self.assertNotIn("latency", cost.unsure_terms(base, starved, dev))
         flags = cost.unsure(
             base, clear, dev, plan_change=True, symbolic=True, novel=True
         )
@@ -10945,13 +10949,14 @@ class TestScheduleTreeFusion(TestCase):
     def test_cost_unsure_names_a_measured_guard_refusal(self):
         # measurement required: a decision only the latency and state guards
         # refuse is never sure (cost.unsure names the guards, whatever the
-        # predicted ratio) and never the model's take; with another guard's
-        # refusal beside them it stays a hard decline, sure as before
+        # predicted ratio) and never the model's take where the guards veto (a
+        # B200: cost.LATENCY_OVERRIDE); with another guard's refusal beside
+        # them it stays a hard decline, sure as before
         ctx = mock.patch.object(cost, "_calibration", return_value=None)
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
         mb = 2**20
-        dev = cost.Device(132, 60 * mb)
+        dev = cost.Device(132, 60 * mb, k=cost.B200)
 
         def kernel(programs=1056, amp=1.0, **kw):
             fields = dict(numel=16 * mb, live=2, realized_tile=4096)
@@ -10990,6 +10995,51 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.unsure(base, kernel(amp=4.0, **spilling), dev), [])
         clear = cost.fusion_decision(base, kernel(), dev)
         self.assertEqual((clear.failed, cost.measurement_required(clear)), ([], []))
+
+    @parametrize(
+        "k,z_mb,fields,names,takes",
+        [
+            # the latency guard alone, the price under 1 / MARGIN: an H100 takes
+            (cost.H100, 32, dict(realized_warps=1, step_bytes=64), ["latency"], True),
+            (cost.B200, 32, dict(realized_warps=1, step_bytes=64), ["latency"], False),
+            # the price over 1 / MARGIN (the candidate stores 96 MB more)
+            (cost.H100, 128, dict(realized_warps=1, step_bytes=64), ["latency"], False),
+            # the state guard beside it keeps its veto
+            (
+                cost.H100,
+                32,
+                dict(realized_warps=1, step_bytes=64, realized_tile=65536),
+                ["latency", "state"],
+                False,
+            ),
+        ],
+    )
+    def test_price_overrides_a_latency_refusal_on_h100(
+        self, k, z_mb, fields, names, takes
+    ):
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb, k=k)
+
+        def kernel(loads, stores, **kw):
+            kw = dict(
+                dict(realized_tile=4096, realized_warps=16, step_bytes=16384), **kw
+            )
+            return cost.KernelCost(
+                "k", loads, stores, 1056, numel=16 * mb, live=2, **kw
+            )
+
+        x, y = {"x": (32 * mb, 1.0)}, {"y": (32 * mb, 1.0)}
+        base = [kernel(x, y), kernel(y, {"z": (32 * mb, 1.0)})]
+        d = cost.fusion_decision(
+            base, kernel(x, {"z": (z_mb * mb, 1.0)}, **fields), dev
+        )
+        # the guard runs and names itself either way
+        self.assertEqual([f.split(" ")[0] for f in d.failed], names)
+        self.assertEqual(cost.measurement_required(d), names)
+        price = (d.bytes + d.added) / (d.bytes + d.saved)
+        self.assertEqual(price < 1 / cost.MARGIN, z_mb == 32, price)
+        self.assertEqual((d.overridden, d.profitable), (takes, takes), d.text)
+        self.assertEqual("(overridden by the price)" in d.text, takes, d.text)
 
     def test_calibrated_band_gates_on_the_model_fingerprint(self):
         # the ledger's band (BAND_PROPOSAL.md): cost.unsure routes a decision
@@ -14253,7 +14303,9 @@ class TestScheduleTreeFusion(TestCase):
             log = inductor_config.patch({"triton.schedule_tree_arbiter_log": path})
             # the refused node form is the route recorded: its one starved
             # cell alone (test_starved_static_list_lists_larger_reduce_blocks)
-            with log, mock.patch.object(cost, "larger_rblocks", lambda *a: []):
+            # and no price override
+            cells = mock.patch.object(cost, "larger_rblocks", lambda *a: [])
+            with log, cells, mock.patch.object(cost, "LATENCY_OVERRIDE", ()):
                 out = torch.compile(f, fullgraph=True)(x)
             self.assertTrue(os.path.exists(path), "no arbiter record written")
             with open(path) as fh:
@@ -14300,7 +14352,8 @@ class TestScheduleTreeFusion(TestCase):
         # launches, taken, and the tuner times all three. Controls: without
         # the cells the form is refused as before, a side priced as Inductor
         # emits it alone gets none, and neither does Inductor's one pick
-        # under deterministic mode
+        # under deterministic mode. The veto is pinned: an H100's price
+        # overrides a latency-only refusal (cost.LATENCY_OVERRIDE)
         from torch._inductor.schedule_tree import cost
 
         def f(x):
@@ -14324,6 +14377,7 @@ class TestScheduleTreeFusion(TestCase):
             with (
                 inductor_config.patch({"force_disable_caches": True, **patch}),
                 mock.patch.object(cost, "larger_rblocks", cells),
+                mock.patch.object(cost, "LATENCY_OVERRIDE", ()),
             ):
                 out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
             # the fused sum reads sin before its bf16 store rounds it, where
