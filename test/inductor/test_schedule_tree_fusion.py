@@ -20416,6 +20416,45 @@ class TestAccumulateForwarding(TestCase):
         for got, unscattered in zip(on, (self.h * 2, self.h.sum(0), self.h)):
             self.assertNotEqual(got, unscattered, rtol=1e-4, atol=1e-4)
 
+    def test_fused_reader_reads_bf16_storage_when_forwarded(self):
+        # out is bf16 and its reader is fused with the consumer. Inductor
+        # hands the reader the float32 sum, before the store rounds it.
+        # Forwarded, out is complete only after the scatter, so the reader is
+        # its own kernel (no launch saved) and loads the rounded bf16 value:
+        # eager's value, not Inductor's. Unique indices: one update a row
+        h, v = self.h.to(torch.bfloat16), self.v.to(torch.bfloat16)
+        hit = torch.zeros(1000, dtype=torch.bool, device=GPU_TYPE)
+        hit[self.unique] = True
+
+        def fn(h, i, v):
+            out = h + torch.zeros_like(h).index_put((i,), v, accumulate=True)
+            return out, out.float() * 3
+
+        args = (h, self.unique, v)
+        exact = fn(h.double(), self.unique, v.double())[0] * 3
+        planner_off = {"triton.schedule_tree_fusion": False}
+        (stock, stock_r), names, _ = self._compile(fn, *args, on=False, **planner_off)
+        (off, off_r), off_names, (rec,) = self._compile(fn, *args, on=False)
+        self.assertEqual((rec.decline, rec.forwarded), ("", False))
+        (on, on_r), on_names, (rec,) = self._compile(fn, *args, on=True)
+        self.assertEqual((rec.decline, rec.forwarded), ("", True))
+        self.assertEqual([len(n) for n in (names, off_names, on_names)], [3, 3, 3])
+        for out in (off, on, fn(*args)[0]):
+            self.assertEqual(out, stock, rtol=0, atol=0, exact_dtype=True)
+        self.assertEqual(off_r, stock_r, rtol=0, atol=0)
+        # compute precision: the reader is the float64 sum to float32 rounding
+        self.assertEqual(stock_r.double(), exact, rtol=1e-6, atol=0)
+        self.assertNotEqual(stock_r[hit], stock[hit].float() * 3, rtol=0, atol=0)
+        # storage precision: the reader is the stored bf16 value's, as eager's
+        self.assertEqual(on_r, on.float() * 3, rtol=0, atol=0)
+        self.assertEqual(on_r, fn(*args)[1], rtol=0, atol=0)
+        self.assertEqual(on_r.double(), exact, rtol=2.0**-8, atol=0)
+        # the control: at the float32 bound the forwarded reader fails
+        with self.assertRaises(AssertionError):
+            self.assertEqual(on_r.double(), exact, rtol=1e-6, atol=0)
+        # rows no update lands on are exact in bf16 either way
+        self.assertEqual(on_r[~hit], stock_r[~hit], rtol=0, atol=0)
+
     def test_dynamic_shapes(self):
         def fn(h, i, v):
             return h + torch.zeros_like(h).index_put((i,), v, accumulate=True)
