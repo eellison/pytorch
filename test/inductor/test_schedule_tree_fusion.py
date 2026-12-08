@@ -13458,6 +13458,35 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(scans))
         self.assertEqual(len(kernel_names(codes)), 1)
 
+    @parametrize("cuts,own", [((16,), 1), ((48,), 1), ((8, 40), 1), ((16,), 0)])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_masked_read_of_unequal_pieces(self, cuts, own):
+        # test_masked_shifted_read_with_two_readers with k's row cut off its
+        # middle, into two or three pieces put back in reverse order: one
+        # shift a piece, each proven on the columns its mask keeps. own 0:
+        # the pieces feed the row sum alone, so nothing reads k at its own
+        # column
+        spans = list(zip((0, *cuts), (*cuts, 64)))[::-1]
+
+        def fn(x, cos, sin):
+            k = (x - x.amax(-1, keepdim=True))[:, :64]
+            r = torch.cat([k[:, lo:hi] for lo, hi in spans], -1) * sin
+            if not own:
+                return k, r.sum(-1)
+            r = k * cos + r
+            return k, r, r.sum(-1)
+
+        x = torch.randint(-8, 8, (4096, 128), device=GPU_TYPE).float()
+        cos = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        sin = torch.randint(-4, 4, (4096, 64), device=GPU_TYPE).float()
+        self._check(fn, (x, cos, sin), 1, 1, tol=dict(rtol=0, atol=0))
+        starts = itertools.accumulate((hi - lo for lo, hi in spans), initial=0)
+        shifts = [lo - at for (lo, _), at in zip(spans, starts)]
+        shifted = self._shifted_load_preds(shifts)
+        self.assertEqual(len(shifted), len(spans))
+        self.assertNotIn(None, shifted)
+
     @parametrize("narrow_first", (True, False))
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
