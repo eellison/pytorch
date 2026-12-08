@@ -57,7 +57,7 @@ from ..codegen.triton import (
 )
 from ..codegen.triton_combo_kernel import ComboKernel
 from ..codegen.triton_utils import config_of, should_unwrap_unspec_arg
-from ..dependencies import MemoryDep, ReadWrites
+from ..dependencies import Dep, MemoryDep, ReadWrites, StarDep
 from ..runtime.hints import AutotuneHint
 from ..runtime.runtime_utils import is_power_of_2, next_power_of_2
 from ..shape_propagation import get_broadcasted_shape
@@ -1121,15 +1121,18 @@ class Emitter:
         scheduler's deps would also count the loads the lowering decided
         dead (a partition piece outside its predicate: the pad column of a
         padded row), and a dead read of another address is what keeps a
-        buffer from being overwritten in place by the row it covers."""
+        buffer from being overwritten in place by the row it covers. A
+        whole-buffer dep (bucketize boundaries) stays: its loads go through a
+        pointer the program does not record, and none is ever decided dead."""
         saved = {n: n.read_writes for n in self.nodes}
         users: dict[Any, list[Any]] = {}
         sched = self.nodes[0].scheduler
         for n, rw in saved.items():
-            live = OrderedSet(
+            live: OrderedSet[Dep] = OrderedSet(
                 MemoryDep(name, index, (), ())
                 for name, index in self.p.reads.get(n.get_name(), ())
             )
+            live |= (d for d in rw.reads if isinstance(d, StarDep))
             n.read_writes = ReadWrites(
                 live, rw.writes, rw.index_exprs, rw.range_vars, rw.var_ranges
             )

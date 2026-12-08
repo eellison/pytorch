@@ -13001,6 +13001,29 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(x, ref_x)
         self.assertTrue(any("the kernel overwrites" in d for d in declines), declines)
 
+    def test_whole_buffer_read_keeps_its_buffer_out_of_place(self):
+        # every program binary-searches all of x: x + y may not take x's
+        # storage in place (Inductor's StarDep on the boundaries)
+        def fn(a, w, v, c):
+            x = a @ w
+            y = torch.bucketize(v, x.flatten())
+            return x + y, y[:, 32:64] * c
+
+        a = torch.arange(4096 * 128.0, device=GPU_TYPE).reshape(4096, 128)
+        w = torch.eye(128, device=GPU_TYPE)
+        v = torch.rand(4096, 128, device=GPU_TYPE) * a.numel()
+        args = (a, w, v, torch.randint(0, 9, (4096, 32), device=GPU_TYPE))
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn, fullgraph=True)(*args)
+        for mode in ("take_all", "additive"):
+            torch._dynamo.reset()
+            with inductor_config.patch({"triton.schedule_tree_mode": mode}):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            code = "\n".join(codes)
+            self.assertEqual(len(re.findall(r"def triton_\w+\(", code)), 1, mode)
+            self.assertNotIn("in_out_ptr", code)
+            self.assertEqual(out, ref, rtol=0, atol=0)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_gather_index_from_in_kernel_producer(self):
         # the index tensor is computed in the kernel (ids + 1, clamped) and
