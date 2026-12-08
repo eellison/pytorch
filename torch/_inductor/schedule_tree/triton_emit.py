@@ -1491,7 +1491,10 @@ class Emitter:
                 else:
                     lo, hi = sv(off), sv(off + size)
                 slab = f"{ws(outer)}[{lo} : {hi}]"
-            reduced = f"{slab}.view({parts}, {numel}).{op}(dim=0)"
+            # torch's sum / prod of an integer or bool slab returns int64
+            widens = op in ("sum", "prod") and not part.ws.dtype.is_floating_point
+            keep = f", dtype={part.ws.dtype}" if widens else ""
+            reduced = f"{slab}.view({parts}, {numel}).{op}(dim=0{keep})"
             buffer = V.graph.get_buffer(part.buf)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(f"partial output {part.buf} is {type(buffer)}")

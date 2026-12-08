@@ -12403,6 +12403,25 @@ class TestScheduleTreeFusion(TestCase):
         init = r"_acc0 = tl\.full\(\[XBLOCK, R0_BLOCK\], -?\d+, "
         self.assertRegex("\n".join(codes), init + re.escape(triton_acc_type(dtype)))
 
+    @parametrize("case", ["sum_int16", "prod_int16", "sum_bool", "amax_int16"])
+    def test_wrapper_finalize_keeps_integer_partial_dtype(self, case):
+        # the wrapper's finalize of an integer or bool partial (lanes, taken
+        # here only under the seam): torch's sum / prod would return int64
+        rtype, dtype = case.split("_")[0], getattr(torch, case.split("_")[1])
+        torch.manual_seed(0)
+        x = torch.randint(-1, 2, (65536, 64), device=GPU_TYPE)
+        x = (x > 0) if dtype is torch.bool else torch.where(x == 0, 1, x).to(dtype)
+
+        def f(x):
+            s = x.amax(0) if rtype == "amax" else getattr(x, rtype)(0, dtype=dtype)
+            return x.float().sum(1), s, s.to(torch.int32) * 3 + 1
+
+        with mock.patch.dict(os.environ, SINK_ROW_SEAM):
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self.assertEqual(out, f(x), exact_dtype=True)
+        keep = "" if rtype == "amax" else f", dtype={dtype}"
+        self.assertIn(f".{rtype}(dim=0{keep}).view([64])", "\n".join(codes))
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them
