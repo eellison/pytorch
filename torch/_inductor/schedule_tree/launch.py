@@ -40,6 +40,9 @@ log = logging.getLogger(__name__)
 INFLIGHT_KEY = "schedule_tree_inflight_read"
 # inductor_meta: the launch list compiles in stages (TreeAutotuner._compile_held)
 STAGED_KEY = "schedule_tree_staged"
+# inductor_meta: block name -> the largest block the kernel launches with
+# (realization.block_bound): its text masks no lane past the extent
+MAX_BLOCKS_KEY = "schedule_tree_max_blocks"
 
 KINDS = {
     "pointwise": th.HeuristicType.POINTWISE,
@@ -63,6 +66,12 @@ def reading(launcher: Any) -> tuple[int, int] | None:
     if launcher.n_regs is None or launcher.n_spills is None:
         return None
     return launcher.n_regs, launcher.n_spills
+
+
+def over_bound(config: dict[str, Any], bounds: dict[str, int]) -> dict[str, int]:
+    """The blocks of `config` with a tile past the extent the kernel's `bounds`
+    name: a block that does not divide its bound (one over it never does)."""
+    return {k: config[k] for k, b in bounds.items() if b % config.get(k, 1)}
 
 
 def staged(src: str) -> str:
@@ -200,6 +209,19 @@ class TreeAutotuner(th.CachingAutotuner):
             held = [i for i, c in enumerate(order) if _warps_above(c, order[:i])]
             self.held = [order[i] for i in held]
             self.configs = [c for i, c in enumerate(order) if i not in held]
+
+    def _precompile_config(self, cfg: Any, **kwargs: Any) -> Any:
+        """Refuses a config whose block does not divide the kernel's bound,
+        whatever named it (the declared list holds none; a lookup table's or
+        a frozen config is run as written): the text has no mask for the
+        lanes past the extent."""
+        bounds = self.inductor_meta.get(MAX_BLOCKS_KEY) or {}
+        if over := over_bound(cfg.kwargs, bounds):
+            raise AssertionError(
+                f"schedule_tree: {self.fn.__name__} has no tail mask, its "
+                f"blocks divide {bounds}: refused {over}"
+            )
+        return super()._precompile_config(cfg, **kwargs)
 
     def _dynamic_scale_rblock(self) -> None:
         """The runtime's post-compile step, under precompile's lock: the spill

@@ -115,6 +115,11 @@ class InductorPlan:
     # chunked grid dim's chunk, the lane tree's full-line floor; empty for
     # Inductor-shaped kernels
     min_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
+    # the largest block a grid dim launches with, where that is under
+    # Inductor's (`block_bound`): the tail mask is decided on it, the list
+    # drops a config that does not divide it and the tuner refuses one
+    # (launch.MAX_BLOCKS_KEY)
+    max_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
     # the kernel-level decisions the realization fingerprint records
     strict_rblock: int | None = None
     cooperative: bool = False
@@ -412,10 +417,13 @@ def _constant_mask(
     optimize_mask: bool,
     strict_rblock: int | None,
     combo: bool = False,
+    bound: int | None = None,
 ) -> bool:
     """TritonKernel._has_constant_mask for a kernel without a fixed config,
     cooperative reduction or native matmul; `combo`: a ComboKernel sub-kernel
-    skips the numel == 1 shortcut (is_combo_kernel)."""
+    skips the numel == 1 shortcut (is_combo_kernel). `bound`: the largest
+    block the kernel lets this grid dim launch with (`block_bound`), in
+    place of Inductor's largest block of the dim."""
     from ..codegen.triton import constant_mask, TritonKernel
 
     sv = V.graph.sizevars
@@ -437,8 +445,28 @@ def _constant_mask(
         if max_block < get_warp_size(V.graph.get_current_device_or_throw()):
             return False
     else:
-        max_block = TRITON_MAX_BLOCK[prefix.upper()]
+        max_block = bound or TRITON_MAX_BLOCK[prefix.upper()]
     return constant_mask(numel, max_block, grid_dim, has_zdim)
+
+
+def block_bound(prefix: str, numel: sympy.Expr) -> int | None:
+    """The largest XBLOCK a kernel the planner formed launches with, when no
+    block that can launch passes the extent: a static power-of-two extent
+    under Inductor's largest XBLOCK. Every list the tree declares stops x at
+    the dim's size hint, a power of two at most the extent then divides it,
+    and no lane lies past the extent: the kernel carries the bound
+    (InductorPlan.max_blocks) and its text no x tail mask. A config named
+    past the list (a lookup table's, a frozen one) is refused where it
+    compiles (launch.TreeAutotuner), not a reason to keep the mask: the
+    text does not depend on a table's state. None in batch-invariant mode,
+    whose lists name blocks over the hint, and for a symbolic extent, which
+    keeps its mask: nothing is asked of the shape env."""
+    if prefix != "x" or not isinstance(numel, (int, sympy.Integer)):
+        return None
+    if config.batch_invariant:
+        return None
+    n = int(numel)
+    return n if 1 < n < TRITON_MAX_BLOCK["X"] and n & (n - 1) == 0 else None
 
 
 def _forced_form(
@@ -751,6 +779,10 @@ def _realize_inductor_shaped(
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
     looped: OrderedSet[Dim] = OrderedSet()
+    max_blocks: dict[str, int] = {}
+    # Inductor's own kernel (a re-emitted node, a combo sub-kernel) keeps
+    # Inductor's mask
+    own = not reemit and combo_mask is None
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
         if is_r and not red:
@@ -758,6 +790,9 @@ def _realize_inductor_shaped(
         dims[prefix] = Dim(prefix, numels[prefix])
         if is_r and not persistent:
             looped.add(dims[prefix])
+        bound = block_bound(prefix, numels[prefix]) if own else None
+        if bound is not None:
+            max_blocks[f"{prefix.upper()}BLOCK"] = bound
         tails[prefix] = not _constant_mask(
             prefix,
             numels[prefix],
@@ -768,6 +803,7 @@ def _realize_inductor_shaped(
             kwargs.get("optimize_mask", True),
             strict_rblock,
             combo_mask is not None,
+            bound,
         )
     indices = _entry_order(dims, slots)
     programs = math.prod(_hint(n) for _, n in pw_trees)
@@ -796,6 +832,7 @@ def _realize_inductor_shaped(
         forced_form=forced,
         configs=configs,
         reemit=reemit,
+        max_blocks=max_blocks,
     )
     grid = [GridDim(dims[p]) for _, p in sorted(_launch_axes(layout))]
     index_dtype = features.select_index_dtype()
@@ -1676,9 +1713,14 @@ def _realize_generalized_levels(
     )
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
+    max_blocks: dict[str, int] = {}
     for prefix, tensor_dim, grid_dim in layout:
         is_r = prefix_is_reduction(prefix)
         dims[prefix] = Dim(prefix, numels[prefix])
+        # a chunked dim's block is its pin
+        bound = None if prefix in pinned else block_bound(prefix, numels[prefix])
+        if bound is not None:
+            max_blocks[f"{prefix.upper()}BLOCK"] = bound
         tails[prefix] = not _constant_mask(
             prefix,
             numels[prefix],
@@ -1688,6 +1730,7 @@ def _realize_generalized_levels(
             is_r and roles[prefix] == "tile",
             True,
             None,
+            bound=bound,
         )
     for p, b in steps.items():
         tails[p] = int(numels[p]) % b != 0
@@ -1844,6 +1887,7 @@ def _realize_generalized_levels(
         generalized=True,
         no_x_dim=scalar,
         min_blocks=min_blocks,
+        max_blocks=max_blocks,
         persistent_hint=persistent_hint,
         lane=lane_info,
         lane_prefix=r_prefix.get(lane_atom) if lane_atom is not None else None,

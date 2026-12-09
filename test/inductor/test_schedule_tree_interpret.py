@@ -1332,7 +1332,8 @@ class TestWideSidePieces(_RealizedCase):
         from torch._inductor.schedule_tree import fusion, invariants, launch, lower
         from torch._inductor.wrapper_benchmark import get_kernel_category_by_source_code
 
-        kernel = self._kernel(dtype, fill, width, rows=1024)
+        # a row count no block divides: the side stores keep the x tail mask
+        kernel = self._kernel(dtype, fill, width, rows=1000)
         with config.patch("triton.persistent_reductions", not looped):
             real = self._realize(kernel)
         prog = lower.lower("wide", kernel, real)
@@ -1415,12 +1416,12 @@ class TestWideSidePieces(_RealizedCase):
             launch.kernel(kind, **meta)
         self.assertEqual(tune.call_args.args[0]["x"], 1)
         self.assertEqual(tune.call_args.kwargs["inductor_meta"]["num_store"], 4)
-        self.assertEqual(prog.params[1].shape, [1024, 1456 + 2 * width])
+        self.assertEqual(prog.params[1].shape, [1000, 1456 + 2 * width])
         with V.set_kernel_handler(emitter.k):
             call = fusion._launch_of(emitter.k, src, torch.device("cuda", 0))
         self.assertEqual(call.extra, list(map(str, numels)))
         padded = call.values[call.args.index("padded")]
-        self.assertIn(f"[1024, {1456 + 2 * width}]", padded)
+        self.assertIn(f"[1000, {1456 + 2 * width}]", padded)
         plan = fusion.Plan(kernel, real, {}, emitter, src)
         self.assertEqual(fusion._finalize_statements(plan), {})
         self.assertEqual(
@@ -1466,7 +1467,7 @@ class TestWideSidePieces(_RealizedCase):
     def test_row_value_side_store(self, scalar):
         from torch._inductor.schedule_tree import lower
 
-        kernel = self._kernel(rows=1024)
+        kernel = self._kernel(rows=1000)
         with config.patch("triton.persistent_reductions", False):
             real = self._realize(kernel)
         real.inductor.no_x_dim = scalar

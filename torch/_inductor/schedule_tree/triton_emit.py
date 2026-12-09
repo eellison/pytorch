@@ -72,6 +72,7 @@ from ..virtualized import V
 from .adjust import META_KEY as SPILL_ADJUST_KEY, REFUSED_KEY
 from .configs import candidates, ConfigInputs, REGS_PER_THREAD
 from .cost import REFUSED_TAIL
+from .launch import MAX_BLOCKS_KEY, over_bound
 from .loopir import (
     _acc_upcast,
     active_dims,
@@ -900,6 +901,18 @@ class Adapter(TritonKernel):
         heuristic, configs, why = launch_configs(
             self.real, device, len(loads), n_red, buffers, body
         )
+        bounds, added = plan.max_blocks, self.added
+        if bounds:
+            if size_hints.get("x") != bounds["XBLOCK"]:
+                # coordinate descent caps a block at its size hint
+                raise AssertionError(
+                    f"schedule_tree: x bound {bounds} is not the hint {size_hints}"
+                )
+            # the kernel carries its bound: no config whose block does not
+            # divide it is listed, and the tuner refuses one of any other origin
+            inductor_meta[MAX_BLOCKS_KEY] = dict(bounds)
+            configs = [c for c in configs if not over_bound(c, bounds)]
+            added = [c for c in added if not over_bound(c, bounds)]
         refused = [c for c in configs if c in self.refused]
         tail: list[dict[str, Any]] = []
         if 0 < len(refused) < len(configs):
@@ -915,7 +928,7 @@ class Adapter(TritonKernel):
                 f"kernel: the planner's is {heuristic} {configs} ({why})"
             )
         # the list stands as it is, in its order; the added cells follow it
-        configs = configs + [c for c in self.added if c not in configs + tail] + tail
+        configs = configs + [c for c in added if c not in configs + tail] + tail
         self.launch_list = configs
         if plan.configs is not None and self.inside_reduction:
             # the fingerprint: the generator's list and Inductor's, whatever

@@ -6228,11 +6228,14 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, fn(*args), tol)
         self.assertEqual(codes[0].count("def triton_"), 2)
 
-    def test_fuse_x_kept_dynamic_rows(self):
+    @parametrize("rows", [4096, 1024])
+    def test_fuse_x_kept_dynamic_rows(self, rows):
         # symbolic rows through one compiled graph of the x-kept plain fuse
         # at a block above 1: fewer rows than the block and a prime count, the
-        # runtime xnumel kept, the same guard set as with the tree off
-        fn, (x, w, b) = self._norm_copy(4096)
+        # runtime xnumel kept, the same guard set as with the tree off. A
+        # power-of-two hint under the largest XBLOCK is no static extent: the
+        # x tail mask stays and the kernel carries no block bound
+        fn, (x, w, b) = self._norm_copy(rows)
         tol = dict(rtol=1e-3, atol=1e-3)
         captured = []
         orig = GraphLowering.codegen
@@ -6244,7 +6247,7 @@ class TestScheduleTreeFusion(TestCase):
             )
             return res
 
-        def run(configs=None, patch=None, sizes=(7, 3, 2, 3989)):
+        def run(configs=None, patch=None, sizes=(7, 3, 2, rows - 107)):
             full = x.clone()
             torch._dynamo.mark_dynamic(full, 0)
             torch._dynamo.reset()
@@ -6266,6 +6269,67 @@ class TestScheduleTreeFusion(TestCase):
         self._fused_list(code, True)
         self.assertNotRegex(code, r"\n    xnumel = ")
         self.assertIn("xmask = xindex < xnumel", code)
+        self.assertNotIn("schedule_tree_max_blocks", code)
+
+    def test_x_tail_mask_static_power_of_two(self):
+        # a static power-of-two row count under Inductor's largest XBLOCK: no
+        # block the kernel can launch passes it, so the text has no x tail
+        # mask, the kernel carries the bound and its list names no block past
+        # it. Negative control: with the list's drop off, a config over the
+        # bound reaches the tuner and is refused, not launched unmasked
+        from torch._inductor.schedule_tree import triton_emit
+
+        tol = dict(rtol=1e-3, atol=1e-3)
+        over = {"XBLOCK": 2048, "num_warps": 8, "num_stages": 1}
+
+        def run(rows, configs=None):
+            fn, args = self._norm_copy(rows)
+            torch._dynamo.reset()
+            with self._lanes_only(configs, fuse=True):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, fn(*args), tol)
+            return self._fused_list(codes[0], True), codes[0]
+
+        emitted, code = run(1024)
+        self.assertNotIn("xindex < xnumel", code)
+        self.assertIn("'schedule_tree_max_blocks': {'XBLOCK': 1024}", code)
+        self.assertLessEqual(max(c["XBLOCK"] for c in emitted), 1024)
+        listed, code = run(1024, [over, emitted[0]])
+        self.assertEqual(listed, emitted[:1])
+        self.assertNotIn("xindex < xnumel", code)
+        refused = r"blocks divide \{'XBLOCK': 1024\}: refused \{'XBLOCK': 2048\}"
+        with (
+            mock.patch.object(triton_emit, "over_bound", lambda cfg, bounds: {}),
+            self.assertRaisesRegex(Exception, refused),
+        ):
+            run(1024, [over])
+        # an extent a listed block can pass keeps its mask, and no bound
+        _, code = run(1000, [over])
+        self.assertIn("xmask = xindex < xnumel", code)
+        self.assertNotIn("schedule_tree_max_blocks", code)
+
+    def test_block_bound(self):
+        # the bound is a static power-of-two x extent under the largest
+        # XBLOCK, and none where a larger block can launch or the extent is
+        # symbolic (nothing is asked of the shape env)
+        from torch._inductor.schedule_tree.launch import over_bound
+        from torch._inductor.schedule_tree.realization import block_bound
+
+        cap = {"XBLOCK": 1024}
+        refused = [over_bound({"XBLOCK": b}, cap) for b in (512, 768, 2048)]
+        self.assertEqual(refused, [{}, {"XBLOCK": 768}, {"XBLOCK": 2048}])
+        self.assertEqual(over_bound({"R0_BLOCK": 64}, cap), {})
+        sizes = (1, 2, 16, 24, 2048, 4096, 8192)
+        bounds = [block_bound("x", sympy.Integer(n)) for n in sizes]
+        self.assertEqual(bounds, [None, 2, 16, None, 2048, None, None])
+        per_dim = [block_bound(p, 16) for p in ("x", "y", "r0_")]
+        self.assertEqual(per_dim, [16, None, None])
+        self.assertIsNone(block_bound("x", sympy.Symbol("s0", positive=True)))
+        # a lookup table's state does not move the text: its config is refused
+        with inductor_config.patch(autotune_lookup_table={"k": {"XBLOCK": 64}}):
+            self.assertEqual(block_bound("x", 16), 16)
+        with inductor_config.patch(batch_invariant=True):
+            self.assertIsNone(block_bound("x", 16))
 
     def test_grid_reduced_keeps_x_dynamic_rows(self):
         # symbolic rows through one compiled graph at every listed config and
