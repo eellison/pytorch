@@ -628,6 +628,53 @@ def _full_terms(
     return out
 
 
+def _same_walk(
+    mw: Member, w: Access, mr: Member, r: Access, cmp: Cmp
+) -> list[tuple[Term, Term]]:
+    """The (writer term, reader term) pairs when a write and a read of one
+    buffer are the same index over equal ranges and that index is one-to-one:
+    each term's span fits under every larger stride, so an iteration point
+    has an address of its own and the reader at a point loads what the writer
+    stored at that point. The terms then walk together whether or not they
+    cover a whole sub-dim (a padded stride: 1376*p0 + p1 with p1 < 1370).
+    Statically known answers only; [] otherwise."""
+    if w.opaque or r.opaque or w.indirect or r.indirect:
+        return []
+    if w.piece is not None or r.piece is not None or len(w.terms) != len(r.terms):
+        return []
+    if not w.terms or not cmp.eq(w.const, r.const):
+        return []
+    his = [t.hi if t.hi is not None else mw.ranges[t.var] for t in w.terms]
+    spans = [t.stride * cmp.div(hi, t.lo) for t, hi in zip(w.terms, his)]
+    if any(not cmp.leq(1, t.stride) for t in w.terms) or any(
+        not cmp.leq(spans[i], w.terms[j].stride)
+        and not cmp.leq(spans[j], w.terms[i].stride)
+        for i, j in itertools.combinations(range(len(spans)), 2)
+    ):
+        return []
+    pairs: list[tuple[Term, Term]] = []
+    left = list(r.terms)
+    var_of: dict[sympy.Symbol, sympy.Symbol] = {}
+    for t, hi in zip(w.terms, his):
+        for u in left:
+            u_hi = u.hi if u.hi is not None else mr.ranges[u.var]
+            if (
+                cmp.eq(t.stride, u.stride)
+                and cmp.eq(t.lo, u.lo)
+                and cmp.eq(hi, u_hi)
+                and cmp.eq(mw.ranges[t.var], mr.ranges[u.var])
+                and var_of.setdefault(t.var, u.var) == u.var
+            ):
+                left.remove(u)
+                pairs.append((t, u))
+                break
+        else:
+            return []
+    if len(OrderedSet(var_of.values())) != len(var_of):
+        return []
+    return pairs
+
+
 _SUPPORTED_REDUCTIONS = (
     "sum",
     "max",
@@ -1628,6 +1675,23 @@ def unify(
     def hi_of(m: Member, t: Term) -> sympy.Expr:
         return t.hi if t.hi is not None else m.ranges[t.var]
 
+    # terms that are no whole sub-dim of a buffer written here but that its
+    # writer and a reader spell the same way (_same_walk): the two vars are
+    # linked to each other, the buffer gets no place from them
+    stores: dict[str, list[tuple[Member, Access]]] = {}
+    for m, a in acc:
+        if a.is_write:
+            stores.setdefault(a.buf, []).append((m, a))
+    walks = [
+        (mw, t, m, u)
+        for m, a in acc
+        if not a.is_write
+        for mw, w in stores.get(a.buf, [])
+        if mw is not m
+        for t, u in _same_walk(mw, w, m, a, cmp)
+        if t not in w.full or u not in a.full
+    ]
+
     changed, rounds = True, 0
     while changed:
         changed, rounds = False, rounds + 1
@@ -1660,6 +1724,13 @@ def unify(
                     if t.hi is not None and not cmp.leq(q, s_hi):
                         continue
                     changed |= vp.add(cmp.div(q, t.stride) * t.lo, end, cmp)
+        for mw, t, mr, u in walks:
+            vw, vr = pts[(mw.name, t.var)], pts[(mr.name, u.var)]
+            hi = hi_of(mw, t)
+            for src, dst in ((vw, vr), (vr, vw)):
+                for p in list(src.splits):
+                    if cmp.leq(t.lo, p) and not cmp.lt(hi, p):
+                        changed |= dst.add(p, False, cmp)
 
     # split chains: splits (all inside the span) plus a top. The top is the
     # var's range when the chain divides it, else the smallest end at or
@@ -1719,6 +1790,14 @@ def unify(
                     ("v", m.name, t.var, p),
                     ("b", a.buf, cmp.sv.simplify(t.stride * cmp.div(p, t.lo))),
                 )
+    for mw, t, mr, u in walks:
+        cw, cr = chains[(mw.name, t.var)], chains[(mr.name, u.var)]
+        if cw is None or cr is None:
+            continue
+        theirs = [q for q, _ in splits(cr, u.lo, term_hi(cr, u))]
+        for p, _ in splits(cw, t.lo, term_hi(cw, t)):
+            if p in theirs:
+                uf.union(("v", mw.name, t.var, p), ("v", mr.name, u.var, p))
     atom_size: dict[Any, sympy.Expr] = {}
     conflicts: OrderedSet[Any] = OrderedSet()
     for m in members:

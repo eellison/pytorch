@@ -2811,7 +2811,9 @@ class TestScheduleTreeParity(TestCase):
     def test_nondense_write(self, name):
         # NONDENSE_WRITES.md: an intermediate at Inductor's padded stride
         # written by one member and read back at the same index by another;
-        # Inductor fuses on index equality, legality decodes the padded write
+        # Inductor fuses on index equality, legality decodes the padded write.
+        # The store's and the read's loop vars are linked by that index
+        # (structure._same_walk), so the size default has nothing to align
         r = torch.randn
         d = GPU_TYPE
         if name == "bert":
@@ -2826,7 +2828,7 @@ class TestScheduleTreeParity(TestCase):
                 return F.pad(y.reshape(2048, 20005), (0, 3, 0, 0)) @ w
 
             self._parity(fn, (x, s, w))
-            self._moved("size_default", "(r)")
+            self._walked()
         elif name == "pw_realized":
             # pyhpc: a pointwise intermediate realized for an extern consumer
             # ([204, 5304] at stride 5312) read back by the pointwise beside it
@@ -2837,7 +2839,7 @@ class TestScheduleTreeParity(TestCase):
                 return t @ w, torch.sin(t)
 
             self._parity(fn, (x, w))
-            self._moved("size_default")
+            self._walked()
         elif name in ("layer_norm_tokens", "layer_norm_live"):
             # vit / convnextv2: the layer norm's mean and rstd are [2, 1370]
             # at stride 1376, stored by the welford member and read back by
@@ -2868,7 +2870,12 @@ class TestScheduleTreeParity(TestCase):
                 return torch.sigmoid(t.view(32, 1500))
 
             self._parity(fn, (x, bias))
-            self._moved("size_default")
+            self._walked()
+
+    def _walked(self):
+        trees = [s.tree for s in fusion.shadow_log if s.tree]
+        self.assertTrue(trees)
+        self.assertFalse([t for t in trees if "size_default:" in t], trees)
 
     def _moved(self, move, arm=""):
         moves = [

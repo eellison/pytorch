@@ -6331,6 +6331,55 @@ class TestScheduleTreeFusion(TestCase):
         with inductor_config.patch(batch_invariant=True):
             self.assertIsNone(block_bound("x", 16))
 
+    def test_padded_stat_same_walk(self):
+        # a [8, 1370] stat stored at a padded stride (x0 + 1376*x1) and summed
+        # over its rows: the stat and the sum walk the 1370 together and fuse.
+        # Control: with the link off they are loop nests on distinct atoms and
+        # stay two kernels. The fused columns kept symbolic: one compiled
+        # graph, the same guard set as with the tree off
+        def fn(u, v, x):
+            s = (u[:, None, :] * v).expand(x.shape).amax(-1)
+            return (s + 1).sum(0), (s * 2).sum(1)
+
+        u, v = torch.randn(8, 16, device=GPU_TYPE), torch.randn(16, device=GPU_TYPE)
+        x = torch.randn(8, 1370, 16, device=GPU_TYPE)
+        tol = dict(rtol=1e-3, atol=1e-3)
+        captured = []
+        orig = GraphLowering.codegen
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            captured.append(
+                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
+            )
+            return res
+
+        def run(dynamic, tree=True):
+            args = [u.clone(), v.clone(), x.clone()]
+            for t, dim in zip(args, (1, 0, 2) if dynamic else ()):
+                torch._dynamo.mark_dynamic(t, dim)
+            torch._dynamo.reset()
+            start = len(fusion.shadow_log)
+            with inductor_config.patch({"triton.schedule_tree_fusion": tree}):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, *args)
+                self._close(out, fn(u, v, x), tol)
+                graphs = counters["stats"]["unique_graphs"]
+                for cols in (5, 3, 2, 7) if dynamic else ():
+                    part = [t[..., :cols].contiguous() for t in (u, v, x)]
+                    self._close(cfn(*part), fn(*part), tol)
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+            self.assertIn("x0 + 1376*", codes[0])
+            return [r.status for r in fusion.shadow_log[start:] if "op0" in r.nodes]
+
+        self.assertEqual(run(False), ["tree_fused"])
+        with mock.patch.object(structure, "_same_walk", lambda *a: []):
+            self.assertEqual(run(False), [])
+        with mock.patch.object(GraphLowering, "codegen", codegen):
+            run(True, tree=False)
+            self.assertEqual(run(True), ["tree_fused"])
+        self.assertEqual(captured[0], captured[1])
+
     def test_grid_reduced_keeps_x_dynamic_rows(self):
         # symbolic rows through one compiled graph at every listed config and
         # a block the list does not name: fewer rows than XBLOCK and a prime
@@ -17935,6 +17984,39 @@ split node var op1.d1 -> (l1[469], l0[64])
             m0, m1 = k2.members[0], k2.members[1]
             self.assertNotEqual(m0.parallel, m1.parallel)
             self.assertNotEqual(m0.reduced, m1.reduced)
+
+    def test_same_walk_links_padded_term(self):
+        # a stat buffer with a padded stride (1370 rows under a stride of
+        # 1376): d1 covers no whole sub-dim of s, but its writer and its reader
+        # spell the index the same way over equal ranges and the index is
+        # one-to-one, so the two d1 walk together. Control: the same expression
+        # at a stride of 1000 is not one-to-one (points (0, 1000) and (1, 0)
+        # share an address): the vars stay apart and the pair is refused. A
+        # symbolic extent not known to fit under the stride stays apart too,
+        # one that is known to fit links, and no guard is added
+        def pair(stride, rows=1370):
+            s, x = stride * d0 + d1, 16 * (rows * d0 + d1) + d2
+            pw, rd = [(d0, 8), (d1, rows)], [(d2, 16)]
+            op0 = _node("op0", pw, rd, [("x", x)], [("s", s)], "amax")
+            op1 = _node("op1", [(d1, rows)], [(d0, 8)], [("s", s)], [("o", d1)], "sum")
+            return Kernel([op0, op1])
+
+        def atoms(k):
+            return [k.by_name[n].split_atom[(d1, sympy.S.One)] for n in ("op0", "op1")]
+
+        k = pair(1376)
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual(*atoms(k))
+        with mock.patch.object(structure, "_same_walk", lambda *a: []):
+            self.assertNotEqual(*atoms(pair(1376)))
+        k = pair(1000)
+        self.assertIn("write strides not provably disjoint", k.error or "")
+        self.assertNotEqual(*atoms(k))
+        g, s = self._symbolic_graph()
+        with V.set_graph_handler(g):
+            self.assertNotEqual(*atoms(pair(1376, s)))
+            self.assertEqual(*atoms(pair(s + 6, s)))
+        self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_symbolic_offset_read_map(self):
         # a consumer reading a producer's columns [s, 2s) of a (64, 4s) buffer:
