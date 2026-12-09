@@ -6286,15 +6286,18 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
     plan.interp_sides = list(node.plan.interp_sides)
     plan.forced_finalize = node.plan.forced_finalize
     if _texts_mode(snodes) != "off":
-        # one slot: the walked form, the flipped reduction form, then the forms
+        # one slot: the walked form, the flipped reduction form, the walk
+        # outside the member's other loops (in the tree's order a level a
+        # reduction is carried across stays a padded tile), then the forms
         # that passed the decision behind the taken one (ST_RUNNER_UP_TEXT);
         # the first the contract accepts
         walk, said = _walk_form(plan), []
-        forms: list[dict[str, Any]] = [{"flip_form": True}]
+        forms: list[tuple[str, dict[str, Any]]] = [("", {"flip_form": True})]
         if walk is not None:
-            forms.insert(0, {"atom_loop": walk})
-        heads = ["walked: " if "atom_loop" in f else "" for f in forms]
-        slot = [(h, args, {**kwargs, **f}) for h, f in zip(heads, forms)]
+            forms.insert(0, ("walked: ", {"atom_loop": walk}))
+            outside = {"atom_loop": walk._replace(order="outer")}
+            forms.append(("walked outside: ", outside))
+        slot = [(h, args, {**kwargs, **f}) for h, f in forms]
         slot += [("runner-up: ", *replan_of(of)) for of in node.plan.runners_up]
         if os.environ.get("ST_RUNNER_UP_TEXT") == "first":  # PROBE ONLY
             slot = slot[len(forms) :] + slot[: len(forms)]

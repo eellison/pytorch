@@ -7015,6 +7015,54 @@ class TestScheduleTreeFusion(TestCase):
             past = texts({"ST_WALK_TEXT": "48"}, "on", n)
             self.assertEqual(launch.staged(alone[0]) in past[1:], walkable, n)
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_tile_inside_a_reduced_level_offers_the_walk_outside(self):
+        # 12 heads reduce 64 columns of a stored mask (test_atom_loop_order).
+        # In the tree's order the 12 sits inside the reduced level: the walked
+        # form has no level to walk and the looped form cannot carry the
+        # reduce across it. The walk outside the reduce's own loops is then
+        # the node's second text and the first call times the two, under
+        # "check" on clones too. Control: ST_WALK_TEXT=0 (no walk) leaves the
+        # node one text
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x, t):
+            m = t.sin()
+            s = (x * m[:, None, :]).sum(-1)
+            return m, x * s[..., None]
+
+        x = torch.randn(4096, 12, 64, device=GPU_TYPE)
+        t = torch.randn(4096, 64, device=GPU_TYPE)
+        made, init = [], launch.TextChoice.__init__
+
+        def spy(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            made.append(self)
+
+        def said(env):
+            torch._dynamo.reset()
+            del made[:]
+            with (
+                mock.patch.dict(os.environ, env),
+                inductor_config.patch({"triton.schedule_tree_multi_text": "check"}),
+                mock.patch.object(launch.TextChoice, "__init__", spy),
+                mock.patch.object(fusion, "record_disposition") as record,
+            ):
+                self._check(fn, (x, t), 1, 1)
+            calls = [c.args for c in record.call_args_list]
+            (why,) = [args[2] for args in calls if args[0] == "texts"]
+            return why.split("; ")
+
+        tree, flip, outside = said({})
+        self.assertRegex(tree, r"^walked: .*no padded tile level it can walk")
+        self.assertRegex(flip, r"^one text: .*reduces l\d+ across the nested loop")
+        self.assertRegex(outside, r"^walked outside: \w+ 12 by 4: second text$")
+        (choice,) = made
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+        (flip,) = said({"ST_WALK_TEXT": "0"})
+        self.assertRegex(flip, r"^one text: .*reduces l\d+ across the nested loop")
+        self.assertEqual(made, [])
+
     @parametrize("listed", [True, False])
     def test_multi_text_unset_follows_the_device(self, listed):
         # the entry unset: a second text on a fusion.TEXT_DEVICES device alone
