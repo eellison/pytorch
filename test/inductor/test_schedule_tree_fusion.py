@@ -6476,6 +6476,44 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
                 self.assertIn(f"tl.where({pred}, ", k)
 
+    def test_split_wrap_under_mask(self):
+        # sums over (n, hw) of [s, 80, 196] at a symbolic s, y and z stored
+        # [s, 196, 80]: Inductor's ceil split reads their flat reduced index
+        # through ModularIndexing(flat, 1, 196*s) under its own `flat <
+        # 196*s` mask, where the wrap is the identity, so the read has terms;
+        # with the member's bounds dropped (control) the same read does not
+        # parse. One compiled graph at batches the split does not divide,
+        # with the guard set of the tree-off compile (_no_guards plants a
+        # guard in the gate as control)
+        def fn(x, y, z):
+            a = x + y.permute(0, 2, 1)
+            return a.sum((0, 2)), (a * (z.permute(0, 2, 1) - 1.0)).sum((0, 2))
+
+        real, parsed = Member.from_scheduler_node, []
+
+        def record(snode, *a, **kw):
+            m = real(snode, *a, **kw)
+            wraps = [
+                k
+                for k, b in m.read_bounds.items()
+                if any(k[1].has(ModularIndexing(e, 1, n)) for e, n in b)
+            ]
+            for bounds in (m.read_bounds, {}):
+                m.read_bounds = bounds
+                m.link(OrderedSet(b for b, _ in m._reads))
+                reads = {(r.buf, r.index): bool(r.terms) for r in m.accesses}
+                parsed.append([reads.get(k, False) for k in wraps])
+            return real(snode, *a, **kw)
+
+        x = torch.randn(512, 80, 196, device=GPU_TYPE)
+        y, z = (torch.randn(512, 196, 80, device=GPU_TYPE) for _ in range(2))
+        gate, on = (peel, "bounds"), {"triton.schedule_tree_mode": "take_all"}
+        with mock.patch.object(Member, "from_scheduler_node", record):
+            self._no_guards(fn, (x, y, z), gate, on, sizes=(511, 129, 7, 3))
+        bounded, control = (list(itertools.chain(*parsed[i::2])) for i in (0, 1))
+        self.assertTrue(bounded and all(bounded), parsed)
+        self.assertEqual(control, [False] * len(bounded))
+
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
         def fn(x):
@@ -17318,6 +17356,27 @@ split node var op1.d1 -> (l1[469], l0[64])
             wrapped = ModularIndexing(d0 * chunk + d2, 1, 1225 * s)
             with self.assertRaisesRegex(NotImplementedError, "non-separable"):
                 terms(wrapped, [d0, d2], {d0: 10, d2: chunk}, cmp)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_wrap_under_read_bound(self):
+        # the ceil-chunked split's wrapped read (terms() alone declines it,
+        # test_symbolic_radix_terms) in a member whose mask keeps it to
+        # flat < 1225*s: the wrap reads as flat, the index stays as written;
+        # a bound on another expression leaves the read without terms
+        g, s = self._symbolic_graph()
+        chunk = FloorDiv(1225 * s + 9, 10)
+        flat = d0 * chunk + d2
+        index = 384 * ModularIndexing(flat, 1, 1225 * s) + d1
+        cases = [(flat, {d0: 384 * chunk, d1: 1, d2: 384}), (flat + 1, {})]
+        with V.set_graph_handler(g):
+            ranges = {d0: 10, d1: 384, d2: chunk}
+            m = Member("op0", ranges, 2, [("x", index)], [], "sum")
+            for e, strides in cases:
+                m.read_bounds = {("x", index): [(e, 1225 * s)]}
+                m.link(OrderedSet(["x"]))
+                (acc,) = m.accesses
+                self.assertEqual({t.var: t.stride for t in acc.terms}, strides)
+                self.assertEqual(acc.index, index)
         self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_symbolic_mod_with_divisor_terms(self):

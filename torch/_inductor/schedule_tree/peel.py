@@ -247,6 +247,29 @@ def guards(
     return out
 
 
+def bounds(
+    body: LoopBody,
+) -> dict[tuple[str | None, str], list[tuple[sympy.Expr, sympy.Expr]]]:
+    """Per load (buffer, index name), the (e, n) of the index comparisons
+    `e < n` that are a masked predicate of every chain the load sits under:
+    the load runs only where e < n (Inductor's split loader masks its ragged
+    tail so). int64 compares only: a narrower one is not shown to hold e."""
+    out: dict[tuple[str | None, str], list[tuple[sympy.Expr, sympy.Expr]]] = {}
+    for _, key, preds in _loads(body):
+        found = []
+        for p in preds:
+            sides = p.args[1:3] if getattr(p, "target", None) == "lt" else ()
+            if len(sides) == 2 and all(
+                getattr(a, "target", None) == "index_expr" and a.args[2] == torch.int64
+                for a in sides
+            ):
+                e, n = (_index_of(a.args[1], body) for a in sides)
+                if e is not None and n is not None:
+                    found.append((e, n))
+        out[key] = [b for b in out.get(key, found) if b in found]
+    return {key: found for key, found in out.items() if found}
+
+
 def scan(
     body: LoopBody, var: sympy.Symbol, n: int, wide: bool = False
 ) -> Partition | None:

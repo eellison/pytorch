@@ -882,6 +882,12 @@ class Member:
         self.read_guards: dict[
             tuple[str, sympy.Expr], dict[sympy.Symbol, tuple[int, int]]
         ] = {}
+        # (buffer, index) of a read -> the (e, n) with 0 <= e < n wherever the
+        # body's masks let the read run (peel.bounds): under them a wrap
+        # ModularIndexing(e, 1, n) in the index is the identity
+        self.read_bounds: dict[
+            tuple[str, sympy.Expr], list[tuple[sympy.Expr, sympy.Expr]]
+        ] = {}
         # written buffer -> the graph buffer whose storage it overwrites
         # (Inductor's mutation_real_name); its old value is read under the
         # real name, its new value under the written name
@@ -954,7 +960,10 @@ class Member:
                     lo, hi = spec.pieces[piece]
                     box = {**self.ranges, v: sympy.Integer(hi - lo)}
         ranges = self.ranges if box is None else box
-        ts, c = terms(index, self.vars, ranges, self.cmp)
+        read = index
+        for e, n in () if is_w else self.read_bounds.get((buf, index), ()):
+            read = read.xreplace({ModularIndexing(e, 1, n): e})
+        ts, c = terms(read, self.vars, ranges, self.cmp)
         wide = [
             t
             for t in ts
@@ -1170,6 +1179,10 @@ class Member:
         from . import peel  # peel imports this module
 
         scanned = {} if partition else peel.guards(body)
+        bounded = {} if partition else peel.bounds(body)
+        read_bounds: dict[
+            tuple[str, sympy.Expr], list[tuple[sympy.Expr, sympy.Expr]]
+        ] = {}
         # a read spelled under several index names is narrowed on a var only
         # when every spelling is (the hull of their intervals)
         read_guards: dict[tuple[str, sympy.Expr], dict[sympy.Symbol, tuple[int, int]]]
@@ -1182,6 +1195,10 @@ class Member:
                 if mtype == MemoryUsageType.LOAD:
                     name = renames.get(entry.buffer_name, entry.buffer_name)
                     g = scanned.get(key, {})
+                    b = bounded.get(key, [])
+                    read_bounds[(name, index)] = [
+                        x for x in read_bounds.get((name, index), b) if x in b
+                    ]
                     old = read_guards.get((name, index))
                     if old is None:
                         read_guards[(name, index)] = dict(g)
@@ -1276,6 +1293,10 @@ class Member:
         )
         m.renamed_reads = renames
         m.read_guards = {k: g for k, g in read_guards.items() if g}
+        for k, b in read_bounds.items():
+            b = [(e, n) for e, n in b if m.cmp.leq(0, e)]
+            if b:
+                m.read_bounds[k] = b
         m.bad = m.bad or bad
         if any(spec.wide for spec in partition.values()):
             if m.mutates or m.alias_of or m.read_alias:
