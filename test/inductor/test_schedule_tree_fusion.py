@@ -554,7 +554,7 @@ class TestScheduleTreeFusion(TestCase):
     def _no_guards(self, fn, args, gate, on=None, sizes=(7, 3, 2, 3989), tol=None):
         """Dim 0 of every arg with args[0]'s row count is symbolic. With `on`
         patched in, `gate` (module, function name) is called, one compiled
-        graph serves `sizes` and the guard set is the tree-off compile's.
+        graph serves `sizes` and the guard set is within the tree-off compile's.
         Control: an evaluate_expr planted in `gate` shows in the guard set.
         Returns the codes of the compile with `on` and what `gate` returned."""
         rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
@@ -601,7 +601,9 @@ class TestScheduleTreeFusion(TestCase):
             with mock.patch.object(mod, name, counted):
                 codes = run(on, sizes)
             self.assertTrue(calls)
-            self.assertEqual(captured[0], captured[1])
+            # not equality: the index-width bound of an Inductor kernel that
+            # is not emitted is not installed
+            self.assertLessEqual(set(captured[1]), set(captured[0]))
             with mock.patch.object(mod, name, guarded):
                 run(on)
             self.assertNotEqual(captured[1], captured[2])
@@ -8422,6 +8424,90 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn(0, scores)
         self.assertEqual(len(kernel_names(codes)), 1)
 
+    def test_planning_reads_the_index_width_without_a_guard(self):
+        # a candidate's index width is read at the hints and no try_fuse call
+        # grows the guard set, taken or declined; only an emission asks
+        # Inductor, whose size checks guard. Controls: Inductor's guarded read
+        # at planning (the same answer) grows it inside try_fuse; an emission
+        # read like a candidate leaves the kernel's sizes unguarded
+        def fn(x):
+            B, M, N = x.shape
+            rows = x.reshape(B, M, N // 32, 32).abs().amax(-1)
+            return rows, x.transpose(1, 2).reshape(B, N, M // 32, 32).abs().amax(-1)
+
+        from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+
+        x = torch.randn(64, 256, 256, device=GPU_TYPE)
+        Planning = realization.PlanningFeatures
+        planned = Planning.select_index_dtype
+        stock = SIMDKernelFeatures.select_index_dtype
+        fuse, orig = fusion.try_fuse, GraphLowering.codegen
+        depth, grown, reads, widths = [0], [], [], []
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            guards = [str(g.expr) for g in self_.sizevars.shape_env.guards]
+            widths.append(sorted(g for g in guards if "2147483647" in g))
+            return res
+
+        def try_fuse(*a, **kw):
+            guards = V.graph.sizevars.shape_env.guards
+            n, depth[0] = len(guards), depth[0] + 1
+            try:
+                return fuse(*a, **kw)
+            finally:
+                depth[0] -= 1
+                grown.append(len(guards) - n)
+
+        def planned_read(features):
+            reads.append(("planned", depth[0] > 0))
+            return planned(features)
+
+        def stock_read(features):
+            reads.append(("stock", depth[0] > 0))
+            return stock(features)
+
+        def guarded(features):
+            dtype = stock(features)
+            self.assertEqual(planned(features), dtype)
+            return dtype
+
+        def run(planning, emission, patch, sizes=()):
+            full = x.clone()
+            torch._dynamo.mark_dynamic(full, 0)
+            torch._dynamo.reset()
+            grown.clear()
+            with (
+                inductor_config.patch(patch),
+                mock.patch.object(GraphLowering, "codegen", codegen),
+                mock.patch.object(fusion, "try_fuse", try_fuse),
+                mock.patch.object(Planning, "select_index_dtype", planning),
+                mock.patch.object(SIMDKernelFeatures, "select_index_dtype", emission),
+            ):
+                cfn = torch.compile(fn, fullgraph=True)
+                self.assertEqual(cfn(full), fn(x))
+                graphs = counters["stats"]["unique_graphs"]
+                for n in sizes:
+                    self.assertEqual(cfn(x[:n].contiguous()), fn(x[:n]))
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+            return list(grown), widths[-1]
+
+        grown_plan, _ = run(planned_read, stock_read, {}, sizes=(7, 3, 2, 48))
+        self.assertIn(("planned", True), reads)
+        self.assertNotIn(("stock", True), reads)
+        self.assertTrue(grown_plan)
+        self.assertEqual(set(grown_plan), {0})
+        grown_stock, _ = run(guarded, stock_read, {})
+        self.assertGreater(sum(grown_stock), 0)
+
+        reads.clear()
+        take_all = {"triton.schedule_tree_mode": "take_all"}
+        _, emitted = run(planned_read, stock_read, take_all, sizes=(7, 3, 2, 48))
+        self.assertIn(("stock", False), reads)
+        self.assertTrue(emitted)
+        _, unguarded = run(planned_read, planned, take_all)
+        self.assertLess(len(unguarded), len(emitted))
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sink_backward_unaligned_lane_segments_row_kernel(self):
         # GPT-OSS attention-sink softmax backward (the weird catalog's
@@ -12452,9 +12538,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn(".sum(dim=0)", "\n".join(codes))
 
     def test_fusion_decision_adds_no_shape_guards(self):
-        # the terms read hints: a dynamic-rows T6 has the same guard set
-        # with the post-pass as without. Control: an evaluate_expr planted in
-        # the traffic term adds one.
+        # the terms read hints: a dynamic-rows T6 has no guard with the
+        # post-pass that it does not have without (a subset: Inductor's size
+        # guard of a kernel the take replaces goes with that kernel).
+        # Control: an evaluate_expr planted in the traffic term adds one.
         from torch._inductor.graph import GraphLowering
 
         captured = []
@@ -12475,7 +12562,7 @@ class TestScheduleTreeFusion(TestCase):
         with unittest.mock.patch.object(GraphLowering, "codegen", codegen):
             run(patch={"triton.schedule_tree_fusion": False})
             run()
-            self.assertEqual(captured[0], captured[1])
+            self.assertEqual(set(captured[1]) - set(captured[0]), set())
             real = cost.base_bytes
 
             def guarded(kernels, dev):
@@ -21954,7 +22041,7 @@ class TestScheduleTreeFallback(TestCase):
             out = compile_graph(*args, **kwargs)
             env = torch._guards.TracingContext.get().fake_mode.shape_env
             state = {
-                "guards": [f"{g.expr} {g.sloc}" for g in env.guards],
+                "guards": {str(g.expr): str(g.sloc) for g in env.guards},
                 "replacements": {str(k): str(v) for k, v in env.replacements.items()},
                 "ranges": {str(k): str(v) for k, v in env.var_to_range.items()},
                 "deferred": {
@@ -22084,20 +22171,24 @@ class TestScheduleTreeFallback(TestCase):
         self.assertGreater(off.inductor["async_compile_cache_miss"], 0)
         # (a) the ShapeEnv: equal replacements, ranges and deferred asserts.
         # A guard is not taken back: the guards are the planner-off compile's
-        # plus index-width bounds of kernels the failed attempt lowered, so
-        # the code is valid on no size the planner-off compile's is not
+        # plus index-width bounds of kernels the failed attempt emitted, so
+        # the code is valid on no size the planner-off compile's is not.
+        # Compared by expression: a bound the failed attempt's kernel asked
+        # first keeps that kernel's asking line
         env, off_env = fell.shape_envs[-1], off.shape_envs[-1]
         for part in ("replacements", "ranges", "deferred"):
             self.assertEqual(env[part], off_env[part], part)
         self.assertTrue(off_env["guards"])
         self.assertEqual([g for g in off_env["guards"] if g not in env["guards"]], [])
         added = [g for g in env["guards"] if g not in off_env["guards"]]
-        self.assertGreater(len(added), 0)
         for guard in added:
-            self.assertRegex(guard, r" <= 2147483647 .*in can_use_32bit_indexing\)$")
+            self.assertRegex(guard, r" <= 2147483647$")
+            self.assertRegex(env["guards"][guard], r"in can_use_32bit_indexing\)$")
         # the same in Dynamo's guards
-        self.assertEqual([l for l in off.guards if l not in fell.guards], [])
-        dynamo_added = [l for l in fell.guards if l not in off.guards]
+        off_bare = [l.split("  # ")[0] for l in off.guards]
+        fell_bare = [l.split("  # ")[0] for l in fell.guards]
+        self.assertEqual([l for l in off_bare if l not in fell_bare], [])
+        dynamo_added = [l for l in fell.guards if l.split("  # ")[0] not in off_bare]
         self.assertEqual(len(dynamo_added), len(added), dynamo_added)
         for guard in dynamo_added:
             self.assertRegex(guard, r" <= 2147483647 .*in can_use_32bit_indexing\)")

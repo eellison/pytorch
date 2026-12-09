@@ -74,6 +74,7 @@ def _stock_loads(scheduler: Scheduler, group: Any) -> Loads | None:
     attempt) and kept for the scheduler's life."""
     from ..scheduler import FusedSchedulerNode
     from .fusion import _loops_merged, _triton_backend
+    from .realization import PlanningFeatures
 
     cache = _loads.setdefault(scheduler, {})
     hit = cache.get(id(group))
@@ -88,6 +89,11 @@ def _stock_loads(scheduler: Scheduler, group: Any) -> Loads | None:
         seen: Loads = OrderedSet()
 
         class Recording(backend.kernel_type):  # type: ignore[name-defined, misc]
+            def __init__(self, tiling: Any, features: Any, **kwargs: Any) -> None:
+                f = (features.node_schedule, features.numel, features.reduction_numel)
+                planned = PlanningFeatures(*f, features.coalesce_analysis)
+                super().__init__(tiling, features=planned, **kwargs)
+
             def load(self, name: str, index: Any) -> Any:
                 seen.add((self.current_node.get_name(), name))
                 return super().load(name, index)

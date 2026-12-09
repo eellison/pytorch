@@ -1029,6 +1029,9 @@ class _RealizedCase(TestCase):
         features.return_value.select_index_dtype.return_value = torch.int64
         self.features = features
         self.stack.enter_context(
+            mock.patch.object(realization, "PlanningFeatures", features)
+        )
+        self.stack.enter_context(
             mock.patch.object(
                 cost,
                 "device_constants",

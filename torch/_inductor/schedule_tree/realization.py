@@ -31,7 +31,7 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Max
 
-from .. import config
+from .. import config, ir
 from ..codegen.simd import CantSplit, mix_order_split_size
 from ..codegen.simd_kernel_features import (
     DisableReduction,
@@ -41,7 +41,7 @@ from ..codegen.simd_kernel_features import (
 from ..runtime.hints import DeviceProperties, get_warp_size, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import next_power_of_2
 from ..tiling_utils import analyze_memory_coalescing_for_nodes, analyze_normalized
-from ..utils import prefix_is_reduction, sympy_product
+from ..utils import expr_fits_within_32bit, prefix_is_reduction, sympy_product
 from ..virtualized import V
 from .configs import (
     candidates,
@@ -537,6 +537,34 @@ def _no_tile(sizes: dict[str, sympy.Expr], nests: list[Any]) -> str | None:
     return None
 
 
+class PlanningFeatures(SIMDKernelFeatures):
+    """The features of a kernel planning builds to read and does not emit (a
+    candidate's realization and its Adapter, precision._stock_loads'
+    Inductor kernel). Inductor's select_index_dtype appends guards from its
+    size checks; this one reads the same sizes (statically known, else the
+    hint) and appends none, so a declined candidate leaves the guard set as
+    it found it and a taken kernel's guards come from its emission, whose
+    features are Inductor's (`emit`). Not Inductor's read under
+    ShapeEnv.suppress_guards: guard_or_defer_runtime_assert is cached
+    without that state, and the emission's check would be answered from the
+    suppressed read, unguarded."""
+
+    def select_index_dtype(self) -> torch.dtype:
+        names: OrderedSet[str] = OrderedSet()
+        for node in self.indexing_scheduler_nodes():
+            names.update(node.get_buffer_names())
+            names.update(node.used_buffer_names())
+        sizes = [self.numel * self.reduction_numel]
+        for buf in map(V.graph.get_buffer, names):
+            mutated = isinstance(buf, ir.MutationOutput) and not buf.has_tensor_output()
+            outs = buf.get_mutation_buffers() if mutated else [buf]
+            layouts = [b.get_layout() for b in outs if b.has_tensor_output()]
+            sizes += [layout.storage_size() for layout in layouts]
+        fits = config.assume_32bit_indexing or all(map(expr_fits_within_32bit, sizes))
+        overflows = not fits or self.any_index_expr_overflows_int32()
+        return torch.int64 if overflows else torch.int32
+
+
 def realize_inductor(
     kernel: Kernel,
     snodes: list[Any],
@@ -547,6 +575,7 @@ def realize_inductor(
     retile: bool = False,
     generalized: bool = False,
     reemit: bool = False,
+    emit: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """Inductor's realization of an Inductor-shaped kernel, or the split seed
     that refines an atom a tiling boundary falls inside, or (None, reason)
@@ -556,21 +585,19 @@ def realize_inductor(
     (cooperative, per-step carry, a fixed config, ...), takes Inductor's
     rules per loop path (`_realize_generalized`)."""
     if kernel.side_pieces:
-        return _realize_generalized(kernel, snodes, chunked_only, generalized)
+        return _realize_generalized(kernel, snodes, chunked_only, generalized, emit)
     shape, _ = _inductor_shape(kernel)
     if shape is None or kernel.pieces or generalized:
         # a partitioned kernel's extents are the pieces', not the nodes' features
         # the single-node path's generalized candidate (a digit split's lane
         # group) votes its lane over the inputs too; a tree-shaped fused
         # kernel keeps the linked vote
-        return _realize_generalized(
-            kernel, snodes, chunked_only, lane_inputs=generalized
-        )
+        return _realize_generalized(kernel, snodes, chunked_only, generalized, emit)
     res, why = _realize_inductor_shaped(
-        kernel, shape, snodes, backend, chunked_only, combo_mask, retile, reemit
+        kernel, shape, snodes, backend, chunked_only, combo_mask, retile, reemit, emit
     )
     if res is None and not inductor_only:
-        return _realize_generalized(kernel, snodes, chunked_only)
+        return _realize_generalized(kernel, snodes, chunked_only, emit=emit)
     return res, why
 
 
@@ -595,6 +622,7 @@ def _realize_inductor_shaped(
     combo_mask: bool | None = None,
     retile: bool = False,
     reemit: bool = False,
+    emit: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """`combo_mask`: a ComboKernel sub-kernel, with the optimize_mask Inductor
     gives it (ComboKernel.create_triton_kernel's kwargs); None otherwise.
@@ -683,7 +711,8 @@ def _realize_inductor_shaped(
             if alt is not None:
                 tiling, scores = backend.create_tiling(*alt), None
                 kernel.moves.append(f"retile:y{alt[0][0]}x{alt[0][1]}")
-    features = SIMDKernelFeatures(node_schedule, numel, rnumel, coalesce)
+    features_type = SIMDKernelFeatures if emit else PlanningFeatures
+    features = features_type(node_schedule, numel, rnumel, coalesce)
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
     kernel_type.apply_feature_required_overrides(features, kwargs)
@@ -1004,6 +1033,7 @@ def _realize_chunked(
     k: str,
     cols: list[Member],
     reemit: bool = False,
+    emit: bool = False,
 ) -> tuple[Realization | None, str]:
     """The planner's mix-order kernel (simd.py _codegen_mix_order_reduction):
     one persistent kernel on (x = flat rows, r0_ = columns) whose programs
@@ -1039,7 +1069,7 @@ def _realize_chunked(
         return None, "chunked grid: strict reduction"
     numel, rnumel = nrow, ncol
     nodes = [m.snode for m in kernel.members]
-    features = SIMDKernelFeatures(nodes, numel, rnumel)
+    features = (SIMDKernelFeatures if emit else PlanningFeatures)(nodes, numel, rnumel)
     # the planner's features: a column partial is a pointwise node there
     # (partial_accumulate), so it is not a reduction node for the hint
     col_snodes = [m.snode for m in cols]
@@ -1112,6 +1142,7 @@ def _realize_generalized(
     snodes: list[Any],
     chunked_only: bool = False,
     lane_inputs: bool = False,
+    emit: bool = False,
 ) -> tuple[Realization | Split | None, str]:
     """A chunked kernel (CHUNKED_ROWS.md) takes the chunked-grid plan or
     declines, never the per-level rules (which would read its grid-reduced
@@ -1128,10 +1159,10 @@ def _realize_generalized(
                 None,
                 f"chunked rows: not the mix-order shape (atoms {atoms}, grid {kernel.grid}, rows {list(kernel.chunked[0])})",
             )
-        return _realize_chunked(kernel, snodes, *shape, reemit=chunked_only)
+        return _realize_chunked(kernel, snodes, *shape, chunked_only, emit)
     if chunked_only:
         return None, "chunked grid: not a chunked kernel"
-    return _realize_generalized_levels(kernel, snodes, lane_inputs)
+    return _realize_generalized_levels(kernel, snodes, lane_inputs, emit)
 
 
 def _level_key(a: str, members: list[Member], extent: sympy.Expr) -> tuple[Any, ...]:
@@ -1339,7 +1370,7 @@ def _placement_paths(kernel: Kernel) -> list[tuple[Member, list[str]]]:
 
 
 def _realize_generalized_levels(
-    kernel: Kernel, snodes: list[Any], lane_inputs: bool = False
+    kernel: Kernel, snodes: list[Any], lane_inputs: bool = False, emit: bool = False
 ) -> tuple[Realization | Split | None, str]:
     """A kernel Inductor has no node schedule for (sibling loops, a
     grid-reduced level, a member reducing part of a loop path, no grid
@@ -1737,7 +1768,7 @@ def _realize_generalized_levels(
     # a chunked dim's own entry first (a var spanning the rows is `x0 = xindex`)
     indices = {p: Index(p, dims[p]) for p in pinned}
     indices.update(_entry_order(dims, slots))
-    features = SIMDKernelFeatures(nodes, numel, runion)
+    features = (SIMDKernelFeatures if emit else PlanningFeatures)(nodes, numel, runion)
     kwargs: dict[str, Any] = {
         "features": features,
         "tiling_scores": scores,
@@ -2195,6 +2226,7 @@ def split_chunk(rows: int, device: torch.device, min_programs: int = 1) -> int:
 __all__ = [
     "InductorPlan",
     "LaneInfo",
+    "PlanningFeatures",
     "Realization",
     "access_bytes",
     "access_row_aligned",

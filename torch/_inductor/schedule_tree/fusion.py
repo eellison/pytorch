@@ -80,6 +80,7 @@ from .realization import (
     access_bytes,
     collapsed,
     inductor_shape_reason,
+    PlanningFeatures,
     Realization,
     realize_inductor,
     split_chunk,
@@ -1264,6 +1265,7 @@ def realize_candidate(
     atom_loop: AtomLoop | None = None,
     flip_form: bool = False,
     reemit: bool = False,
+    emit: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -1275,7 +1277,9 @@ def realize_candidate(
     generalized branch, so the node goes to Inductor's codegen; `chunked_only`
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
     declines. `retile`: a lone node may take the 2-D tiling its own accesses
-    pay for (retile.py); `generalized` skips the Inductor-shaped attempt."""
+    pay for (retile.py); `generalized` skips the Inductor-shaped attempt.
+    `emit` (plan_kernel's codegen): the index width is Inductor's guarded
+    read; a candidate's is read without a guard (PlanningFeatures)."""
     backend = _triton_backend(scheduler, snodes[0])
     partition = partition or {}
     # `window`: a fusion candidate's members take a window of loads as a
@@ -1338,6 +1342,7 @@ def realize_candidate(
                     retile,
                     generalized,
                     reemit,
+                    emit,
                 )
                 if not isinstance(res, dict):
                     real = res
@@ -1438,6 +1443,7 @@ def plan_kernel(
             atom_loop=atom_loop,
             flip_form=flip_form,
             reemit=reemit,
+            emit=codegen,
         )
         if realized is None:
             return None, why
@@ -1447,6 +1453,9 @@ def plan_kernel(
         realized.members,
         realized.backend,
     )
+    planned = isinstance(real.inductor.kernel_kwargs["features"], PlanningFeatures)
+    if codegen and planned:
+        raise AssertionError("an emitted kernel has planning features: no size guard")
     renames = dict(renames or {})
     for m in members:
         if m.write_bufs & OrderedSet(renames) and not m.grid_reduced:
