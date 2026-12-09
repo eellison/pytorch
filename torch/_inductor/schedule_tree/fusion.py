@@ -214,6 +214,10 @@ class ShadowRecord:
     rng: int = 0  # members drawing random numbers (ops.rand family)
     gathers: int = 0  # of which data-dependent (indirect) reads
     moves: list[str] = dataclasses.field(default_factory=list)  # Kernel.moves
+    # a kernel that recomputes: `points` and `chain` (Kernel.replay_reach,
+    # the P and Q of structure.REPLAY_POINTS and REPLAY_CHAIN) and `copies`,
+    # producer -> the copies of its body in the text (Program.replays)
+    recompute: dict[str, Any] = dataclasses.field(default_factory=dict)
     estimate: str = ""  # the fusion decision's decision text, when the post-pass chose
     # the cost model's inputs per autotune candidate of this kernel, in launch
     # order (config, the guards it fails, programs, allocated tile, warps,
@@ -712,6 +716,8 @@ def _shadow_tree_record(
             )
             if os.environ.get("ST_COST_DEBUG"):
                 traceback.print_exc()
+    (points, chain), copies = plan.kernel.replay_reach, dict(plan.emitter.p.replays)
+    reach = dict(points=points, chain=chain, copies=copies) if points or copies else {}
     return ShadowRecord(
         [s.get_name() for s in snodes],
         status,
@@ -743,6 +749,7 @@ def _shadow_tree_record(
         ),
         gathers=sum(a.indirect for m in plan.kernel.members for a in m.accesses),
         moves=list(plan.kernel.moves),
+        recompute=reach,
         estimate=plan.estimate,
         tails=dict(real.tails),
         dims=[

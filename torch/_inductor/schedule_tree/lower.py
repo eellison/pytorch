@@ -926,6 +926,7 @@ class _Recorder(DefaultHandler):
         if body is None:
             raise AssertionError(f"schedule_tree: {producer.name} has no body")
         self.recomputing += 1
+        lw.prog.replays[producer.name] = lw.prog.replays.get(producer.name, 0) + 1
         saved, self.leaf = self.leaf, producer
         # the producer's atoms take the read's coordinates while its body
         # runs: a read it makes of its own producer resolves at them

@@ -706,6 +706,15 @@ def splittable(rtype: str | None) -> bool:
     return rtype in FINALIZE_OPS and RTYPES[rtype].commutative
 
 
+# The recompute bound. P: a reader runs a producer's body again at no more
+# than REPLAY_POINTS coordinates. Q: a body runs at no more than REPLAY_CHAIN
+# coordinates through a chain of such readers (the points multiply along
+# it). Past either the buffer stays in memory. The number is Inductor's own
+# inline limit (config.realize_reads_threshold); structural, not a config.
+REPLAY_POINTS = 4
+REPLAY_CHAIN = 4
+
+
 # the index of a buffer read whole, without coordinates (ops.bucketize's
 # boundaries and sorter: the scheduler's StarDep reads): an opaque read that
 # no rule parses, places by or scores; a write of its storage in the kernel
@@ -2169,6 +2178,9 @@ class Kernel:
         self.alias_disjoint: dict[tuple[str, str], int] = {}
         # (consumer, buf) -> (producer, {read index: read map}); filled by _verify
         self.read_maps: dict[tuple[str, str], tuple[Member, dict[sympy.Expr, Any]]] = {}
+        # (P, Q) of the read maps, as REPLAY_POINTS and REPLAY_CHAIN count
+        # them; filled by _replay_bound
+        self.replay_reach: tuple[int, int] = (0, 1)
         for m in self.members:
             if m.bad:
                 self.error = self.error or f"{m.name}: {m.bad}"
@@ -2402,6 +2414,7 @@ class Kernel:
         self.grid = list(grid)
         self.root = []
         self.read_maps = {}
+        self.replay_reach = (0, 1)
         self.mutation_edges = {}
         self.scatter_proofs = {}
         self.alias_disjoint = {}
@@ -2636,10 +2649,42 @@ class Kernel:
                         return f"{c.name} reads {buf} at other coordinates: {why}"
                     self.moves.append(f"recompute:{c.name}.{buf}")
         return (
-            self._verify_aliases()
+            self._replay_bound()
+            or self._verify_aliases()
             or self._verify_scatters()
             or self._verify_mutations(pos)
         )
+
+    def _replay_bound(self) -> str | None:
+        """Why the replays the read maps ask for are over the recompute bound
+        (REPLAY_POINTS, REPLAY_CHAIN); sets `replay_reach`. A member replayed
+        at k coordinates replays the pointwise members it reads k times each,
+        at whatever coordinates it reads them, so the points multiply along a
+        chain of readers; a reduction is never replayed and ends the chain."""
+        from .legality import identity_map
+
+        readers: dict[str, list[tuple[str, int]]] = {}
+        for (c, _), (p, maps) in self.read_maps.items():
+            n = sum(not identity_map(rm) for rm in maps.values())
+            readers.setdefault(p.name, []).append((c, n))
+        runs: dict[str, int] = {}
+
+        def chain(name: str) -> int:
+            if name not in runs:
+                rs = () if self.by_name[name].is_reduction else readers.get(name, ())
+                runs[name] = max((max(n, 1) * chain(c) for c, n in rs), default=1)
+            return runs[name]
+
+        edges = [(n, c, p) for p, rs in readers.items() for c, n in rs]
+        n, c, p = max(edges, default=(0, "", ""))
+        q, at = max(((chain(name), name) for name in readers), default=(1, ""))
+        self.replay_reach = (n, q)
+        over = f"over the recompute bound (P {REPLAY_POINTS}, Q {REPLAY_CHAIN})"
+        if n > REPLAY_POINTS:
+            return f"{c} recomputes {p} at {n} points: {over}"
+        if q > REPLAY_CHAIN:
+            return f"{at} would run at {q} points along its chain of readers: {over}"
+        return None
 
     def _replay_refusal(self, p: Member) -> str | None:
         """Why a read of p's buffer at other coordinates than p stores at

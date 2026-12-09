@@ -14066,6 +14066,89 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(shifted), 2)
         self.assertNotIn(None, shifted)
 
+    @parametrize("windows", [True, False])
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_recompute_bound_chain_of_tiers(self, windows):
+        # a mean of squares spelled as three tiers of adds: terms folded in
+        # order, 4 slots, a 32-wide tree of halves. With the sum windows
+        # refused each tier reads the one before at 8, 8 and 2 coordinates
+        # and the replays multiply down the chain (128 runs of the square).
+        # Over the bound a tier's buffer stays in memory and its reader is
+        # another kernel; the 2-point read is inside it and is recomputed.
+        # All values are small integers, so eager is the reference bit for bit.
+        def fn(x):
+            t = x.pow(2).reshape(x.shape[0], x.shape[1] // 128, 32, 4)
+            a = torch.zeros(t.shape[0], 32, 4, dtype=t.dtype, device=t.device)
+            for k in range(t.shape[1]):
+                a = a + t[:, k]
+            v = ((a[..., 0] + a[..., 1]) + a[..., 2]) + a[..., 3]
+            w = v.shape[-1]
+            while w > 1:
+                v, w = v[..., : w // 2] + v[..., w // 2 :], w // 2
+            return v * (1.0 / x.shape[1])
+
+        real, bound = structure.window_reduction, Kernel._replay_bound
+        whys: list[str | None] = []
+
+        def no_sum_window(*args, **kwargs):
+            w = real(*args, **kwargs)
+            return w if windows or w is None or w[1] != "sum" else None
+
+        def watched(kernel):
+            whys.append(bound(kernel))
+            return whys[-1]
+
+        x = torch.randint(-8, 8, (2048, 768), device=GPU_TYPE).float()
+        refuse = mock.patch.object(structure, "window_reduction", no_sum_window)
+        with refuse, mock.patch.object(Kernel, "_replay_bound", watched):
+            fusion.shadow_log.clear()
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, fn(x), dict(rtol=0, atol=0))
+        reach = [(r.nodes, r.recompute) for r in fusion.shadow_log if r.recompute]
+        got = (sorted({w for w in whys if w}), reach, len(kernel_names(codes)))
+        if windows:
+            self.assertEqual(got, ([], [], 1))
+            return
+        over = "points: over the recompute bound (P 4, Q 4)"
+        declines = [f"op{i + 1} recomputes op{i} at 8 {over}" for i in (0, 1)]
+        took = (["op2", "op3"], dict(points=2, chain=2, copies={"op2": 2}))
+        self.assertEqual(got, (declines, [took], 3))
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_recompute_bound_nvfp4_pair_read_takes(self):
+        # torchao's NVFP4 block quantizer. The packed pair reads the 4-bit code
+        # at 2 columns, so the code's body and the rounded value's it reads
+        # are written twice: inside the bound, and the block is one kernel
+        def fn(x):
+            M, N = x.shape
+            b = x.float().view(M, N // 16, 16)
+            s = (b.abs().amax(-1, keepdim=True) / 6.0).to(torch.float8_e4m3fn)
+            v = (b / s.float().clamp(min=1e-12)).clamp(-6, 6)
+            a, r = v.abs(), torch.round
+            le2, lo = a <= 2, r(a * 2) / 2
+            a = torch.where(le2, lo, torch.where(a <= 4, r(a), r(a / 2) * 2))
+            lt2, lo, le4, mid = a < 2, a * 2, a <= 4, a + 2
+            code = torch.where(lt2, lo, torch.where(le4, mid, torch.full_like(a, 7)))
+            code = code.to(torch.uint8)
+            code = code | ((v < 0).to(torch.uint8) << 3)
+            code = code.view(M, N // 2, 2)
+            return code[..., 0] | (code[..., 1] << 4), s.view(M, N // 16)
+
+        x = torch.randn(512, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            off = torch.compile(fn)(x)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), x)
+        for o, e in zip(out, off):
+            self.assertEqual(o.view(torch.uint8), e.view(torch.uint8))
+        recs = [(r.status, r.moves, r.recompute) for r in fusion.shadow_log]
+        reach = dict(points=2, chain=2, copies={"op1": 2, "op2": 2})
+        self.assertEqual(recs, [("tree_fused", ["recompute:op3.buf2"], reach)])
+        self.assertEqual(len(kernel_names(codes)), 1)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @unittest.mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     def test_masked_read_interval_dynamic_rows(self):
@@ -16986,6 +17069,56 @@ class TestScheduleTreeLegality(TestCase):
         k = self._shifted_reader([row, op0, mutation])
         self.assertIsNone(k.error, k.error)
         self.assertIn("recompute:op1.y", k.moves)
+
+    def _replay_chain(self, points, readers, rtype=None):
+        # op1 reads op0's y at `points` shifted columns (0: where y is stored
+        # only) and op2 reads op1's z at `readers` shifted places
+        pw, at = [(d0, 204), (d1, 5304)], 5312 * d0 + d1
+        ys = [("y", at + 8 * i) for i in range(1, points + 1)] or [("y", at)]
+        members = [_node("op0", pw, [], [("x", 5304 * d0 + d1)], [("y", at)])]
+        if rtype:
+            members.append(_node("op1", pw[:1], [(d1, 5200)], ys, [("z", d0)], rtype))
+            zs, pw2 = [("z", d0 + i) for i in range(1, readers + 1)], [(d0, 200)]
+        else:
+            members.append(_node("op1", [(d0, 204), (d1, 5200)], [], ys, [("z", at)]))
+            zs = [("z", at + 8 * i) for i in range(1, readers + 1)]
+            pw2 = [(d0, 204), (d1, 5100)]
+        if readers:
+            write = sum(n * v for (v, _), n in zip(pw2, (5100, 1)[-len(pw2) :]))
+            members.append(_node("op2", pw2, [], zs, [("w", write)]))
+        return self._kernel(members)
+
+    @parametrize(
+        "points,readers,why",
+        [
+            (4, 0, None),
+            (5, 0, "op1 recomputes op0 at 5 points"),
+            (2, 2, None),
+            (0, 4, None),
+            (0, 5, "op2 recomputes op1 at 5 points"),
+            (2, 3, "op0 would run at 6 points along its chain of readers"),
+        ],
+        name_fn=lambda points, readers, why: f"{points}_then_{readers}",
+    )
+    def test_recompute_bound(self, points, readers, why):
+        # P: one reader runs a producer's body again at no more than 4 places;
+        # Q: a replayed reader replays what it reads, so the places multiply
+        # along a chain of readers, to no more than 4. Past either the kernel
+        # is declined (the buffer stays in memory)
+        k = self._replay_chain(points, readers)
+        if why:
+            self.assertEqual(k.error, f"{why}: over the recompute bound (P 4, Q 4)")
+        else:
+            self.assertIsNone(k.error, k.error)
+            reach = (max(points, readers), max(points, 1) * max(readers, 1))
+            self.assertEqual(k.replay_reach, reach)
+
+    def test_recompute_bound_chain_ends_at_a_reduction(self):
+        # a reduction is never replayed: what it reads runs at its own points
+        # only, however many places read its result
+        k = self._replay_chain(2, 3, rtype="sum")
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual(k.replay_reach, (3, 2))
 
     def test_shifted_read_of_a_store_with_a_mode(self):
         # no reader of a buffer stored with a mode is fused, at any coordinates

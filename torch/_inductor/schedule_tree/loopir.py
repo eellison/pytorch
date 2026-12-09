@@ -612,6 +612,9 @@ class Partial:  # split reduction: `ws` holds one slice per program along the sp
 
 @dataclasses.dataclass(eq=False)
 class Program:
+    """One kernel: its loops, params and body, and the facts about them the
+    emitter and the decision's record read."""
+
     name: str
     dims: list[Dim]
     params: list[Param] = dataclasses.field(default_factory=list)
@@ -645,6 +648,9 @@ class Program:
     # (Lowering.recompute_reloads) and those a replay loads again: the
     # emission offers none of them as the storage of a buffer the kernel writes
     recompute_reads: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    # producer -> the copies of its body the replays wrote (its own run is
+    # not one): a fact for the decision's record, no decision reads it
+    replays: dict[str, int] = dataclasses.field(default_factory=dict)
     _n: int = 0
 
     def tick(self) -> int:
