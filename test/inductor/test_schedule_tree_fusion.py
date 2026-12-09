@@ -6327,6 +6327,42 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(self._lanes_list(run([c])), [c])
         self._lanes_list(run(patch={"coordinate_descent_tuning": True}))
 
+    def test_split_overrun_bound(self):
+        # a split whose chunks do not divide the reduced size (symbolic rows:
+        # 2 x ceil(s / 2); static: 3 x 86 over 256 rows): the fused producer's
+        # lanes of the last chunk are past its buffers. Its loads and its
+        # store run under the split reducer's own predicate, once in the text
+        # (both ks32 builds). Symbolic: one compiled graph at even and odd
+        # rows with the guard set of the tree-off compile; control in
+        # _no_guards: a guard planted in the gate shows
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.schedule_tree import lower
+
+        def fn(x, w):
+            y = F.selu(x * w)
+            return y, y.sum(0)
+
+        def three(self, device, rnumel, numel, inner_reduction):
+            return 3 if rnumel == 256 else 1
+
+        x, w = (torch.randn(256, 512, device=GPU_TYPE) for _ in range(2))
+        gate = (lower.Lowering, "bound")
+        dynamic, _ = self._no_guards(fn, (x, w), gate, sizes=(255, 129, 7, 3, 2))
+        torch._dynamo.reset()
+        with mock.patch.object(InductorChoices, "reduction_split_factor", three):
+            out, static = run_and_get_code(torch.compile(fn), x, w)
+        self._close(out, fn(x, w), dict(rtol=1e-3, atol=1e-2))
+        for code in (dynamic[0], static[0]):
+            fused = [k for k in code.split("@triton.jit")[1:] if "out_ptr1" in k]
+            self.assertTrue(fused, code)
+            for k in fused:
+                (pred,) = re.findall(r"(tmp\d+) = tmp\d+ < tmp\d+\n", k)
+                (mask,) = re.findall(rf"(tmp\d+) = .* & {pred}\n", k)
+                loads = re.findall(r"tl\.load\(.*", k)
+                self.assertEqual([f", {mask}, " in ld for ld in loads], [True, True])
+                self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
+                self.assertIn(f"tl.where({pred}, ", k)
+
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
         def fn(x):

@@ -31,7 +31,12 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from .. import config, ir
 from ..dtype_propagation import DtypePropagationOpsHandler
 from ..ops_handler import DefaultHandler
-from ..utils import prefix_is_reduction, sympy_index_symbol_with_prefix, sympy_subs
+from ..utils import (
+    dtype_from_size,
+    prefix_is_reduction,
+    sympy_index_symbol_with_prefix,
+    sympy_subs,
+)
 from ..virtualized import V
 from .legality import identity_map
 from .loopir import (
@@ -148,6 +153,11 @@ class Leaf:
     syms: list[sympy.Symbol] = dataclasses.field(default_factory=list)
     subs: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(default_factory=dict)
     piece: Piece | None = dataclasses.field(default=None, repr=False)
+    # per var whose slots overrun its range, (value, limit) in the program's
+    # indices: the leaf's loads and stores run under value < limit
+    bounds: list[tuple[sympy.Expr, sympy.Expr]] = dataclasses.field(
+        default_factory=list
+    )
 
     @property
     def name(self) -> str:
@@ -247,6 +257,19 @@ class _Recorder(DefaultHandler):
         self.deferred: dict[str, tuple[sympy.Expr, Any, Any]] = {}
         self.flushing = False
         self.nested = 0  # inside _reduction: its own reductions are not pieces
+        # leaf.bounds as predicates, in every mask of the leaf (mask_for)
+        self.bound: list[Any] = []
+        self.bound_dims: OrderedSet[Dim] = OrderedSet()
+        for value, limit in leaf.bounds:
+            dtype = dtype_from_size(limit)
+            self.bound_dims |= OrderedSet(lw.prog.index_dims(value))
+            lhs = self._default("index_expr", (value, dtype), {})
+            # LoopBody records index_expr of an integer as a constant
+            if limit.is_number:
+                rhs = self._default("constant", (int(limit), dtype), {})
+            else:
+                rhs = self._default("index_expr", (limit, dtype), {})
+            self.bound.append(self._default("lt", (lhs, rhs), {}))
 
     @property
     def partitioned(self) -> bool:
@@ -579,7 +602,12 @@ class _Recorder(DefaultHandler):
         return m
 
     def mask_for(self, dims: list[Dim], *extra: Any) -> Any:
-        return self.conj([self.lw.dim_mask[d] for d in dims] + list(extra))
+        if self.bound:
+            # the predicate's own dims take their tails with it
+            mine = OrderedSet(dims) | self.bound_dims
+            dims = [d for d in self.lw.prog.dims if d in mine]
+        masks = [self.lw.dim_mask[d] for d in dims]
+        return self.conj(masks + list(extra) + self.bound)
 
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
@@ -2156,17 +2184,33 @@ class Lowering:
                 raise AssertionError(f"unexpected tree node {ch!r}")
 
     def bound(self, leaf: Leaf) -> None:
-        """A var whose slots overrun its range would need a bound in a dim's
-        mask; none arises (the split move's ragged chunk is the dim's own
-        tail since Dim 6, measured over the census), so one declines."""
+        """A var whose slots overrun its range (the ceil top of a split that
+        does not divide the size) has lanes past the range: a pointwise leaf
+        whose slots provably cover it runs its loads and stores under var < range
+        (Leaf.bounds). The slots are a mixed radix, so with the inner slots
+        whose product divides the range taken out of both sides the
+        predicate is the one Inductor's split reducer computes
+        (_multilayer_wrap_loader: block * chunk + i < numel) and the two CSE.
+        A leaf that reduces, a piece, or slots not proved to cover declines."""
         cmp = Cmp()
+        m = leaf.member
         for var, rng, ixs in leaf.vars:
             stride = sympy.Mul(*[ix.length for ix in ixs])
-            if not cmp.eq(stride, rng):
+            if cmp.eq(stride, rng):
+                continue
+            pointwise = m.n_iter == len(m.vars) and not m.partition
+            if not pointwise or leaf.piece is not None or not cmp.leq(rng, stride):
                 slots = [f"{ix.name}[{ix.length}]" for ix in ixs]
                 raise NotImplementedError(
                     f"{leaf.name}: {var}[{rng}] overruns its slots {slots}"
                 )
+            k, inner = len(ixs), sympy.S.One
+            while k and cmp.divides(inner * ixs[k - 1].length, rng):
+                k, inner = k - 1, inner * ixs[k - 1].length
+            value, radix = sympy.S.Zero, sympy.S.One
+            for ix in reversed(ixs[:k]):
+                value, radix = value + ix.sym * radix, radix * ix.length
+            leaf.bounds.append((value, cmp.div(rng, inner)))
 
     def _leaf(self, leaf: Leaf, region: Region, in_reduction: bool) -> None:
         n, body = leaf.member.n_iter, leaf.member.body
