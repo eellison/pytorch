@@ -11990,7 +11990,13 @@ class TestScheduleTreeFusion(TestCase):
         # plan, or its price is the dearer: a kernel per finalize
         finisher = [r for r in fusion.shadow_log if r.status == "tree_finisher"]
         self.assertEqual(len(finisher), 1, [r.why for r in fusion.shadow_log])
-        self.assertIn("the node form's finisher: saved ", finisher[0].estimate)
+        # its record carries both prices of the choice: one kernel, a kernel each
+        est = finisher[0].estimate
+        both = r"finisher: saved .* 1 finalize kernels\] vs a kernel per finalize: saved .* 2 finalize kernels\]$"
+        self.assertRegex(est, both)
+        prices = re.findall(r"saved (\S+) MB, added (\S+) MB", est)
+        one, each = (float(saved) - float(added) for saved, added in prices)
+        self.assertGreater(one, each)
         self.assertRegex(code, r"\.run\((buf\d+, ){4}768, 512, ")
         decide = cost.fusion_decision
 

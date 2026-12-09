@@ -139,8 +139,9 @@ class Plan:
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
     # the node form's finalizes where its price is lower with them as ONE
-    # kernel over the partials, and that price: the post pass plans the
-    # kernel after its pairs (`_plan_finisher`). None: a kernel per finalize
+    # kernel over the partials, and that price against the price with a kernel
+    # per finalize: the post pass plans the kernel after its pairs
+    # (`_plan_finisher`). None: a kernel per finalize
     finisher: tuple[list[SchedulerNode], str] | None = None
     # this plan is such a finisher: a kernel of the node form's take, recorded
     # "tree_finisher" (no fusion take of its own)
@@ -2532,7 +2533,8 @@ def _take_node_form(
                 one_kc = dataclasses.replace(kc, finalize_launches=1, member_shares=())
                 one = cost.fusion_decision(base, one_kc, dev)
                 if gate and len(pairs) > 1 and one.net > d.net:
-                    plan.finisher = ([f for _, f in pairs], one.text)  # type: ignore[misc]
+                    price = f"{one.text} vs a kernel per finalize: {d.text}"
+                    plan.finisher = ([f for _, f in pairs], price)  # type: ignore[misc]
                 return plan, "", undo
         else:
             why = d.text
