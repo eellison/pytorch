@@ -1301,6 +1301,25 @@ class TestScheduleTreeFusion(TestCase):
             torch.compile(fn, fullgraph=True)(x)
         self.assertEqual(fusion.scan_log, [])
 
+    @parametrize("pieces,why", [(2, "alias"), (4, "window")])
+    def test_scan_record_names_a_concat_read_by_its_base(self, pieces, why):
+        # a concat realized in place: the producers write pieces, the reader
+        # reads the base under its own name and a node without a kernel owns
+        # it. The scan by buffer name does not try those pairs; it says so
+        xs = [torch.randn(64, 256, 512, device=GPU_TYPE) for _ in range(pieces)]
+
+        def fn(*xs):
+            return torch.cat([x.sum(2) for x in xs], 1).amax(0)
+
+        fusion.scan_log.clear()
+        self.assertEqual(torch.compile(fn, fullgraph=True)(*xs), fn(*xs))
+        (scan,) = fusion.scan_log
+        said = [r.why for r in scan.skipped if r.stage == "scan"]
+        self.assertIn(why, said, scan.skipped)
+        self.assertEqual(said.count("alias"), min(pieces, fusion.WINDOW - 1))
+        self.assertEqual(said.count("window"), max(0, pieces + 1 - fusion.WINDOW))
+        self.assertEqual((scan.priced, scan.no_decision), (0, "ineligible"))
+
     @parametrize(
         "stages,no_decision",
         [

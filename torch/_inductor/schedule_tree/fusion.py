@@ -44,6 +44,7 @@ from ..scheduler import (
     init_group_node,
     MixOrderReduction,
     NodeUser,
+    NopKernelSchedulerNode,
     Scheduler,
     SchedulerNode,
     StarDep,
@@ -89,6 +90,7 @@ from .realization import (
 from .regs import pin_config, unpin_config
 from .retile import group_gain
 from .structure import (
+    alias_chain,
     AtomLoop,
     contiguous_atom,
     Kernel,
@@ -279,7 +281,9 @@ class SkippedRegion:
     """A pair of the post-pass's scan that shares data and was dropped before
     a candidate was priced (no fusion_decision call), with where: `node` (a
     side the post-pass does not plan: why names it), `scan` (the pair checks:
-    group, device, stream, mempool, cycle, intermediate), `pair` (try_fuse
+    group, device, stream, mempool, cycle, intermediate; and the two pairs
+    the scan does not reach: `alias`, the data shared under two buffer names,
+    and `window`, a pair a node without a kernel puts past WINDOW), `pair` (try_fuse
     before a candidate: finalize, saving bound, a side with no realization
     alone), `own_finalize` (a split partial with its own finalize) or
     `candidates` (none realized or configured)."""
@@ -1178,6 +1182,21 @@ def _shares_data(a: BaseSchedulerNode, b: BaseSchedulerNode) -> bool:
     reads_a = OrderedSet(d.name for d in a.read_writes.reads)
     reads_b = OrderedSet(d.name for d in b.read_writes.reads)
     return bool(reads_a & reads_b)
+
+
+def _alias_shared(
+    scheduler: Scheduler, a: BaseSchedulerNode, b: BaseSchedulerNode
+) -> bool:
+    """A buffer of one node is, under another name, a buffer of the other (a
+    piece of a concat realized in place, read as the concat's base):
+    `_shares_data` compares names and does not see the pair."""
+    used = a.used_buffer_names(), b.used_buffer_names()
+    return any(
+        base in theirs
+        for mine, theirs in (used, used[::-1])
+        for name in mine
+        for base in alias_chain(name, scheduler)
+    )
 
 
 def _has_intermediate(
@@ -5895,9 +5914,20 @@ def _fuse_post_pass(
         changed = False
         for i, a in enumerate(nodes):
             why_a = ineligible(a)
+            # the scan compares buffer names within WINDOW: the pairs a concat
+            # realized in place hides from it are recorded, not tried
+            end = i + 1 + WINDOW
+            nops = sum(
+                isinstance(n, NopKernelSchedulerNode) for n in nodes[i + 1 : end]
+            )
+            for b in nodes[end : end + nops]:
+                if _shares_data(a, b) or _alias_shared(scheduler, a, b):
+                    note_pair(a, b, "window")
             for j in range(i + 1, min(len(nodes), i + 1 + WINDOW)):
                 b = nodes[j]
                 if not _shares_data(a, b):
+                    if _alias_shared(scheduler, a, b):
+                        note_pair(a, b, "alias")
                     continue
                 why_b = ineligible(b)
                 if why_a:
