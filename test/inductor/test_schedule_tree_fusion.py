@@ -7063,6 +7063,35 @@ class TestScheduleTreeFusion(TestCase):
         self.assertRegex(flip, r"^one text: .*reduces l\d+ across the nested loop")
         self.assertEqual(made, [])
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_walk_outside_is_one_walk(self):
+        # n reads only y, so nothing in the node places it: the walk outside
+        # still holds it and its consumer with the reduce, one loop over the
+        # 12 heads. A second loop would store s and read it back
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x, y, t):
+            m = t.sin()
+            s = (x * m[:, None, :]).sum(-1)
+            n = y.cos()
+            return m, n, n * s[..., None]
+
+        x, y = (torch.randn(4096, 12, 64, device=GPU_TYPE) for _ in range(2))
+        t = torch.randn(4096, 64, device=GPU_TYPE)
+        texts, init = [], launch.TreeAutotuner.__init__
+
+        def spy(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            texts.append(self.fn.src)
+
+        with (
+            inductor_config.patch({"triton.schedule_tree_multi_text": "check"}),
+            mock.patch.object(launch.TreeAutotuner, "__init__", spy),
+        ):
+            self._check(fn, (x, y, t), 1, 1)
+        walks = [src.count("tl.range(") for src in texts]
+        self.assertEqual([n for n in walks if n], [1])
+
     @parametrize("listed", [True, False])
     def test_multi_text_unset_follows_the_device(self, listed):
         # the entry unset: a second text on a fusion.TEXT_DEVICES device alone
@@ -15944,9 +15973,9 @@ class TestScheduleTreeLegality(TestCase):
         # the atom-loop form's order places the levels it can walk outside or
         # inside a member's own loops; no placed loop moves. Outside, a member
         # does not enter a producer's loop over another level: it joins the
-        # last nest over a walked level when they share a read, or opens its
-        # own. Two reduced levels folded in another order: declined by name
-        # for a reduce that cannot be split
+        # last nest over a walked level, or opens its own. Two reduced levels
+        # folded in another order: declined by name for a reduce that cannot
+        # be split
         def both(rtype):
             x = 96 * (12 * d0 + d1) + d2
             pw, rd = [(d0, 128)], [(d1, 12), (d2, 96)]
@@ -15988,6 +16017,20 @@ class TestScheduleTreeLegality(TestCase):
         self.assertEqual(placed(heads(), "outer"), (outer, moved))
         k = Kernel(heads(), atom_loop=structure.AtomLoop(26, 0, "outer"))
         self.assertEqual(len(k.root), 2)
+        # a member nothing in the kernel places (it reads only its own input)
+        # joins that walk too: one loop over the 12 holds the reduce's tile
+        # and the tile of the member and its consumer
+        x = 128 * (12 * d0 + d1) + d2
+        every = [(d0, 2048), (d1, 12), (d2, 128)]
+        alone = _node("op3", every, [], [("y", x)], [("buf3", x)])
+        used = [("x", x), ("buf1", 12 * d0 + d1), ("buf3", x)]
+        last = _node("op4", every, [], used, [("out", x)])
+        form = structure.AtomLoop(26, 0, "outer")
+        k = Kernel([*heads()[:3], alone, last], atom_loop=form)
+        self.assertIsNone(k.error, k.error)
+        self.assertEqual(len(k.root), 2)
+        nests = [[m.name for m in structure.leaves(ch)] for ch in k.root[1].children]
+        self.assertEqual(nests, [["op1", "op2"], ["op3", "op4"]])
 
     def test_neighbour_read_rejected(self):
         k = self._kernel(

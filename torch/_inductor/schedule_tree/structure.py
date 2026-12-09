@@ -2383,8 +2383,8 @@ class Kernel:
         # the atom-loop form's order: the levels it can walk go outside or
         # inside the member's other loops. Outside, the member does not enter
         # a producer's loop over another level first: it joins the last nest
-        # over a level it walks when they share a read, or opens its own. No
-        # placed loop is moved
+        # over a level it walks (a second walk of the level reloads what the
+        # first made), or opens its own. No placed loop is moved
         form = self.atom_loop
         order = "tree" if form is None else form.order
         small: list[str] = []
@@ -2407,6 +2407,16 @@ class Kernel:
             ]
             k = idx[-1] if idx else (share[-1] if share else None)
             if k is None or (k != len(children) - 1 and not idx):
+                # nothing here places this member: outside, it still joins the
+                # last nest when that nest walks its level
+                ch = children[-1] if outer and children and not enclosing else None
+                if (
+                    isinstance(ch, Loop)
+                    and ch.atom in small
+                    and all(ch.atom in n.parallel for n in leaves(ch))
+                ):
+                    enclosing.append(ch.atom)
+                    children = ch.children
                 break
             ch = children[k]
             if (
