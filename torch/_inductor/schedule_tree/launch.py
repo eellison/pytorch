@@ -488,7 +488,8 @@ class TextChoice:
         self.choice: str | None = None
         # "tuner": the texts were timed against each other; "alt_failed": no
         # other text built and tuned; "first": the first text's own launch
-        # (the interpreter, a launch plugin) was not to be timed
+        # (the interpreter, a launch plugin) was not to be timed; "forced":
+        # `force` named the text
         self.origin: str | None = None
         # text hash -> its kernel's name and its tuned config (block kwargs,
         # warps, stages), registers, spills and timings (ms), or why it was
@@ -506,6 +507,21 @@ class TextChoice:
         if self.take is not None:
             args = _taken(self.take, args)
         return self.chosen.run(*args, stream=stream, **kwargs)
+
+    def force(self, i: int) -> TreeAutotuner:
+        """Every later call launches the `i`-th text, whatever the first call
+        chose or would choose, and nothing is timed: how a harness runs each
+        text, and on the tuner returned each entry of its list, inside the
+        compiled graph. Raises the text's error where it did not build."""
+        text = self.thunks[i]()
+        if isinstance(text, NotBuilt):
+            raise text.error
+        with self.lock:
+            if self.finalizes:
+                self.reduces = self.finalizes[i]
+            self.take, self.chosen = self.takes[i], text
+            self.choice, self.origin = text.kernel_hash, "forced"
+        return text
 
     def finalize(self, at: int, *workspaces: Any) -> Any:
         """The node's `at`-th finalized buffer, reduced from the call's

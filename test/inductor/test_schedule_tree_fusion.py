@@ -7632,6 +7632,59 @@ class TestScheduleTreeFusion(TestCase):
         finalize = r"(?m)^ +buf\d+ = \w+_texts\.finalize\(0, workspace_\d+\)$"
         self.assertRegex(codes[0], finalize)
 
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_RUNNER_UP_TEXT": "first"}
+    )
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "on"})
+    def test_multi_text_node_forced_text(self):
+        # TextChoice.force inside a compiled graph: each text launches in turn
+        # under the one call, with its own arguments and its own reduce of the
+        # workspace (256 partials against one a row), at every entry of its list
+        from torch._inductor.schedule_tree import launch
+
+        N, C = 4096, 16
+        x = torch.randn(N, C, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.rand(C, device=GPU_TYPE) + 0.5
+
+        def fn(x, w):
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return r, (xf.abs() * r * w).to(x.dtype).sum()
+
+        choices, calls, choose = [], [], launch.TextChoice._choose
+
+        def choose_spy(self, args, kwargs):
+            choices.append(self)
+            return choose(self, args, kwargs)
+
+        ref, cfn = fn(x, w), torch.compile(fn, fullgraph=True)
+        with (
+            inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+            mock.patch.object(launch.TextChoice, "_choose", choose_spy),
+        ):
+            cfn(x, w)
+            (choice,) = choices
+            self.assertEqual([len(fs) for fs in choice.finalizes], [1, 1])
+            for i, text in enumerate(choice.texts):
+                tuner = choice.force(i)
+                self.assertEqual((tuner.kernel_hash, choice.origin), (text, "forced"))
+                self.assertGreater(len(tuner.order), 1)
+                tuner._ensure_kernel_loaded()
+                for config in tuner.order:
+                    launcher = tuner._precompile_config(config).make_launcher()
+
+                    def counted(*args, _launch=launcher, _at=(i, config), **kwargs):
+                        calls.append(_at)
+                        return _launch(*args, **kwargs)
+
+                    counted.__dict__.update(launcher.__dict__)
+                    # the tuner's steady-state launcher is the last call's
+                    tuner.launchers, tuner._cached_launcher = [counted], None
+                    self.assertEqual(cfn(x, w), ref, rtol=1e-2, atol=1e-4)
+                    self.assertEqual(calls.pop(), (i, config))
+                    self.assertEqual(calls, [])
+        self.assertEqual(len(OrderedSet(choice.texts)), 2)
+
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     def test_multi_text_node_keeps_one_text(self):
         # a node whose other form has no spelling keeps its one kernel and
@@ -20418,6 +20471,32 @@ class TestTextChoice(TestCase):
         self.assertEqual((a.args, b.args), (("x", "y", 3), ("y", 2, "x", 7, 9)))
         choice.run("x", "y", 3, stream=0)
         self.assertEqual((a.runs, b.args), (0, ("y", 3, "x", 7, 9)))
+
+    @parametrize("first_call", [True, False])
+    def test_force_launches_the_named_text(self, first_call):
+        # a harness names the text: its arguments are the text's own, nothing
+        # is timed after it, and the first call's choice does not come back
+        a, b = _FakeText("a", [(64, 0, 1.0)]), _FakeText("b", [(64, 0, 5.0)])
+        choice = self._choice(a, b, takes=[((1, 0), (7,))])
+        if first_call:
+            self.assertEqual(choice.run("x", "y", stream=0), "a")
+        self.assertIs(choice.force(1), b)
+        self.assertEqual([choice.run("x", "y", stream=0) for _ in range(2)], ["b"] * 2)
+        self.assertEqual(b.args, ("y", "x", 7))
+        self.assertEqual((choice.choice, choice.origin), ("b", "forced"))
+        self.assertIs(choice.force(0), a)
+        self.assertEqual((choice.run("x", "y", stream=0), a.args), ("a", ("x", "y")))
+        self.assertEqual((a.tunes, b.tunes, len(a.launchers)), (0, 0, int(first_call)))
+
+    def test_force_raises_for_a_text_that_was_not_built(self):
+        from torch._inductor.schedule_tree import launch
+
+        error = RuntimeError("out of resources")
+        a = _FakeText("a", [(64, 0, 1.0)])
+        choice = self._choice(a, launch.NotBuilt(error))
+        with self.assertRaisesRegex(RuntimeError, "out of resources"):
+            choice.force(1)
+        self.assertEqual(choice.run(1, stream=0), "a")
 
     @parametrize("fill", [1.0, 2.0])
     def test_check_raises_where_the_texts_differ(self, fill):
