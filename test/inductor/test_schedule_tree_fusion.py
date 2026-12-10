@@ -9252,6 +9252,74 @@ class TestScheduleTreeFusion(TestCase):
         _, unguarded = run(planned_read, planned, take_all)
         self.assertLess(len(unguarded), len(emitted))
 
+    def test_sibling_nests_index_in_the_width_of_the_largest_nest(self):
+        # a reduction and its consumer over a different extent are sibling loop
+        # nests of one kernel: they run one after another and no index spans
+        # both, so the width is decided on the grid times the larger nest
+        # (int32), not on the product over the nests (past int32). Control: a
+        # nest that alone is past int32 keeps tl.int64
+        def scale(x, w, y):
+            return y * (x[:, None] * w).sum(1, keepdim=True)
+
+        def scale_amax(x, w, y):
+            return scale(x, w, y).amax(1)
+
+        int_max = torch.iinfo(torch.int32).max
+        tol = dict(rtol=1e-3, atol=1e-1)
+        cases = ((scale, 512, 4096, 2304), (scale_amax, 65536, 40000, 16))
+        for fn, rows, cols, other in cases:
+            x = torch.randn(rows, device=GPU_TYPE)
+            w = torch.rand(cols, device=GPU_TYPE)
+            y = torch.randn(rows, other, device=GPU_TYPE)
+            ref = y * (x * w.sum())[:, None]
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with inductor_config.patch({"triton.schedule_tree_mode": "take_all"}):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, x, w, y)
+            self._close(out, ref if fn is scale else ref.amax(1), tol)
+            extents = [sorted(e for e, _ in d) for d in self._taken_dims()]
+            self.assertEqual(extents, [sorted((rows, cols, other))])
+            self.assertGreater(rows * cols * other, int_max)
+            wide = "program_id(0).to(tl.int64)" in "\n".join(codes)
+            self.assertEqual(wide, rows * cols > int_max)
+
+    def test_sibling_nests_of_a_symbolic_count_index_in_64_bits_without_a_guard(self):
+        # the width of sibling nests is asked with no guard: with the row count
+        # symbolic, 32 bits is not known, so the kernel indexes in tl.int64 and
+        # a call whose largest nest is past int32 runs the compiled graph.
+        # Control: planner off guards its 32-bit kernels and compiles again
+        def fn(x, w, y):
+            return y * (x[:, None] * w).sum(1, keepdim=True)
+
+        cols, other, small, big = 40000, 16, 512, 65536
+        self.assertGreater(big * cols, torch.iinfo(torch.int32).max)
+        w = torch.rand(cols, device=GPU_TYPE)
+        tol = dict(rtol=1e-3, atol=1e-1)
+        for planner in (True, False):
+            x = torch.randn(small, device=GPU_TYPE)
+            y = torch.randn(small, other, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(y, 0)
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            patch = {"triton.schedule_tree_mode": "take_all"}
+            patch["triton.schedule_tree_fusion"] = planner
+            with inductor_config.patch(patch):
+                cfn = torch.compile(fn, fullgraph=True)
+                out, codes = run_and_get_code(cfn, x, w, y)
+                self._close(out, y * (x * w.sum())[:, None], tol)
+                graphs = counters["stats"]["unique_graphs"]
+                x = torch.randn(big, device=GPU_TYPE)
+                y = torch.randn(big, other, device=GPU_TYPE)
+                self._close(cfn(x, w, y), y * (x * w.sum())[:, None], tol)
+                grown = counters["stats"]["unique_graphs"] - graphs
+            taken = [r for r in fusion.shadow_log if r.status != "fallback"]
+            self.assertEqual(len(taken), int(planner))
+            wide = "program_id(0).to(tl.int64)" in "\n".join(codes)
+            self.assertEqual(wide, planner)
+            self.assertEqual(grown == 0, planner)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_sink_backward_unaligned_lane_segments_row_kernel(self):
         # GPT-OSS attention-sink softmax backward (the weird catalog's

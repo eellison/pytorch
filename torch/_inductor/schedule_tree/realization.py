@@ -544,6 +544,26 @@ def _no_tile(sizes: dict[str, sympy.Expr], nests: list[Any]) -> str | None:
     return None
 
 
+def _unguarded_index_dtype(
+    features: SIMDKernelFeatures, count: sympy.Expr, fits: Any
+) -> torch.dtype:
+    """Inductor's select_index_dtype over `count` and the same buffers, each
+    size asked of `fits`; appends no guard."""
+    names: OrderedSet[str] = OrderedSet()
+    for node in features.indexing_scheduler_nodes():
+        names.update(node.get_buffer_names())
+        names.update(node.used_buffer_names())
+    sizes = [count]
+    for buf in map(V.graph.get_buffer, names):
+        mutated = isinstance(buf, ir.MutationOutput) and not buf.has_tensor_output()
+        outs = buf.get_mutation_buffers() if mutated else [buf]
+        layouts = [b.get_layout() for b in outs if b.has_tensor_output()]
+        sizes += [layout.storage_size() for layout in layouts]
+    ok = config.assume_32bit_indexing or all(map(fits, sizes))
+    overflows = not ok or features.any_index_expr_overflows_int32()
+    return torch.int64 if overflows else torch.int32
+
+
 class PlanningFeatures(SIMDKernelFeatures):
     """The features of a kernel planning builds to read and does not emit (a
     candidate's realization and its Adapter, precision._stock_loads'
@@ -557,19 +577,34 @@ class PlanningFeatures(SIMDKernelFeatures):
     suppressed read, unguarded."""
 
     def select_index_dtype(self) -> torch.dtype:
-        names: OrderedSet[str] = OrderedSet()
-        for node in self.indexing_scheduler_nodes():
-            names.update(node.get_buffer_names())
-            names.update(node.used_buffer_names())
-        sizes = [self.numel * self.reduction_numel]
-        for buf in map(V.graph.get_buffer, names):
-            mutated = isinstance(buf, ir.MutationOutput) and not buf.has_tensor_output()
-            outs = buf.get_mutation_buffers() if mutated else [buf]
-            layouts = [b.get_layout() for b in outs if b.has_tensor_output()]
-            sizes += [layout.storage_size() for layout in layouts]
-        fits = config.assume_32bit_indexing or all(map(expr_fits_within_32bit, sizes))
-        overflows = not fits or self.any_index_expr_overflows_int32()
-        return torch.int64 if overflows else torch.int32
+        count = self.numel * self.reduction_numel
+        return _unguarded_index_dtype(self, count, expr_fits_within_32bit)
+
+
+class SiblingNestFeatures(SIMDKernelFeatures):
+    """The features of a kernel of sibling nests under one grid, planned or
+    emitted. The nests run one after another and no index spans two of them,
+    so the index width is decided on the largest nest's count (`nest_numel`);
+    reduction_numel stays the product over the nests, the tiling's and the
+    configs' count. 32 bits only where every size is statically known to fit:
+    a guard on the largest nest's count is one no Inductor kernel of the
+    graph need have, so none is appended and an unproven kernel is 64-bit."""
+
+    def __init__(
+        self,
+        nodes: list[Any],
+        numel: sympy.Expr,
+        reduction_numel: sympy.Expr,
+        nest_numel: sympy.Expr,
+    ) -> None:
+        super().__init__(nodes, numel, reduction_numel)
+        self.nest_numel = nest_numel
+
+    def select_index_dtype(self) -> torch.dtype:
+        int_max = torch.iinfo(torch.int32).max
+        known = V.graph.sizevars.statically_known_true
+        count = self.numel * self.nest_numel
+        return _unguarded_index_dtype(self, count, lambda e: known(e <= int_max))
 
 
 def realize_inductor(
@@ -1543,8 +1578,11 @@ def _realize_generalized_levels(
         chunked[a][1] if a in chunked else kernel.sizes[a] for a in grid
     )
     runion = sympy_product(kernel.sizes[a] for a in union if a not in lo_atoms)
+    below = [[kernel.sizes[a] for a in p if a not in lo_atoms] for p in paths]
+    rnest = Max(*map(sympy_product, below))
     if private:
         runion = Max(*(sympy_product(kernel.sizes[a] for a in path) for path in paths))
+        rnest = runion
     nodes = [m.snode for m in kernel.members]
     device = V.graph.get_current_device_or_throw()
     lane = _lane_atom(members, lane_inputs)
@@ -1869,6 +1907,8 @@ def _realize_generalized_levels(
     indices = {p: Index(p, dims[p]) for p in pinned}
     indices.update(_entry_order(dims, slots))
     features = (SIMDKernelFeatures if emit else PlanningFeatures)(nodes, numel, runion)
+    if rnest != runion:
+        features = SiblingNestFeatures(nodes, numel, runion, rnest)
     kwargs: dict[str, Any] = {
         "features": features,
         "tiling_scores": scores,
