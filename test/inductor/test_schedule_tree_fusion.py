@@ -6421,6 +6421,70 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(dx, ref_dx, rtol=0, atol=0)
         self.assertEqual(dw, ref_dw, rtol=0, atol=0)
 
+    @parametrize(
+        "case,cols,enums,levels",
+        [
+            ("prods", 768, 2, 0),
+            ("prod_of_prod", 768, 2, 0),
+            ("half_sums", 768, 2, 0),
+            ("sum_and_prod", 768, 1, 10),
+            ("prods", 4096, 0, 0),
+        ],
+    )
+    def test_ordered_pair_unspelled(self, case, cols, enums, levels):
+        # two ordered reductions of one group whose order the tree does not
+        # spell (a prod, a sum of an fp16 input: lower._Recorder.sum_order). In
+        # one tile the kernel keeps TritonKernel.reduce_tile's text for each:
+        # one ordering-enum line a reduction and the one strict block pinned.
+        # An fp32 sum beside a prod has its adds spelled and the prod names
+        # the enum. At 4096 the planned kernel walks the row in steps, where
+        # the enum would order one step and not the node's chunk: declined by
+        # name and the two kernels are Inductor's. Upstream Triton has no
+        # ordering enum: the eligibility check is patched and the compile
+        # stops at the module text
+        fns = {
+            "prods": lambda x: (x.prod(-1), (x * 0.5).prod(-1)),
+            "prod_of_prod": lambda x: (x * x.prod(-1, keepdim=True)).prod(-1),
+            "half_sums": lambda x: (x.sum(-1), (x * 0.5).sum(-1)),
+            "sum_and_prod": lambda x: (x.sum(-1), (x * 0.5).prod(-1)),
+        }
+
+        def text_only(code):
+            texts.append(code)
+            raise RuntimeError("text only")
+
+        def kernels(patch):
+            torch._dynamo.reset()
+            with inductor_config.patch({"numerics": "strict", **patch}):
+                with self.assertRaisesRegex(RuntimeError, "text only"):
+                    torch.compile(fns[case], fullgraph=True)(x)
+            return [text for _, text in re.findall(kernel, texts[-1], re.DOTALL)]
+
+        x = torch.rand(512, cols, device=GPU_TYPE) + 0.5
+        x = x.half() if case == "half_sums" else x
+        texts: list[str] = []
+        kernel = r"triton\('(\w+)', '''(.*?)''', device_str"
+        ok = mock.patch.object(lowering, "has_triton_reduction_ordering", lambda: True)
+        stop = mock.patch.object(GraphLowering, "save_output_code", text_only)
+        with ok, stop, self._declines() as declines:
+            off = kernels({"triton.schedule_tree_fusion": False})
+            start = len(fusion.shadow_log)
+            on = kernels({})
+        took = [r.status for r in fusion.shadow_log[start:]]
+        named = [text.count("ReductionOrdering.INNER_TREE") for text in off]
+        self.assertEqual(named, [1, 1])
+        if cols == 4096:
+            why = r"ordered prod \(chunk 4096\) of torch.float32 over [^\n]* in a loop"
+            self.assertRegex("".join(declines), why)
+            self.assertEqual((on, took), (off, []))
+            return
+        (text,) = on
+        self.assertEqual(took, ["tree_fused"])
+        self.assertEqual(text.count("ReductionOrdering.INNER_TREE"), enums)
+        self.assertEqual(text.count("tl.sum(tl.reshape("), levels)
+        self.assertEqual(text.count("'strict_reduction_rblock': 1024"), 1)
+        self.assertIn("'enable_fp_fusion': False", text)
+
     @parametrize("row", ["rms", "var"])
     def test_grid_reduced_member_keeps_x(self, row):
         # the x-kept form of the lanes candidate: x stays a tensor axis under
