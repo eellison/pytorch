@@ -50,7 +50,7 @@ from ..scheduler import (
     StarDep,
     WeakDep,
 )
-from ..utils import aggregate_origins, Placeholder, sympy_product
+from ..utils import aggregate_origins, Placeholder, prefix_is_reduction, sympy_product
 from ..virtualized import V
 from . import cost, fallback, invariants, precision
 from .configs import lane_floor, persistent_programs
@@ -1364,6 +1364,15 @@ def realize_candidate(
         return None, _why(str(e), members, "unsupported")
     if real is None:
         return None, _why(f"inductor realization: {why}", members, "unsupported")
+    # TritonKernel.reduce_tile names a strict reduction's order only in a
+    # kernel that pins its strict block (one reduce prefix); in any other
+    # kernel the text is a plain reduce and the order would be dropped
+    strict = [s.get_name() for s in snodes if s.has_strict_reduction()]
+    if strict and real.inductor.strict_rblock is None:
+        tiling = real.inductor.tiling.items()
+        reds = ", ".join(f"{p}[{n}]" for p, n in tiling if prefix_is_reduction(p))
+        why = f"strict reduction {strict[0]}: the kernel (reduce dims {reds}) pins no strict block, its order would be dropped"
+        return None, _why(why, members, "unsupported")
     real.baseline_programs = baseline_programs
     if candidate and not forced:
         # the realization's own count, named before the estimate and the

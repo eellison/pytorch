@@ -35,7 +35,7 @@ from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.exc import ShortenTraceback, SkipFrame
 from torch._dynamo.source import ConstantSource
 from torch._dynamo.utils import counters
-from torch._inductor import compile_fx, metrics
+from torch._inductor import compile_fx, lowering, metrics
 from torch._inductor.async_compile import AsyncCompile, CompiledTritonKernels
 from torch._inductor.codecache import _load_triton_kernel_from_source, code_hash
 from torch._inductor.graph import GraphLowering
@@ -14370,6 +14370,62 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(kernels, 1 if shift == 32 else 2)
         why = "a replayed ops.rand is not on the stored draw's stream"
         self.assertEqual(any(why in d for d in declines), shift == 3, declines)
+
+    @parametrize(
+        "cols,nested,mode,named",
+        [
+            (24, False, "additive", ["op0"]),
+            (768, True, "additive", ["op0", "op1"]),
+            (768, False, "take_all", []),
+        ],
+    )
+    def test_strict_reduction_keeps_its_order(self, cols, nested, mode, named):
+        # numerics="strict" plans a float sum's order on its node, and
+        # TritonKernel.reduce_tile names it only in a kernel that pins the
+        # node's strict block (one reduce prefix). The 24-wide sum's node
+        # ranges over its padded block of 32, so a kernel of it and the norm's
+        # tail has two reduce dims, as has any kernel of the nested sums: each
+        # would carry a plain tl.sum and is declined by name, and the kernels
+        # are Inductor's. The one kernel Inductor fuses at 768 pins the block
+        # and is taken. Upstream Triton has no ordering enum: the eligibility
+        # check is patched and the compile stops at the module text
+        def fn(x, w):
+            sq = x.pow(2).reshape(x.shape[0], 3, 256).sum(-1) if nested else x.pow(2)
+            ss = sq.sum(-1, keepdim=True)
+            return x * torch.rsqrt(ss * (1.0 / cols) + 1e-6) * w
+
+        def text_only(code):
+            texts.append(code)
+            raise RuntimeError("text only")
+
+        def kernels(patch):
+            torch._dynamo.reset()
+            with inductor_config.patch({"numerics": "strict", **patch}):
+                with self.assertRaisesRegex(RuntimeError, "text only"):
+                    torch.compile(fn, fullgraph=True)(x, w)
+            return re.findall(kernel, texts[-1], re.DOTALL)
+
+        x = torch.randn(2048, cols, device=GPU_TYPE)
+        w = torch.randn(cols, device=GPU_TYPE)
+        texts: list[str] = []
+        kernel = r"triton\('(\w+)', '''(.*?)''', device_str"
+        bypass = {"ST_FUSION_DECISION_BYPASS": "1"} if mode == "take_all" else {}
+        env = mock.patch.dict(os.environ, bypass)
+        ok = mock.patch.object(lowering, "has_triton_reduction_ordering", lambda: True)
+        stop = mock.patch.object(GraphLowering, "save_output_code", text_only)
+        with ok, stop, env, self._declines() as declines:
+            off = kernels({"triton.schedule_tree_fusion": False})
+            start = len(fusion.shadow_log)
+            on = kernels({"triton.schedule_tree_mode": mode})
+        why = r"strict reduction (op\d): the kernel \(reduce dims [^)]*\) pins no strict block"
+        self.assertEqual(sorted(set(re.findall(why, "".join(declines)))), named)
+        ordered = [name for name, text in on if "ReductionOrdering.INNER_TREE" in text]
+        took = [(r.status, r.nodes) for r in fusion.shadow_log[start:]]
+        if named:
+            self.assertEqual((on, len(ordered), took), (off, len(named), []))
+        else:
+            self.assertEqual((ordered, took), ([on[0][0]], [("tree", ["op0", "op1"])]))
+            self.assertIn("'strict_reduction_rblock': 1024", on[0][1])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @inductor_config.patch(constant_and_index_propagation=False)
