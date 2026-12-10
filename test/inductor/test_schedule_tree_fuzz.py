@@ -643,9 +643,12 @@ def compile_run(src, inputs, mode):
     torch._dynamo.reset()
     fusion.shadow_log.clear()
     invariants.records.clear()
+    # callers flip seams the FX graph cache key does not see (the decision
+    # environment, a mocked _triton_has_item): a hit would skip the planner
     patch = {
         "triton.schedule_tree_fusion": mode != "off",
         "triton.schedule_tree_strict": True,
+        "force_disable_caches": True,
     }
     if mode != "off":
         patch["triton.schedule_tree_mode"] = mode

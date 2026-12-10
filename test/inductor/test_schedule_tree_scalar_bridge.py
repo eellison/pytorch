@@ -115,6 +115,9 @@ class TestScheduleTreeScalarBridge(TestCase):
             "triton.schedule_tree_fusion": True,
             "triton.schedule_tree_mode": "additive",
             "triton.schedule_tree_shadow_log": True,
+            # the seam and a mocked _triton_has_item are not in the FX graph
+            # cache key: a hit would return the other arm's kernel, unplanned
+            "force_disable_caches": True,
         }
         env = {"TRITON_CACHE_DIR": cache, **LANES_SEAM}
         if dynamic:
