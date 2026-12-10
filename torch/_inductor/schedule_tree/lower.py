@@ -452,7 +452,7 @@ class _Recorder(DefaultHandler):
         if self.folding:
             folded = self._fold_predicate(name, args)
             if folded is not None:
-                return folded
+                return self.lw.note_tail(name, args, folded)
         if name in RANDOM_OPS:
             return self._rand(name, args, kwargs)
         if name == "bucketize":
@@ -466,7 +466,8 @@ class _Recorder(DefaultHandler):
                     self.lw.param(whole[0], "in")
                     if self.recomputing:
                         self.lw.prog.recompute_reads.add(whole[0])
-        return self.lw.op(self.region, name, args, kwargs)
+        out = self.lw.op(self.region, name, args, kwargs)
+        return self.lw.note_tail(name, args, out)
 
     def _bounds(self, v: Any) -> Any:
         """The value range of an index expression or constant Value under a
@@ -673,6 +674,18 @@ class _Recorder(DefaultHandler):
                 of_other = {bool: torch.bool, int: torch.int64}
                 dtype = of_other.get(type(other), torch.float32)
             return self._default("constant", (other, dtype), {})
+        tail = self.lw.tail_of.get(mask)
+        if (
+            tail is not None
+            and self.pred is None
+            and self.lw.dim_mask[tail] is not None
+        ):
+            # the predicate is the dim's own tail (a ragged last chunk's
+            # "this row exists"), which every load along the dim carries
+            # already: the body records without it, so its reads are the
+            # other members' reads, and `other` is selected for an absent row
+            args = (mask, body(), other)
+            return self.lw.op(self.region, "where", args, {"full": True})
         pred = self.conj([mask, self.pred])
         m = Masked(pred, direct=direct, loc=self.lw.prog.tick())
         saved = self.region
@@ -1848,6 +1861,14 @@ class Lowering:
         )
         self.merged: dict[tuple[str, Any, Any], Index] = {}  # chunked_slots
         self.slot_subs: dict[sympy.Symbol, sympy.Expr] = {}  # whole-dim slot -> chain
+        # a ragged chunked grid dim (the chunk does not divide it): its
+        # within-chunk digit -> (the digit in the dim's entry and the chunk
+        # digit, the chunk digit). The chunk digit never wraps, so
+        # chunk * i_hi + i_lo is the entry itself (canon_index)
+        self.ragged_digits: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Symbol]] = {}
+        self.index_of: dict[Any, Any] = {}  # an index_expr's Value -> its index
+        # a predicate that is a chunked grid dim's own tail (i_d < extent)
+        self.tail_of: dict[Any, Dim] = {}
         # a chunked grid dim's chunk and within-chunk slots are the program's
         # and its loop's (Inductor's RSPLIT_SIZE / XBLOCK), not index entries
         chunked = [g.dim for g in real.grid if g.chunk is not None]
@@ -1981,6 +2002,25 @@ class Lowering:
             return rule(*args, **kw)
         except (TypeError, AttributeError, KeyError):
             return None
+
+    def note_tail(self, name: str, args: tuple[Any, ...], out: Any) -> Any:
+        """Remember an index_expr's index, and a comparison that is a
+        chunked grid dim's own tail: its entry below its extent."""
+        if name in ("index_expr", "constant"):
+            self.index_of[out] = args[0]
+        elif name == "lt" and len(args) == 2:
+            a, b = (self.index_of.get(v) for v in args)
+            for g in self.prog.grid:
+                entry = self.real.indices.get(g.dim.name)
+                if (
+                    g.chunk is not None
+                    and entry is not None
+                    and a == entry.sym
+                    and b is not None
+                    and V.graph.sizevars.statically_known_equals(b, g.dim.extent)
+                ):
+                    self.tail_of[out] = g.dim
+        return out
 
     def define_mask(self, d: Dim, region: Region) -> None:
         """The dim's tail (the realization says whether lanes past the extent
@@ -2168,6 +2208,11 @@ class Lowering:
         of Inductor's _reuse_load_index_basis that make two members' loads
         of one address print alike (`(96*l0 + l1) // 96` is `l0`)."""
         expr = expr.xreplace(self.slot_subs)
+        for lo, (whole, hi) in self.ragged_digits.items():
+            if lo in expr.free_symbols:
+                folded = sympy.expand(expr.xreplace({lo: whole}))
+                if hi not in folded.free_symbols:
+                    expr = folded
         ranges = {ix.sym: ix.length for ix in self.prog.indices}
         if expr.free_symbols & OrderedSet(ranges):
             expr = V.graph.sizevars.simplify_with_ranges(expr, ranges)
@@ -2203,6 +2248,20 @@ class Lowering:
                     self.slot_subs[ix.sym] = sum(
                         (c.sym * c.divisor for c in chain), sympy.S.Zero
                     )
+        sv = V.graph.sizevars
+        for g in self.prog.grid:
+            entry = self.real.indices.get(g.dim.name)
+            if g.chunk is None or entry not in self.prog.indices:
+                continue
+            mine = [(k, ix) for k, ix in self.merged.items() if k[0] == g.dim.name]
+            for (_, div_lo, len_lo), lo in mine:
+                if div_lo != 1 or not sv.statically_known_equals(len_lo, g.chunk):
+                    continue
+                for (_, div_hi, len_hi), hi in mine:
+                    ragged = sv.statically_known_gt(div_hi * len_hi, g.dim.extent)
+                    if sv.statically_known_equals(div_hi, g.chunk) and ragged:
+                        whole = entry.sym - g.chunk * hi.sym
+                        self.ragged_digits[lo.sym] = (whole, hi.sym)
         if any(g.chunk is not None for g in self.prog.grid):
             self.name_like_inductor()
         root = Region(self.prog.body, None, None)

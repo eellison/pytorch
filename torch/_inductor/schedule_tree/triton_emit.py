@@ -3065,8 +3065,10 @@ class Emitter:
         entries (at first use) and `xindex += XBLOCK` open each step; the
         carries are final after the loop (no post-loop combine, no
         scalar-accumulator hint).
-        With an ordered carry (Fold.order) the chunk is whole and its
-        chunk / step steps are walked as nested two-trip loops, one per level
+        With an ordered carry (Fold.order) every program walks its whole
+        chunk (the rows a short last chunk is missing are steps under the
+        tail mask, each adding the sum's identity) and the chunk / step
+        steps are walked as nested two-trip loops, one per level
         of the pair tree across the steps: level l's carry is its first
         trip's value, then that plus the second's, and is the value of level
         l + 1's trip. A free-order carry beside it adds every step as before."""
@@ -3077,15 +3079,11 @@ class Emitter:
         levels = 0
         if ordered:
             step, chunk = plan.ordered_step, ordered[0].order.chunk
-            # whole chunks, masked or not: a row count that is a multiple of
-            # the chunk but not of the largest block keeps its (all true) mask
+            # a short last chunk walks its missing rows under the tail mask
             whole = sympy.Eq(sympy.Mod(d.extent, chunk), 0)
             sv = V.graph.sizevars
-            if (
-                step is None
-                or not sv.statically_known_true(whole)
-                or plan.chunk != chunk
-            ):
+            masked = self.real.tails[d.name] or sv.statically_known_true(whole)
+            if step is None or not masked or plan.chunk != chunk:
                 raise NotImplementedError(
                     f"schedule_tree: {ordered[0].order} across {p} in steps of {step}"
                 )

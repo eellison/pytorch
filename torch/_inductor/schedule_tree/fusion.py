@@ -870,7 +870,7 @@ def _keeping_deps(snode: SchedulerNode, recompute: Callable[[], None]) -> None:
 
 
 def _two_stage(
-    buf: ir.ComputedBuffer, parts: int
+    buf: ir.ComputedBuffer, parts: int, chunk: int | None = None
 ) -> tuple[
     ir.Reduction,
     ir.FixedLayout,
@@ -883,7 +883,9 @@ def _two_stage(
     Inductor's own multilayer loader) with its layout, and a builder of the
     second stage (a plain reduction over `parts` with create_multilayer's
     dtypes and hint) over the buffer that holds the partials. A buffer
-    already split by the lowering is split from its unsplit form."""
+    already split by the lowering is split from its unsplit form. `chunk`:
+    the rows of every part but a short last one (an ordered sum's aligned
+    chunks), where the default is the rows spread evenly."""
     red = buf.data
     if not isinstance(red, ir.Reduction):
         raise AssertionError(
@@ -905,10 +907,12 @@ def _two_stage(
         )
     device, rtype, dst_dtype = red.device, red.reduction_type, red.dtype
     numel = sympy_product(rranges)
-    block = FloorDiv(numel + (parts - 1), parts)
+    block = FloorDiv(numel + (parts - 1), parts) if chunk is None else chunk
     default = ir.Reduction.default_value(rtype, dst_dtype)
+    # the loader masks when its `split` does not divide the rows: for fixed
+    # chunks that is the chunk (a short last part), not the part count
     wrapper = ir.Reduction._multilayer_wrap_loader(
-        inner_fn, rranges, numel, parts, block, default
+        inner_fn, rranges, numel, parts if chunk is None else chunk, block, default
     )
 
     def partial_fn(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
@@ -969,6 +973,7 @@ def split_reduction_in_scheduler(
     snode: SchedulerNode,
     parts: int,
     order: tuple[int, int] | None = None,
+    chunk: int | None = None,
 ) -> SchedulerNode:
     """MO2: split a reduction node's reduction into `parts` chunks in the
     scheduler, the inverse of cancel_reduction_split (MIXORDER_FP_PLAN.md
@@ -979,11 +984,12 @@ def split_reduction_in_scheduler(
     (siblings horizontally, their casts as epilogues). Returns the partial's
     node; the caller puts it in its node list before `snode`. `order`: the
     stages' sum orders (ir.Reduction.strict_reduction_rblock of the partial
-    and of the second stage), for a reduction that promises one."""
+    and of the second stage), for a reduction that promises one; `chunk`:
+    _two_stage's."""
     buf = snode.node
     if not isinstance(buf, ir.ComputedBuffer):
         raise AssertionError(f"{snode.get_name()}: not a ComputedBuffer")
-    partial, layout, second, _ = _two_stage(buf, parts)
+    partial, layout, second, _ = _two_stage(buf, parts, chunk)
     if order is not None:
         partial = dataclasses.replace(partial, strict_reduction_rblock=order[0])
     pbuf = ir.ComputedBuffer(name=None, layout=layout, data=partial)
@@ -1030,15 +1036,26 @@ COLUMN_CHUNK_FUSED = 16
 def column_chunk(rows: int, batch: int, top: int = COLUMN_CHUNK_MAX) -> int | None:
     """The rows one program reduces of an ordered sum over `rows` rows whose
     order is a pair tree inside batches of `batch` rows (a power of two):
-    the largest power of two up to `top` that divides the rows and the
-    batch, so the chunks are aligned from row 0 and nest in the batches;
-    None when that is under COLUMN_CHUNK_FUSED or leaves no second stage. A
-    function of the shape alone: every such chunk gives the same bits (each
-    level of the batch's tree pairs aligned power-of-two blocks)."""
-    c = math.gcd(rows, batch, top)
-    if c < COLUMN_CHUNK_FUSED or rows // c < 2 or batch // c < 2:
+    the largest power of two up to `top` that divides the batch, so the
+    chunks are aligned from row 0 and nest in the batches; the last chunk is
+    short when it does not divide the rows (ragged_parts). None when that is
+    under COLUMN_CHUNK_FUSED or leaves no second stage. A function of the
+    shape alone: every such chunk gives the same bits (each level of the
+    batch's tree pairs aligned power-of-two blocks)."""
+    c = math.gcd(batch, top)
+    if c < COLUMN_CHUNK_FUSED or ragged_parts(rows, c) < 2 or batch // c < 2:
         return None
     return c
+
+
+def ragged_parts(rows: int, chunk: int) -> int:
+    """The aligned chunks of `chunk` rows that cover `rows` rows, the last
+    one short when the chunk does not divide them. The short chunk's missing
+    rows read the sum's identity (the split loader's mask), which is the
+    order's own padding of a short batch: under the leading `0.0 +` the bits
+    are those of passing the present value through (a +0.0 added to a value
+    changes only the sign of a zero, and the lead makes every zero +0.0)."""
+    return -(-rows // chunk)
 
 
 def _ordered_column(node: BaseSchedulerNode) -> tuple[int, int] | str | None:
@@ -1095,7 +1112,7 @@ def split_ordered_columns(
             chunk = COLUMN_CHUNK_FUSED
         if chunk is None:
             if found is not None:
-                why = found if isinstance(found, str) else "no chunk divides it"
+                why = found if isinstance(found, str) else "under two chunks of rows"
                 log.debug(
                     "schedule_tree: ordered column sum %s kept whole: %s",
                     node.get_name(),
@@ -1112,7 +1129,8 @@ def split_ordered_columns(
             if d.name in scheduler.name_to_buf
         ]
         order = (chunk, batch // chunk)
-        pnode = split_reduction_in_scheduler(scheduler, node, rows // chunk, order)
+        parts = ragged_parts(rows, chunk)
+        pnode = split_reduction_in_scheduler(scheduler, node, parts, order, chunk)
         for b in read:
             b.users = [
                 NodeUser(pnode, u.can_inplace, u.is_weak) if u.node is node else u
@@ -1131,12 +1149,13 @@ def _log_ordered_column(
     node: SchedulerNode, pnode: SchedulerNode, rows: int, batch: int, chunk: int
 ) -> None:
     log.debug(
-        "schedule_tree: ordered column sum %s: %s rows in batches of %s as %s partials of %s rows (%s), then pairs of %s and a fold",
+        "schedule_tree: ordered column sum %s: %s rows in batches of %s as %s partials of %s rows%s (%s), then pairs of %s and a fold",
         node.get_name(),
         rows,
         batch,
-        rows // chunk,
+        ragged_parts(rows, chunk),
         chunk,
+        f" (the last of {rows % chunk})" if rows % chunk else "",
         pnode.get_name(),
         batch // chunk,
     )
@@ -1170,7 +1189,8 @@ def widen_ordered_columns(
         pbuf._original_inner_fn = buf._original_inner_fn
         pbuf._original_ranges = buf._original_ranges
         pbuf._original_reduction_ranges = rows
-        data, layout, second, _ = _two_stage(pbuf, int(rows[0]) // chunk)
+        parts = ragged_parts(int(rows[0]), chunk)
+        data, layout, second, _ = _two_stage(pbuf, parts, chunk)
         pbuf.data = dataclasses.replace(data, strict_reduction_rblock=chunk)
         pbuf.layout = layout
         final = dataclasses.replace(

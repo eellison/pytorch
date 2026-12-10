@@ -6058,10 +6058,14 @@ class TestScheduleTreeFusion(TestCase):
         """The order numerics="strict" plans, over the last dim of a CPU
         tensor: chunks of `chunk`, adjacent pairs inside a chunk (identity
         padded), a left fold across chunks. `pairs` False: the two halves
-        added at every step, a different order (the control)."""
+        added at every step, a different order (the control). "through": no
+        padding, a level's odd last value passes to the next level."""
         acc = torch.zeros(t.shape[:-1], dtype=t.dtype)
         for part in t.split(chunk, -1):
-            v = F.pad(part, (0, chunk - part.shape[-1]))
+            v = part if pairs == "through" else F.pad(part, (0, chunk - part.shape[-1]))
+            while pairs == "through" and v.shape[-1] > 1:
+                even = v.shape[-1] // 2 * 2
+                v = torch.cat([v[..., 0:even:2] + v[..., 1:even:2], v[..., even:]], -1)
             while v.shape[-1] > 1:
                 half = v.shape[-1] // 2
                 v = (
@@ -6349,23 +6353,35 @@ class TestScheduleTreeFusion(TestCase):
         self.assertFalse(torch.signbit(out).any().item())
 
     @parametrize(
-        "rows,kernels,why",
+        "rows,why",
         [
-            (6000, 2, "375 partials of 16 rows"),
-            (4095, 2, "kept whole: no chunk divides it"),
+            (6000, "375 partials of 16 rows (op"),
+            (4095, "256 partials of 16 rows (the last of 15)"),
+            (6007, "376 partials of 16 rows (the last of 7)"),
         ],
     )
-    def test_ordered_backward_rows_not_power_of_two(self, rows, kernels, why):
-        # whole chunks of 16 rows with a row count under the largest block
-        # (the row mask stays in the text, all true): the chunked grid kernel
-        # takes it. A row count no chunk divides is kept as one ordered node
-        (dx, dw), code, log, model = self._ordered_backward(rows, 768)
+    def test_ordered_backward_rows_not_power_of_two(self, rows, why):
+        # chunks of 16 rows aligned from row 0 with a row count under the
+        # largest block: the chunked grid kernel takes it. A short last chunk
+        # walks its missing rows under the row mask, each adding the sum's
+        # +0.0: the batch's own padding, and under the leading `0.0 +` the
+        # bits of passing a level's odd last value through unpadded (checked
+        # with a column of -0.0 terms, the one value a +0.0 changes)
+        (dx, dw), code, log, model = self._ordered_backward(rows, 768, zeros=True)
         self.assertIn(why, log)
-        self.assertEqual(len(kernel_names([code])), kernels)
-        self.assertEqual("RSPLIT_SIZE" in code, rows % 16 == 0)
+        self.assertIn("(chunked 16) taken", log)
+        self.assertEqual(len(kernel_names([code])), 2)
+        self.assertIn("RSPLIT_SIZE", code)
+        self.assertNotIn("split_size", code)
+        # the short last chunk's loader reads what the other members read:
+        # x, g and w once each (its "this row exists" is the row mask)
+        self.assertEqual(code.split("def triton_")[1].count("tl.load("), 3)
         ref_dx, ref_dw = model(True)
         self.assertEqual(dx, ref_dx, rtol=0, atol=0)
         self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+        self.assertFalse(torch.signbit(dw[0]).item())
+        for ours, through in zip((ref_dx, ref_dw), model("through")):
+            self.assertEqual(ours, through, rtol=0, atol=0)
         bad_dx, bad_dw = model(False)
         self.assertFalse(torch.equal(dx, bad_dx))
         self.assertFalse(torch.equal(dw, bad_dw))
@@ -6407,6 +6423,142 @@ class TestScheduleTreeFusion(TestCase):
         ref_dx, ref_dw = model(True)
         self.assertEqual(dx, ref_dx, rtol=0, atol=0)
         self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+
+    def test_ordered_backward_ragged_decline_is_unfused(self):
+        # a row count the chunk does not divide whose chunked grid kernel
+        # declines (here by its step) falls back to the unfused ordered form:
+        # the partial in its own kernel at 256 rows a program, the last
+        # program's short. Never the whole sum as one tile of every row
+        patches = [(cost, "rsplit_xblock", lambda chunk, cols: 16)]
+        (dx, dw), code, log, model = self._ordered_backward(4095, 768, patches=patches)
+        self.assertIn("chunked grid: no pair tree over 16 rows in steps of 16", log)
+        self.assertIn("16 partials of 256 rows (the last of 255)", log)
+        self.assertNotIn("kept whole", log)
+        self.assertEqual(len(kernel_names([code])), 3)
+        blocks = re.findall(r"R0_BLOCK: tl.constexpr = (\d+)", code)
+        self.assertNotIn("4096", blocks)
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+        bad_dx, bad_dw = model(False)
+        self.assertFalse(torch.equal(dw, bad_dw))
+
+    @contextlib.contextmanager
+    def _ordered_rows(self, rows, patches=()):
+        """numerics="strict" with every sum over `rows` rows marked with the
+        batch of strict mode's order over that many elements (the lowering
+        orders only a stride-1 sum, so an ordered sum over rows is the test's
+        mark) -> the planner's log records."""
+        from torch._inductor import ir
+        from torch._native.ops.reductions import inner_tree_plan as plan
+
+        create = ir.Reduction.create.__func__
+        params = plan.compute_inner_tree_params(max(rows, 1), 1, plan.vec_size(4))
+        batch = int(params.batch_total_elements)
+
+        def marked(cls, *args, **kwargs):
+            bound = inspect.signature(create).bind(cls, *args, **kwargs)
+            if list(bound.arguments["reduction_ranges"]) != [rows]:
+                return create(cls, *args, **kwargs)
+            with inductor_config.patch(split_reductions=False):
+                box = create(cls, *args, **kwargs)
+            if not isinstance(box.data.data, ir.Reduction):
+                return box
+            outer = ir.ReductionHint.OUTER
+            box.data.data = dataclasses.replace(
+                box.data.data, strict_reduction_rblock=batch, reduction_hint=outer
+            )
+            return box
+
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        with contextlib.ExitStack() as st:
+            st.enter_context(
+                mock.patch.object(ir.Reduction, "create", classmethod(marked))
+            )
+            eligible = lowering, "has_triton_reduction_ordering", lambda: True
+            st.enter_context(mock.patch.object(*eligible))
+            for target in patches:
+                st.enter_context(mock.patch.object(*target))
+            st.enter_context(inductor_config.patch(patch))
+            yield st.enter_context(
+                self.assertLogs("torch._inductor.schedule_tree", "DEBUG")
+            )
+
+    @parametrize("fused", [True, False])
+    def test_ordered_ragged_tail_is_the_trees(self, fused):
+        # float32 [2^24, 0, 0, 0, 1, 0, -2^24] sums to 1 in the order's tree
+        # (the eighth leaf missing) and to 0 when the roots of its 4 + 2 + 1
+        # leaves are folded left. Column 0 holds it in the 7 rows of the short
+        # last chunk; column 1 at the first row of the last 7 chunks, so the
+        # second stage sees 7 partials of 8. Both read 1, in the chunked grid
+        # kernel and in the partial's own kernel
+        rows, cols, tail = 4199, 768, [2.0**24, 0, 0, 0, 1, 0, -(2.0**24)]
+        x = torch.randn(rows, cols, device=GPU_TYPE)
+        x[:, :2] = 0.0
+        x[rows - 7 :, 0] = torch.tensor(tail, device=GPU_TYPE)
+        x[4096 : 4096 + 16 * 7 : 16, 1] = torch.tensor(tail, device=GPU_TYPE)
+        fold = torch.zeros((), dtype=torch.float32)
+        for root in (sum(tail[:4]), sum(tail[4:6]), tail[6]):
+            fold = fold + torch.tensor(root, dtype=torch.float32)
+        self.assertEqual(fold.item(), 0.0)
+
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        patches = [] if fused else [(cost, "rsplit_xblock", lambda chunk, cols: 16)]
+        with self._ordered_rows(rows, patches) as cm:
+            (rs, cs), (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        log = " ".join(cm.output)
+        self.assertIn("263 partials of 16 rows (the last of 7)", log)
+        self.assertEqual("(chunked 16) taken" in log, fused)
+        self.assertEqual("17 partials of 256 rows (the last of 103)" in log, not fused)
+        self.assertEqual(len(kernel_names([code])), 2 if fused else 3)
+        self._pair_sums(code)
+        self.assertEqual(cs[:2].tolist(), [1.0, 1.0])
+        xc = x.cpu()
+        self.assertEqual(rs, self._inner_tree(xc, 1024).to(GPU_TYPE), rtol=0, atol=0)
+        batch = 8192
+        ref = self._inner_tree(xc.T, batch)
+        self.assertEqual(cs, ref.to(GPU_TYPE), rtol=0, atol=0)
+        self.assertEqual(ref, self._inner_tree(xc.T, batch, "through"), rtol=0, atol=0)
+        self.assertFalse(torch.equal(cs.cpu(), self._inner_tree(xc.T, batch, False)))
+
+    @parametrize("rows", [32768, 40000])
+    def test_ordered_column_sum_past_three_batches(self, rows):
+        # a sum over rows past three batches of 8192: eager's split form
+        # folds from batch 0, and every batch sum is itself led by +0.0, so a
+        # column of -0.0 reads +0.0 (as eager's row kernel does on the
+        # transposed input)
+        def fn(x):
+            return x.sum(-1), x.sum(0)
+
+        x = torch.randn(rows, 256, device=GPU_TYPE)
+        x[:, 0] = -0.0
+        with self._ordered_rows(rows) as cm:
+            (rs, cs), (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertIn(f"{-(-rows // 16)} partials of 16 rows", " ".join(cm.output))
+        self.assertIn("(chunked 16) taken", " ".join(cm.output))
+        self.assertEqual(len(kernel_names([code])), 2)
+        self._pair_sums(code)
+        xt = x.cpu().T
+        ref = self._inner_tree(xt, 8192)
+        self.assertEqual(cs, ref.to(GPU_TYPE), rtol=0, atol=0)
+        self.assertFalse(torch.signbit(cs[0]).item())
+        self.assertFalse(torch.equal(cs.cpu(), self._inner_tree(xt, 8192, False)))
+
+    def test_ordered_sum_over_no_rows(self):
+        # no rows: +0.0. The lowering writes a sum over an empty range as
+        # its identity (a pointwise constant), so no node carries an order
+        def fn(x):
+            return x.sum(0), x.sum(-1)
+
+        x = torch.empty(0, 64, device=GPU_TYPE)
+        with self._ordered_rows(0):
+            cs, rs = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(cs.shape, (64,))
+        self.assertEqual(cs.tolist(), [0.0] * 64)
+        self.assertFalse(torch.signbit(cs).any().item())
+        self.assertEqual(rs.shape, (0,))
 
     def test_ordered_member_unspelled_in_chunked_grid(self):
         # the sum over rows left as one ordered node (no split into aligned

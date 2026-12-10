@@ -1054,8 +1054,11 @@ def _chunked_orders(
     column tile, so its chunk covers the columns and every ordered row sum
     names the same one. A column sum's is a pair tree over the program's
     rows: the node form (the program's partial is the member's own value),
-    the chunk the member's, the rows whole chunks (the tree is spelled
-    across the steps of the chunk loop, Emitter.chunk_loop)."""
+    the chunk the member's (the tree is spelled across the steps of the
+    chunk loop, Emitter.chunk_loop). The chunks are aligned from row 0, so a
+    row count they do not divide leaves a short last one: its missing rows
+    are steps under the row mask, which add the sum's identity
+    (fusion.ragged_parts)."""
     sv = V.graph.sizevars
     row_blocks: OrderedSet[int] = OrderedSet()
     ordered_cols = 0
@@ -1072,8 +1075,7 @@ def _chunked_orders(
         if data.strict_reduction_multirow:
             return None
         if any(m is c for c in cols):
-            whole = sv.statically_known_true(sympy.Eq(sympy.Mod(nrow, chunk), 0))
-            if not node or int(block) != chunk or not whole:
+            if not node or int(block) != chunk:
                 return None
             ordered_cols += 1
         else:
@@ -1114,6 +1116,19 @@ def _realize_chunked(
     node = kernel.finalize.get("chunk") == "node"
     rows = [*kernel.grid, *rows] if node else rows
     nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
+    if node:
+        # a row count the chunk does not divide: the chunk index is a ceil,
+        # so the atoms cover the padded rows and a member var over them holds
+        # the count (the last program's missing rows are under the row mask)
+        short = OrderedSet(
+            m.ranges[v]
+            for m in kernel.members
+            for v in m.bounded
+            if m.atoms_of(v) == rows
+        )
+        if len(short) > 1:
+            return None, f"chunked grid: a short last chunk of {list(short)} rows"
+        nrow = next(iter(short), nrow)
     for m in cols:
         if m.rtype not in ("sum", "prod"):
             return None, f"chunked grid: column reduction {m.rtype}"
