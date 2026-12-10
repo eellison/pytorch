@@ -98,6 +98,14 @@ _TT_STORE = r"tt\.store (%[\w.]+), .* : tensor<(\d+)x!tt\.ptr"
 @unittest.skipIf(torch.version.hip, "the 0-d spelling is CUDA only")
 @instantiate_parametrized_tests
 class TestScheduleTreeScalarBridge(TestCase):
+    def setUp(self):
+        super().setUp()
+        # each test reads the planner's records of its own compile: an FX
+        # graph cache hit (a second run on one cache directory) leaves none
+        caches = config.patch(force_disable_caches=True)
+        caches.__enter__()
+        self.addCleanup(caches.__exit__, None, None, None)
+
     def _call(self, code, name):
         """The wrapper's call of the plan's kernel: NAME.run, or NAME_texts.run
         where the node has a second text (launch.TextChoice)."""
