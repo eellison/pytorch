@@ -611,6 +611,8 @@ def _shadow_tree_record(
         )
         if ip.forced_form is not None:
             fingerprint["forced_form"] = ip.forced_form
+        if ip.ordered_step is not None:
+            fingerprint["ordered_step"] = ip.ordered_step
     if plan.forced_finalize is not None:
         fingerprint["forced_finalize"] = plan.forced_finalize
     args: dict[str, str] = {}
@@ -963,7 +965,10 @@ def _recompute(snode: SchedulerNode) -> None:
 
 
 def split_reduction_in_scheduler(
-    scheduler: Scheduler, snode: SchedulerNode, parts: int
+    scheduler: Scheduler,
+    snode: SchedulerNode,
+    parts: int,
+    order: tuple[int, int] | None = None,
 ) -> SchedulerNode:
     """MO2: split a reduction node's reduction into `parts` chunks in the
     scheduler, the inverse of cancel_reduction_split (MIXORDER_FP_PLAN.md
@@ -972,17 +977,23 @@ def split_reduction_in_scheduler(
     buffer becomes the second stage in place, the same name, layout and
     consumers. No new node kind: the finalize fuses by the scheduler's rules
     (siblings horizontally, their casts as epilogues). Returns the partial's
-    node; the caller puts it in its node list before `snode`."""
+    node; the caller puts it in its node list before `snode`. `order`: the
+    stages' sum orders (ir.Reduction.strict_reduction_rblock of the partial
+    and of the second stage), for a reduction that promises one."""
     buf = snode.node
     if not isinstance(buf, ir.ComputedBuffer):
         raise AssertionError(f"{snode.get_name()}: not a ComputedBuffer")
     partial, layout, second, _ = _two_stage(buf, parts)
+    if order is not None:
+        partial = dataclasses.replace(partial, strict_reduction_rblock=order[0])
     pbuf = ir.ComputedBuffer(name=None, layout=layout, data=partial)
     pbuf.origins = OrderedSet(buf.origins)
     pbuf.origin_node = buf.origin_node
     name = V.graph.register_buffer(pbuf, set_name=True)
     V.graph.register_operation(pbuf)
     buf.data = second(pbuf)
+    if order is not None:
+        buf.data = dataclasses.replace(buf.data, strict_reduction_rblock=order[1])
     buf._split_size = None
     _recompute(snode)
     pnode = scheduler.create_scheduler_node(pbuf)
@@ -1006,6 +1017,173 @@ def split_reduction_in_scheduler(
     scheduler.node_to_stream[pnode] = scheduler.get_node_stream(snode)
     scheduler.node_to_mempool[pnode] = scheduler.node_to_mempool.get(snode)
     return pnode
+
+
+# rows of one program's chunk of an ordered over-rows sum: a kernel of its
+# own takes the largest up to COLUMN_CHUNK_MAX, the chunked grid kernel (the
+# partial beside the row statements of its rows) holds COLUMN_CHUNK_FUSED rows
+# as one step's tile
+COLUMN_CHUNK_MAX = 256
+COLUMN_CHUNK_FUSED = 16
+
+
+def column_chunk(rows: int, batch: int, top: int = COLUMN_CHUNK_MAX) -> int | None:
+    """The rows one program reduces of an ordered sum over `rows` rows whose
+    order is a pair tree inside batches of `batch` rows (a power of two):
+    the largest power of two up to `top` that divides the rows and the
+    batch, so the chunks are aligned from row 0 and nest in the batches;
+    None when that is under COLUMN_CHUNK_FUSED or leaves no second stage. A
+    function of the shape alone: every such chunk gives the same bits (each
+    level of the batch's tree pairs aligned power-of-two blocks)."""
+    c = math.gcd(rows, batch, top)
+    if c < COLUMN_CHUNK_FUSED or rows // c < 2 or batch // c < 2:
+        return None
+    return c
+
+
+def _ordered_column(node: BaseSchedulerNode) -> tuple[int, int] | str | None:
+    """(rows, batch) of a whole float sum over an outer dim whose node
+    promises an order, why it is not split when it is one the split does
+    not cover, None for any other node. Inductor's lowering orders only a
+    DEFAULT / INNER sum (ir.Reduction.create), so nothing marks an OUTER sum
+    today: the split is reached only by a node marked from outside."""
+    buf = getattr(node, "node", None)
+    red = getattr(buf, "data", None)
+    if (
+        not isinstance(node, SchedulerNode)
+        or not isinstance(buf, ir.ComputedBuffer)
+        or not isinstance(red, ir.Reduction)
+        or red.strict_reduction_rblock is None
+        or red.reduction_hint != ir.ReductionHint.OUTER
+    ):
+        return None
+    if (
+        red.reduction_type != "sum"
+        or red.strict_reduction_multirow
+        or red.src_dtype not in (torch.float32, torch.float64)
+        or buf._split_size is not None
+        or len(node.get_outputs()) != 1
+        or len(red.reduction_ranges) != 1
+    ):
+        return f"not one whole float sum over one range ({red.reduction_type} of {red.src_dtype} over {list(red.reduction_ranges)})"
+    if any(isinstance(d, WeakDep) for d in node.read_writes.reads):
+        return "an ordering dependency the re-made body would drop"
+    rows = V.graph.sizevars.simplify(red.reduction_ranges[0])
+    if not rows.is_Integer:
+        return f"{rows} rows are not static"
+    return int(rows), int(red.strict_reduction_rblock)
+
+
+def split_ordered_columns(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+) -> tuple[list[BaseSchedulerNode], list[tuple[SchedulerNode, SchedulerNode]]]:
+    """An ordered sum over rows as chunk partials and an ordered second
+    stage: the node is split in the scheduler into the partial (programs of
+    COLUMN_CHUNK_FUSED rows, one value per column, a pair tree over the
+    chunk) and the second stage over the partials (a pair tree over each
+    batch's partials, the batches folded left to right), each stage a sum
+    with its own order on its node. The two are the node's order: the
+    batch's tree pairs aligned power-of-two blocks at every level. Returns
+    the nodes and the (partial, second stage) pairs: a pair no kernel took
+    is re-split to column_chunk rows at the end (widen_ordered_columns)."""
+    out: list[BaseSchedulerNode] = []
+    pairs: list[tuple[SchedulerNode, SchedulerNode]] = []
+    for node in nodes:
+        found = _ordered_column(node)
+        chunk = None
+        if isinstance(found, tuple) and column_chunk(*found) is not None:
+            chunk = COLUMN_CHUNK_FUSED
+        if chunk is None:
+            if found is not None:
+                why = found if isinstance(found, str) else "no chunk divides it"
+                log.debug(
+                    "schedule_tree: ordered column sum %s kept whole: %s",
+                    node.get_name(),
+                    why,
+                )
+            out.append(node)
+            continue
+        if not isinstance(node, SchedulerNode) or not isinstance(found, tuple):
+            raise AssertionError(f"{node.get_name()}: {found}")
+        rows, batch = found
+        read = [
+            scheduler.name_to_buf[d.name]
+            for d in node.read_writes.reads
+            if d.name in scheduler.name_to_buf
+        ]
+        order = (chunk, batch // chunk)
+        pnode = split_reduction_in_scheduler(scheduler, node, rows // chunk, order)
+        for b in read:
+            b.users = [
+                NodeUser(pnode, u.can_inplace, u.is_weak) if u.node is node else u
+                for u in b.users
+            ]
+        for n in nodes:
+            if node.get_name() in n.ancestors:
+                n.ancestors.add(pnode.get_name())
+        _log_ordered_column(node, pnode, rows, batch, chunk)
+        out += [pnode, node]
+        pairs.append((pnode, node))
+    return out, pairs
+
+
+def _log_ordered_column(
+    node: SchedulerNode, pnode: SchedulerNode, rows: int, batch: int, chunk: int
+) -> None:
+    log.debug(
+        "schedule_tree: ordered column sum %s: %s rows in batches of %s as %s partials of %s rows (%s), then pairs of %s and a fold",
+        node.get_name(),
+        rows,
+        batch,
+        rows // chunk,
+        chunk,
+        pnode.get_name(),
+        batch // chunk,
+    )
+
+
+def widen_ordered_columns(
+    nodes: list[BaseSchedulerNode],
+    pairs: list[tuple[SchedulerNode, SchedulerNode]],
+    cache: dict[Any, Any],
+) -> None:
+    """An ordered column sum's partial and second stage that are still
+    kernels of their own after the pass: re-split in place from the unsplit
+    form to column_chunk rows a program (the same bits at every chunk; fewer
+    programs and a shorter second stage). A stage some kernel took keeps the
+    chunk that kernel was planned at."""
+    for pnode, node in pairs:
+        if not any(n is pnode for n in nodes) or not any(n is node for n in nodes):
+            continue
+        pbuf, buf = pnode.node, node.node
+        if not isinstance(pbuf, ir.ComputedBuffer) or not isinstance(
+            buf, ir.ComputedBuffer
+        ):
+            raise AssertionError(f"{pnode.get_name()} + {node.get_name()}")
+        rows = buf._original_reduction_ranges
+        if rows is None or not isinstance(pbuf.data, ir.Reduction):
+            raise AssertionError(f"{node.get_name()}: no unsplit form")
+        batch = COLUMN_CHUNK_FUSED * int(buf.data.strict_reduction_rblock)  # type: ignore[union-attr]
+        chunk = column_chunk(int(rows[0]), batch)
+        if chunk is None or chunk == COLUMN_CHUNK_FUSED:
+            continue
+        pbuf._original_inner_fn = buf._original_inner_fn
+        pbuf._original_ranges = buf._original_ranges
+        pbuf._original_reduction_ranges = rows
+        data, layout, second, _ = _two_stage(pbuf, int(rows[0]) // chunk)
+        pbuf.data = dataclasses.replace(data, strict_reduction_rblock=chunk)
+        pbuf.layout = layout
+        final = dataclasses.replace(
+            second(pbuf), strict_reduction_rblock=batch // chunk
+        )
+        buf.data = final
+        for n in (pnode, node):
+            _recompute(n)
+            for key in [
+                k for k in cache if k == id(n) or (isinstance(k, tuple) and id(n) in k)
+            ]:
+                cache.pop(key)
+        _log_ordered_column(node, pnode, int(rows[0]), batch, chunk)
 
 
 def _refresh_container(snode: SchedulerNode) -> None:
@@ -1368,7 +1546,8 @@ def realize_candidate(
     # kernel that pins its strict block (one reduce prefix); in any other
     # kernel the text is a plain reduce and the order would be dropped
     strict = [s.get_name() for s in snodes if s.has_strict_reduction()]
-    if strict and real.inductor.strict_rblock is None:
+    spelled = real.inductor.ordered_step is not None  # a chunked grid's column sums
+    if strict and real.inductor.strict_rblock is None and not spelled:
         tiling = real.inductor.tiling.items()
         reds = ", ".join(f"{p}[{n}]" for p, n in tiling if prefix_is_reduction(p))
         why = f"strict reduction {strict[0]}: the kernel (reduce dims {reds}) pins no strict block, its order would be dropped"
@@ -5852,6 +6031,7 @@ def _fuse_post_pass(
     cache: dict[Any, Any] = {}
     take_all = config.triton.schedule_tree_mode == "take_all"
     forced_finalize = _forced_finalize()
+    nodes, ordered_columns = split_ordered_columns(scheduler, nodes)
     # what each node follows, before a plan recomputes any member's reads
     entry_deps = {
         s.get_name(): OrderedSet(d.name for d in s.unmet_dependencies)
@@ -5985,7 +6165,17 @@ def _fuse_post_pass(
                 # nor did Inductor's fusion have its turn on a pair with its
                 # mix-order node as one iteration
                 stock = [n for n in (a, b) if isinstance(n, FusedMixOrderReductions)]
-                if a.group == b.group and not (take_all or apart or stock):
+                # nor on a pair of reductions with an ordered member: it ended
+                # on "reduction fusion does not preserve strict reduction
+                # ordering" before the loops. The tree spells each member's
+                # order in the fused kernel or declines by name (lower.sum_order,
+                # Emitter.pair_tree, the realizers)
+                strict = (
+                    (a.has_strict_reduction() or b.has_strict_reduction())
+                    and a.is_reduction()
+                    and b.is_reduction()
+                )
+                if a.group == b.group and not (take_all or apart or stock or strict):
                     # nor did its turn reach the loops of a pair that shares
                     # only buffers both sides read and that its memory score
                     # puts at 0: it ended on "no shared data". The score reads
@@ -6088,6 +6278,7 @@ def _fuse_post_pass(
         scheduler.node_to_stream[node4] = scheduler.get_node_stream(ks[0])
         scheduler.node_to_mempool[node4] = scheduler.node_to_mempool.get(ks[0])
         nodes.append(node4)
+    widen_ordered_columns(nodes, ordered_columns, cache)
     # a mix-order node no pair replaced ships as Inductor made it
     for n, tries in stock_pairs.items():
         if n in nodes:

@@ -1701,6 +1701,9 @@ def cost_at(
             ]
         )
         live = max(live, len(nest_loads) + sum(_components(r) for r, _ in folds))
+    # an ordered sum over the chunk's rows holds a carry a level of its pair
+    # tree across the loop's steps (the count Emitter.chunk_loop writes)
+    live += f.plan.ordered_carries
     # the iteration space and per-program tile of the widest member,
     # over its own atoms (op4's 192 columns beside op0's 256 are not a
     # 192 x 256 space); the tile is the blocks the realization owns

@@ -47,10 +47,12 @@ from torch._inductor.schedule_tree import (
     fallback,
     fusion,
     loopir,
+    lower,
     peel,
     realization,
     split_tile,
     structure,
+    triton_emit,
     window,
 )
 from torch._inductor.schedule_tree.legality import (
@@ -5892,6 +5894,532 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("'no_x_dim': False", code)
         (emitted,) = re.findall(r"^ *configs=(\[.*\]),$", code, re.MULTILINE)
         return ast.literal_eval(emitted)
+
+    @parametrize(
+        "cols,chunk", [(24, 32), (768, 1024), (1024, 1024), (4096, 4096), (12288, 8192)]
+    )
+    def test_ordered_sum_spelled(self, cols, chunk):
+        # numerics="strict" plans a float sum's order on its node: chunks of a
+        # power of two, adjacent pairs inside a chunk, a left fold across the
+        # chunks. The tree spells those adds (a level is the tile reshaped to
+        # pairs and tl.sum over the size-2 axis) with fp fusion off and the
+        # norm's tail reads the held row value, so the text names no ordering
+        # enum. TEST-ONLY MARK: the eligibility check asks Triton for that
+        # enum and upstream Triton has none, so nothing marks an order there
+        def fn(x, w):
+            return (
+                x
+                * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) * (1.0 / cols) + 1e-6)
+                * w
+            )
+
+        def model(pairs):
+            acc = torch.zeros(sq.shape[0])
+            for part in sq.split(chunk, 1):
+                v = F.pad(part, (0, chunk - part.shape[1]))
+                while v.shape[1] > 1:
+                    half = v.shape[1] // 2
+                    v = v[:, 0::2] + v[:, 1::2] if pairs else v[:, :half] + v[:, half:]
+                acc = acc + v[:, 0]
+            return x * torch.rsqrt(acc[:, None].to(GPU_TYPE) * (1.0 / cols) + 1e-6) * w
+
+        x = torch.randn(512, cols, device=GPU_TYPE)
+        w = torch.randn(cols, device=GPU_TYPE)
+        sq = x.cpu() * x.cpu()
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        eligible = mock.patch.object(
+            lowering, "has_triton_reduction_ordering", lambda: True
+        )
+        with eligible, inductor_config.patch(patch), self._declines() as declines:
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+        if cols > 32:
+            self.assertEqual(len(kernel_names([code])), 1)
+        else:
+            # a small sum's node ranges over its padded block (ir.Reduction.create:
+            # multirow), the tail over cols: the fused kernel has two tile dims
+            # along the row and pins no strict block: declined by name
+            # (fusion.realize_candidate). Two kernels, the sum's adds still spelled
+            self.assertEqual(len(kernel_names([code])), 2)
+            why = f"strict reduction op0: the kernel (reduce dims r0_[{cols}], r1_[{chunk}]) pins no strict block"
+            self.assertIn(why, "".join(declines))
+        self.assertIn("@tree_launch.", code)
+        self.assertNotIn("reduction_ordering", code)
+        self.assertIn("'enable_fp_fusion': False", code)
+        self.assertEqual(self._pair_sums(code), chunk.bit_length() - 1)
+        self.assertLessEqual(len(re.findall(r"tl\.load\(in_ptr0", code)), 2)
+        self.assertEqual(out, model(True), rtol=0, atol=0)
+        self.assertFalse(torch.equal(out, model(False)))
+
+    def test_ordered_sum_not_dropped(self):
+        # the same order written as two ordered sums: adjacent pairs inside a
+        # chunk of 256, then adjacent pairs across the 3 chunks (padded to 4 in
+        # the outer node's own body). A kernel fusing the outer sum with the
+        # tail has several reduce prefixes and pins no strict block, where
+        # TritonKernel.reduce_tile's text is a plain tl.sum: declined by name
+        # (fusion.realize_candidate) and the three kernels keep the order
+        def fn(x, w):
+            ss = x.pow(2).reshape(x.shape[0], 3, 256).sum(-1).sum(-1, keepdim=True)
+            return x * torch.rsqrt(ss * (1.0 / 768) + 1e-6) * w
+
+        x = torch.randn(512, 768, device=GPU_TYPE)
+        w = torch.randn(768, device=GPU_TYPE)
+        v = F.pad(x.cpu() * x.cpu(), (0, 256))
+        while v.shape[1] > 1:
+            v = v[:, 0::2] + v[:, 1::2]
+        ref = x * torch.rsqrt(v.to(GPU_TYPE) * (1.0 / 768) + 1e-6) * w
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        eligible = mock.patch.object(
+            lowering, "has_triton_reduction_ordering", lambda: True
+        )
+        with eligible, inductor_config.patch(patch), self._declines() as declines:
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+        why = "strict reduction op0: the kernel (reduce dims r0_[3], r1_[256]) pins no strict block"
+        self.assertIn(why, "".join(declines))
+        self.assertEqual(len(kernel_names(codes)), 3)
+        for code in codes:
+            self._pair_sums(code)
+            self.assertNotIn("reduction_ordering", code)
+        self.assertEqual(out, ref, rtol=0, atol=0)
+
+    @parametrize("rows,cols", [(4096, 96), (16384, 64)])
+    def test_ordered_sum_over_rows(self, rows, cols):
+        # a sum over rows in a fixed order: batches of `batch` rows, adjacent
+        # pairs inside a batch, a left fold across batches. TEST-ONLY MARK:
+        # Inductor's lowering orders only a stride-1 sum on any Triton, so the
+        # test marks the node itself through a wrapper of ir.Reduction.create
+        # (the batch on an OUTER sum, built unsplit). The post pass splits it into
+        # partials over aligned chunks of column_chunk rows and a second stage
+        # over the partials, each an ordered sum whose adds the tree spells:
+        # the batch's tree pairs aligned power-of-two blocks at every level
+        from torch._inductor import ir
+        from torch._native.ops.reductions import inner_tree_plan as plan
+
+        batch = plan.compute_inner_tree_params(rows, 1, plan.vec_size(4))
+        batch = batch.batch_total_elements
+        chunk = fusion.column_chunk(rows, batch)
+        self.assertEqual(chunk, 256)
+        create = ir.Reduction.create.__func__
+
+        def marked(cls, *args, **kwargs):
+            with inductor_config.patch(split_reductions=False):
+                box = create(cls, *args, **kwargs)
+            outer = ir.ReductionHint.OUTER
+            box.data.data = dataclasses.replace(
+                box.data.data, strict_reduction_rblock=batch, reduction_hint=outer
+            )
+            return box
+
+        def fn(x):
+            return x.sum(0)
+
+        def model(pairs):
+            acc = torch.zeros(cols)
+            for part in xc.split(batch, 0):
+                v = F.pad(part, (0, 0, 0, batch - part.shape[0]))
+                while v.shape[0] > 1:
+                    half = v.shape[0] // 2
+                    v = v[0::2] + v[1::2] if pairs else v[:half] + v[half:]
+                acc = acc + v[0]
+            return acc.to(GPU_TYPE)
+
+        x = torch.randn(rows, cols, device=GPU_TYPE)
+        xc = x.cpu()
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        mark = mock.patch.object(ir.Reduction, "create", classmethod(marked))
+        logger = "torch._inductor.schedule_tree"
+        with mark, inductor_config.patch(patch), self.assertLogs(logger, "DEBUG") as cm:
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        split = (
+            f"{rows} rows in batches of {batch} as {rows // chunk} partials of 256 rows"
+        )
+        self.assertIn(split, "".join(cm.output))
+        # split at 16 rows first (a chunked grid kernel's chunk); nothing took
+        # the partial, so it is widened to 256 rows for its own kernel
+        self.assertIn(f"as {rows // 16} partials of 16 rows", "".join(cm.output))
+        self.assertEqual(len(kernel_names([code])), 2)
+        self.assertEqual(code.count("@tree_launch."), 2)
+        self.assertNotIn("reduction_ordering", code)
+        self.assertNotIn("'enable_fp_fusion': True", code)
+        steps = (chunk * (batch // chunk)).bit_length() - 1
+        self.assertEqual(self._pair_sums(code), steps)
+        self.assertEqual(out, model(True), rtol=0, atol=0)
+        self.assertFalse(torch.equal(out, model(False)))
+
+    def _pair_sums(self, code):
+        """The count of tl.sum in the text, each one level of a pair tree: a
+        sum over the trailing size-2 axis of a reshape (two elements have one
+        order)."""
+        pair = r"tl\.sum\(tl\.reshape\(\w+, \[[^\]]*, 2\]\), \d+\)"
+        self.assertEqual(len(re.findall(pair, code)), code.count("tl.sum("))
+        return code.count("tl.sum(")
+
+    @staticmethod
+    def _inner_tree(t, chunk, pairs=True):
+        """The order numerics="strict" plans, over the last dim of a CPU
+        tensor: chunks of `chunk`, adjacent pairs inside a chunk (identity
+        padded), a left fold across chunks. `pairs` False: the two halves
+        added at every step, a different order (the control)."""
+        acc = torch.zeros(t.shape[:-1], dtype=t.dtype)
+        for part in t.split(chunk, -1):
+            v = F.pad(part, (0, chunk - part.shape[-1]))
+            while v.shape[-1] > 1:
+                half = v.shape[-1] // 2
+                v = (
+                    v[..., 0::2] + v[..., 1::2]
+                    if pairs
+                    else v[..., :half] + v[..., half:]
+                )
+            acc = acc + v[..., 0]
+        return acc
+
+    @parametrize("cols,chunk", [(768, 1024), (4096, 4096)])
+    def test_ordered_pair_in_one_kernel(self, cols, chunk):
+        # two ordered row sums, the second reading the first: Inductor ends
+        # the pair on "reduction fusion does not preserve strict reduction
+        # ordering" before the loops, so they are in one group and the post
+        # pass used to skip them. The tree spells both orders in one kernel
+        # (one tile at 768, the strict loop at 4096)
+        def norm(x, w, rowsum):
+            d = x - rowsum(x) * (1.0 / cols)
+            return d * torch.rsqrt(rowsum(d * d) * (1.0 / cols) + 1e-6) * w
+
+        def fn(x, w):
+            return norm(x, w, lambda t: t.sum(-1, keepdim=True))
+
+        def model(pairs):
+            def rowsum(t):
+                return self._inner_tree(t.cpu(), chunk, pairs)[:, None].to(GPU_TYPE)
+
+            return norm(x, w, rowsum)
+
+        x = torch.randn(512, cols, device=GPU_TYPE)
+        w = torch.randn(cols, device=GPU_TYPE)
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        eligible = mock.patch.object(
+            lowering, "has_triton_reduction_ordering", lambda: True
+        )
+        with eligible, inductor_config.patch(patch):
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+        self.assertEqual(len(kernel_names([code])), 1)
+        self.assertIn("@tree_launch.", code)
+        self.assertNotIn("reduction_ordering", code)
+        self.assertIn("'enable_fp_fusion': False", code)
+        # a node can carry two texts (one tile, the strict loop): both sums
+        # are spelled in each
+        texts = code.split("@triton.jit")[1:]
+        for text in texts:
+            self.assertEqual(self._pair_sums(text), 2 * (chunk.bit_length() - 1))
+        self.assertEqual(out, model(True), rtol=0, atol=0)
+        self.assertFalse(torch.equal(out, model(False)))
+
+    def test_ordered_steps_differ_decline(self):
+        # one kernel pins one block on its reduce tree: a row of 48 is one
+        # step of 128 in fp32 and of 64 in fp64. Inductor's kernel shape
+        # declines the pair by name, and the generalized kernel tried next
+        # pins no block and is declined by name too: the pair stays apart
+        def fn(x):
+            s = x.sum(-1, keepdim=True)
+            return (x - s).double().sum(-1)
+
+        x = torch.randn(512, 48, device=GPU_TYPE)
+        s = self._inner_tree(x.cpu(), 128)[:, None].to(GPU_TYPE)
+        ref = self._inner_tree((x - s).double().cpu(), 64).to(GPU_TYPE)
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        eligible = mock.patch.object(
+            lowering, "has_triton_reduction_ordering", lambda: True
+        )
+        shaped, whys = realization._realize_inductor_shaped, []
+
+        def spy(*args, **kwargs):
+            res = shaped(*args, **kwargs)
+            whys.append(res[1])
+            return res
+
+        spied = mock.patch.object(realization, "_realize_inductor_shaped", spy)
+        with (
+            eligible,
+            spied,
+            inductor_config.patch(patch),
+            self._declines() as declines,
+        ):
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertIn("strict reductions plan different steps [64, 128]", whys)
+        why = "strict reduction op0: the kernel (reduce dims r0_[48]) pins no strict block"
+        self.assertIn(why, "".join(declines))
+        self.assertEqual(len(kernel_names([code])), 2)
+        self._pair_sums(code)
+        self.assertNotIn("reduction_ordering", code)
+        self.assertEqual(out, ref, rtol=0, atol=0)
+
+    def test_ordered_loop_text_pins_step(self):
+        # a node that carries a second, looped text: the pair tree is spelled
+        # at the planned step, so every config of that text runs R0_BLOCK at it
+        def fn(x):
+            s = x.sum(-1, keepdim=True)
+            return (x - s).double().sum(-1)
+
+        x = torch.randn(512, 768, device=GPU_TYPE)
+        s = self._inner_tree(x.cpu(), 1024)[:, None].to(GPU_TYPE)
+        ref = self._inner_tree((x - s).double().cpu(), 1024).to(GPU_TYPE)
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        eligible = mock.patch.object(
+            lowering, "has_triton_reduction_ordering", lambda: True
+        )
+        with eligible, inductor_config.patch(patch):
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        lists = re.findall(r"^ *configs=(\[.*\]),$", code, re.MULTILINE)
+        looped = [c for c in map(ast.literal_eval, lists) if "R0_BLOCK" in c[0]]
+        self.assertEqual(len(looped), 1)
+        self.assertEqual({cfg["R0_BLOCK"] for cfg in looped[0]}, {1024})
+        self.assertEqual(out, ref, rtol=0, atol=0)
+
+    def _ordered_backward(self, rows, cols, split=True, patches=(), zeros=False):
+        """RMSNorm's backward written out, the row sums in strict mode's
+        order and the weight gradient's sum over rows marked with the batch
+        of the same order over its rows. TEST-ONLY MARKS: the eligibility
+        check (upstream Triton has no ordering enum) and a wrapper of
+        ir.Reduction.create (the lowering orders only a stride-1 sum, so
+        nothing marks a sum over rows on any Triton). `zeros`: column 0 of
+        the weight gradient sums -0.0 over every row. -> outputs, code, the
+        planner's log, model(pairs)."""
+        from torch._inductor import ir
+        from torch._native.ops.reductions import inner_tree_plan as plan
+
+        def blk(n):
+            params = plan.compute_inner_tree_params(n, 1, plan.vec_size(4))
+            return int(params.batch_total_elements)
+
+        create = ir.Reduction.create.__func__
+
+        def marked(cls, *args, **kwargs):
+            bound = inspect.signature(create).bind(cls, *args, **kwargs)
+            if list(bound.arguments["reduction_ranges"]) != [rows]:
+                return create(cls, *args, **kwargs)
+            with inductor_config.patch(split_reductions=False):
+                box = create(cls, *args, **kwargs)
+            outer = ir.ReductionHint.OUTER
+            box.data.data = dataclasses.replace(
+                box.data.data, strict_reduction_rblock=blk(rows), reduction_hint=outer
+            )
+            return box
+
+        def bwd(x, w, g, rowsum, colsum):
+            r = torch.rsqrt(rowsum(x * x) * (1.0 / cols) + 1e-6)
+            gw = g * w
+            dx = gw * r - x * (r * r * r) * (rowsum(gw * x) * (1.0 / cols))
+            return dx, colsum(g * x * r)
+
+        def fn(x, w, g):
+            return bwd(x, w, g, lambda t: t.sum(-1, keepdim=True), lambda t: t.sum(0))
+
+        def model(pairs):
+            def tree(t, n):
+                return self._inner_tree(t, blk(n), pairs)
+
+            def rowsum(t):
+                return tree(t.cpu(), cols)[:, None].to(GPU_TYPE)
+
+            def colsum(t):
+                return tree(t.cpu().T, rows).to(GPU_TYPE)
+
+            return bwd(x, w, g, rowsum, colsum)
+
+        x, g = (torch.randn(rows, cols, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(cols, device=GPU_TYPE)
+        if zeros:
+            x[:, 0], g[:, 0] = -0.0, g[:, 0].abs()
+        patch = {"numerics": "strict", "triton.schedule_tree_emit_every_kernel": True}
+        logger = "torch._inductor.schedule_tree"
+        with contextlib.ExitStack() as st:
+            st.enter_context(
+                mock.patch.object(ir.Reduction, "create", classmethod(marked))
+            )
+            eligible = lowering, "has_triton_reduction_ordering", lambda: True
+            st.enter_context(mock.patch.object(*eligible))
+            for target in patches:
+                st.enter_context(mock.patch.object(*target))
+            if not split:
+                st.enter_context(
+                    mock.patch.object(fusion, "column_chunk", lambda rows, batch: None)
+                )
+            st.enter_context(inductor_config.patch(patch))
+            cm = st.enter_context(self.assertLogs(logger, "DEBUG"))
+            out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x, w, g)
+        self.assertNotIn("@triton_heuristics.", code)
+        self.assertNotIn("tl.split(", code)
+        self._pair_sums(code)
+        self.assertNotIn("reduction_ordering", code)
+        self.assertNotIn("'enable_fp_fusion': True", code)
+        return out, code, " ".join(cm.output), model
+
+    @parametrize("cols,step", [(768, 1), (384, 4)])
+    def test_ordered_backward(self, cols, step):
+        # the norm backward: two row sums (each one tile of the row block)
+        # beside a sum over rows, each in its own order, in ONE chunked grid
+        # kernel plus the finisher. A program owns 16 aligned rows and walks
+        # them in the free-order kernel's row step; the pair tree over the 16
+        # rows is log2(step) adds inside a step's tile and log2(16 / step)
+        # nested two-trip loops, one carry a level that starts from its first
+        # trip's value (no identity is added)
+        levels = (16 // step).bit_length() - 1
+        (dx, dw), code, log, model = self._ordered_backward(4096, cols)
+        self.assertEqual(len(kernel_names([code])), 2)
+        self.assertIn("256 partials of 16 rows", log)
+        self.assertNotIn("16 partials of 256 rows", log)
+        self.assertNotIn("split_size", code)
+        trips = re.findall(
+            r"for (_t\d) in tl\.range\(0, 2(, num_stages=NUM_STAGES)?\):", code
+        )
+        stages = [
+            (f"_t{l}", "" if l else ", num_stages=NUM_STAGES") for l in range(levels)
+        ]
+        self.assertEqual(trips, stages[::-1])
+        self.assertEqual(code.count("= tl.where(_t0 == 0, "), 1)
+        for l in range(1, levels):
+            up = "accum0" if l == levels - 1 else f"accum0_p{l}"
+            close = (
+                f"{up} = tl.where(_t{l} == 0, accum0_p{l - 1}, {up} + accum0_p{l - 1})"
+            )
+            self.assertEqual(code.count(close), 1)
+        self.assertEqual(code.count("tl.permute("), int(step > 1))
+        # 2 row sums over the row block, the tree inside a step's rows, the
+        # finisher's tree over a batch's 256 partials
+        row_block = 1 << (cols - 1).bit_length()
+        in_tile = 2 * (row_block.bit_length() - 1) + step.bit_length() - 1
+        self.assertEqual(self._pair_sums(code), in_tile + 8)
+        lists = re.findall(r"^ *configs=(\[.*\]),$", code, re.MULTILINE)
+        chunked = [c for c in map(ast.literal_eval, lists) if "RSPLIT_SIZE" in c[0]]
+        self.assertEqual(len(chunked), 1)
+        for cfg in chunked[0]:
+            self.assertEqual((cfg["XBLOCK"], cfg["RSPLIT_SIZE"]), (step, 16))
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+        bad_dx, bad_dw = model(False)
+        self.assertFalse(torch.equal(dx, bad_dx))
+        self.assertFalse(torch.equal(dw, bad_dw))
+
+    def test_ordered_backward_leading_identity_drops_the_sign(self):
+        # the order as the node promises it (+0.0 pads, 0.0 + tree): a column
+        # of -0.0 sums to +0.0, in the kernel and in the model of the order
+        (dx, dw), code, log, model = self._ordered_backward(4096, 768, zeros=True)
+        self.assertIn("0.0 + (", code)
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+        self.assertEqual(dw[0].item(), 0.0)
+        self.assertFalse(torch.signbit(dw[0]).item())
+        self.assertFalse(torch.signbit(ref_dw[0]).item())
+
+    def test_negative_zero_fill_keeps_its_sign(self):
+        # the pad of an order whose missing leaf is -0.0 (x + -0.0 is x for
+        # every x): Triton builds a literal equal to zero as the null value,
+        # so a "-0.0" literal reads +0.0 (the control) and the fill is
+        # spelled as a product, which keeps the sign bit
+        from torch._inductor.codecache import PyCodeCache
+
+        fill = triton_emit._full("[8]", -0.0, "tl.float32")
+        self.assertEqual(fill, "(tl.full([8], 0.0, tl.float32) * -1.0)")
+        self.assertEqual(
+            triton_emit._full("[8]", 0.0, "tl.float32"),
+            "tl.full([8], 0.0, tl.float32)",
+        )
+        src = textwrap.dedent(
+            f"""
+            import triton
+            import triton.language as tl
+
+            @triton.jit
+            def product(out_ptr0):
+                tl.store(out_ptr0 + tl.arange(0, 8), {fill})
+
+            @triton.jit
+            def literal(out_ptr0):
+                tl.store(out_ptr0 + tl.arange(0, 8), tl.full([8], -0.0, tl.float32))
+            """
+        )
+        mod = PyCodeCache.load(src)
+        out = torch.ones(8, device=GPU_TYPE)
+        mod.product[(1,)](out)
+        self.assertEqual(out, torch.zeros(8, device=GPU_TYPE))
+        self.assertTrue(torch.signbit(out).all().item())
+        out = torch.ones(8, device=GPU_TYPE)
+        mod.literal[(1,)](out)
+        self.assertEqual(out, torch.zeros(8, device=GPU_TYPE))
+        self.assertFalse(torch.signbit(out).any().item())
+
+    @parametrize(
+        "rows,kernels,why",
+        [
+            (6000, 2, "375 partials of 16 rows"),
+            (4095, 2, "kept whole: no chunk divides it"),
+        ],
+    )
+    def test_ordered_backward_rows_not_power_of_two(self, rows, kernels, why):
+        # whole chunks of 16 rows with a row count under the largest block
+        # (the row mask stays in the text, all true): the chunked grid kernel
+        # takes it. A row count no chunk divides is kept as one ordered node
+        (dx, dw), code, log, model = self._ordered_backward(rows, 768)
+        self.assertIn(why, log)
+        self.assertEqual(len(kernel_names([code])), kernels)
+        self.assertEqual("RSPLIT_SIZE" in code, rows % 16 == 0)
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+        bad_dx, bad_dw = model(False)
+        self.assertFalse(torch.equal(dx, bad_dx))
+        self.assertFalse(torch.equal(dw, bad_dw))
+
+    def test_ordered_backward_tree_across_steps(self):
+        # control for the test above: the same kernel with the carry across
+        # the 16 rows a left fold (the Fold's order dropped) keeps the row
+        # sums' bits and loses the weight gradient's
+        fold_across = lower._Recorder.fold_across
+
+        def left(self, *args, **kwargs):
+            return fold_across(self, *args[:8], **{**kwargs, "order": None})
+
+        patches = [(lower._Recorder, "fold_across", left)]
+        (dx, dw), code, log, model = self._ordered_backward(4096, 768, patches=patches)
+        self.assertEqual(len(kernel_names([code])), 2)
+        self.assertIn("split_size", code)
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertFalse(torch.equal(dw, ref_dw))
+
+    @parametrize(
+        "step,why",
+        [
+            (16, "chunked grid: no pair tree over 16 rows in steps of 16"),
+            (2, "a pair tree over 16 rows in steps of 2: launch configs"),
+        ],
+    )
+    def test_ordered_backward_step_declines(self, step, why):
+        # the tree across the steps needs the row step under the chunk, and
+        # the text is spelled at that one step: a plan whose step the launch
+        # list does not run declines. The partial is then re-split at 256
+        # rows in its own kernel
+        patches = [(cost, "rsplit_xblock", lambda chunk, cols: step)]
+        (dx, dw), code, log, model = self._ordered_backward(4096, 768, patches=patches)
+        self.assertIn(why, log)
+        self.assertIn("16 partials of 256 rows", log)
+        self.assertEqual(len(kernel_names([code])), 3)
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+
+    def test_ordered_member_unspelled_in_chunked_grid(self):
+        # the sum over rows left as one ordered node (no split into aligned
+        # chunks): a chunked grid kernel's step is not a chunk of its order,
+        # so the realizer declines by name and the order is kept in the
+        # node's own kernel
+        (dx, dw), code, log, model = self._ordered_backward(4096, 768, split=False)
+        self.assertIn(
+            "chunked grid: a strict member whose order the tree does not spell", log
+        )
+        ref_dx, ref_dw = model(True)
+        self.assertEqual(dx, ref_dx, rtol=0, atol=0)
+        self.assertEqual(dw, ref_dw, rtol=0, atol=0)
 
     @parametrize("row", ["rms", "var"])
     def test_grid_reduced_member_keeps_x(self, row):
@@ -14387,8 +14915,10 @@ class TestScheduleTreeFusion(TestCase):
         # tail has two reduce dims, as has any kernel of the nested sums: each
         # would carry a plain tl.sum and is declined by name, and the kernels
         # are Inductor's. The one kernel Inductor fuses at 768 pins the block
-        # and is taken. Upstream Triton has no ordering enum: the eligibility
-        # check is patched and the compile stops at the module text
+        # and is taken, the order's adds spelled in its text (Emitter.pair_tree)
+        # where Inductor's names the enum. Upstream Triton has no ordering
+        # enum: the eligibility check is patched and the compile stops at the
+        # module text
         def fn(x, w):
             sq = x.pow(2).reshape(x.shape[0], 3, 256).sum(-1) if nested else x.pow(2)
             ss = sq.sum(-1, keepdim=True)
@@ -14424,7 +14954,9 @@ class TestScheduleTreeFusion(TestCase):
         if named:
             self.assertEqual((on, len(ordered), took), (off, len(named), []))
         else:
-            self.assertEqual((ordered, took), ([on[0][0]], [("tree", ["op0", "op1"])]))
+            self.assertEqual((ordered, took), ([], [("tree", ["op0", "op1"])]))
+            self.assertEqual([self._pair_sums(text) for _, text in on], [10])
+            self.assertEqual(len([t for _, t in off if "INNER_TREE" in t]), 1)
             self.assertIn("'strict_reduction_rblock': 1024", on[0][1])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})

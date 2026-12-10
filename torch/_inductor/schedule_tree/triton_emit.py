@@ -91,6 +91,7 @@ from .loopir import (
     Masked,
     materialized,
     Op,
+    PairTree,
     Param,
     Partial,
     Program,
@@ -264,11 +265,14 @@ def floored_candidates(plan: Any) -> list[dict[str, int]]:
         return []
     tiles = {f"{p.upper()}BLOCK": b for p, b in plan.tile_blocks.items()}
     floors = {**plan.min_blocks, **tiles}
+    # an ordered sum's step is the one R0_BLOCK its text is spelled at
+    # (triton_heuristics._reduction_configs pins Inductor's list the same way)
+    pin = {} if plan.strict_rblock is None else {"R0_BLOCK": plan.strict_rblock}
     out: list[dict[str, int]] = []
     seen: OrderedSet[tuple[tuple[str, int], ...]] = OrderedSet()
     for c in candidates(plan.configs):
         floored = {
-            k: (max(v, floors[k]) if k in floors else v)
+            k: pin.get(k, max(v, floors[k]) if k in floors else v)
             for k, v in c.items()
             if k not in tiles
         }
@@ -715,6 +719,9 @@ class Adapter(TritonKernel):
         self.refused: list[dict[str, int]] = []
         # the cells listed behind the list (cost.added_configs)
         self.added: list[dict[str, int]] = []
+        # the kernel spells an ordered float sum's adds (Emitter.pair_tree):
+        # the decorator turns Triton's fp fusion off
+        self.keeps_order = False
         chunk = next((g.chunk for g in prog.grid if g.chunk is not None), None)
         if chunk is not None and kwargs.get("mix_order_reduction"):
             # the chunked grid dim's rows per program: TritonKernel's
@@ -877,6 +884,11 @@ class Adapter(TritonKernel):
         leaves the list to Inductor's runtime, is never reached; the runtime
         keeps its floors, cache and tuning, and its rblock scaling only for a
         re-emitted node (launch.py)."""
+        if self.keeps_order:
+            # LLVM's contraction would fold a multiply into an add of the
+            # sum (one rounding where eager has two); the switch is the
+            # compile's, so every float op of the kernel keeps its rounding
+            triton_meta["enable_fp_fusion"] = False
         extra = self._implied_divisible(signature)
         if extra:
             triton_meta["configs"] = [
@@ -930,6 +942,14 @@ class Adapter(TritonKernel):
         # the list stands as it is, in its order; the added cells follow it
         configs = configs + [c for c in added if c not in configs + tail] + tail
         self.launch_list = configs
+        if (step := plan.ordered_step) is not None:
+            # the text's adds are spelled at one row step: a list with any
+            # other XBLOCK is not this kernel's
+            off = [c for c in configs if c.get("XBLOCK") != step]
+            if off:
+                raise NotImplementedError(
+                    f"schedule_tree: a pair tree over {plan.chunk} rows in steps of {step}: launch configs {off}"
+                )
         if plan.configs is not None and self.inside_reduction:
             # the fingerprint: the generator's list and Inductor's, whatever
             # the emitted list keeps of each
@@ -1004,6 +1024,14 @@ class Adapter(TritonKernel):
         return not self.real.tails.get(tree.prefix, True)
 
 
+def _full(shape: str, val: Any, dtype: str) -> str:
+    # Triton builds every literal equal to zero as the null value, so a
+    # "-0.0" literal reads +0.0; the product keeps the sign
+    if isinstance(val, float) and val == 0.0 and math.copysign(1.0, val) < 0:
+        return f"(tl.full({shape}, 0.0, {dtype}) * -1.0)"
+    return f"tl.full({shape}, {constant_repr(val)}, {dtype})"
+
+
 class Emitter:
     """Walks a Program and drives the Adapter: writes the prologue per dim,
     binds index entries and masks, emits loops with carried accumulators,
@@ -1069,6 +1097,12 @@ class Emitter:
         self.k.frozen_config = frozen
         self.k.refused = list(refused or [])
         self.k.added = list(added or [])
+        # an ordered sum's adds are in the text (pair_tree): a multiply
+        # contracted into one of them would round once where eager rounds twice
+        ordered = (
+            isinstance(s, Reduce) and s.order is not None for s in walk(prog.body)
+        )
+        self.k.keeps_order = any(ordered)
         self.tree_of = dict(zip(prog.dims, self.k.range_trees))
         self.inner = [d for d in prog.dims if d not in prog.grid_dims]
         # the chunked grid dim, if any (Inductor's mix-order kernel): its
@@ -1102,6 +1136,9 @@ class Emitter:
         self.acc_name: dict[Value, str] = {}
         self.nacc = 0
         self.inplace_folds: OrderedSet[Value] = OrderedSet()
+        # an ordered chunk loop's carry (its name) -> the levels of the pair
+        # tree across the loop's steps
+        self.tree_carries: dict[str, int] = {}
         self.inplace_yields: dict[Value, Value] = {}  # an Op yield -> its iter arg
         self.reduction_carries: OrderedSet[Value] = OrderedSet()  # Fold yields' results
         self.n_uses: Any = None
@@ -1885,9 +1922,12 @@ class Emitter:
             if dtype is None:
                 raise AssertionError(f"reduction identity for {s.out} has no dtype")
             c = update_constant_dtype(args[2], s.kwargs["identity_dtype"], dtype)
+            fill = constant_repr(c)
+            if fill == "-0.0":
+                fill = _full(f"[{', '.join(map(str, shape))}]", c, triton_type(dtype))
             self.val[s.out] = self.k.cse.generate(
                 self.k.compute,
-                f"tl.where({args[0]}, {v}, {constant_repr(c)})",
+                f"tl.where({args[0]}, {v}, {fill})",
                 dtype=dtype,
                 shape=shape,
             )
@@ -2611,6 +2651,11 @@ class Emitter:
             # and uncast (the carry is [1, R0_BLOCK], the fold broadcasts);
             # the split move's tile reduce takes the whole-tile path
             (v,), (out,), axis = vals, outs, self.k.axis[chunked]
+            if s.order is not None:
+                res = self.pair_tree(code, s, vals, v.dtype, True)
+                self.val[out] = res
+                self.entered.add(res)
+                return
             fn = get_triton_reduction_function(s.rtype)
             shape = tuple(x for i, x in enumerate(v.shape) if i != axis)
             expr, dt = f"{fn}({v}, {axis})", v.dtype
@@ -2657,6 +2702,8 @@ class Emitter:
             vals[1] = k.cse.generate(code, expr, dtype=i.dtype, shape=v.shape)
         # a reduced dim is a tile axis (the realization gives it one)
         dims = sorted(s.axes, key=lambda d: -cast(int, k.axis[d]))
+        if s.order is not None:
+            vals, dims = [self.pair_tree(code, s, vals, out_dtypes[0])], []
         for d in dims:
             last = d is dims[-1]
             # TritonKernel's final_reduction casts the result inline
@@ -2709,6 +2756,70 @@ class Emitter:
             # its Fold as is, TritonKernel folds the chunk unbroadcast)
             self.entered.add(self.val[o])
 
+    def pair_tree(
+        self,
+        code: IndentedBuffer,
+        s: Reduce,
+        vals: list[Any],
+        dtype: torch.dtype,
+        step: bool = False,
+    ) -> Any:
+        """An ordered sum (loopir.PairTree) as its adds: log2(chunk) steps,
+        each the tile reshaped to [.., w/2, 2] and summed over the size-2
+        axis (a sum of two elements has one order), then the leading
+        identity. tl.sum over a longer axis names no order; these adds are
+        the same whatever the launch config. The chunk is the tile's
+        block along the axis, which the kernel pins (InductorPlan.strict_rblock:
+        the persistent block, or the loop's block through
+        inductor_meta["strict_reduction_rblock"]), lanes past the extent
+        already at the identity; a kernel that pins no such block declines.
+        `step`: one step of a chunked grid loop, the row axis of its
+        [XBLOCK, R0_BLOCK] tile, XBLOCK the plan's ordered_step on every
+        launch config: the tile is transposed, the same adds pair adjacent
+        rows, and the step's partial enters the pair tree across the steps
+        unbroadcast (Emitter.fold, chunk_loop: no identity is added)."""
+        k, plan, order = self.k, self.real.inductor, cast(PairTree, s.order)
+        (d,), (v,) = s.axes, vals
+        shape = tuple(map(str, v.shape))
+        if step:
+            pinned = plan.ordered_step
+            placed = len(shape) == 2 and k.axis[d] == 0 and not order.lead
+            placed = placed and dtype == v.dtype
+        else:
+            pinned, placed = plan.strict_rblock, k.axis[d] == len(shape) - 1
+        if (
+            not k.parity
+            or pinned != order.chunk
+            or not placed
+            or order.chunk & (order.chunk - 1)
+            or v.dtype not in (torch.float32, torch.float64)
+        ):
+            raise NotImplementedError(
+                f"schedule_tree: {order} along {d.name} of a {list(shape)} {v.dtype} tile"
+            )
+        t, w = v, order.chunk
+        if step:
+            shape = shape[::-1]
+            if w > 1:
+                expr = f"tl.permute({v}, (1, 0))"
+                t = k.cse.generate(code, expr, dtype=v.dtype, shape=shape)
+        lead = shape[:-1]
+        sub = shape
+        while w > 1:
+            w //= 2
+            sub = (*lead, str(w))
+            expr = f"tl.sum(tl.reshape({t}, [{', '.join((*sub, '2'))}]), {len(sub)})"
+            t = k.cse.generate(code, expr, dtype=v.dtype, shape=sub)
+        if step:
+            expr = f"tl.reshape({t}, [{lead[0]}])"
+            return k.cse.generate(code, expr, dtype=v.dtype, shape=lead)
+        expr = str(t) if dtype == v.dtype else f"{t}.to({triton_type(dtype)})"
+        if order.lead:
+            expr = f"0.0 + ({expr})"
+        if expr == str(t):
+            return t
+        return k.cse.generate(code, expr, dtype=dtype, shape=sub)
+
     def splat(self, code: IndentedBuffer, s: Splat) -> None:
         k, shape = self.k, self.tile_shape(s.dims)
         outs = values(s.out)
@@ -2723,7 +2834,7 @@ class Emitter:
             if s.scan:
                 expr = k.scan_acc_init_expr(dt)
             else:
-                expr = f"tl.full([{', '.join(shape)}], {constant_repr(val)}, {triton_type(dt)})"
+                expr = _full(f"[{', '.join(shape)}]", val, triton_type(dt))
             name = self.acc_name.get(out)
             if (
                 name is not None
@@ -2733,7 +2844,7 @@ class Emitter:
                 and shape[0] == "1"
             ):
                 # codegen_body's mix-order carry init
-                expr = f"tl.full([{shape[1]}], {constant_repr(val)}, {triton_type(dt)})[None, :]"
+                expr = _full(f"[{shape[1]}]", val, triton_type(dt)) + "[None, :]"
             if name is None:
                 self.val[out] = k.cse.generate(code, expr, dtype=dt, shape=tuple(shape))
             else:
@@ -2754,6 +2865,17 @@ class Emitter:
         )
         outs = values(s.out)
         mask = None if s.mask is None else str(self.val[s.mask])
+        if s.order is not None:
+            # the pair tree across the steps of a chunked grid loop: the
+            # lowest level's carry is the step's value on its first trip;
+            # chunk_loop writes the trips and closes the levels above
+            (acc,), (v,) = accs, vals
+            if str(acc) not in self.tree_carries:
+                raise NotImplementedError(f"schedule_tree: {s.order} outside its loop")
+            low = acc if self.tree_carries[str(acc)] == 1 else f"{acc}_p0"
+            code.writeline(f"{low} = tl.where(_t0 == 0, {v}, {low} + {v})")
+            self.val[s.out] = acc
+            return
         if all(o in self.inplace_folds for o in outs):
             first = None
             if s.rtype == "welford_reduce":
@@ -2928,7 +3050,11 @@ class Emitter:
                 # full-tile carry feeds its Reduce by name
                 out = k.cse.newvar(dtype=v.dtype, shape=v.shape)
                 env.combine.writeline(f"{out} = {v}")
-                if r in self.reduction_carries:
+                # (an ordered sum's carry is per step under either rule)
+                if (
+                    r in self.reduction_carries
+                    and self.real.inductor.scalar_accumulators
+                ):
                     k.autotune_hints.add(AutotuneHint.SCALAR_ACCUMULATORS)
                 v = out
             self.val[r] = v
@@ -2938,9 +3064,34 @@ class Emitter:
         codegen_body's mix-order branch spells it: the dim's tail mask, its
         entries (at first use) and `xindex += XBLOCK` open each step; the
         carries are final after the loop (no post-loop combine, no
-        scalar-accumulator hint)."""
+        scalar-accumulator hint).
+        With an ordered carry (Fold.order) the chunk is whole and its
+        chunk / step steps are walked as nested two-trip loops, one per level
+        of the pair tree across the steps: level l's carry is its first
+        trip's value, then that plus the second's, and is the value of level
+        l + 1's trip. A free-order carry beside it adds every step as before."""
         d = lp.dim
         p, block, tree = d.name, self.block_name(d), self.tree_of[d]
+        plan = self.real.inductor
+        ordered = [s for s in lp.body if isinstance(s, Fold) and s.order is not None]
+        levels = 0
+        if ordered:
+            step, chunk = plan.ordered_step, ordered[0].order.chunk
+            # whole chunks, masked or not: a row count that is a multiple of
+            # the chunk but not of the largest block keeps its (all true) mask
+            whole = sympy.Eq(sympy.Mod(d.extent, chunk), 0)
+            sv = V.graph.sizevars
+            if (
+                step is None
+                or not sv.statically_known_true(whole)
+                or plan.chunk != chunk
+            ):
+                raise NotImplementedError(
+                    f"schedule_tree: {ordered[0].order} across {p} in steps of {step}"
+                )
+            levels = (chunk // step).bit_length() - 1
+            for s in ordered:
+                self.tree_carries[str(self.val[s.acc])] = levels
         child = Env(env, lp)
         self.bind(child)
         if self.real.tails[d.name]:
@@ -2958,12 +3109,40 @@ class Emitter:
                 child.code.writeline(f"{self.val[arg]} = {self.val[y]}")
         self.flush(env)
         env.code.splice(inits)
-        env.code.writeline(f"split_size = min(RSPLIT_SIZE, {p}numel - {p}offset)")
-        env.code.writeline(
-            f"for _ in tl.range(0, split_size, {block}, num_stages=NUM_STAGES):"
-        )
-        with env.code.indent():
-            env.code.splice(child.code)
+        carries = [str(self.val[s.acc]) for s in ordered]
+
+        def trips(l: int) -> None:
+            stages = "" if l else ", num_stages=NUM_STAGES"
+            env.code.writeline(f"for _t{l} in tl.range(0, 2{stages}):")
+            with env.code.indent():
+                if l == 0:
+                    env.code.splice(child.code)
+                    return
+                trips(l - 1)
+                for c in carries:
+                    up, low = c if l == levels - 1 else f"{c}_p{l}", f"{c}_p{l - 1}"
+                    env.code.writeline(
+                        f"{up} = tl.where(_t{l} == 0, {low}, {up} + {low})"
+                    )
+
+        if ordered:
+            # the lower carries take the top one's type; no value of theirs
+            # is read before a first trip writes it
+            for c in carries:
+                for l in range(levels - 1):
+                    env.code.writeline(f"{c}_p{l} = {c}")
+            if len(carries) * (levels - 1) != plan.ordered_carries:
+                raise AssertionError(
+                    f"schedule_tree: {len(carries)} ordered carries of {levels} levels, the plan priced {plan.ordered_carries} more"
+                )
+            trips(levels - 1)
+        else:
+            env.code.writeline(f"split_size = min(RSPLIT_SIZE, {p}numel - {p}offset)")
+            env.code.writeline(
+                f"for _ in tl.range(0, split_size, {block}, num_stages=NUM_STAGES):"
+            )
+            with env.code.indent():
+                env.code.splice(child.code)
         self.bind(env)
         for arg, r in zip(lp.iter_args, lp.results):
             self.val[r] = self.val[arg]

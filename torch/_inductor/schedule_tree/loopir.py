@@ -266,18 +266,33 @@ class Splat:
             self.loc = values(self.out)[0].id
 
 
+@dataclasses.dataclass(frozen=True)
+class PairTree:
+    """The order of a float sum's adds along one reduced axis, as eager's
+    inner-tree sum (torch/_native/ops/reductions/inner_tree_plan.py): the
+    axis in chunks of `chunk` lanes, a power of two, in memory order; lanes
+    past the extent hold the identity; inside a chunk the adjacent-pair tree
+    (((e0 + e1) + (e2 + e3)) + ...); the chunks folded left to right, from the
+    identity when `lead` (`0.0 + chunk0`, then `+ chunk1`, ...)."""
+
+    chunk: int
+    lead: bool = True
+
+
 @dataclasses.dataclass(eq=False)
 class Reduce:
     """Cross-lane combine over `axes`, every lane; `axes` is a subset of the
     value's dims and the result keeps the others (size 1 on the reduced
     axes); the result dtype is the out's. `value` and `out` are tuples for a
-    tuple rtype."""
+    tuple rtype. `order`: the order of a float sum's adds, where the node
+    promises one (the emission spells those adds; no order otherwise)."""
 
     rtype: str
     value: Any
     axes: list[Dim]
     out: Any
     loc: int = -1  # record position (Program.tick); the first out's id by default
+    order: PairTree | None = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:
@@ -287,7 +302,12 @@ class Reduce:
 @dataclasses.dataclass(eq=False)
 class Fold:
     """Lane-wise out = combine_rtype(acc, value) on the lanes of `mask`, acc
-    elsewhere. `acc`, `value` and `out` are tuples for a tuple rtype."""
+    elsewhere. `acc`, `value` and `out` are tuples for a tuple rtype.
+    `order`: the carry across a chunked grid loop is not a left fold of its
+    steps but the adjacent-pair tree over the program's `order.chunk` rows
+    (`order.chunk / step` steps, a power of two): one carry a tree level,
+    each starting from its first step's value, so the init is the carry's
+    type only and no identity is added."""
 
     rtype: str
     acc: Any
@@ -295,6 +315,7 @@ class Fold:
     out: Any
     mask: Value | None = None
     loc: int = -1  # record position (Program.tick); the first out's id by default
+    order: PairTree | None = None
 
     def __post_init__(self) -> None:
         if self.loc < 0:
@@ -1282,6 +1303,8 @@ def verify(prog: Program, parity: bool = False) -> list[str]:
                 rt = RTYPES.get(s.rtype)
                 if rt is not None and len(values(s.out)) != rt.arity:
                     problems.append(f"{s.rtype} {s.out}: arity {rt.arity}")
+                if s.order is not None and (s.rtype != "sum" or len(s.axes) != 1):
+                    problems.append(f"{s.rtype} {s.out}: {s.order} over {s.axes}")
                 for d in (d for d in s.axes if d in grid):
                     # a program's partial over the chunk its GridDim gives it,
                     # on its way to a Partial or its own buffer (the proxy:
@@ -1464,11 +1487,13 @@ def _print(stmts: list[Any], lines: list[str], depth: int, loc: bool = False) ->
             lines.append(f"{pad}{o} = splat({s.value}, dims {s.dims})")
         elif isinstance(s, Reduce):
             o, v = _outs(s.out), _outs(s.value)
-            lines.append(f"{pad}{o} = {s.rtype}({v}, tile axes {s.axes})")
+            order = "" if s.order is None else f", order {s.order}"
+            lines.append(f"{pad}{o} = {s.rtype}({v}, tile axes {s.axes}{order})")
         elif isinstance(s, Fold):
             m = "" if s.mask is None else f", mask={s.mask}"
             o, a, v = _outs(s.out), _outs(s.acc), _outs(s.value)
-            lines.append(f"{pad}{o} = fold {s.rtype}({a}, {v}{m})")
+            order = "" if s.order is None else f", order {s.order}"
+            lines.append(f"{pad}{o} = fold {s.rtype}({a}, {v}{m}{order})")
         elif isinstance(s, Scan):
             o, v = _outs(s.out), _outs(s.value)
             lines.append(f"{pad}{o} = scan {s.rtype}({v}, axis {s.axis})")
@@ -1499,6 +1524,7 @@ __all__ = [
     "Mask",
     "Masked",
     "Op",
+    "PairTree",
     "Param",
     "Partial",
     "Program",

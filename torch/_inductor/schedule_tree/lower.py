@@ -58,6 +58,7 @@ from .loopir import (
     Masked,
     Op,
     or_of_bool_sum,
+    PairTree,
     Param,
     Partial,
     Program,
@@ -1251,11 +1252,15 @@ class _Recorder(DefaultHandler):
             or (rtype == "online_softmax_reduce" and len(vals) == 1)
         )
         prog.scalar_eligible |= bool(eligible)
+        order = self.sum_order(rtype, src_dtype, bool(seq))
         # a chunked grid loop always carries per step (the planner's
-        # accum += tl.sum(v, 0)); a seq loop under use_scalar_accumulators
+        # accum += tl.sum(v, 0)); a seq loop under use_scalar_accumulators;
+        # an ordered sum's loop (each step is one chunk of its order, the
+        # carry its left fold across chunks: TritonKernel's strict loop)
         per_step = eligible and (
             self.lw.real.inductor.scalar_accumulators
             or any(prog.chunk_of(lp.dim) is not None for lp in seq)
+            or order is not None
         )
         if per_step and arg:
             raise NotImplementedError("schedule_tree: per-step carry of an argreduce")
@@ -1360,7 +1365,22 @@ class _Recorder(DefaultHandler):
                     masked.append(w)
                 vals = tuple(masked) + tuple(vals[len(idents) :])
                 outs = tuple(prog.value() for _ in ldt)
-                self.region.stmts.append(Reduce(lrt, _one(vals), level, _one(outs)))
+                red = Reduce(lrt, _one(vals), level, _one(outs))
+                if order is not None:
+                    # the identity leads the one chunk of a held tile; a
+                    # loop's carry starts from it
+                    red.order = dataclasses.replace(order, lead=order.lead and last)
+                    if any(prog.chunk_of(d) is not None for d in level):
+                        # a step of a chunked grid loop holds `step` rows of
+                        # the program's chunk: the tree inside the step here,
+                        # the tree across the steps the carry's (fold_across)
+                        step = self.lw.real.inductor.ordered_step
+                        if step is None or order.chunk % step:
+                            raise NotImplementedError(
+                                f"schedule_tree: {order} across a chunked grid loop of step {step}"
+                            )
+                        red.order = dataclasses.replace(order, chunk=step, lead=False)
+                self.region.stmts.append(red)
                 left: OrderedSet[Dim] = OrderedSet()
                 for v in vals:
                     left |= self.lw.span_of(v)
@@ -1370,14 +1390,50 @@ class _Recorder(DefaultHandler):
                 vals = outs
                 done.extend(level)
             else:
+                across = None
+                if order is not None and prog.chunk_of(level.dim) is not None:
+                    across = dataclasses.replace(order, lead=False)
                 vals = self.fold_across(
-                    level, lrt, src_dtype, ldt, vals, done, axes, joined
+                    level, lrt, src_dtype, ldt, vals, done, axes, joined, across
                 )
                 done.append(level.dim)
                 done.extend(joined)
         for o in vals:
             self.lw.rtype_of[o] = rtype
         return _one(vals)
+
+    def sum_order(self, rtype: str, src_dtype: Any, looped: bool) -> PairTree | None:
+        """The order the member's reduction node promises, None when it
+        promises none. The node carries it: ir.Reduction.strict_reduction_rblock
+        (config.numerics strict_reduction / strict) is the chunk of eager's
+        inner-tree sum for this range, and a multirow node (its range padded
+        to the chunk in its own body) has no leading identity. The adds of an
+        fp32 / fp64 sum over one dim are spelled (triton_emit.pair_tree). Any
+        other ordered reduction (a prod, a small float, the one-lane chunk of
+        a split's final stage) keeps TritonKernel.reduce_tile's text in one
+        tile, as before. reduce_tile names the order only in a kernel with one
+        reduce prefix (InductorPlan.strict_rblock), so in any other kernel, or
+        in a loop (no per-step carry here), the order would be dropped: declined."""
+        snode = self.leaf.member.snode
+        data = getattr(getattr(snode, "node", None), "data", None)
+        chunk = data.strict_reduction_rblock if isinstance(data, ir.Reduction) else None
+        if chunk is None:
+            return None
+        spelled = (
+            rtype == "sum"
+            and chunk > 1
+            and src_dtype in (torch.float32, torch.float64)
+            and len(self.leaf.reduced) == 1
+            and not self.partitioned
+        )
+        if spelled:
+            return PairTree(int(chunk), not data.strict_reduction_multirow)
+        if looped or self.lw.real.inductor.strict_rblock is None:
+            where = "in a loop" if looped else "in a kernel that pins no strict block"
+            raise NotImplementedError(
+                f"schedule_tree: ordered {rtype} (chunk {chunk}) of {src_dtype} over {self.leaf.reduced} {where}"
+            )
+        return None
 
     def along_axis(self, name: str) -> Dim:
         """The one tile dim an ops.scan / ops.sort runs along: the member's
@@ -1583,6 +1639,7 @@ class _Recorder(DefaultHandler):
         done: list[Dim],
         axes: OrderedSet[Dim],
         joined: list[Dim] | None = None,
+        order: PairTree | None = None,
     ) -> tuple[Any, ...]:
         """Accumulate `vals` across `lp` as explicit iter args, one per carried
         component: identity splats before the loop over the dims the values
@@ -1657,7 +1714,10 @@ class _Recorder(DefaultHandler):
         accs, finish = self.open_carry(lp, body, dims, idents, accd)
         outs = tuple(prog.value() for _ in range(n))
         reds = tuple(prog.value() for _ in out_dtypes)
-        self.region.stmts.append(Fold(rtype, _one(accs), _one(vals), _one(outs), mask))
+        fold = Fold(rtype, _one(accs), _one(vals), _one(outs), mask, order=order)
+        if order is not None and (carried or n != 1):
+            raise NotImplementedError(f"schedule_tree: {order} across {lp.dim.name}")
+        self.region.stmts.append(fold)
         span = self.lw.span
         vspan = vspan | self.lw.span_of(mask)
         for out, dt in zip(outs, accd):

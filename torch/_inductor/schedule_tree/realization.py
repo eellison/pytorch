@@ -122,6 +122,13 @@ class InductorPlan:
     max_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
     # the kernel-level decisions the realization fingerprint records
     strict_rblock: int | None = None
+    # a chunked grid kernel with an ordered sum over the program's rows: the
+    # rows a step of the chunk loop holds (the launch list's one XBLOCK); the
+    # pair tree over the chunk is log2(step) adds inside the step's tile and
+    # log2(chunk / step) nested two-trip loops, one carry a level
+    ordered_step: int | None = None
+    # the carries that tree holds beyond one a sum (levels - 1 each)
+    ordered_carries: int = 0
     cooperative: bool = False
     # a persistent generalized kernel: the largest tile one loop nest keeps
     # live (sibling nests are sequential), the one reduction hint Inductor's
@@ -713,6 +720,12 @@ def _realize_inductor_shaped(
                 kernel.moves.append(f"retile:y{alt[0][0]}x{alt[0][1]}")
     features_type = SIMDKernelFeatures if emit else PlanningFeatures
     features = features_type(node_schedule, numel, rnumel, coalesce)
+    # an ordered member's chunk is the one block the kernel pins on its one
+    # reduce tree (features.strict_reduction_rblock raises on two)
+    blocks = [r.strict_reduction_rblock for r in features.strict_reductions()]
+    planned = sorted(OrderedSet(blocks))
+    if len(planned) > 1:
+        return None, f"strict reductions plan different steps {planned}"
     kwargs: dict[str, Any] = {"features": features, "tiling_scores": scores}
     kernel_type = backend.kernel_type
     kernel_type.apply_feature_required_overrides(features, kwargs)
@@ -784,11 +797,10 @@ def _realize_inductor_shaped(
             return None, f"{tag}ops.sort reduces in one persistent block"
     scalar = False
     if inside and not persistent:
-        # Inductor's strict loop carries sum / prod per step with a tree
-        # order inside the step (Reduce.order=tree, reserved); the lowering
-        # builds the full-tile carry only
-        if strict_rblock is not None:
-            return None, f"{tag}per-step carry (strict reduction loop)"
+        # Inductor's strict loop carries a sum per step with a tree order
+        # inside the step: the lowering gives that reduction a per-step carry
+        # and its chunk Reduce the order (loopir.PairTree), whatever the
+        # scalar-accumulator rule says for the kernel's other reductions
         from ..codegen.triton import scalar_accumulators
 
         n_red = sum(prefix_is_reduction(p) for p in tiling)
@@ -1026,6 +1038,54 @@ def _chunked_shape(
     return (list(rows), k, cols) if cols else None
 
 
+def _chunked_orders(
+    kernel: Kernel,
+    cols: list[Member],
+    chunk: int,
+    nrow: sympy.Expr,
+    ncol: sympy.Expr,
+    node: bool,
+) -> tuple[int | None, int | None] | None:
+    """What the chunked kernel's ordered members ask of it (a member whose
+    node promises a sum order, ir.Reduction.strict_reduction_rblock): (the
+    persistent column block of the ordered row sums or None, the ordered
+    column sums' count); None when a member's order is one the kernel's text
+    does not spell. A row sum's order is one pair tree over the persistent
+    column tile, so its chunk covers the columns and every ordered row sum
+    names the same one. A column sum's is a pair tree over the program's
+    rows: the node form (the program's partial is the member's own value),
+    the chunk the member's, the rows whole chunks (the tree is spelled
+    across the steps of the chunk loop, Emitter.chunk_loop)."""
+    sv = V.graph.sizevars
+    row_blocks: OrderedSet[int] = OrderedSet()
+    ordered_cols = 0
+    for m in kernel.members:
+        data = getattr(getattr(m.snode, "node", None), "data", None)
+        block = data.strict_reduction_rblock if isinstance(data, ir.Reduction) else None
+        if block is None:
+            if m.snode is not None and m.snode.has_strict_reduction():
+                return None
+            continue
+        dtypes = (torch.float32, torch.float64)
+        if m.rtype != "sum" or data.src_dtype not in dtypes:
+            return None
+        if data.strict_reduction_multirow:
+            return None
+        if any(m is c for c in cols):
+            whole = sv.statically_known_true(sympy.Eq(sympy.Mod(nrow, chunk), 0))
+            if not node or int(block) != chunk or not whole:
+                return None
+            ordered_cols += 1
+        else:
+            row_blocks.add(int(block))
+    if len(row_blocks) > 1:
+        return None
+    row = next(iter(row_blocks), None)
+    if row is not None and not sv.statically_known_geq(row, ncol):
+        return None
+    return row, ordered_cols
+
+
 def _realize_chunked(
     kernel: Kernel,
     snodes: list[Any],
@@ -1041,8 +1101,9 @@ def _realize_chunked(
     chunked grid dim; every row atom a div / mod slot of it, as Inductor's
     _split_iteration_ranges spells the node's row dims); the column sums
     carry per step and are finalized in the wrapper. The gates here are the
-    spelling's own (sum / prod partials, an fp32 workspace, no strict
-    reduction); the planner's size and contiguity gates are the policy's
+    spelling's own (sum / prod partials, an fp32 workspace, an ordered
+    member's order one the text spells: _chunked_orders); the planner's size
+    and contiguity gates are the policy's
     (fusion._chunk_candidate; the stage-1 hook's planner)."""
     from ..codegen.triton import TritonKernel
 
@@ -1063,11 +1124,11 @@ def _realize_chunked(
             for b in m.write_bufs
         ):
             return None, f"chunked grid: {m.name} does not accumulate in fp32"
-    if any(
-        m.snode is not None and m.snode.has_strict_reduction() for m in kernel.members
-    ):
-        return None, "chunked grid: strict reduction"
     numel, rnumel = nrow, ncol
+    orders = _chunked_orders(kernel, cols, int(chunk), nrow, rnumel, node)
+    if orders is None:
+        return None, "chunked grid: a strict member whose order the tree does not spell"
+    row_block, ordered_cols = orders
     nodes = [m.snode for m in kernel.members]
     features = (SIMDKernelFeatures if emit else PlanningFeatures)(nodes, numel, rnumel)
     # the planner's features: a column partial is a pointwise node there
@@ -1123,6 +1184,20 @@ def _realize_chunked(
     plan = InductorPlan(
         tiling, kwargs, True, chunk=int(chunk), forced_form=forced, reemit=reemit
     )
+    plan.strict_rblock = row_block
+    if ordered_cols:
+        # the row step is the free-order kernel's: every config of the
+        # mix-order list runs apply_rsplit_size's one XBLOCK
+        from .cost import rsplit_xblock
+
+        rows_in, step = int(chunk), rsplit_xblock(int(chunk), _hint(rnumel))
+        if step >= rows_in or rows_in & (rows_in - 1) or step & (step - 1):
+            return (
+                None,
+                f"chunked grid: no pair tree over {rows_in} rows in steps of {step}",
+            )
+        plan.ordered_step = step
+        plan.ordered_carries = ordered_cols * ((rows_in // step).bit_length() - 2)
     grid, looped = [GridDim(x, chunk)], OrderedSet([x])
     index_dtype = features.select_index_dtype()
     args = ([x, r], indices, _hint(parts), tails, plan, grid, looped, index_dtype)
