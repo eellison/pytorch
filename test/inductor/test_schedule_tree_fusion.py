@@ -1457,10 +1457,17 @@ class TestScheduleTreeFusion(TestCase):
             return first, recompiled, len(kernel_names(codes)), list(fusion.scan_log)
 
         with mock.patch.object(GraphLowering, "codegen", codegen):
-            off, on = run(False), run(True)
+            off = run(False)
+            # precondition: Inductor leaves the pair as two whole kernels. A
+            # device where it splits the column sum (or fuses the pair itself)
+            # has no plain far pair here
+            n = len(ys) + 2
+            if off[2] != n:
+                self.skipTest(f"no far pair: Inductor left {off[2]} kernels, not {n}")
+            on = run(True)
         (scan,) = on[3]
         self.assertEqual((scan.near, scan.far, scan.fused), (0, 1, 1))
-        self.assertEqual((off[2], on[2]), (scan.kernels, scan.kernels - 1))
+        self.assertEqual((scan.kernels, on[2]), (off[2], off[2] - 1))
         self.assertEqual(on[0] - off[0], set())
         self.assertEqual((off[1], on[1]), (0, 0))
 
