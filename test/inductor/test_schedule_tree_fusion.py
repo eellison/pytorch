@@ -7372,6 +7372,25 @@ class TestScheduleTreeFusion(TestCase):
 
         self._declines_checks_past(fn, args, shape[0], sizes)
 
+    def _declines_a_loaded_gather(self, shape, dims, sizes):
+        """y gathers a table at a loaded index. The assert of a loaded value
+        is under its load's mask, which carries the split's predicate, but a
+        bounded leaf declines on any indirect index until the assert itself is
+        emitted under the predicate."""
+
+        def fn(idx, w, tab):
+            y = tab[idx] * w + 3.0
+            return y, y.sum(dims)
+
+        def args(n):
+            w = torch.randint(-4, 5, (n, *shape[1:]), device=GPU_TYPE).float()
+            idx = torch.randint(0, 1000, w.shape, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(idx, 0)
+            torch._dynamo.mark_dynamic(w, 0)
+            return idx, w, torch.randint(-4, 5, (1000,), device=GPU_TYPE).float()
+
+        self._declines_checks_past(fn, args, shape[0], sizes)
+
     def _declines_checks_past(self, fn, args, hint, sizes):
         """fn compiled at args(hint): the pair's decline record says the leaf
         checks past its bound (read as handed to the record: the written line
@@ -7429,6 +7448,20 @@ class TestScheduleTreeFusion(TestCase):
         kw = dict(sizes=(511, 129, 7, 3, 2), tol=dict(rtol=0, atol=0))
         self._no_guards(fn, (x,), (realization, "select_tiling"), **kw)
 
+    def _one_predicate(self, code):
+        """Every text of the kernel that fuses a split reduction with a
+        producer of two loads has one compare, the reducer's own: it selects
+        the reduced value, and the producer's loads and store run under it."""
+        fused = [k for k in code.split("@triton.jit")[1:] if "out_ptr1" in k]
+        self.assertTrue(fused, code)
+        for k in fused:
+            (pred,) = re.findall(r"(tmp\d+) = tmp\d+ < tmp\d+\n", k)
+            (mask,) = re.findall(rf"(tmp\d+) = .* & {pred}\n", k)
+            loads = re.findall(r"tl\.load\(.*", k)
+            self.assertEqual([f", {mask}, " in ld for ld in loads], [True, True])
+            self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
+            self.assertIn(f"tl.where({pred}, ", k)
+
     def test_split_overrun_bound(self):
         # a split whose chunks do not divide the reduced size (symbolic rows:
         # 2 x ceil(s / 2); static: 3 x 86 over 256 rows): the fused producer's
@@ -7454,16 +7487,8 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(InductorChoices, "reduction_split_factor", three):
             out, static = run_and_get_code(torch.compile(fn), x, w)
         self._close(out, fn(x, w), dict(rtol=1e-3, atol=1e-2))
-        for code in (dynamic[0], static[0]):
-            fused = [k for k in code.split("@triton.jit")[1:] if "out_ptr1" in k]
-            self.assertTrue(fused, code)
-            for k in fused:
-                (pred,) = re.findall(r"(tmp\d+) = tmp\d+ < tmp\d+\n", k)
-                (mask,) = re.findall(rf"(tmp\d+) = .* & {pred}\n", k)
-                loads = re.findall(r"tl\.load\(.*", k)
-                self.assertEqual([f", {mask}, " in ld for ld in loads], [True, True])
-                self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
-                self.assertIn(f"tl.where({pred}, ", k)
+        self._one_predicate(dynamic[0])
+        self._one_predicate(static[0])
 
     def test_split_wrap_under_mask(self):
         # sums over (n, hw) of [s, 80, 196] at a symbolic s, y and z stored
@@ -7502,6 +7527,48 @@ class TestScheduleTreeFusion(TestCase):
         bounded, control = (list(itertools.chain(*parsed[i::2])) for i in (0, 1))
         self.assertTrue(bounded and all(bounded), parsed)
         self.assertEqual(control, [False] * len(bounded))
+
+    def test_split_wrap_declines_a_checked_gather(self):
+        self._declines_a_checked_gather((512, 196, 80), (0, 1), (511, 257, 7, 3))
+
+    def test_split_wrap_declines_an_indirect_gather(self):
+        def index(lane):
+            return (lane.float() * 1.0 + 0.25).long()
+
+        self._declines_a_checked_gather((512, 196, 80), (0, 1), (511, 257, 7, 3), index)
+
+    def test_split_wrap_declines_a_loaded_gather(self):
+        self._declines_a_loaded_gather((512, 196, 80), (0, 1), (511, 257, 7, 3))
+
+    def test_split_wrap_fuses_under_own_mask(self):
+        # y = x * w + 3 over [s, 196, 80] and its sum over (n, hw): Inductor's
+        # ceil split reads y's flat reduced index through
+        # ModularIndexing(flat, 1, 196*s) under its own `flat < 196*s` mask,
+        # where the wrap is the identity, so the split fuses with y (the edge
+        # used to decline as a non-split-aligned index). The text has one
+        # predicate, the reader's own masked compare: it selects the reduced
+        # value, and y's loads and store run under it on the last chunk's
+        # lanes. float32 integers, so the sums are exact in any order: one
+        # compiled graph at row counts the 784 chunks do not divide and below
+        # them (3 and 2 rows: 588 and 392 elements), with the guard set of the
+        # tree-off compile. Control: with the reader's mask dropped in the
+        # lowering each padded lane adds its 3 (196 lanes at 511 rows, 0.2% of
+        # the lanes) and the same run fails on the compare
+        from torch._inductor.schedule_tree import lower
+
+        def fn(x, w):
+            y = x * w + 3.0
+            return y, y.sum((0, 1))
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        gate, exact = (Member, "under_mask"), dict(rtol=0, atol=0)
+        sizes = (511, 129, 7, 3, 2)
+        codes, _ = self._no_guards(fn, (x, w), gate, sizes=sizes, tol=exact)
+        self._one_predicate(codes[0])
+        with mock.patch.object(lower._Recorder, "masked", lambda r, m, body, o: body()):
+            with self.assertRaisesRegex(AssertionError, "Tensor-likes are not"):
+                self._no_guards(fn, (x, w), gate, sizes=(511,), tol=exact)
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
@@ -19087,6 +19154,42 @@ split node var op1.d1 -> (l1[469], l0[64])
                 (acc,) = m.accesses
                 self.assertEqual({t.var: t.stride for t in acc.terms}, strides)
                 self.assertEqual(acc.index, index)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def _ceil_split(self, n, bound=1, div=1, mod=None, shift=0, k=8, s=16):
+        # a producer over [n, k] and Inductor's ceil split of its sum over the
+        # n rows: s chunks of ceil(n / s), the flat row read through a wrap,
+        # member `bound` holding flat < n for that read
+        c = FloorDiv(n + s - 1, s)
+        flat, o = c * d0 + d2 - shift, k * d0 + d1
+        read = d1 + k * ModularIndexing(flat, div, n if mod is None else mod)
+        rows, cols = [(d0, n), (d1, k)], [(d0, s), (d1, k)]
+        members = [
+            _node("op0", rows, [], [("x", o)], [("y", o)]),
+            _node("op1", cols, [(d2, c)], [("y", read)], [("out", d1)], "sum"),
+        ]
+        if bound is not None:
+            members[bound].read_bounds[("y", read)] = [(flat, sympy.sympify(n))]
+        return Kernel(members)
+
+    def test_split_wrap_aligned_under_own_mask(self):
+        # the reader of a ceil split addresses its producer through
+        # ModularIndexing(flat, 1, n) under its own `flat < n` mask: there the
+        # wrap is the identity and the read is split-aligned. Each near miss
+        # keeps the wrap and declines: no bound, a bound held by another
+        # member, a divisor other than 1, a wrap by a size other than the
+        # bound, and a wrapped expression whose lower bound does not show
+        g, s = self._symbolic_graph()
+        with V.set_graph_handler(g):
+            for n in (100, 196 * s):
+                k = self._ceil_split(n)
+                self.assertIsNone(k.error)
+                self.assertEqual(len(k.root), 1)
+                misses = [{"bound": None}, {"bound": 0}, {"div": 2}, {"mod": n - 4}]
+                for miss in [*misses, {"shift": 3}]:
+                    with self.subTest(n=str(n), miss=str(miss)):
+                        err = self._ceil_split(n, **miss).error
+                        self.assertIn("op1 reads y through an opaque index", err)
         self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_symbolic_mod_with_divisor_terms(self):

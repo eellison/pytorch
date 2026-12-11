@@ -966,9 +966,8 @@ class Member:
         self.read_guards: dict[
             tuple[str, sympy.Expr], dict[sympy.Symbol, tuple[int, int]]
         ] = {}
-        # (buffer, index) of a read -> the (e, n) with 0 <= e < n wherever the
-        # body's masks let the read run (peel.bounds): under them a wrap
-        # ModularIndexing(e, 1, n) in the index is the identity
+        # (buffer, index) of a read -> the (e, n) with e < n wherever the
+        # body's masks let the read run (peel.bounds); read through under_mask
         self.read_bounds: dict[
             tuple[str, sympy.Expr], list[tuple[sympy.Expr, sympy.Expr]]
         ] = {}
@@ -1035,6 +1034,16 @@ class Member:
         self.reads: dict[str, OrderedSet[str]] = {}
         self.writes: dict[str, OrderedSet[str]] = {}
 
+    def under_mask(self, buf: str, index: sympy.Expr) -> sympy.Expr:
+        """A read's index as it addresses wherever the read runs: under its
+        own bounds (read_bounds: the predicates the body masks this load
+        with) a wrap ModularIndexing(e, 1, n) with 0 <= e shown is e. A wrap
+        with another divisor or modulus, or under another read's bound, stays."""
+        for e, n in self.read_bounds.get((buf, index), ()):
+            if self.cmp.leq(0, e):
+                index = index.xreplace({ModularIndexing(e, 1, n): e})
+        return index
+
     def _parse(self, buf: str, index: sympy.Expr, is_w: bool) -> Access:
         box = None
         if self.wide_sides:
@@ -1044,9 +1053,7 @@ class Member:
                     lo, hi = spec.pieces[piece]
                     box = {**self.ranges, v: sympy.Integer(hi - lo)}
         ranges = self.ranges if box is None else box
-        read = index
-        for e, n in () if is_w else self.read_bounds.get((buf, index), ()):
-            read = read.xreplace({ModularIndexing(e, 1, n): e})
+        read = index if is_w else self.under_mask(buf, index)
         ts, c = terms(read, self.vars, ranges, self.cmp)
         wide = [
             t
@@ -1377,10 +1384,7 @@ class Member:
         )
         m.renamed_reads = renames
         m.read_guards = {k: g for k, g in read_guards.items() if g}
-        for k, b in read_bounds.items():
-            b = [(e, n) for e, n in b if m.cmp.leq(0, e)]
-            if b:
-                m.read_bounds[k] = b
+        m.read_bounds = {k: b for k, b in read_bounds.items() if b}
         m.bad = m.bad or bad
         if any(spec.wide for spec in partition.values()):
             if m.mutates or m.alias_of or m.read_alias:

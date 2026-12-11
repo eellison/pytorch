@@ -236,7 +236,7 @@ def _check_edge(c, p, buf, shared, cmp, read_buf):
         for pl, _ in ds
     }
     for rd in rdeps:
-        r = in_splits(rd.index, c, "c", cmp)
+        r = in_splits(c.under_mask(rd.buf, rd.index), c, "c", cmp)
         if r is None:
             return (
                 f"{c.name} reads {buf} with a non-split-aligned index {rd.index}",
