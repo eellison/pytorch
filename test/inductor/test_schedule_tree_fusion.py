@@ -554,10 +554,13 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, tol)
         return cfn
 
-    def _no_guards(self, fn, args, gate, on=None, sizes=(7, 3, 2, 3989), tol=None):
-        """Dim 0 of every arg with args[0]'s row count is symbolic. With `on`
+    def _no_guards(
+        self, fn, args, gate, on=None, sizes=(7, 3, 2, 3989), tol=None, dims=(0,)
+    ):
+        """`dims` of every arg with args[0]'s row count are symbolic. With `on`
         patched in, `gate` (module, function name) is called, one compiled
-        graph serves `sizes` and the guard set is within the tree-off compile's.
+        graph serves `sizes` (one per dim) and the guard set is within the
+        tree-off compile's.
         Control: an evaluate_expr planted in `gate` shows in the guard set.
         Returns the codes of the compile with `on` and what `gate` returned."""
         rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
@@ -585,8 +588,8 @@ class TestScheduleTreeFusion(TestCase):
         def run(patch, sizes=()):
             full = [a.clone() for a in args]
             for a in full:
-                if len(a) == rows:
-                    torch._dynamo.mark_dynamic(a, 0)
+                for d in dims if len(a) == rows else ():
+                    torch._dynamo.mark_dynamic(a, d)
             torch._dynamo.reset()
             with inductor_config.patch(patch or {}):
                 cfn = torch.compile(fn, fullgraph=True)
@@ -594,7 +597,9 @@ class TestScheduleTreeFusion(TestCase):
                 self._close(out, fn(*args), tol)
                 graphs = counters["stats"]["unique_graphs"]
                 for n in sizes:
-                    part = [a[:n].contiguous() if len(a) == rows else a for a in args]
+                    ns = dict(zip(dims, n if isinstance(n, tuple) else (n,)))
+                    cut = tuple(slice(ns.get(d)) for d in range(max(dims) + 1))
+                    part = [a[cut].contiguous() if len(a) == rows else a for a in args]
                     self._close(cfn(*part), fn(*part), tol)
                 self.assertEqual(counters["stats"]["unique_graphs"], graphs)
             return codes
@@ -7569,6 +7574,23 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(lower._Recorder, "masked", lambda r, m, body, o: body()):
             with self.assertRaisesRegex(AssertionError, "Tensor-likes are not"):
                 self._no_guards(fn, (x, w), gate, sizes=(511,), tol=exact)
+
+    def test_split_wrap_fuses_under_a_symbolic_width(self):
+        # the same split with the kept width a symbol of its own: y is
+        # [s0, 196, s1] and the split's slots are s1 * ceil(196*s0 / S), which
+        # hold y's s1 columns because the ceil of a size >= 1 is at least 1
+        # (asked of statically_known_geq; 196*s0 >= S is not known and is false
+        # at 3 and 2 rows). One compiled graph, exact, the tree-off guard set
+        def fn(x, w):
+            y = x * w + 3.0
+            return y, y.sum((0, 1))
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        sizes = ((511, 79), (129, 33), (7, 80), (3, 5), (2, 3))
+        kw = dict(sizes=sizes, tol=dict(rtol=0, atol=0), dims=(0, 2))
+        codes, _ = self._no_guards(fn, (x, w), (Cmp, "_rel_"), **kw)
+        self._one_predicate(codes[0])
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
@@ -18398,6 +18420,31 @@ class TestScheduleTreeLegality(TestCase):
             self.assertTrue(cmp.divides(128, s2))
             self.assertTrue(cmp.leq(1, FloorDiv(s2, 128)))
 
+    def test_cmp_ceil_of_a_size_is_at_least_one(self):
+        # x <= x * ceil(n / d), the ceil spelled (n + d - 1) // d as Inductor's
+        # split spells its chunk: it holds for x >= 0, n >= 1 and d >= 1, each
+        # read from the ranges, whether or not n >= d (the FloorDiv relaxation
+        # shows it only where n >= d does). Declined: an n or a d whose range
+        # admits 0, an x that can be negative, the strict form
+        with V.set_graph_handler(_FakeGraph()):
+            cmp = Cmp()
+            ranges = cmp.sv.shape_env.var_to_range
+            s, k, z = sympy.symbols("s0 s1 z0", integer=True, nonnegative=True)
+            ranges[s], ranges[k] = ValueRanges(2, 2**31), ValueRanges(2, 2**31)
+            ranges[z] = ValueRanges(0, 2**31)
+            for n, d in ((3 * s, 16), (3 * s, k), (z + 1, 16)):
+                c = FloorDiv(n + d - 1, d)
+                self.assertTrue(cmp.leq(1, c))
+                self.assertTrue(cmp.leq(k, k * c))
+                self.assertTrue(cmp.leq(z, z * c))
+                self.assertFalse(cmp.lt(k, k * c))
+                self.assertFalse(cmp.leq(-k, -k * c))
+            for n, d in ((3 * z, 16), (3 * s, z)):
+                c = FloorDiv(n + d - 1, d)
+                self.assertFalse(cmp.leq(1, c))
+                self.assertFalse(cmp.leq(k, k * c))
+            self.assertEqual(cmp.sv.shape_env.guards, [])
+
     def test_cmp_relax_follows_the_sign_of_the_floordiv(self):
         # a = s - s//2 (= ceil(s/2)) and b = s - (s+1)//2 (= floor(s/2)): at
         # s = 3 they are 2 and 1, so a <= b is false; the old relaxation took
@@ -19190,6 +19237,21 @@ split node var op1.d1 -> (l1[469], l0[64])
                     with self.subTest(n=str(n), miss=str(miss)):
                         err = self._ceil_split(n, **miss).error
                         self.assertIn("op1 reads y through an opaque index", err)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_ceil_split_under_a_symbolic_width(self):
+        # the ceil split of 3*s rows in 16 chunks under a symbolic width k:
+        # the producer's row stride k fits the reader's chunk stride
+        # k * ceil(3*s / 16) only if the ceil is at least 1, which a row count
+        # of at least 1 gives though it can be below the 16 chunks (s = 2).
+        # A row count whose range admits 0 declines
+        g, s = self._symbolic_graph()
+        k, z = sympy.symbols("s78 z0", integer=True, nonnegative=True)
+        ranges = g.sizevars.shape_env.var_to_range
+        ranges[k], ranges[z] = ValueRanges(2, 10**9), ValueRanges(0, 10**9)
+        with V.set_graph_handler(g):
+            self.assertIsNone(self._ceil_split(3 * s, k=k).error)
+            self.assertIn("fits no write slot", self._ceil_split(3 * z, k=k).error)
         self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_symbolic_mod_with_divisor_terms(self):

@@ -172,6 +172,14 @@ class Cmp:
             and self._rel(1, b.args[1], False, False)
         ):
             return True
+        # x <= x * ceil(n / d): the ceil (n + d - 1) // d of a size n >= 1 in
+        # chunks of d >= 1 is at least 1 (n >= d need not hold), and x >= 0
+        geq = self.sv.statically_known_geq
+        for f in () if strict else sympy.Mul.make_args(b):
+            if isinstance(f, FloorDiv) and a * f == b:
+                n, d = sympy.expand(f.args[0] - f.args[1] + 1), f.args[1]
+                if geq(a, 0) and geq(n, 1) and geq(d, 1):
+                    return True
         if (self.sv.statically_known_lt if strict else self.sv.statically_known_leq)(
             a, b
         ):
