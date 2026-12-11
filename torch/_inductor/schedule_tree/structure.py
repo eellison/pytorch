@@ -451,6 +451,16 @@ def _drop_low_terms(
                 return None
             low += coef
             continue
+        if (
+            isinstance(rest, ModularIndexing)
+            and rest.args[0] in ranges
+            and all(_size_expr(a, vars_) and cmp.lt(0, a) for a in rest.args[1:])
+            and cmp.lt(0, coef)
+            and cmp.exact_div(coef, d) is None
+        ):
+            # a digit of one var: 0 up to its modulus less one
+            low += coef * (rest.args[2] - 1)
+            continue
         if not (isinstance(rest, sympy.Symbol) and rest in ranges and cmp.lt(0, coef)):
             return None
         q = cmp.exact_div(coef, d)
@@ -461,6 +471,28 @@ def _drop_low_terms(
     if high == 0 or not cmp.lt(low, d):
         return None
     return high
+
+
+def _drop_low_floor(
+    e: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> sympy.Expr:
+    """FloorDiv(d*H + L, d*c) is FloorDiv(H, c) when 0 <= L < d over the
+    ranges and d, c > 0 (write H = c*q + r: d*r + L stays under d*c)."""
+    base, div = e.args
+    if not (_size_expr(div, vars_) and cmp.lt(0, div)):
+        return e
+    for t in sympy.Add.make_args(sympy.expand(base)):
+        d, rest = t.as_independent(*vars_, as_Add=False)
+        c = None if rest == 1 or d == 1 else cmp.exact_div(div, d)
+        if c is None:
+            continue
+        high = _drop_low_terms(base, d, ranges, vars_, cmp)
+        if high is not None and high != base:
+            return FloorDiv(high, c)
+    return e
 
 
 def normalize_index(
@@ -477,6 +509,10 @@ def normalize_index(
     index = index.replace(lambda e: isinstance(e, Identity), lambda e: e.args[0])
     if index.has(FloorDiv):
         index = cmp.canon_size(index)
+        index = index.replace(
+            lambda e: isinstance(e, FloorDiv),
+            lambda e: _drop_low_floor(e, ranges, vars_, cmp),
+        )
     index = index.replace(
         lambda e: isinstance(e, ModularIndexing),
         lambda e: _distribute_mod(e, ranges, vars_, cmp),
@@ -2249,10 +2285,10 @@ class Kernel:
                 if not atoms or any(a not in m.reduced for a in atoms):
                     self.error = f"chunked rows: {name_} does not reduce {atoms}"
                     return
-                if rows and atoms != rows:
+                if rows and sorted(atoms) != sorted(rows):
                     self.error = f"chunked rows differ: {rows} vs {atoms} ({name_})"
                     return
-                rows = atoms
+                rows = rows or atoms
 
             # the flat order of R is the row side's (the planner flattens
             # node1 by its own var order); a column member holding the rows
@@ -2284,11 +2320,20 @@ class Kernel:
                     who = f"{epi}: it" if epi else m.name
                     self.error = f"{who} is not parallel along the chunked rows {rows}"
                     return
-                if rows_held != [a for a in rows if a in rows_held]:
-                    self.error = (
-                        f"chunked rows out of flat order in {m.name}: {rows_held}"
+                # another axis order is only another stride per row atom
+                # slot; within one var the atoms are digits of the var's own
+                # slot, which is spelled along the flat order
+                for v in m.vars:
+                    held = (
+                        [a for a in m.atoms_of(v) if a in rows]
+                        if v in m.var_splits
+                        else []
                     )
-                    return
+                    if held != [a for a in rows if a in held]:
+                        self.error = (
+                            f"chunked rows out of flat order in {m.name}: {held}"
+                        )
+                        return
             self.chunked = (rows, chunk)
             self.finalize["chunk"] = "wrapper"
             for name_ in col_vars:

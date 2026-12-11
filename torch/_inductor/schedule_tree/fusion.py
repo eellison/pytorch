@@ -1990,11 +1990,15 @@ def propose(members: list[Member]) -> list[Candidate]:
     chunk is a placeholder the fusion decision replaces."""
     Kernel(members)  # unify, so atoms are comparable across members
     out = [Candidate("fuse")]
+    # one group per atom set: a free-order sum over R is the same under any
+    # one-to-one walk of R, so each column member keeps its own order of it
     groups: dict[tuple[str, ...], list[Member]] = {}
     for m in members:
         if m.is_reduction and m.snode is not None and splittable(m.rtype):
-            groups.setdefault(tuple(m.reduced), []).append(m)
-    for rows, group in groups.items():
+            groups.setdefault(tuple(sorted(m.reduced)), []).append(m)
+    for group in groups.values():
+        rows = tuple(group[0].reduced)
+        one_order = all(tuple(m.reduced) == rows for m in group)
         row_set = OrderedSet(rows)
         others = [m for m in members if m not in group]
         if not rows or not all(any(a in o.parallel for o in others) for a in rows):
@@ -2023,7 +2027,7 @@ def propose(members: list[Member]) -> list[Candidate]:
                         for v in col_vars[m.name]
                         if OrderedSet(m.atoms_of(v)) == row_set
                     }
-                    if len(spanning) != len(group):
+                    if len(spanning) != len(group) or not one_order:
                         continue
                     m0 = group[0]
                     split = {(m0.name, m0.vars.index(spanning[m0.name])): k}

@@ -6177,15 +6177,18 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual({cfg["R0_BLOCK"] for cfg in looped[0]}, {1024})
         self.assertEqual(out, ref, rtol=0, atol=0)
 
-    def _ordered_backward(self, rows, cols, split=True, patches=(), zeros=False):
+    def _ordered_backward(
+        self, rows, cols, split=True, patches=(), zeros=False, walk=None
+    ):
         """RMSNorm's backward written out, the row sums in strict mode's
         order and the weight gradient's sum over rows marked with the batch
         of the same order over its rows. TEST-ONLY MARKS: the eligibility
         check (upstream Triton has no ordering enum) and a wrapper of
         ir.Reduction.create (the lowering orders only a stride-1 sum, so
         nothing marks a sum over rows on any Triton). `zeros`: column 0 of
-        the weight gradient sums -0.0 over every row. -> outputs, code, the
-        planner's log, model(pairs)."""
+        the weight gradient sums -0.0 over every row. `walk`: a third output,
+        the same sum over the rows as `walk` reorders them. -> outputs, code,
+        the planner's log, model(pairs)."""
         from torch._inductor import ir
         from torch._native.ops.reductions import inner_tree_plan as plan
 
@@ -6211,7 +6214,8 @@ class TestScheduleTreeFusion(TestCase):
             r = torch.rsqrt(rowsum(x * x) * (1.0 / cols) + 1e-6)
             gw = g * w
             dx = gw * r - x * (r * r * r) * (rowsum(gw * x) * (1.0 / cols))
-            return dx, colsum(g * x * r)
+            col = g * x * r
+            return (dx, colsum(col)) + ((colsum(walk(g * x)),) if walk else ())
 
         def fn(x, w, g):
             return bwd(x, w, g, lambda t: t.sum(-1, keepdim=True), lambda t: t.sum(0))
@@ -6423,6 +6427,21 @@ class TestScheduleTreeFusion(TestCase):
         ref_dx, ref_dw = model(True)
         self.assertEqual(dx, ref_dx, rtol=0, atol=0)
         self.assertEqual(dw, ref_dw, rtol=0, atol=0)
+
+    def test_ordered_backward_column_sum_in_another_row_order_declines(self):
+        # a second ordered sum over the rows, walking each 16 as (b, a): the
+        # batches it promises are of its own flat order, which the chunked
+        # grid does not spell, so the grid declines and each sum keeps its bits
+        def walk(t):
+            return t.view(256, 4, 4, 768).permute(0, 2, 1, 3).reshape(4096, 768)
+
+        out, code, log, model = self._ordered_backward(4096, 768, walk=walk)
+        self.assertEqual(len(out), 3)
+        for o, ref in zip(out, model(True)):
+            self.assertEqual(o, ref, rtol=0, atol=0)
+        self.assertIn(
+            "chunked grid: a strict member whose order the tree does not spell", log
+        )
 
     def test_ordered_backward_ragged_decline_is_unfused(self):
         # a row count the chunk does not divide whose chunked grid kernel
@@ -14671,6 +14690,178 @@ class TestScheduleTreeFusion(TestCase):
             log = self._beside_planner_off(fn, [u], [u * 1.25 + 0.5])
         self.assertIn("the kernel 8186 of 8192 rows", log)
 
+    def _forced_chunked(self, fn, args, members):
+        """`fn` with the chunked form forced past the price -> its log. One
+        tree kernel holds `members` nodes in the chunked form (at these sizes
+        the lanes form would hold them too, so it must never be the one
+        taken); outputs as _beside_planner_off."""
+        seam = {
+            "ST_FUSION_DECISION_BYPASS": "1",
+            "ST_FUSION_DECISION_PREFER": "chunked",
+        }
+        modes = {
+            "triton.schedule_tree_mode": "additive",
+            "triton.mix_order_reduction": False,
+        }
+        start = len(fusion.shadow_log)
+        with mock.patch.dict(os.environ, seam), inductor_config.patch(modes):
+            log = self._beside_planner_off(fn, args, [a * 1.25 + 0.5 for a in args])
+        recs = [(r.status, len(r.nodes)) for r in fusion.shadow_log[start:]]
+        self.assertEqual([n for st, n in recs if st == "tree_fused"], [members], recs)
+        self.assertRegex(log, r"\(chunked \d+\) taken")
+        self.assertNotIn("(lanes) taken", log)
+        return log
+
+    def test_chunked_column_sums_in_two_row_orders(self):
+        # two column sums over the rows (n, h, w): one reads them through a
+        # permuted input as (n, w, h). One group, each walking the rows its
+        # own way, both reading inputs only
+        n, c, h, w = 4, 16, 8, 6
+
+        def fn(a1, a0, wt, a3, m, s):
+            p = (a1 + a0).permute(0, 2, 3, 1)
+            mul2 = (a3.permute(0, 2, 3, 1) - m) * s
+            r1 = (p * wt).sum(3, keepdim=True)
+            return (p * mul2).sum((0, 1, 2)), p.sum((0, 1, 2)), r1
+
+        torch.manual_seed(0)
+        cl = torch.channels_last
+        a1 = torch.randn(n, w, h, c, device=GPU_TYPE).permute(0, 3, 2, 1)
+        a0, a3 = (
+            torch.randn(n, c, h, w, device=GPU_TYPE).to(memory_format=cl)
+            for _ in range(2)
+        )
+        m, s = (
+            torch.randn(n, w, h, 1, device=GPU_TYPE).permute(0, 2, 1, 3)
+            for _ in range(2)
+        )
+        wt = torch.randn(c, device=GPU_TYPE)
+        self._forced_chunked(fn, [a1, a0, wt, a3, m, s], 3)
+
+    def test_chunked_rows_through_a_window_split(self):
+        # an input read through a window split whose windows pass a flat
+        # middle shape: its index holds FloorDivs of a sum of two loop vars,
+        # whose low digits never carry, so the read separates into places
+        # and the row sum and the two column sums are tied through them
+        n, c, hh, wh = 6, 20, 4, 4
+
+        def fn(x, g, w):
+            t = x.permute(0, 2, 3, 1).reshape(n, hh, 2, wh, 2, c)
+            t = t.permute(0, 1, 3, 2, 4, 5).reshape(n, hh * wh * 4, c)
+            t = t.reshape(n, hh * wh, 4, c).permute(1, 0, 2, 3)
+            t = t.reshape(hh * wh, n * 4, c)
+            r1 = (t * w).sum(2, keepdim=True)
+            return (t * g).sum((0, 1)), t.sum((0, 1)), r1
+
+        torch.manual_seed(0)
+        x = torch.randn(n, c, 2 * hh, 2 * wh, device=GPU_TYPE)
+        x = x.to(memory_format=torch.channels_last)
+        g = torch.randn(hh * wh, n * 4, c, device=GPU_TYPE)
+        self._forced_chunked(fn, [x, g, torch.randn(c, device=GPU_TYPE)], 3)
+
+    def test_chunked_rows_through_a_window_split_dynamic_batch(self):
+        # the low digits' bound is proved from the loop ranges alone: under a
+        # dynamic batch the read still separates, the proof installs no guard
+        # and other batch sizes run the one compiled graph
+        c, hh, wh = 20, 4, 4
+
+        def fn(x, g, w):
+            n = x.shape[0]
+            t = x.permute(0, 2, 3, 1).reshape(n, hh, 2, wh, 2, c)
+            t = t.permute(0, 1, 3, 2, 4, 5).reshape(n, hh * wh * 4, c)
+            t = t.reshape(n, hh * wh, 4, c).permute(1, 0, 2, 3)
+            t = t.reshape(hh * wh, n * 4, c)
+            r1 = (t * w).sum(2, keepdim=True)
+            return (t * g).sum((0, 1)), t.sum((0, 1)), r1
+
+        torch.manual_seed(0)
+        g = torch.randn(hh * wh, 1, c, device=GPU_TYPE)
+        w = torch.randn(c, device=GPU_TYPE)
+
+        def inputs(n):
+            x = torch.randn(n, c, 2 * hh, 2 * wh, device=GPU_TYPE)
+            return x.to(memory_format=torch.channels_last), g, w
+
+        drop, calls = structure._drop_low_floor, []
+
+        def counted(e, *args, **kwargs):
+            guards = len(V.graph.sizevars.shape_env.guards)
+            out = drop(e, *args, **kwargs)
+            calls.append((out != e, len(V.graph.sizevars.shape_env.guards) - guards))
+            return out
+
+        seam = {
+            "ST_FUSION_DECISION_BYPASS": "1",
+            "ST_FUSION_DECISION_PREFER": "chunked",
+        }
+        modes = {
+            "triton.schedule_tree_mode": "additive",
+            "triton.mix_order_reduction": False,
+        }
+        args = inputs(6)
+        torch._dynamo.mark_dynamic(args[0], 0)
+        start = len(fusion.shadow_log)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, seam))
+            stack.enter_context(inductor_config.patch(modes))
+            stack.enter_context(
+                mock.patch.object(structure, "_drop_low_floor", counted)
+            )
+            cfn = torch.compile(fn, fullgraph=True)
+            cfn(*args)
+            graphs = counters["stats"]["unique_graphs"]
+            for n in (6, 3, 9, 2, 17):
+                args = inputs(n)
+                for o, ref in zip(cfn(*args), fn(*args)):
+                    tol = 1e-4 * float(ref.abs().max())
+                    self.assertEqual(o, ref, rtol=1e-4, atol=tol)
+            self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+        recs = [(r.status, len(r.nodes)) for r in fusion.shadow_log[start:]]
+        self.assertEqual([n for st, n in recs if st == "tree_fused"], [3], recs)
+        self.assertTrue(any(read for read, _ in calls))
+        self.assertEqual([added for _, added in calls if added], [])
+
+    def test_chunked_row_side_in_another_axis_order(self):
+        # row-side members written as (b, r) and, the last row sum, as (r, b):
+        # another stride per row atom slot
+        b, r, c = 2, 16, 24
+
+        def fn(a0, a1, a2, a3, wt, a5, a6):
+            add1 = a0.reshape(r, b, c) + a1.reshape(r, b, c) + a2.reshape(r, b, c)
+            add2 = a3 + add1.permute(1, 0, 2)
+            mul = add2 * wt
+            s1 = mul.sum(2, keepdim=True)
+            s2 = (mul * a5).sum(2, keepdim=True)
+            out = a6 * (mul * c - s1 - a5 * s2)
+            cols = (add2 * a5).sum((0, 1)), add2.sum((0, 1))
+            return *cols, out.reshape(b * r, c), mul.permute(1, 0, 2).sum(2)
+
+        torch.manual_seed(0)
+        shapes = [(r * b, c)] * 3 + [(b, r, c), (c,), (b, r, c), (b, r, 1)]
+        args = [torch.randn(*shape, device=GPU_TYPE) for shape in shapes]
+        self._forced_chunked(fn, args, 7)
+
+    @mock.patch.dict(
+        os.environ,
+        {"ST_FUSION_DECISION_BYPASS": "1", "ST_FUSION_DECISION_PREFER": "chunked"},
+    )
+    @inductor_config.patch(
+        {"triton.schedule_tree_mode": "additive", "triton.mix_order_reduction": False}
+    )
+    def test_chunked_row_side_other_order_in_one_var_declines(self):
+        # the pointwise output holds the rows (a, b) as (b, a) inside ONE var:
+        # its slot would be merged with the whole x and half of its rows left
+        # unwritten, so the chunked rows decline
+        A, B, C = 16, 3, 64
+
+        def fn(x):
+            return x.sum(2), x.permute(1, 0, 2).reshape(B * A, C) * 2, x.sum((0, 1))
+
+        torch.manual_seed(0)
+        x = torch.randn(A, B, C, device=GPU_TYPE)
+        log = self._beside_planner_off(fn, [x], [x * 1.25 + 0.5])
+        self.assertIn("chunked rows out of flat order", log)
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them
@@ -14696,7 +14887,8 @@ class TestScheduleTreeFusion(TestCase):
                 rd, idx = [(d1, 128), (d2, 1370)], d0 + 768 * (1370 * d1 + d2)
             else:
                 rd, idx = [(d1, 1370), (d2, 128)], d0 + 768 * (1370 * d2 + d1)
-            return _node(name, [(d0, 768)], rd, [("x", idx)], [("buf1", d0)], "sum")
+            buf = f"buf{name[2:]}"
+            return _node(name, [(d0, 768)], rd, [("x", idx)], [(buf, d0)], "sum")
 
         def pointwise(read):
             return _node(
@@ -14753,8 +14945,17 @@ class TestScheduleTreeFusion(TestCase):
             self.assertIsNone(k.error, k.error)
             self.assertEqual(k.chunked[0], R)
             self.assertEqual(k.by_name["op1"].grid_reduced, list(reversed(R)))
-            # a second row member iterating the rows in the other order:
-            # declined by name (the planner's node1 has one order)
+            # two column members holding the rows in the two orders: one
+            # group, each keeps its own flattening
+            cols = {"op1": [d1, d2], "op4": [d1, d2]}
+            both = [col_sum(), col_sum("op4", order=(128, 1370))]
+            k = Kernel([row_sum(), *both], chunked=(cols, 64))
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(k.chunked[0], R)
+            self.assertEqual(k.by_name["op1"].grid_reduced, R)
+            self.assertEqual(k.by_name["op4"].grid_reduced, list(reversed(R)))
+            # a second row member iterating the rows in the other axis order
+            # is another stride per row atom slot
             t_rows = (d0, 1370), (d1, 128)
             row_t = _node(
                 "op3",
@@ -14765,6 +14966,21 @@ class TestScheduleTreeFusion(TestCase):
                 "sum",
             )
             k = Kernel([row_sum(), row_t, col_sum()], chunked=({"op1": [d1, d2]}, 64))
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(k.chunked[0], R)
+            # the other order inside ONE var is not: the var's slot is spelled
+            # along the flat order (lower.chunked_slots would take the whole x
+            # for its outer digit and leave rows unwritten)
+            digits = 1370 * ModularIndexing(d0, 1, 128) + FloorDiv(d0, 128)
+            row_u = _node(
+                "op3",
+                [(d0, 128 * 1370)],
+                [(d2, 768)],
+                [("x", 768 * digits + d2)],
+                [("buf3", d0)],
+                "sum",
+            )
+            k = Kernel([row_sum(), row_u, col_sum()], chunked=({"op1": [d1, d2]}, 64))
             self.assertIn("out of flat order in op3", k.error or "")
             # a pointwise parallel along one row atom only: declined
             pw1 = _node(
@@ -18576,6 +18792,44 @@ split node var op1.d1 -> (l1[469], l0[64])
                 with self.assertRaisesRegex(NotImplementedError, "non-separable"):
                     terms(index, [d0, d1], rng, cmp)
         self.assertEqual(g.sizevars.shape_env.guards, [])
+
+    def test_low_digits_under_a_floor(self):
+        # a window split read through its reshape / permute chain: the low
+        # part 2*(d1 % 4) + (d2 // 2) % 2 is at most 7, so it never carries
+        # into 8*d0. FloorDiv(8*d0 + low, 16) is FloorDiv(d0, 2) and
+        # ModularIndexing(8*d0 + low, 8, 2) is ModularIndexing(d0, 1, 2)
+        g = _FakeGraph()
+        env = g.sizevars.shape_env
+        s = env.create_symbol(4096, ConstantSource("s78"))
+        dig1, dig2 = ModularIndexing(d1, 1, 4), ModularIndexing(d2, 2, 2)
+        low = 2 * dig1 + dig2
+        vs, rng = [d0, d1, d2], {d0: 64, d1: 64, d2: 64}
+        n_guards = len(env.guards)
+        with V.set_graph_handler(g):
+            cmp = Cmp()
+            for index, lo, hi, stride in [
+                (FloorDiv(8 * d0 + low, 16), 2, None, 1),
+                (3 * ModularIndexing(8 * d0 + low, 8, 2), 1, 2, 3),
+                # a symbolic radix: 3 < 2*s from the symbol's range, s >= 2
+                (FloorDiv(2 * s * d0 + dig1, 4 * s), 2, None, 1),
+            ]:
+                ts, _ = terms(index, vs, rng, cmp)
+                self.assertEqual(
+                    [(t.var, t.lo, t.hi, t.stride) for t in ts], [(d0, lo, hi, stride)]
+                )
+            # negative controls: a low part that can carry (at most 13), a
+            # bound only the hint 4096 gives (3 < s), a modulus and a divisor
+            # not proved positive
+            for index in [
+                FloorDiv(8 * d0 + 4 * dig1 + dig2, 16),
+                FloorDiv(s * d0 + dig1, 2 * s),
+                FloorDiv(8 * d0 + ModularIndexing(d1, 1, -16), 16),
+                FloorDiv(8 * d0 + ModularIndexing(d1, -1, 4), 16),
+                FloorDiv(8 * d0 + ModularIndexing(d1, 1, 4 - s), 16),
+            ]:
+                with self.assertRaisesRegex(NotImplementedError, "non-separable"):
+                    terms(index, vs, rng, cmp)
+        self.assertEqual(len(env.guards), n_guards)
 
     def test_exact_division_under_view_guard(self):
         # x.view(M // 32, 32, N) leaves Eq(4096*s, 131072*(s//32)) in the shape

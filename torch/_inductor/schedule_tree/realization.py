@@ -1075,6 +1075,7 @@ def _chunked_shape(
 
 def _chunked_orders(
     kernel: Kernel,
+    rows: list[str],
     cols: list[Member],
     chunk: int,
     nrow: sympy.Expr,
@@ -1111,6 +1112,9 @@ def _chunked_orders(
             return None
         if any(m is c for c in cols):
             if not node or int(block) != chunk:
+                return None
+            # the promised order is the member's own flat order of the rows
+            if [*kernel.grid, *m.grid_reduced] != rows:
                 return None
             ordered_cols += 1
         else:
@@ -1175,7 +1179,7 @@ def _realize_chunked(
         ):
             return None, f"chunked grid: {m.name} does not accumulate in fp32"
     numel, rnumel = nrow, ncol
-    orders = _chunked_orders(kernel, cols, int(chunk), nrow, rnumel, node)
+    orders = _chunked_orders(kernel, rows, cols, int(chunk), nrow, rnumel, node)
     if orders is None:
         return None, "chunked grid: a strict member whose order the tree does not spell"
     row_block, ordered_cols = orders
