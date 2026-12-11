@@ -14543,6 +14543,66 @@ class TestScheduleTreeFusion(TestCase):
         keep = "" if rtype == "amax" else f", dtype={dtype}"
         self.assertIn(f".{rtype}(dim=0{keep}).view([64])", "\n".join(codes))
 
+    def _beside_planner_off(self, fn, args, control):
+        """`fn` compiled under the planner on `args` -> its log. Every output
+        is planner-off's on the same inputs and not its output on `control`."""
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            off = torch.compile(fn, fullgraph=True)
+            ref, other = off(*args), off(*control)
+        torch._dynamo.reset()
+        start = len(fusion.shadow_log)
+        with self.assertLogs("torch._inductor.schedule_tree", "DEBUG") as cm:
+            out = torch.compile(fn, fullgraph=True)(*args)
+        for o, r, c in zip(out, ref, other):
+            tol = 1e-4 * float(r.abs().max())
+            self.assertEqual(o, r, rtol=1e-4, atol=tol)
+            self.assertFalse(torch.allclose(o, c, rtol=1e-4, atol=tol))
+        return " ".join(cm.output + [str(r.why) for r in fusion.shadow_log[start:]])
+
+    @parametrize("mix_order", [True, False])
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_chunked_column_sum_own_row_walk_reads_kernel_value(self, mix_order):
+        # the column sum holds the rows as (b, a), the row side as (a, b), and
+        # it reads q and q2, which the kernel stores under the row side's
+        # walk. Forwarded, q of one row met z of another: the chunked grid
+        # declines and the column sum reads what was stored
+        A, B, C = 8, 1024, 1024
+
+        def fn(x, z):
+            q, q2 = x * 2 + 1, x - 3
+            col = (q * q2 * z).permute(1, 0, 2).reshape(B * A, C).sum(0)
+            return q, q2, (q + q2).sum(2), col
+
+        torch.manual_seed(0)
+        args = [torch.randn(A, B, C, device=GPU_TYPE) for _ in range(2)]
+        control = [a * 1.25 + 0.5 for a in args]
+        with inductor_config.patch({"triton.mix_order_reduction": mix_order}):
+            log = self._beside_planner_off(fn, args, control)
+        # with Inductor's mix-order pair the post-pass declines without a record
+        if not mix_order:
+            self.assertIn("of this kernel in its own row order", log)
+
+    @parametrize("mix_order", [True, False])
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_chunked_column_sum_own_row_walk_over_short_rows(self, mix_order):
+        # 8186 rows in chunks of 16 as (a, b) = (4, 4): the kernel's row mask
+        # ends at position 8186 of the row side's walk, and the column sum,
+        # walking each chunk as (b, a), holds rows 8179 and 8183 at positions
+        # 8188 and 8189. Row 8179 carries the only large values
+        N, a, b, C = 8186, 4, 4, 768
+        P = -(-N // (a * b))
+
+        def fn(u):
+            up = F.pad(u, (0, 0, 0, P * a * b - N)).view(P, a, b, C)
+            return u.sum(1), up.permute(0, 2, 1, 3).reshape(P, a * b, C).sum(1)
+
+        torch.manual_seed(0)
+        u = torch.rand(N, C, device=GPU_TYPE) * 1e-3
+        u[8179] = 1.0 + torch.arange(C, device=GPU_TYPE) / C
+        with inductor_config.patch({"triton.mix_order_reduction": mix_order}):
+            log = self._beside_planner_off(fn, [u], [u * 1.25 + 0.5])
+        self.assertIn("the kernel 8186 of 8192 rows", log)
+
     def test_mix_order_chunked_rows_structure(self):
         # the kernel-level fact on hand-built members: rows (b, t) stay atoms
         # and Loops, the column member keeps them in `reduced` and lists them

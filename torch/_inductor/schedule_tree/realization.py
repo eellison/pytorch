@@ -1115,7 +1115,7 @@ def _realize_chunked(
     # the node form's chunk index is the outer digit of the flat rows
     node = kernel.finalize.get("chunk") == "node"
     rows = [*kernel.grid, *rows] if node else rows
-    nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
+    padded = nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
     if node:
         # a row count the chunk does not divide: the chunk index is a ceil,
         # so the atoms cover the padded rows and a member var over them holds
@@ -1222,6 +1222,16 @@ def _realize_chunked(
     for m in cols:
         held = [*kernel.grid, *m.grid_reduced] if node else m.grid_reduced
         if held != rows:
+            made = sorted(kernel.producers(m).values())
+            if made:
+                # a value stored in this kernel is forwarded under the kernel's walk
+                why = f"{m.name} reads {made} of this kernel in its own row order"
+                return None, f"chunked rows: {why} {held}"
+            if nrow != padded:
+                # the row mask ends at nrow in the kernel's order; this walk
+                # holds rows under nrow at the masked positions
+                why = f"{m.name} walks {held}, the kernel {nrow} of {padded} rows"
+                return None, f"chunked rows: {why}"
             for a, ix in slots(held, f"@{m.name}").items():
                 real.member_indices[(m.name, a)] = ix
     return real, ""
