@@ -73,6 +73,7 @@ from torch._inductor.schedule_tree.structure import (
 )
 from torch._inductor.scheduler import (
     FusedSchedulerNode,
+    MixOrderReduction,
     Scheduler,
     SchedulerNode,
     StarDep,
@@ -1323,6 +1324,107 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(said.count("alias"), min(pieces, fusion.WINDOW - 1))
         self.assertEqual(said.count("window"), max(0, pieces + 1 - fusion.WINDOW))
         self.assertEqual((scan.priced, scan.no_decision), (0, "ineligible"))
+
+    @staticmethod
+    def _apart(gap):
+        """Two reductions of one input with `gap` unrelated kernels between."""
+
+        def fn(x, *ys):
+            return (x.sum(1), *[y.sin() for y in ys], x.sum(0))
+
+        return fn, [torch.randn(64 + 32 * i, device=GPU_TYPE) for i in range(gap)]
+
+    @parametrize("far", [True, False])
+    def test_far_pair_from_the_schedulers_pairs(self, far):
+        # the scan compares nodes within WINDOW; a pair further apart comes from
+        # the scheduler's own enumeration and meets the same checks and price.
+        # The control hides that enumeration: the pair stays two kernels
+        fn, ys = self._apart(fusion.WINDOW + 1)
+        x = torch.randn(4096, 512, device=GPU_TYPE)
+        real, asked = fusion._far_pairs, []
+
+        def far_pairs(scheduler, nodes):
+            pairs = real(scheduler, nodes) if far else []
+            asked.append(("can_fuse" in vars(scheduler), len(pairs)))
+            return pairs
+
+        fusion.scan_log.clear()
+        with mock.patch.object(fusion, "_far_pairs", far_pairs):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, *ys)
+        self._close(out, fn(x, *ys), dict(rtol=1e-4, atol=1e-3))
+        (scan,) = fusion.scan_log
+        self.assertEqual(scan.fused, far)
+        self.assertEqual(len(kernel_names(codes)), scan.kernels - int(far))
+        self.assertEqual(asked[0], (False, int(far)))
+        self.assertNotIn("far", [r.stage for r in scan.skipped])
+
+    def test_far_pairs_restore_can_fuse_on_error(self):
+        class Node:
+            def get_device(self):
+                return GPU_TYPE
+
+        class Sched:
+            answer = None
+
+            def can_fuse(self, a, b, is_reorder_round=False):
+                return False
+
+            def are_long_distant_nodes(self, a, b):
+                return False
+
+            def get_possible_fusions(self, nodes, is_reorder_round):
+                self.answer = self.can_fuse(nodes[0], nodes[-1], is_reorder_round)
+                raise RuntimeError("enumeration failed")
+
+        sched, nodes = Sched(), [Node() for _ in range(fusion.WINDOW + 2)]
+        with self.assertRaisesRegex(RuntimeError, "enumeration failed"):
+            fusion._far_pairs(sched, nodes)
+        self.assertTrue(sched.answer)
+        self.assertNotIn("can_fuse", vars(sched))
+        self.assertFalse(sched.can_fuse(nodes[0], nodes[-1]))
+
+    @parametrize("arm_left_on", [False, True])
+    def test_far_pairs_install_no_guard(self, arm_left_on):
+        # the mix-order arm of the scheduler's score guards on the row count
+        # (evaluate_expr), and the far enumeration scores pairs the scheduler's
+        # can_fuse never scored: the arm is off for that call. The control
+        # leaves it on: the same call adds a guard and a larger batch recompiles
+        fn, ys = self._apart(fusion.WINDOW + 1)
+        x, big = (torch.randn(n, 512, device=GPU_TYPE) for n in (4096, 16384))
+        torch._dynamo.mark_dynamic(x, 0)
+        real_far, real_mix = fusion._far_pairs, MixOrderReduction.can_fuse
+        inside, added, arm = [], [], []
+
+        def far_pairs(scheduler, nodes):
+            env = V.graph.sizevars.shape_env
+            before = len(env.guards)
+            inside.append(True)
+            try:
+                return real_far(scheduler, nodes)
+            finally:
+                inside.pop()
+                added.append(len(env.guards) - before)
+
+        def mix_order(node1, node2):
+            if not inside:
+                return False  # a pair the scheduler's can_fuse did not score
+            arm.append(inductor_config.triton.mix_order_reduction)
+            on = {"triton.mix_order_reduction": arm[-1] or arm_left_on}
+            with inductor_config.patch(on):
+                return real_mix(node1, node2)
+
+        far = mock.patch.object(fusion, "_far_pairs", far_pairs)
+        mix = mock.patch.object(MixOrderReduction, "can_fuse", mix_order)
+        with far, mix, inductor_config.patch({"triton.mix_order_reduction": True}):
+            cfn = torch.compile(fn, fullgraph=True)
+            self._close(cfn(x, *ys), fn(x, *ys), dict(rtol=1e-4, atol=1e-3))
+            graphs = counters["stats"]["unique_graphs"]
+            self._close(cfn(big, *ys), fn(big, *ys), dict(rtol=1e-4, atol=1e-3))
+            recompiled = counters["stats"]["unique_graphs"] - graphs
+        self.assertTrue(arm)
+        self.assertFalse(any(arm))
+        self.assertEqual(sum(added) > 0, arm_left_on, added)
+        self.assertEqual(recompiled, int(arm_left_on))
 
     @parametrize(
         "stages,no_decision",

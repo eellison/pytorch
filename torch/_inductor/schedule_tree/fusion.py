@@ -289,7 +289,8 @@ class SkippedRegion:
     side the post-pass does not plan: why names it), `scan` (the pair checks:
     group, device, stream, mempool, cycle, intermediate; and the two pairs
     the scan does not reach: `alias`, the data shared under two buffer names,
-    and `window`, a pair a node without a kernel puts past WINDOW), `pair` (try_fuse
+    and `window`, a pair a node without a kernel puts past WINDOW), `far` (the
+    same checks on a pair beyond WINDOW, _far_pairs), `pair` (try_fuse
     before a candidate: finalize, saving bound, a side with no realization
     alone), `own_finalize` (a split partial with its own finalize) or
     `candidates` (none realized or configured)."""
@@ -314,7 +315,7 @@ class ScanRecord:
     kernels: int  # of them Triton kernels
     mix_order: int  # of them stock mix-order kernels
     near: int  # pairs sharing data within WINDOW at entry
-    far: int | None  # pairs sharing data beyond it, never tried (None: not counted)
+    far: int | None  # pairs sharing data beyond it at entry (None: not counted)
     proposed: int = 0  # fuse_candidates calls
     priced: int = 0  # of them with a candidate select prices
     fused: int = 0
@@ -6041,6 +6042,32 @@ def _drop_from_container(
 inductor_groups: dict[int, dict[str, Any]] = {}
 
 
+def _far_pairs(
+    scheduler: Scheduler, nodes: list[BaseSchedulerNode]
+) -> list[tuple[int, BaseSchedulerNode, BaseSchedulerNode]]:
+    """The scheduler's own fusion candidates more than WINDOW apart, in its
+    score order, each with its first node's position. Its can_fuse has
+    declined every pair still unfused, so for this one enumeration it answers
+    by device (its priority read asserts one device a pair) and by its
+    distance rule (peak memory), and the scan's pair checks and price judge
+    the pair. The mix-order arm of its score is off: that arm guards."""
+    if len(nodes) <= WINDOW + 1:
+        return []
+    at = {id(n): i for i, n in enumerate(nodes)}
+
+    def near_on_one_device(a: BaseSchedulerNode, b: BaseSchedulerNode, *_: Any) -> bool:
+        same = a.get_device() == b.get_device()
+        return same and not scheduler.are_long_distant_nodes(a, b)
+
+    scheduler.can_fuse = near_on_one_device  # type: ignore[method-assign]
+    try:
+        with config.patch({"triton.mix_order_reduction": False}):
+            pairs = scheduler.get_possible_fusions(nodes, False)
+    finally:
+        del scheduler.can_fuse
+    return [(at[id(a)], a, b) for a, b in pairs if at[id(b)] - at[id(a)] > WINDOW]
+
+
 def fuse_post_pass(
     scheduler: Scheduler, nodes: list[BaseSchedulerNode]
 ) -> list[BaseSchedulerNode]:
@@ -6122,7 +6149,7 @@ def _fuse_post_pass(
             scan.skipped.append(SkippedRegion(list(key[:2]), stage, str(why)))
 
     def note_pair(
-        a: BaseSchedulerNode, b: BaseSchedulerNode, why: str, stage: str = "scan"
+        a: BaseSchedulerNode, b: BaseSchedulerNode, why: str, stage: str
     ) -> None:
         if (id(a), id(b), why) not in said:
             said.add((id(a), id(b), why))
@@ -6142,26 +6169,34 @@ def _fuse_post_pass(
     finishers: list[tuple[list[SchedulerNode], str]] = []
     st = _arbiter_state()
 
-    fused_any = False
-    changed = True
-    while changed:
-        changed = False
+    Row = tuple[int, BaseSchedulerNode, str | None, list[BaseSchedulerNode], str]
+
+    def rows() -> Iterator[Row]:
         for i, a in enumerate(nodes):
             why_a = ineligible(a)
             # the scan compares buffer names within WINDOW: the pairs a concat
-            # realized in place hides from it are recorded, not tried
+            # realized in place hides from it are recorded here
             end = i + 1 + WINDOW
             nops = sum(
                 isinstance(n, NopKernelSchedulerNode) for n in nodes[i + 1 : end]
             )
             for b in nodes[end : end + nops]:
                 if _shares_data(a, b) or _alias_shared(scheduler, a, b):
-                    note_pair(a, b, "window")
-            for j in range(i + 1, min(len(nodes), i + 1 + WINDOW)):
-                b = nodes[j]
+                    note_pair(a, b, "window", "scan")
+            yield i, a, why_a, nodes[i + 1 : end], "scan"
+        # no pair within WINDOW fused: the scheduler's pairs beyond it
+        for i, a, b in _far_pairs(scheduler, nodes):
+            yield i, a, ineligible(a), [b], "far"
+
+    fused_any = False
+    changed = True
+    while changed:
+        changed = False
+        for i, a, why_a, partners, where in rows():
+            for b in partners:
                 if not _shares_data(a, b):
                     if _alias_shared(scheduler, a, b):
-                        note_pair(a, b, "alias")
+                        note_pair(a, b, "alias", where)
                     continue
                 why_b = ineligible(b)
                 if why_a:
@@ -6212,25 +6247,25 @@ def _fuse_post_pass(
                     if fed or scheduler.score_fusion_memory(
                         a, b, allow_mix_order_reduction=False
                     ):
-                        note_pair(a, b, "group")
+                        note_pair(a, b, "group", where)
                         continue
                 if a.get_device() != b.get_device():
-                    note_pair(a, b, "device")
+                    note_pair(a, b, "device", where)
                     continue
                 if scheduler.get_node_stream(a) != scheduler.get_node_stream(b):
-                    note_pair(a, b, "stream")
+                    note_pair(a, b, "stream", where)
                     continue
                 if scheduler.node_to_mempool.get(a) != scheduler.node_to_mempool.get(b):
-                    note_pair(a, b, "mempool")
+                    note_pair(a, b, "mempool", where)
                     continue
                 absorbable = OrderedSet(
                     f.get_name() for s in _members(a) if (f := finalizes.get(s))
                 )
                 if scheduler.will_fusion_create_cycle(a, b):
-                    note_pair(a, b, "cycle")
+                    note_pair(a, b, "cycle", where)
                     continue
                 if _has_intermediate(scheduler, a, b, absorbable):
-                    note_pair(a, b, "intermediate")
+                    note_pair(a, b, "intermediate", where)
                     continue
                 # a take stays at its first node's position until the final
                 # sort, so a later node can be its ancestor: the same check, turned
@@ -6238,7 +6273,7 @@ def _fuse_post_pass(
                     f.get_name() for s in _members(b) if (f := finalizes.get(s))
                 )
                 if _has_intermediate(scheduler, b, a, behind):
-                    note_pair(a, b, "intermediate")
+                    note_pair(a, b, "intermediate", where)
                     continue
                 key = pair_id(a, b)
                 if key in tried:
