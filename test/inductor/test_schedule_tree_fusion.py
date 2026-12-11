@@ -1426,6 +1426,44 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(sum(added) > 0, arm_left_on, added)
         self.assertEqual(recompiled, int(arm_left_on))
 
+    def test_far_pair_taken_with_symbolic_rows(self):
+        # a far pair Inductor's mix-order declines (too wide, too few rows) is
+        # taken under a symbolic row count with no guard beyond planner off;
+        # the other row counts stay inside Inductor's own two size guards
+        # (20000 * rows >= 5 * 2**20 and rows < 4096), held in both arms
+        fn, ys = self._apart(fusion.WINDOW + 1)
+        orig, ends = GraphLowering.codegen, []
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            ends.append({str(g.expr) for g in self_.sizevars.shape_env.guards})
+            return res
+
+        def run(fuse):
+            x = torch.randn(1024, 20000, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.reset()
+            fusion.scan_log.clear()
+            del ends[:]
+            modes = {"triton.schedule_tree_fusion": fuse, "force_disable_caches": True}
+            with inductor_config.patch(modes):
+                cfn = torch.compile(fn, fullgraph=True)
+                _, codes = run_and_get_code(cfn, x, *ys)
+                graphs, first = counters["stats"]["unique_graphs"], set(ends[0])
+                for n in (300, 777, 2000):
+                    x = torch.randn(n, 20000, device=GPU_TYPE)
+                    self._close(cfn(x, *ys), fn(x, *ys), dict(rtol=1e-4, atol=1e-3))
+                recompiled = counters["stats"]["unique_graphs"] - graphs
+            return first, recompiled, len(kernel_names(codes)), list(fusion.scan_log)
+
+        with mock.patch.object(GraphLowering, "codegen", codegen):
+            off, on = run(False), run(True)
+        (scan,) = on[3]
+        self.assertEqual((scan.near, scan.far, scan.fused), (0, 1, 1))
+        self.assertEqual((off[2], on[2]), (scan.kernels, scan.kernels - 1))
+        self.assertEqual(on[0] - off[0], set())
+        self.assertEqual((off[1], on[1]), (0, 0))
+
     @parametrize(
         "stages,no_decision",
         [
