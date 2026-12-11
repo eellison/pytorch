@@ -19075,6 +19075,62 @@ split node var op1.d1 -> (l1[469], l0[64])
                 [("x", False), ("w", True)],
             )
 
+    def test_shared_digit_read_walks_together(self):
+        # a row sum and a pointwise read the input x by one window-split
+        # index, the rows as two digits around d1: one index over equal
+        # ranges, so their vars are tied whole and x's layout cuts neither
+        # (4 x 4 x 8 before). The reads go opaque and keep their terms for
+        # the price
+        def index(rows):
+            return 32 * FloorDiv(rows, 4) + 4 * d1 + ModularIndexing(rows, 1, 4)
+
+        def pw(name, rows):
+            read, write = [("x", index(rows))], [(name, 8 * rows + d1)]
+            return _node(name, [(rows, 16), (d1, 8)], [], read, write)
+
+        def pair():
+            read = [("x", index(d0))]
+            row = _node("op0", [(d0, 16)], [(d1, 8)], read, [("a", d0)], "sum")
+            return [row, pw("op1", d0)]
+
+        def reads(ms):
+            return [a for m in ms for a in m.accesses if a.buf == "x"]
+
+        with V.set_graph_handler(_FakeGraph()):
+            ms = pair()
+            k = Kernel(ms)
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(list(k.sizes.values()), [16, 8])
+            self.assertEqual(ms[1].parallel, ms[0].parallel + ms[0].reduced)
+            self.assertEqual(
+                [(a.opaque, len(a.priced)) for a in reads(ms)], [(True, 3)] * 2
+            )
+            # a reader that names the rows d2 walks with them all the same
+            ms = pair() + [pw("op2", d2)]
+            k = Kernel(ms)
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(list(k.sizes.values()), [16, 8])
+            self.assertEqual(ms[2].parallel, ms[1].parallel)
+            # negative control: a third reader spells x flat, so the digits link
+            ms = pair() + [_node("op2", [(d0, 128)], [], [("x", d0)], [("c", d0)])]
+            k = Kernel(ms)
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(list(k.sizes.values()), [4, 4, 8])
+            self.assertEqual([a.opaque for a in reads(ms)], [False] * 3)
+            # a view of x written under another name: the tied reads are still
+            # refused by storage
+            op2 = "op2", {d0: 16, d1: 8}, 2, [("z", 8 * d0 + d1)]
+            view = Member(*op2, [("v", 8 * d0 + d1)], None, alias_of={"v": "x"})
+            self.assertIn("share storage x", Kernel(pair() + [view]).error or "")
+            # a member overwriting x: its old-value readers keep the digits
+            # parsed for the same-index rule
+            over = Member(*op2, [("v", index(d0))], None, mutates={"v": "x"})
+            ms = pair() + [over]
+            k = Kernel(ms)
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual(list(k.sizes.values()), [4, 4, 8])
+            self.assertEqual([a.opaque for a in reads(ms)], [False] * 2)
+
     def test_size_default_aligns_unlinked_members(self):
         # three split partials of a BN backward read their shared input through
         # opaque wrapped indices: no parsed link, so the size default renames

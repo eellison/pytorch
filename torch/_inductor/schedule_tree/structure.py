@@ -711,6 +711,45 @@ def _same_walk(
     return pairs
 
 
+def _walk_together(
+    members: list[Member], inputs: OrderedSet[str], cmp: Cmp
+) -> list[tuple[Member, Term, Member, Term]]:
+    """Inputs every reader spells as one index over equal ranges (_same_walk)
+    with a var in several terms: the readers' vars walk together whole, so the
+    input's layout cuts none of them. Those reads go opaque, keeping their
+    terms for the price; returns the whole-var ties for unify."""
+    ties: list[tuple[Member, Term, Member, Term]] = []
+    one = sympy.S.One
+    for buf in inputs:
+        reads = [
+            (m, i, a)
+            for m in members
+            for i, a in enumerate(m.accesses)
+            if a.buf == buf and not a.is_write
+        ]
+        m0, _, a0 = reads[0]
+        if len(OrderedSet(t.var for t in a0.terms)) == len(a0.terms):
+            continue
+        var_of = {m0.name: {t.var: t.var for t in a0.terms}}
+        for m, _, a in reads:
+            pairs = _same_walk(m0, a0, m, a, cmp)
+            to = var_of.setdefault(m.name, {})
+            if not pairs or m.rotations or a.ranges is not None:
+                break
+            if any(to.setdefault(t.var, u.var) != u.var for t, u in pairs):
+                break
+        else:
+            named = {m.name: m for m, _, _ in reads}
+            for m, i, a in reads:
+                m.accesses[i] = Access(buf, a.index, [], [], a.const, False, (), True)
+                m.accesses[i].priced = a.terms
+            for name, to in list(var_of.items())[1:]:
+                for v, u in to.items():
+                    w, r = Term(v, one, None, one), Term(u, one, None, one)
+                    ties.append((m0, w, named[name], r))
+    return ties
+
+
 _SUPPORTED_REDUCTIONS = (
     "sum",
     "max",
@@ -1698,10 +1737,11 @@ def unify(
     members: list[Member],
     cmp: Cmp | None = None,
     split: dict[tuple[str, int], int] | None = None,
+    tied: list[tuple[Member, Term, Member, Term]] | None = None,
 ) -> dict[str, sympy.Expr]:
     """Refine members' vars and buffers into splits until all accesses agree;
-    union splits linked by an access. An input has no place of its own (see
-    _Points). Fills each member's splits, atoms and
+    union splits linked by an access or tied whole (_walk_together). An input
+    has no place of its own (see _Points). Fills each member's splits, atoms and
     roles; returns atom -> size. Members whose structure cannot be expressed
     (non-divisible chain, incomparable symbolic places, two splits of one var
     on one atom) get `bad` set."""
@@ -1756,7 +1796,7 @@ def unify(
         if mw is not m
         for t, u in _same_walk(mw, w, m, a, cmp)
         if t not in w.full or u not in a.full
-    ]
+    ] + list(tied or ())
 
     changed, rounds = True, 0
     while changed:
@@ -2121,12 +2161,15 @@ class Kernel:
         # a storage overwritten in the kernel links its old-value readers to
         # the writer (the same-index rule needs their reads parsed)
         mutated = OrderedSet(real for m in members for real in m.mutates.values())
-        linking |= OrderedSet(
+        stale = OrderedSet(
             b for m in members for b in m.read_bufs if m.storage(b) in mutated
         )
+        linking |= stale
         for m in members:
             m.link(linking, written)
-        self.sizes = unify(members, self.cmp, self.split)
+        shared = OrderedSet(b for b, n in readers.items() if n >= 2) - written - stale
+        tied = _walk_together(members, shared, self.cmp)
+        self.sizes = unify(members, self.cmp, self.split, tied)
         # every move names itself: "Inductor + moves" is read off this list,
         # and a kernel with no moves must be Inductor's text (census rule)
         named = {m.name: m for m in members}
