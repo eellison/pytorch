@@ -111,6 +111,7 @@ from .loopir import (
 from .realization import tensor_axes
 from .split_tile import LANES, split_lanes
 from .structure import Cmp, FINALIZE_OPS, storage_of
+from .tiling import unguarded_split
 
 
 log = logging.getLogger(__name__)
@@ -239,10 +240,10 @@ def kernel_meta_for_configs(
     if plan.strict_rblock is not None:
         meta["strict_reduction_rblock"] = plan.strict_rblock
     if features is not None:
+        args = (features, plan.tiling, scores, plan.persistent)
         try:
-            persistent_rblock = TritonKernel.wants_persistent_rblock(
-                features, plan.tiling, scores, plan.persistent
-            )
+            with unguarded_split():
+                persistent_rblock = TritonKernel.wants_persistent_rblock(*args)
         except Exception:
             # the rule reads Inductor's memory stats of the tiling, which a
             # tiling of the tree's own (a peeled 1025-wide piece under a
@@ -812,7 +813,8 @@ class Adapter(TritonKernel):
         schedule over the kernel's tiling; a member whose rows are the grid
         (the split move's column sum) has no such mapping: the flag stays off."""
         try:
-            return super().add_persistent_rblock
+            with unguarded_split():
+                return super().add_persistent_rblock
         except CantSplit:
             return False
 

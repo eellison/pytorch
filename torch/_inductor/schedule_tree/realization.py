@@ -69,7 +69,7 @@ from .structure import (
     min_strides,
     WHOLE,
 )
-from .tiling import normalized_read_writes, select_tiling
+from .tiling import normalized_read_writes, select_tiling, unguarded_split
 
 
 log = logging.getLogger(__name__)
@@ -698,7 +698,8 @@ def _realize_inductor_shaped(
     coalesce = None
     if config.triton.coalesce_tiling_analysis:
         try:
-            coalesce = analyze_memory_coalescing_for_nodes(snodes)
+            with unguarded_split():
+                coalesce = analyze_memory_coalescing_for_nodes(snodes)
         except (CantSplit, AssertionError) as e:
             # Inductor's analysis splits each node's ranges against the
             # candidate's group and asserts when a static split fails; its own
@@ -709,9 +710,9 @@ def _realize_inductor_shaped(
             )
     # the tiling is selected from the tree's normalized accesses
     if coalesce is None:
-        tiling, scores = backend.get_tiling_and_scores(
-            node_schedule, numel, rnumel, coalesce
-        )
+        args = (node_schedule, numel, rnumel, coalesce)
+        with unguarded_split():
+            tiling, scores = backend.get_tiling_and_scores(*args)
     else:
         ordered = [kernel.by_name[s.get_name()] for s in snodes]
         selected = select_tiling(
@@ -727,7 +728,8 @@ def _realize_inductor_shaped(
         analysis = analyze_normalized(nrw) if nrw is not None else coalesce
         if analysis is None:
             try:
-                analysis = analyze_memory_coalescing_for_nodes(snodes)
+                with unguarded_split():
+                    analysis = analyze_memory_coalescing_for_nodes(snodes)
             except (CantSplit, AssertionError):
                 analysis = None
         if analysis is not None:

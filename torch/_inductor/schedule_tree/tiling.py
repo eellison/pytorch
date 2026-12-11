@@ -23,6 +23,7 @@ from typing import Any, TYPE_CHECKING
 
 import sympy
 
+import torch.fx.experimental._config as exp_config
 from torch.utils._ordered_set import OrderedSet
 
 from ..dependencies import ReadWrites
@@ -38,10 +39,22 @@ from ..virtualized import V
 
 
 if TYPE_CHECKING:
+    from contextlib import ContextDecorator
+
     from .structure import Kernel, Member
 
 
 Split = tuple[sympy.Expr, ...]
+
+
+def unguarded_split() -> ContextDecorator:
+    """Inductor's split of a node's sizes against a kernel's groups asks
+    whether a leftover extent is 1 and guards on the answer
+    (`is_size_one_or_false`). Under this the planner's reads of that split (a
+    candidate's tiling, its coalescing analysis, its memory stats) take it as
+    on an unbacked size, statically 1 or else not, and append no guard: a split
+    that passes without that extent being 1 holds at every size."""
+    return exp_config.patch(backed_size_oblivious=True)
 
 
 def _member_sizes(
@@ -177,7 +190,8 @@ def normalized_read_writes(
         pw_groups: Groups | None = [[a] for a in pw_atoms]
         red_groups: Groups | None = [[a] for a in red_atoms]
     else:
-        pw_split, red_split = _node_split(members, numel, rnumel)
+        with unguarded_split():
+            pw_split, red_split = _node_split(members, numel, rnumel)
         pw_groups = _groups(pw_atoms, kernel.sizes, pw_split)
         red_groups = _groups(red_atoms, kernel.sizes, red_split)
     if pw_groups is None or red_groups is None:
@@ -269,7 +283,7 @@ def select_tiling(
     norm = normalized_read_writes(kernel, pw_atoms, red_atoms, members)
     if norm is None:
         return None
-    selection = TritonScheduling.compute_tiling_strategy(
-        node_schedule, numel, rnumel, analyze_normalized(norm)
-    )
+    args = (node_schedule, numel, rnumel, analyze_normalized(norm))
+    with unguarded_split():
+        selection = TritonScheduling.compute_tiling_strategy(*args)
     return (selection.tiling, selection.tiling_scores), norm

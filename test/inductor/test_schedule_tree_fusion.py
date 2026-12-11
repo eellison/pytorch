@@ -7307,6 +7307,18 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(self._lanes_list(run([c])), [c])
         self._lanes_list(run(patch={"coordinate_descent_tuning": True}))
 
+    def test_tiling_read_appends_no_guard(self):
+        # a flipped read of [s, 196, 80] summed over its rows: Inductor splits
+        # the reduction in three layers and the last layer's size, a ceil of
+        # ceils of s, is a leftover extent of a tiling the planner reads (it is
+        # 1 at 3 rows). Read with a guard, 3 rows compiled a second graph.
+        def fn(x):
+            return x.flip(0).sum((0, 1))
+
+        x = torch.randint(-4, 5, (512, 196, 80), device=GPU_TYPE).float()
+        kw = dict(sizes=(511, 129, 7, 3, 2), tol=dict(rtol=0, atol=0))
+        self._no_guards(fn, (x,), (realization, "select_tiling"), **kw)
+
     def test_split_overrun_bound(self):
         # a split whose chunks do not divide the reduced size (symbolic rows:
         # 2 x ceil(s / 2); static: 3 x 86 over 256 rows): the fused producer's
