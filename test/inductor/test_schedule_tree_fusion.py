@@ -7352,16 +7352,14 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(self._lanes_list(run([c])), [c])
         self._lanes_list(run(patch={"coordinate_descent_tuning": True}))
 
-    def _declines_a_checked_gather(self, shape, dims, sizes):
-        """y gathers x at an address computed from the lane (x[arange], x one
-        element longer) and a split reduction over `dims` reads it: the body's
-        bounds assert of that address is not under the split's predicate (it
-        fired on the lanes past the size), so the bounded leaf declines and
-        the pair's decline record says so (read as handed to the record: the
-        written line is cut at 600 characters, before this pair's reason)."""
+    def _declines_a_checked_gather(self, shape, dims, sizes, index=lambda lane: lane):
+        """y gathers x at an address computed from the lane (x[index(arange)],
+        x one element longer) and a split reduction over `dims` reads it: the
+        body's bounds assert of that address is not under the split's predicate
+        (it fired on the lanes past the size), so the bounded leaf declines."""
 
         def fn(x, w):
-            idx = torch.arange(w.numel(), device=x.device)
+            idx = index(torch.arange(w.numel(), device=x.device))
             y = x[idx].reshape(w.shape) * w + 3.0
             return y, y.sum(dims)
 
@@ -7372,6 +7370,13 @@ class TestScheduleTreeFusion(TestCase):
             torch._dynamo.mark_dynamic(w, 0)
             return x, w
 
+        self._declines_checks_past(fn, args, shape[0], sizes)
+
+    def _declines_checks_past(self, fn, args, hint, sizes):
+        """fn compiled at args(hint): the pair's decline record says the leaf
+        checks past its bound (read as handed to the record: the written line
+        is cut at 600 characters, before this pair's reason), no kernel has two
+        outputs, and the one graph is exact at `sizes`."""
         whys = []
         record = fusion.record_disposition
 
@@ -7383,7 +7388,7 @@ class TestScheduleTreeFusion(TestCase):
         torch._dynamo.reset()
         with mock.patch.object(fusion, "record_disposition", keep):
             cfn = torch.compile(fn, fullgraph=True)
-            _, codes = run_and_get_code(cfn, *args(shape[0]))
+            _, codes = run_and_get_code(cfn, *args(hint))
         self.assertTrue(any("checks past" in w for w in whys), whys)
         texts = codes[0].split("@triton.jit")[1:]
         self.assertFalse(any("out_ptr1" in k for k in texts))
@@ -7395,6 +7400,22 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_split_overrun_declines_a_checked_gather(self):
         self._declines_a_checked_gather((256, 512), 0, (255, 129, 7, 3))
+
+    def test_split_overrun_declines_an_indirect_gather(self):
+        # the address is a value (the lane through float arithmetic), so the
+        # body carries indirect_indexing in place of check_bounds
+        def index(lane):
+            return (lane.float() * 1.0 + 0.25).long()
+
+        self._declines_a_checked_gather((256, 512), 0, (255, 129, 7, 3), index)
+
+    def test_split_overrun_declines_a_where_gather(self):
+        # a value whose other arm is taken only on lanes past the size
+        def index(lane):
+            a = (lane.float() + 0.5).long()
+            return torch.where(a < lane.numel(), a, a + 10)
+
+        self._declines_a_checked_gather((256, 512), 0, (255, 129, 7, 3), index)
 
     def test_tiling_read_appends_no_guard(self):
         # a flipped read of [s, 196, 80] summed over its rows: Inductor splits
