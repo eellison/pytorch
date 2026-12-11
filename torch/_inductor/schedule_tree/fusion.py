@@ -2368,7 +2368,9 @@ def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | N
     """Rows per program of the mix-order kernel Inductor's own pass would
     launch for this pair (`realization.split_chunk`); None when that pass
     would not fuse the pair. Its node with a neighbor is asked as the pair
-    that pass meets when the fuser joined the neighbor to one side first."""
+    that pass meets when the fuser joined the neighbor to one side first.
+    That pass's size floors go through `evaluate_expr`: a chunk preference
+    installs no guard, so they are read statically or at the hint here."""
     plain = (SchedulerNode, FusedSchedulerNode)
     pairs = [(a, b)]
     stock = [n for n in (a, b) if isinstance(n, FusedMixOrderReductions)]
@@ -2380,7 +2382,8 @@ def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | N
             return FusedSchedulerNode(n.scheduler, nodes)
 
         pairs = [(joined(n.node1), n.node2), (n.node1, joined(n.node2))]
-    with config.patch({"triton.mix_order_reduction": True}):
+    mix_on = config.patch({"triton.mix_order_reduction": True})
+    with mix_on, V.graph.sizevars.shape_env.suppress_guards():
         for x, y in pairs:
             if any(type(s) not in plain for s in (x, y)):
                 continue

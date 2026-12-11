@@ -16669,6 +16669,83 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn(row_sum, old.code)
         self.assertNotIn(row_sum, new.code)
 
+    @parametrize("mix_order", [True, False])
+    def test_inductor_chunk_read_installs_no_guard(self, mix_order):
+        # Inductor's mix-order check sends its size floors through
+        # evaluate_expr. Asked for that pass's chunk under a dynamic batch,
+        # the floors are read at the hint and nothing is installed: the guard
+        # set is planner off's, and batch sizes under the floors run the one
+        # compiled graph where planner off does. With Inductor's pass on, the
+        # read is of its node with a neighbor (a row sum only the row side
+        # reads); with it off, of a plain pair. At 2048 columns the product
+        # floor holds from 2560 rows, so the sizes sit on both sides of each
+        # floor; 4099 and 13 are not multiples of the chunk
+        cols, sizes = 2048, (8192, 3000, 2000, 4099, 13)
+
+        def fn(x, s, w, mean, rstd):
+            dy = s.expand(x.shape[0], cols)
+            g = dy * w
+            xhat = (x - mean) * rstd
+            inner = (g * xhat).sum(-1, keepdim=True)
+            dx = rstd / cols * (cols * g - g.sum(-1, keepdim=True) - xhat * inner)
+            return dx, (dy * xhat).sum(0)
+
+        torch.manual_seed(0)
+        s, w = torch.randn((), device=GPU_TYPE), torch.randn(cols, device=GPU_TYPE)
+
+        def inputs(n):
+            x = torch.randn(n, cols, device=GPU_TYPE)
+            mean = torch.randn(n, 1, device=GPU_TYPE)
+            return x, s, w, mean, torch.rand(n, 1, device=GPU_TYPE) + 0.5
+
+        real, orig = fusion.stock_mix_order_chunk, GraphLowering.codegen
+        calls, ends = [], []
+
+        def counted(a, b):
+            guards = len(V.graph.sizevars.shape_env.guards)
+            chunk = real(a, b)
+            calls.append((chunk, len(V.graph.sizevars.shape_env.guards) - guards))
+            return chunk
+
+        def codegen(self_, *a, **kw):
+            res = orig(self_, *a, **kw)
+            ends.append({str(g.expr) for g in self_.sizevars.shape_env.guards})
+            return res
+
+        def run(fuse):
+            args = inputs(sizes[0])
+            for i in (0, 3, 4):
+                torch._dynamo.mark_dynamic(args[i], 0)
+            torch._dynamo.reset()
+            del ends[:]
+            modes = {
+                "triton.schedule_tree_fusion": fuse,
+                "triton.schedule_tree_mode": "additive",
+                "triton.mix_order_reduction": mix_order,
+            }
+            with inductor_config.patch(modes):
+                cfn = torch.compile(fn, fullgraph=True)
+                cfn(*args)
+                graphs, first = counters["stats"]["unique_graphs"], set(ends[0])
+                for n in sizes:
+                    args = inputs(n)
+                    for o, ref in zip(cfn(*args), fn(*args)):
+                        tol = 1e-4 * float(ref.abs().max())
+                        self.assertEqual(o, ref, rtol=1e-4, atol=tol)
+                return first, counters["stats"]["unique_graphs"] - graphs
+
+        spy = mock.patch.object(fusion, "stock_mix_order_chunk", counted)
+        with mock.patch.object(GraphLowering, "codegen", codegen), spy:
+            off, off_graphs = run(False)
+            self.assertEqual(calls, [])
+            on, on_graphs = run(True)
+        self.assertTrue(any(chunk for chunk, _ in calls), calls)
+        self.assertEqual([added for _, added in calls if added], [])
+        self.assertEqual(sorted(on - off), [])
+        self.assertEqual(on_graphs, off_graphs)
+        if not mix_order:
+            self.assertEqual(on_graphs, 0)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_post_pass_opens_mix_order_node_wrapper_form(self):
         # 32771 rows: no chunk divides them, so the kernel cannot be a node
