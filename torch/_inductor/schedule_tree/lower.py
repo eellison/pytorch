@@ -2311,7 +2311,9 @@ class Lowering:
         whose product divides the range taken out of both sides the
         predicate is the one Inductor's split reducer computes
         (_multilayer_wrap_loader: block * chunk + i < numel) and the two CSE.
-        A leaf that reduces, a piece, or slots not proved to cover declines."""
+        A leaf that reduces, a piece, or slots not proved to cover declines,
+        and so does a leaf whose body asserts a computed address in range
+        (check_bounds): the kernel's assert is not under these predicates."""
         cmp = Cmp()
         m = leaf.member
         for var, rng, ixs in leaf.vars:
@@ -2324,6 +2326,8 @@ class Lowering:
                 raise NotImplementedError(
                     f"{leaf.name}: {var}[{rng}] overruns its slots {slots}"
                 )
+            if m.body is not None and m.body.has_op("check_bounds"):
+                raise NotImplementedError(f"{leaf.name}: checks past {var}[{rng}]")
             k, inner = len(ixs), sympy.S.One
             while k and cmp.divides(inner * ixs[k - 1].length, rng):
                 k, inner = k - 1, inner * ixs[k - 1].length

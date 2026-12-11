@@ -7307,6 +7307,50 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(self._lanes_list(run([c])), [c])
         self._lanes_list(run(patch={"coordinate_descent_tuning": True}))
 
+    def _declines_a_checked_gather(self, shape, dims, sizes):
+        """y gathers x at an address computed from the lane (x[arange], x one
+        element longer) and a split reduction over `dims` reads it: the body's
+        bounds assert of that address is not under the split's predicate (it
+        fired on the lanes past the size), so the bounded leaf declines and
+        the pair's decline record says so (read as handed to the record: the
+        written line is cut at 600 characters, before this pair's reason)."""
+
+        def fn(x, w):
+            idx = torch.arange(w.numel(), device=x.device)
+            y = x[idx].reshape(w.shape) * w + 3.0
+            return y, y.sum(dims)
+
+        def args(n):
+            w = torch.randint(-4, 5, (n, *shape[1:]), device=GPU_TYPE).float()
+            x = torch.randint(-4, 5, (w.numel() + 1,), device=GPU_TYPE).float()
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(w, 0)
+            return x, w
+
+        whys = []
+        record = fusion.record_disposition
+
+        def keep(kind, name, why, **more):
+            if kind == "declined":
+                whys.append(why)
+            record(kind, name, why, **more)
+
+        torch._dynamo.reset()
+        with mock.patch.object(fusion, "record_disposition", keep):
+            cfn = torch.compile(fn, fullgraph=True)
+            _, codes = run_and_get_code(cfn, *args(shape[0]))
+        self.assertTrue(any("checks past" in w for w in whys), whys)
+        texts = codes[0].split("@triton.jit")[1:]
+        self.assertFalse(any("out_ptr1" in k for k in texts))
+        graphs = counters["stats"]["unique_graphs"]
+        for n in sizes:
+            a = args(n)
+            self._close(cfn(*a), fn(*a), dict(rtol=0, atol=0))
+        self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+
+    def test_split_overrun_declines_a_checked_gather(self):
+        self._declines_a_checked_gather((256, 512), 0, (255, 129, 7, 3))
+
     def test_tiling_read_appends_no_guard(self):
         # a flipped read of [s, 196, 80] summed over its rows: Inductor splits
         # the reduction in three layers and the last layer's size, a ceil of
