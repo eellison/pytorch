@@ -1059,6 +1059,25 @@ def step_sectors(
     return sectors, points
 
 
+def cap_tile(spans: dict[str, int], elem: int) -> dict[str, int]:
+    """A step's tile cut to 4096 coordinates for the sector count, the widest
+    span halved first. A span above a sector's elements is cut to whole
+    sectors' worth of them: a run cut inside a sector rounds up to a sector
+    on every row of the tile while the elements needed round up once over the
+    tile (a 144-element bf16 run halved to 9 beside 16 x 16 rows read 256
+    sectors for 144 needed, x1.778 for a run that is x1.000 whole)."""
+    spans = dict(spans)
+    per_sector = max(1, SECTOR // elem)
+    while math.prod(spans.values()) > 4096:
+        widest = max(spans, key=lambda d: spans[d])
+        half = spans[widest] // 2
+        if half < 1:
+            break
+        whole = max(per_sector, half - half % per_sector)
+        spans[widest] = whole if spans[widest] > per_sector else half
+    return spans
+
+
 @dataclasses.dataclass(frozen=True)
 class KernelFacts:
     """What a realized kernel's cost reads whatever the config: `kernel_facts`
@@ -1491,8 +1510,7 @@ def cost_at(
         on x's slowest digit is a sector per element under any XBLOCK,
         x16; Q2b's rows along x coalesce); modulo and floor digits count
         as the addresses they make. The tile is capped at 4096
-        coordinates (the blocks halved largest first), enough for any
-        sector run."""
+        coordinates (cap_tile)."""
         # a read that links no members is opaque to structure and still
         # priced by its own terms (Q1's input, read by one member of
         # each side kernel: a stride-2 pair of loads)
@@ -1514,11 +1532,7 @@ def cost_at(
                 spans[d] = min(f.extents[d], step_block(d))
         if not spans:
             return None
-        while math.prod(spans.values()) > 4096:
-            widest = max(spans, key=lambda d: spans[d])
-            if spans[widest] <= 1:
-                break
-            spans[widest] = max(1, spans[widest] // 2)
+        spans = cap_tile(spans, elem)
         key = (
             tuple((st, lo, n, tuple(ws)) for st, lo, n, ws in terms),
             tuple(sorted(spans.items())),

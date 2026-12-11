@@ -11724,6 +11724,31 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(cost.step_sectors(wide, {"x": 2}, 0, 4)[0], OrderedSet([0, 2]))
         self.assertEqual(cost.step_sectors(wide, {"x": 2}, 8, 4)[0], OrderedSet([1, 3]))
 
+    def test_tile_cap_keeps_whole_sectors(self):
+        # a 144-element bf16 run on each of 16 x 16 rows, 36864 coordinates:
+        # the cap cuts the run to a sector's 16 elements, not to 9, and the
+        # cut tile counts what the whole tile counts, a sector per sector's
+        # worth; the run halved to 9 counts a sector per row, x1.778
+        terms = [
+            (1, 1, None, [(1, "r0_", 1, 144)]),
+            (144, 1, None, [(1, "r1_", 1, 16), (16, "r2_", 1, 16)]),
+        ]
+        spans = {"r0_": 144, "r1_": 16, "r2_": 16}
+        cut = cost.cap_tile(spans, 2)
+        self.assertEqual(cut, {"r0_": 16, "r1_": 16, "r2_": 16})
+        self.assertEqual(spans["r0_"], 144)
+        sectors, points = cost.step_sectors(terms, cut, 0, 2)
+        self.assertEqual((len(sectors), points), (256, 4096))
+        halved, points = cost.step_sectors(terms, {**spans, "r0_": 9}, 0, 2)
+        self.assertEqual((len(halved), points * 2 // cost.SECTOR), (256, 144))
+        # spans that halve onto whole sectors, and a tile under the cap, are
+        # cut as before
+        self.assertEqual(cost.cap_tile({"x": 1024, "r0_": 64}, 4), {"x": 64, "r0_": 64})
+        self.assertEqual(cost.cap_tile({"x": 96, "r0_": 40}, 4), {"x": 96, "r0_": 40})
+        # at or under a sector's elements a span still halves
+        small = {"a": 16, "b": 16, "c": 16, "d": 8}
+        self.assertEqual(cost.cap_tile(small, 2), dict.fromkeys(small, 8))
+
     def test_screen_prices_the_node_form(self):
         # the screen's mo2 branch (finalize_form: rows a static multiple of
         # the rung, the column member a pending lowering-split pair): select()
