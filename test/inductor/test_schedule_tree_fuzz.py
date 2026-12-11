@@ -88,12 +88,16 @@ EXTRA_FAMILIES = [
     "sink_softmax",  # softmax / log_softmax over cat([scores, sink]), the sink column kept or dropped
     "peel_slice",  # a reduction over cat([side, row]) / cat([row, side]) beside a leading / trailing slice of the cat
     "reduce_reentry",  # a row's keepdim reduction expanded over the row and reduced over it again
+    "fallback_between",  # a fallback kernel on the path from a pointwise to one of two reductions fused ahead of it
 ]
 # the peel_slice seeds of the smoke. 5 and 14: a leading side whose slice drops
 # it, in both spellings (the sliced member is not cut; its accesses took the
 # main piece's start: wrong values at 512 rows, a store past the buffer at
 # 2048). 6: the same with a trailing side.
 PEEL_SEEDS = [5, 6, 14]
+# the fallback_between seeds whose extra steps keep the out-of-order take: an
+# OrderError at compile before the turned intermediate check
+BETWEEN_SEEDS = [4, 5, 6, 15]
 # reduce_reentry: the reduction the row's value comes from ({c}: the row, {w}:
 # 1 / its width), and the one that reduces its expansion ({m}: the value). The
 # second counts lanes: an amax of the expanded value is the same over one lane
@@ -498,6 +502,22 @@ class Gen:
             )
             if r.random() < 0.5:
                 self.emit(f"{p}[..., :-1].to({dtype})", (B, H, Q, S), dtype)
+        elif fam == "fallback_between":
+            # a row sum and a column sum of one input fuse, and the kernel
+            # stays at the row sum's position: ahead of the pointwise that
+            # feeds the column sum through the matmul. The pointwise shares
+            # an input with the kernel and may not join it (the matmul would
+            # have to run both before and after)
+            self.inputs.clear()
+            self.shapes.clear()
+            self.dtypes.clear()
+            rows, cols = r.choice([4096, 8192]), r.choice([64, 256, 512])
+            a, b = (self.new_input((rows, cols), torch.float32) for _ in range(2))
+            w = self.new_input((cols, cols), torch.float32)
+            self.emit(f"{a}.sum(dim=1)", (rows,), torch.float32)
+            x = self.emit(f"{b} + 1.0", (rows, cols), torch.float32)
+            y = self.emit(f"torch.mm({x}, {w})", (rows, cols), torch.float32)
+            self.emit(f"({a} * {y} * {b}).sum(dim=0)", (cols,), torch.float32)
         elif fam == "peel_slice":
             # a row reduction over cat([side, row]) or cat([row, side])
             # beside a pointwise over a leading or trailing slice of the
@@ -877,14 +897,16 @@ class TestScheduleTreeFuzz(TestCase):
         )
 
     def test_fuzz_extra_families(self):
-        """The families a seed does not pick: one seed each, and the peel
-        beside a slice at PEEL_SEEDS. A case in FUZZ_KNOWN is an open row of
+        """The families a seed does not pick: one seed each, the peel beside
+        a slice at PEEL_SEEDS and the fallback kernel between two fused
+        reductions at BETWEEN_SEEDS. A case in FUZZ_KNOWN is an open row of
         the wrong-rows ledger: it must still fail."""
         if not HAS_GPU:
             self.skipTest("needs a GPU")
         seed0 = int(os.environ.get("SCHEDULE_TREE_FUZZ_SEED", "0"))
         cases = [(fam, seed0) for fam in EXTRA_FAMILIES]
         cases += [("peel_slice", seed0 + k) for k in PEEL_SEEDS]
+        cases += [("fallback_between", seed0 + k) for k in BETWEEN_SEEDS]
         failures = {}
         for fam, seed in cases:
             gen = Gen(seed, family=fam)

@@ -6232,6 +6232,14 @@ def _fuse_post_pass(
                 if _has_intermediate(scheduler, a, b, absorbable):
                     note_pair(a, b, "intermediate")
                     continue
+                # a take stays at its first node's position until the final
+                # sort, so a later node can be its ancestor: the same check, turned
+                behind = OrderedSet(
+                    f.get_name() for s in _members(b) if (f := finalizes.get(s))
+                )
+                if _has_intermediate(scheduler, b, a, behind):
+                    note_pair(a, b, "intermediate")
+                    continue
                 key = pair_id(a, b)
                 if key in tried:
                     continue

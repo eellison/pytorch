@@ -16253,6 +16253,22 @@ class TestScheduleTreeFusion(TestCase):
         out = torch.compile(f, fullgraph=True)(*args)
         self.assertEqual(out, f(*args), rtol=1e-3, atol=1e-2)
 
+    def test_post_pass_rejects_reverse_intermediate_dependency(self):
+        # the kernel of both sums stays at the row sum's position, ahead of
+        # z + 1, which feeds the column sum through the matmul: fusing z + 1
+        # into it would put the matmul both before and after the kernel
+        def f(x, z, w):
+            return x.sum(1), (x * ((z + 1.0) @ w) * z).sum(0)
+
+        x, z = (torch.randn(4096, 512, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(512, 512, device=GPU_TYPE)
+        fusion.scan_log.clear()
+        out = torch.compile(f, fullgraph=True)(x, z, w)
+        self._close(out, f(x, z, w), dict(rtol=1e-4, atol=1e-3))
+        (scan,) = fusion.scan_log
+        said = [(r.nodes, r.why) for r in scan.skipped]
+        self.assertIn((["op0_op3", "op1"], "intermediate"), said, scan.skipped)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_post_pass_declined_pair_is_recorded(self):
         # a row statistic applied to its row, the result gathered along the
