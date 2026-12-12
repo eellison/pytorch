@@ -13961,7 +13961,6 @@ class TestScheduleTreeFusion(TestCase):
         logs = self._lead_peel_case(fn, mode)
         self.assertTrue(any("main piece starts at 1" in line for line in logs))
 
-    @inductor_config.patch({"triton.schedule_tree_strict": False})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     def test_peel_lead_piece_uncut_member_lowers_without_the_refusal(self):
         # the plan-time refusal off: the piece's start is the cut member's
