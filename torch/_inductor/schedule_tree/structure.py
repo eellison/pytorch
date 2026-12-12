@@ -613,6 +613,15 @@ class Partition:
         return "[" + ", ".join(f"{lo}:{hi}" for lo, hi in self.pieces) + "]"
 
 
+def _cut_on_iterated_var(body: LoopBody, cut: dict[sympy.Symbol, Partition]) -> bool:
+    """A reduction cut on a var it iterates (another member's reduce var of
+    the same range, cut for that member). The side lowering takes a side
+    piece for one more element of the member's own reduction: it records the
+    side's reads after the reduction's loop, folds the side value onto the
+    main result unreduced and keeps one store."""
+    return bool(body.reduce_vars) and any(v not in body.reduce_vars for v in cut)
+
+
 @dataclasses.dataclass
 class Access:
     buf: str
@@ -1247,6 +1256,8 @@ class Member:
         # side lowering folds it onto the main result unreduced
         if len(body.reduce_vars) > 1 and any(v in body.reduce_vars for v in partition):
             partition, bad = {}, "partition: side piece spans reduction vars"
+        if _cut_on_iterated_var(body, partition):
+            partition, bad = {}, "partition: a reduction cut on a var it iterates"
         var_ranges = dict(body.var_ranges)
         for v, spec in partition.items():
             var_ranges[v] = sympy.Integer(spec.extent)

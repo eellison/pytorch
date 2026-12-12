@@ -5419,18 +5419,12 @@ class TestScheduleTreeFusion(TestCase):
             refused = any(refusal in l for l in cm.output)
             self.assertEqual((fused, refused), (not lane_first, lane_first), cm.output)
 
-    def test_role_order_closes_a_fuse_cut_compile_error(self):
-        # sums over dim 1 and over dim 2 of one [n, 256, 33] tensor: with the
-        # lane decided first the planner took "fuse cut", whose kernel reads
-        # r1_index outside its loop and does not compile. With carried levels
-        # first the pair is one plain fuse. Control: the lane-first order
-        # still reaches that kernel and raises (the fuse cut text is not fixed
-        # here; drop the control when it is)
+    def test_role_order_fuses_row_and_column_sums_uncut(self):
+        # sums over dim 1 and over dim 2 of one [n, 256, 33] tensor: with
+        # carried levels first the pair is one plain fuse (the lane decided
+        # first proposed "fuse cut": the test below)
         def fn(x):
             return x.sum(1), x.sum(2)
-
-        def lane_first(levels, placed, lo):
-            return levels
 
         for rows in (2048, 512):
             x = torch.randn(rows, 256, 33, device=GPU_TYPE)
@@ -5440,10 +5434,66 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(out, fn(x), atol=1e-3, rtol=1e-4)
             fused = any("schedule_tree: fuse taken" in l for l in cm.output)
             self.assertTrue(fused, cm.output)
+
+    @parametrize("producer", ["dropped", "kept"])
+    def test_reduction_cut_on_a_var_it_iterates_is_refused(self, producer):
+        # row sums and column sums of one [n, 256, 33] producer with the lane
+        # decided first (the order before the role order, forced): "fuse cut"
+        # cuts the 33 dim 32 + 1 for the row sum that reduces it, and the
+        # column sum iterates that dim. The side lowering has no spelling for
+        # that member, so the cut is refused and another form is taken. One
+        # compiled function at 2048 rows, then at 512 (a recompile, the rows
+        # symbolic); integer data, so fp32 is exact and equals the float64
+        # result. Control: without the refusal the kernel reads the tail
+        # column after the loop over rows has closed
+        def fn(x, w):
+            y = x * w + 3.0
+            outs = (y.sum(1), y.sum(2))
+            return (y, *outs) if producer == "kept" else outs
+
+        def lane_first(levels, placed, lo):
+            return levels
+
+        def ints(rows):
+            return torch.randint(-4, 5, (rows, 256, 33), device=GPU_TYPE).float()
+
+        def run():
             torch._dynamo.reset()
-            patch = mock.patch.object(realization, "_role_order", lane_first)
-            with patch, self.assertRaisesRegex(Exception, "r1_index is not defined"):
-                torch.compile(fn, fullgraph=True)(x)
+            cfn, taken = torch.compile(fn, fullgraph=True), []
+            log, cut = "torch._inductor.schedule_tree", "schedule_tree: fuse cut taken"
+            for rows in (2048, 512):
+                args = (ints(rows), ints(rows))
+                with self.assertLogs(log, level="DEBUG") as cm:
+                    out = cfn(*args)
+                ref = fn(*(a.double() for a in args))
+                self.assertEqual(out, tuple(r.float() for r in ref), rtol=0, atol=0)
+                taken.append(any(cut in l for l in cm.output))
+            return taken
+
+        def unrefused(body, partition):
+            return False
+
+        with mock.patch.object(realization, "_role_order", lane_first):
+            self.assertEqual(run(), [False, False])
+            with mock.patch.object(structure, "_cut_on_iterated_var", unrefused):
+                with self.assertRaisesRegex(Exception, "r1_index is not defined"):
+                    run()
+
+    def test_refused_cut_installs_no_guard(self):
+        # the refusal reads which vars a member reduces, never a size: with
+        # the rows symbolic and the lane decided first, the pair whose cut is
+        # refused serves every row count on the guards of the tree-off compile
+        x = torch.randn(2048, 256, 33, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(1), x.sum(2)
+
+        def lane_first(levels, placed, lo):
+            return levels
+
+        with mock.patch.object(realization, "_role_order", lane_first):
+            _, calls = self._no_guards(fn, (x,), (structure, "_cut_on_iterated_var"))
+        self.assertIn(True, calls)
 
     def test_role_order_installs_no_guard(self):
         # the role order reads which levels a member reduces and iterates,
@@ -17250,13 +17300,6 @@ class TestScheduleTreeFusion(TestCase):
 
     _DIMS = (1, 2, (0, 1), (0, 2))
 
-    def _fuse_cut_open(case):
-        # Open: 8 cases whose "fuse cut" kernel text reads r1_index after its
-        # loop has closed. Delete this filter with that fix
-        shape, dims, _, producer, rows = case
-        both = shape == (256, 33) and dims[:2] == (1, 2) and producer == "kept"
-        return both and (rows == "static" or dims == (1, 2, (0, 1)))
-
     _CASES = itertools.product(
         ((196, 80), (256, 33)),
         (*itertools.combinations(_DIMS, 2), *itertools.combinations(_DIMS, 3)),
@@ -17267,7 +17310,7 @@ class TestScheduleTreeFusion(TestCase):
 
     @parametrize(
         "shape,dims,first,producer,rows",
-        [*itertools.filterfalse(_fuse_cut_open, _CASES)],
+        [*_CASES],
         name_fn=lambda *case: re.sub(r"\W+", "_", str(case)).strip("_"),
     )
     def test_reductions_over_different_dims(self, shape, dims, first, producer, rows):
