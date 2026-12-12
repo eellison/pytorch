@@ -6004,6 +6004,8 @@ class TestScheduleTreeFusion(TestCase):
         with self._declines() as whys:
             out, declined = self._split_pinned(fn, args, [wide], lax)
         self.assertIsNone(declined)
+        # the decline is the planner's own, not a planner-off retry
+        self.assertEqual(counters["inductor"][fallback.FALLBACK_COUNTER], 0)
         self.assertTrue(any("pinned to its chunk" in w for w in whys), whys)
         self._close(out, ref, tol)
         # ... and the control: without the check every other slot is unwritten
@@ -14862,6 +14864,8 @@ class TestScheduleTreeFusion(TestCase):
             unittest.mock.patch.object(realization, "_realize_chunked", boom),
         ):
             out, codes = run_and_get_code(torch.compile(f), x)
+        # strict off: the decline is the planner's own, not a planner-off retry
+        self.assertEqual(counters["inductor"][fallback.FALLBACK_COUNTER], 0)
         self._close(out, f(x), dict(rtol=1e-3, atol=1e-2))
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         recs = [
