@@ -22,7 +22,7 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.runtime import hints as runtime_hints, triton_heuristics
-from torch._inductor.schedule_tree import fusion, loopir, triton_emit
+from torch._inductor.schedule_tree import fusion, loopir, lower, triton_emit
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -1273,6 +1273,7 @@ class TestScheduleTreeParity(TestCase):
         expect_fallback=None,
         bitwise=False,
         merged_loads=0,
+        lifted_loads=0,
         permuted_sizes=False,
         eviction_by_ir=False,
         flags=REPLACE,
@@ -1304,6 +1305,7 @@ class TestScheduleTreeParity(TestCase):
             self.assertTrue(all(s[1] == "inductor" for s in shadow), shadow)
         self.assertEqual(set(k0), set(k1), (list(k0), list(k1)))
         merged = 0
+        lifted = 0
         permuted = 0
         hinted = 0
         for nodes, (name0, _, s0) in k0.items():
@@ -1338,6 +1340,9 @@ class TestScheduleTreeParity(TestCase):
             if merged_loads and res["semantic"]:
                 merged += self._merged_load_class(s0, k1[nodes][2], res, msg)
                 continue
+            if lifted_loads and res["semantic"]:
+                lifted += self._lifted_load_class(s0, s1, msg)
+                continue
             if eviction_by_ir and res["semantic"]:
                 # the hint is the IR's, one per address: Inductor's text rule
                 # gave the member spellings of one address different hints
@@ -1345,6 +1350,7 @@ class TestScheduleTreeParity(TestCase):
                 continue
             self.assertTrue(res["head"] and not res["semantic"], msg)
         self.assertEqual(merged, merged_loads)
+        self.assertEqual(lifted, lifted_loads)
         if permuted_sizes:
             self.assertGreater(permuted, 0, "no size argument was permuted")
         if eviction_by_ir:
@@ -1370,6 +1376,44 @@ class TestScheduleTreeParity(TestCase):
                 self.assertEqual(strip(a), strip(b), msg)
                 n += 1
         return n
+
+    def _lifted_load_class(self, s0, s1, msg):
+        """The tree's kernel is Inductor's with N loads lifted above the loop:
+        an address the loop does not move, proved in range, read once under
+        the masks outside the loop. Returns N after checking the diff is
+        exactly that: the heads equal, and with the lifted loads dropped from
+        both sides the bodies equal up to SSA names."""
+        (h0, b0, *_), (h1, b1, *_) = canonicalize_kernel(s0), canonicalize_kernel(s1)
+        self.assertEqual(h0, h1, msg)
+
+        def loads(body, above):
+            loop = next(i for i, l in enumerate(body) if l.strip().startswith("for "))
+            found = {}
+            for l in body[:loop] if above else body[loop:]:
+                m = re.search(r"(v\d+) = tl\.load\((\w+ \+ \(idx\([^)]*\))(.*)", l)
+                if m:
+                    found[m.group(2)] = (m.group(1), m.group(3))
+            return found
+
+        above = {a: v for a, v in loads(b1, True).items() if a not in loads(b0, True)}
+        self.assertTrue(above, msg)
+        inside = {a: v for a, v in loads(b0, False).items() if a in above}
+        self.assertEqual(set(inside), set(above), msg)
+        self.assertFalse([a for a in above if a in loads(b1, False)], msg)
+        for a in above:
+            self.assertIn("r0_mask", inside[a][1], msg)
+            self.assertNotRegex(above[a][1], r"r0_|v\d+|other=", msg)
+
+        def rest(body, names):
+            table = {names[a][0]: f"L{i}" for i, a in enumerate(sorted(names))}
+            line = rf"\s*({'|'.join(table)}) = tl\.load"
+            kept = [l for l in body if not re.match(line, l)]
+            self.assertEqual(len(kept), len(body) - len(table), msg)
+            name = lambda m: table.setdefault(m.group(), f"a{len(table)}")  # noqa: E731
+            return [re.sub(r"\bv\d+\b", name, l) for l in kept]
+
+        self.assertEqual(rest(b0, inside), rest(b1, above), msg)
+        return len(above)
 
     def _merged_load_class(self, s0, s1, res, msg):
         """Phase 3 (one Load per address per region chain): the tree's kernel
@@ -1574,7 +1618,11 @@ class TestScheduleTreeParity(TestCase):
         x = torch.randn(64, 7, 7, 2560, device=GPU_TYPE, dtype=torch.bfloat16)
         m = torch.randn(1, 1, 1, 2560, device=GPU_TYPE)
         torch._dynamo.mark_dynamic(x, 0)  # _parity marks g; x must match it
-        self._parity(fn, (g, x, m), dynamic=True)
+        # m's address does not move with the loop: proved in range it is read
+        # once above it; without the proof the text is Inductor's
+        self._parity(fn, (g, x, m), dynamic=True, lifted_loads=1)
+        with unittest.mock.patch.object(lower._Recorder, "inside", lambda *a: False):
+            self._parity(fn, (g, x, m), dynamic=True)
 
     def test_static_split_reduction_masked_broadcast_read(self):
         # a split reduction whose masked body also reads a per-channel operand:
@@ -1587,7 +1635,10 @@ class TestScheduleTreeParity(TestCase):
         x = torch.randn(128, 192, 71, 71, device=GPU_TYPE, dtype=torch.bfloat16)
         x = x.to(memory_format=torch.channels_last)
         m = torch.randn(1, 192, 1, 1, device=GPU_TYPE)
-        self._parity(fn, (g, x, m))
+        with unittest.mock.patch.object(lower._Recorder, "inside", lambda *a: False):
+            self._parity(fn, (g, x, m))
+        # proved in range, m is read once above the loop under ymask alone
+        self._parity(fn, (g, x, m), lifted_loads=1)
 
     def test_static_split_reduction_wrapped_read(self):
         # Inductor's split reduction of a numel its chunk does not divide reads

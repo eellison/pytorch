@@ -7739,6 +7739,47 @@ class TestScheduleTreeFusion(TestCase):
         codes, _ = self._no_guards(fn, (x, w), (Cmp, "_rel_"), **kw)
         self._one_predicate(codes[0])
 
+    def test_split_wrap_lifts_loads_proved_in_range(self):
+        # y = x * w - m over [s, 196, 80] and its sum over (n, hw), m per
+        # column [80]. The lanes of the last chunk past 196*s run under the
+        # reader's predicate; m's address is its column alone, inside its
+        # buffer on every lane, so that load takes no predicate and sits above
+        # the reduction loop. x and w stay under it: their addresses run past
+        # the buffers on those lanes. Exact float32 integers, one compiled
+        # graph at row counts the chunks do not divide and below one chunk,
+        # the tree-off guard set. Control: with the proof answering False the
+        # load is back in the loop under the predicate
+        from torch._inductor.schedule_tree import lower
+
+        def fn(x, w, m):
+            y = x * w - m
+            return y, y.sum((0, 1))
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        m = torch.randint(-4, 5, (80,), device=GPU_TYPE).float()
+        gate, exact = (lower._Recorder, "inside"), dict(rtol=0, atol=0)
+        sizes = (511, 129, 7, 3, 2)
+
+        def text(k):
+            (pred,) = re.findall(r"(tmp\d+) = tmp\d+ < tmp\d+\n", k)
+            (mask,) = re.findall(rf"(tmp\d+) = .* & {pred}\n", k)
+            head, body = k.split("for r0_offset in ")
+            under = [f", {mask}, " in ld for ld in re.findall(r"tl\.load\(.*", body)]
+            above = re.findall(r"tl\.load\(in_ptr2 \+ \(x0\), xmask, ", head)
+            return len(above), sum(under), len(under)
+
+        def lifted(code):
+            return {text(k) for k in code.split("@triton.jit")[1:] if "out_ptr1" in k}
+
+        codes, calls = self._no_guards(fn, (x, w, m), gate, sizes=sizes, tol=exact)
+        self.assertEqual(lifted(codes[0]), {(1, 2, 2)})
+        self.assertEqual(set(calls), {True})
+        with mock.patch.object(lower._Recorder, "inside", lambda *a: False):
+            kw = dict(sizes=(511,), tol=exact)
+            codes, _ = self._no_guards(fn, (x, w, m), (Member, "under_mask"), **kw)
+        self.assertEqual(lifted(codes[0]), {(0, 3, 3)})
+
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
         def fn(x):
@@ -18685,6 +18726,52 @@ class TestScheduleTreeLegality(TestCase):
                 self.assertFalse(cmp.leq(1, c))
                 self.assertFalse(cmp.leq(k, k * c))
             self.assertEqual(cmp.sv.shape_env.guards, [])
+
+    def test_inside_proves_an_address_in_range(self):
+        # the proof alone, on an [n, 80] buffer with slots row[n] and col[80]
+        # and a 16-wide lane slot: the row-major address and the column alone
+        # are inside; declined: a top past the last element (the column's
+        # chunk and lane slots, 5 x 16 covers 80 but the radix 32 does not),
+        # a negative coefficient, a FloorDiv, a gathered symbol, an expanded
+        # buffer (stride 0: its last element is the column's), a row address
+        # whose buffer has fewer rows, and the column alone where the row
+        # count admits 0 (the last element is not known to exist). No guards
+        from torch._inductor.schedule_tree import loopir, lower
+
+        with V.set_graph_handler(_FakeGraph()):
+            sv = V.graph.sizevars
+            n, z = sympy.symbols("s0 z0", integer=True, nonnegative=True)
+            sv.shape_env.var_to_range[n] = ValueRanges(2, 2**31)
+            sv.shape_env.var_to_range[z] = ValueRanges(0, 2**31)
+            x, rr = loopir.Dim("x", 80 * n), loopir.Dim("r0_", 80)
+            row, col = loopir.Index("row", x, 80, n), loopir.Index("col", x, 1, 80)
+            chunk, lane = (
+                loopir.Index("chunk", rr, 16, 5),
+                loopir.Index("lane", rr, 1, 16),
+            )
+            prog = loopir.Program("k", [x, rr], indices=[row, col, chunk, lane])
+            g = sympy.Symbol("indirect0", integer=True)
+            prog.indirect[g] = loopir.Value(0, torch.int64)
+            rec = types.SimpleNamespace(lw=types.SimpleNamespace(prog=prog))
+
+            def inside(shape, stride, index):
+                buf = loopir.Param("buf", "in", torch.float32, shape, stride)
+                return lower._Recorder.inside(rec, buf, sympy.sympify(index))
+
+            r, c, ch, ln = row.sym, col.sym, chunk.sym, lane.sym
+            self.assertTrue(inside([n, 80], [80, 1], 80 * r + c))
+            self.assertTrue(inside([n, 80], [80, 1], c))
+            self.assertTrue(inside([80], [1], 16 * ch + ln))
+            self.assertTrue(inside([n, 80], [80, 1], 79))
+            self.assertFalse(inside([80], [1], 32 * ch + ln))
+            self.assertFalse(inside([n, 80], [80, 1], 80 * r - c + 79))
+            self.assertFalse(inside([n, 80], [80, 1], FloorDiv(80 * r + c, 80)))
+            self.assertFalse(inside([n, 80], [80, 1], 80 * r + g))
+            self.assertFalse(inside([n, 80], [0, 1], 80 * r + c))
+            self.assertFalse(inside([n - 1, 80], [80, 1], 80 * r + c))
+            self.assertFalse(inside([z, 80], [80, 1], c))
+            self.assertFalse(inside([n, 80], None, c))
+            self.assertEqual(sv.shape_env.guards, [])
 
     def test_cmp_relax_follows_the_sign_of_the_floordiv(self):
         # a = s - s//2 (= ceil(s/2)) and b = s - (s+1)//2 (= floor(s/2)): at

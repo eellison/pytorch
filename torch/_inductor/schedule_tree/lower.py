@@ -366,15 +366,20 @@ class _Recorder(DefaultHandler):
                     subs[sym] = first
         return expr.xreplace(subs) if subs else expr
 
-    def anchor(self, expr: Any, span: OrderedSet[Dim]) -> tuple[Region, Region | None]:
+    def anchor(
+        self, expr: Any, span: OrderedSet[Dim], free: bool = False
+    ) -> tuple[Region, Region | None]:
         """Where a memory op on `expr` is issued: the outermost region that
         binds the dims it spans (TritonKernel lifts loop-invariant loads out
         of the loop), never under a predicate (a computed predicate is bound
-        where it was computed) and never above the region defining an
+        where it was computed) unless the op is `free` of it (hoists), and
+        never above the region defining an
         indirect value in `expr`. Returns the region and, when it is an
         ancestor of the current one, the loop body the statement precedes."""
         region = self.region
-        if self.pred is None:
+        while free and region.masked is not None and region.parent is not None:
+            region = region.parent
+        if self.pred is None or free:
             # a chunked grid loop hoists nothing: codegen_body's mix-order
             # branch issues every load inside the step loop
             while (
@@ -572,23 +577,31 @@ class _Recorder(DefaultHandler):
 
     # -- masks: region-scoped CSE over the enclosing regions (outer values stay visible)
 
-    def cse(self, key: tuple[Any, ...], make: Any, region: Region | None = None) -> Any:
-        # keyed on the predicate in force and kept per enclosing level, as
-        # TritonCSE.augment_key partitions by the load mask's name
-        cache, key = self.lw.cache, (key, self.pred)
+    def cse(
+        self,
+        key: tuple[Any, ...],
+        make: Any,
+        region: Region | None = None,
+        free: bool = False,
+    ) -> Any:
+        # keyed on the predicate in force (none for a load `free` of it) and
+        # kept per enclosing level, as TritonCSE.augment_key partitions by
+        # the load mask's name
+        cache, key = self.lw.cache, (key, None if free else self.pred)
         for r in reversed(self.region.scope.chain()):
             if (r, key) in cache:
                 return cache[(r, key)]
         v = cache[((region or self.region).scope, key)] = make()
         return v
 
-    def conj(self, preds: list[Any]) -> Any:
+    def conj(self, preds: list[Any], free: bool = False) -> Any:
         """The conjunction of masks, recorded in the deepest region that
         defines its operands: a conjunction of root masks first wanted inside
         a loop is placed ahead of that loop, where a hoisted load can use it
         (the Emitter spells tree-mask conjunctions inline, so placement is
         not text). Under an ops.masked predicate nothing is hoisted: the
-        conjunction belongs to the body (TritonKernel's CSE scope)."""
+        conjunction belongs to the body (TritonKernel's CSE scope), unless
+        it is the mask of a load `free` of the predicate."""
         m = None
         chain = self.region.chain()
         for p in filter(None, preds):
@@ -596,7 +609,7 @@ class _Recorder(DefaultHandler):
                 m = p
                 continue
             depth = len(chain) - 1
-            if self.pred is None:
+            if self.pred is None or free:
                 depth = max(self.depth(v) for v in (m, p))
             region = chain[depth]
             before = chain[depth + 1] if depth + 1 < len(chain) else None
@@ -610,6 +623,45 @@ class _Recorder(DefaultHandler):
             dims = [d for d in self.lw.prog.dims if d in mine]
         masks = [self.lw.dim_mask[d] for d in dims]
         return self.conj(masks + list(extra) + self.bound)
+
+    def inside(self, buf: Param, index: sympy.Expr) -> bool:
+        """The address stays in the buffer at every value of its slots (each
+        in [0, length) on the lanes of its dims' own masks): affine with
+        coefficients >= 0 and its top within the layout's last element."""
+        prog = self.lw.prog
+        if buf.stride is None or gathered(index, prog):
+            return False
+        length = {ix.sym: ix.length for ix in prog.indices}
+        syms = [s for s in index.free_symbols if s in length]
+        cmp = Cmp()
+        top = index
+        if syms:
+            try:
+                poly = sympy.Poly(index, *syms)
+            except sympy.PolynomialError:
+                return False
+            signs = [cmp.leq(0, c) for c in poly.coeffs()]
+            if poly.total_degree() > 1 or not all(signs):
+                return False
+            top = index.xreplace({s: length[s] - 1 for s in syms})
+        last = sum((n - 1) * st for n, st in zip(buf.shape, buf.stride))
+        return cmp.leq(0, top) and cmp.leq(top, last)
+
+    def hoists(self, buf: Param, index: sympy.Expr, dims: list[Dim]) -> bool:
+        """A plain input load under a where-path predicate or a leaf bound
+        that the innermost loop does not move and whose address is proved
+        inside its buffer: it reads memory on the lanes the predicate
+        turns off too, where its value is never selected or stored, so it
+        takes its dims' masks alone and is issued once above the loop."""
+        if index.is_number or self.masked_other is not None:
+            return False
+        if self.pred is None and not self.bound:
+            return False
+        chain = reversed(self.region.chain())
+        loop = next((r.loop for r in chain if r.masked is None), None)
+        if loop is None or loop.dim in dims or self.lw.prog.chunk_of(loop.dim):
+            return False
+        return self.inside(buf, index)
 
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
@@ -780,7 +832,8 @@ class _Recorder(DefaultHandler):
                 # also when the address is one the kernel already loaded
                 lw.prog.recompute_reads.add(name)
             dims = lanes = self.index_dims(index)
-            if self.pred is not None and not index.is_number:
+            free = not reload and self.hoists(buf, index, dims)
+            if self.pred is not None and not index.is_number and not free:
                 # TritonKernel.indexing's need_dense: under a load mask an index
                 # whose own symbols (a gathered value's symbol is not one) do
                 # not span every active tree takes all their masks (a tree with
@@ -805,9 +858,13 @@ class _Recorder(DefaultHandler):
                     else:
                         dims = lanes = active
             # the range-tree masks only: the predicate is the region's
-            mask = self.mask_for(lanes)
-            span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
-            region, before = self.anchor(index, span)
+            if free:
+                mask = self.conj([lw.dim_mask[d] for d in lanes], free)
+                span = OrderedSet(dims) | lw.span_of(mask)
+            else:
+                mask = self.mask_for(lanes)
+                span = OrderedSet(dims) | lw.span_of(mask) | lw.span_of(self.pred)
+            region, before = self.anchor(index, span, free)
 
             fresh: dict[str, Any] = {}
             # a zero `other` of a direct-path body spells as the default
@@ -842,7 +899,7 @@ class _Recorder(DefaultHandler):
                 if out is None:
                     out = lw.op_cache[seg] = make()
             else:
-                out = self.cse(key, make, region)
+                out = self.cse(key, make, region, free)
             if reload and "ld" not in fresh:
                 # a repeated read-back of a stored buffer: one value (the
                 # record-time CSE), one more fence, as every ops.load of it
