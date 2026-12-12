@@ -151,6 +151,11 @@ class InductorPlan:
     # a looped generalized kernel's tile trees: prefix -> the block, a body
     # constant the Adapter writes (a tile is reduced in one tl.sum)
     tile_blocks: dict[str, int] = dataclasses.field(default_factory=dict)
+    # a persistent kernel's tile trees of a symbolic extent: prefix -> the
+    # block, a body constant the Adapter writes. The text is right only on a
+    # call whose numel of each such tree is at most its block: a node's
+    # second text (launch.TextChoice tests the call), never its only one
+    tile_bounds: dict[str, int] = dataclasses.field(default_factory=dict)
     # ST_FORCE_FORM applied to this kernel: what was asked, the form it got
     # and the realization's own; None when the switch is unset
     forced_form: dict[str, Any] | None = None
@@ -297,6 +302,12 @@ def collapsed(
 
 def _hint(e: sympy.Expr) -> int:
     return V.graph.sizevars.optimization_hint(e)
+
+
+def tile_block(n: sympy.Expr) -> int:
+    """A tile's block: the power of two over its extent, or over the hint of a
+    symbolic extent (a bounded tile, InductorPlan.tile_bounds)."""
+    return next_power_of_2(int(n) if n.is_Integer else _hint(n))
 
 
 # ---------------------------------------------------------------- Inductor's realization
@@ -530,15 +541,19 @@ def _forced_finalize() -> str | None:
     return asked
 
 
-def _no_tile(sizes: dict[str, sympy.Expr], nests: list[Any]) -> str | None:
+def _no_tile(
+    sizes: dict[str, sympy.Expr], nests: list[Any], bounded: bool = False
+) -> str | None:
     """Why the nests of a generalized kernel have no all-tile spelling, the
-    register budget aside; None when they have one."""
+    register budget aside; None when they have one. `bounded`: a symbolic
+    extent is tiled at a fixed block (InductorPlan.tile_bounds)."""
     if not config.triton.persistent_reductions:
         return "config.triton.persistent_reductions is off"
     for path, _, _ in nests:
-        if dynamic := [a for a in path if not sizes[a].is_Integer]:
+        dynamic = [a for a in path if not sizes[a].is_Integer]
+        if dynamic and not bounded:
             return f"{dynamic[0]} has no static extent to tile"
-        block = math.prod(next_power_of_2(int(sizes[a])) for a in path)
+        block = math.prod(tile_block(sizes[a]) for a in path)
         if block > TRITON_MAX_BLOCK["R0_"]:
             return f"a tile of {block} elements is above TRITON_MAX_BLOCK"
     return None
@@ -1706,7 +1721,8 @@ def _realize_generalized_levels(
         role = "tile" if forced["form"] == "persistent" else "seq"
         if forced["asked"] and any(r != role for r in roles_atom.values()):
             tag = f"forced form {forced['form']}: "
-            if role == "tile" and (why := _no_tile(kernel.sizes, nests)):
+            bounded = kernel.flip_form
+            if role == "tile" and (why := _no_tile(kernel.sizes, nests, bounded)):
                 return None, tag + why
             roles_atom = dict.fromkeys(roles_atom, role)
             roles_atom.update(dict.fromkeys(private, "tile"))
@@ -1741,7 +1757,7 @@ def _realize_generalized_levels(
         rest = [a for a in path if a not in lo_atoms]
         for a in rest:
             if roles_atom[a] == "tile":
-                tiles *= next_power_of_2(int(kernel.sizes[a]))
+                tiles *= tile_block(kernel.sizes[a])
             # a walked level's step is part of the program's tile; its block
             # is the realization's, not a loop the config generator widens
             tiles *= steps_atom.get(a, 1)
@@ -1928,6 +1944,8 @@ def _realize_generalized_levels(
     layout = _layout(
         numels, scalar, r_prefix.get(lane_atom) if lane_atom is not None else None
     )
+    tiled = [p for p, r in roles.items() if r == "tile" and persistent]
+    tile_bounds = {p: tile_block(numels[p]) for p in tiled if not numels[p].is_Integer}
     dims: dict[str, Dim] = {}
     tails: dict[str, bool] = {}
     max_blocks: dict[str, int] = {}
@@ -1946,7 +1964,7 @@ def _realize_generalized_levels(
             "z" in numels,
             is_r and roles[prefix] == "tile",
             True,
-            None,
+            tile_bounds.get(prefix),
             bound=bound,
         )
     for p, b in steps.items():
@@ -2038,8 +2056,7 @@ def _realize_generalized_levels(
     persistent_hint = None
     if persistent:
         persistent_hint = max(
-            math.prod(next_power_of_2(int(kernel.sizes[a])) for a in path)
-            for path in paths
+            math.prod(tile_block(kernel.sizes[a]) for a in path) for path in paths
         )
         # a forced tile skipped the register budget; what Triton compiles is
         # the tile for every row of the grid blocks' floors (min_blocks)
@@ -2112,6 +2129,7 @@ def _realize_generalized_levels(
         lane_prefix=r_prefix.get(lane_atom) if lane_atom is not None else None,
         store_lane=store_lane,
         tile_blocks=tile_blocks,
+        tile_bounds=tile_bounds,
         forced_form=forced,
         atom_steps=steps,
         configs=configs,

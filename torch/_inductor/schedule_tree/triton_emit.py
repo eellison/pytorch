@@ -72,7 +72,7 @@ from ..virtualized import V
 from .adjust import META_KEY as SPILL_ADJUST_KEY, REFUSED_KEY
 from .configs import candidates, ConfigInputs, REGS_PER_THREAD
 from .cost import REFUSED_TAIL
-from .launch import MAX_BLOCKS_KEY, over_bound
+from .launch import FITS_KEY, MAX_BLOCKS_KEY, over_bound
 from .loopir import (
     _acc_upcast,
     active_dims,
@@ -867,6 +867,13 @@ class Adapter(TritonKernel):
     def ks32_enabled(self) -> bool:
         return config.triton.ks32 or config.triton.schedule_tree_ks32
 
+    def _get_persistent_reduction_block(self, rnumel: Any) -> int:
+        bounds = self.real.inductor.tile_bounds
+        for tree in self.range_trees if bounds else ():
+            if tree.prefix in bounds and tree.numel == rnumel:
+                return bounds[tree.prefix]
+        return super()._get_persistent_reduction_block(rnumel)
+
     def codegen_static_numels(self, code: IndentedBuffer) -> None:
         super().codegen_static_numels(code)
         for name, block in self._tile_constants().items():
@@ -902,6 +909,14 @@ class Adapter(TritonKernel):
                 )
             ]
         plan = self.real.inductor
+        if plan.tile_bounds:
+            # the text is right only on a call within its tiles: the test
+            # travels with it, on its own numel arguments (launch.FITS_KEY)
+            fits = {f"{p}numel": b for p, b in plan.tile_bounds.items()}
+            passed = [a.name for a in signature if isinstance(a, SizeArg)]
+            if any(n not in passed for n in fits):
+                raise AssertionError(f"schedule_tree: {fits} not among {passed}")
+            inductor_meta[FITS_KEY] = fits
         pins = block_pins(self.prog.grid, self.prog.loop_dims())
         loads = OrderedSet(
             s.buf.name for s in walk(self.prog.body) if isinstance(s, Load)
