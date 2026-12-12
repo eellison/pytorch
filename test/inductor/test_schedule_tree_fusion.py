@@ -5390,6 +5390,49 @@ class TestScheduleTreeFusion(TestCase):
             out = torch.compile(fn, fullgraph=True)(x, w)
         self.assertEqual(out, ref, atol=1e-2, rtol=1e-4)
 
+    def test_carried_level_is_decided_before_the_lane(self):
+        # row sums and column sums of one [512, 128, 91] tensor in one kernel
+        # (grid l0, loop l1[91] over loop l2[128]): the column sum reduces l1
+        # across l2, so l2 must be a tile for it. Deciding the lane l1 first
+        # gave l1 the tile, left l2 a loop and the fuse declined on the order
+        # alone; _role_order decides l2 first and the rows loop. Control: the
+        # lane-first order brings the refusal back
+        x = torch.randn(512, 128, 91, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(1), x.sum(2)
+
+        refusal = "l2 must be a tile for it, and its tile does not fit"
+        role_order = realization._role_order
+        for lane_first in (False, True):
+            order = (lambda levels, placed, lo: levels) if lane_first else role_order
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+                mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0),
+                mock.patch.object(realization, "_role_order", order),
+                self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm,
+            ):
+                out = torch.compile(fn, fullgraph=True)(x)
+            self.assertEqual(out, fn(x), atol=1e-3, rtol=1e-4)
+            fused = any("schedule_tree: fuse taken" in l for l in cm.output)
+            refused = any(refusal in l for l in cm.output)
+            self.assertEqual((fused, refused), (not lane_first, lane_first), cm.output)
+
+    def test_role_order_installs_no_guard(self):
+        # the role order reads which levels a member reduces and iterates,
+        # never a size: with the batch dim symbolic, the fused row and column
+        # sums serve every batch size on the guards of the tree-off compile
+        x = torch.randn(4096, 128, 91, device=GPU_TYPE)
+
+        def fn(x):
+            return x.sum(1), x.sum(2)
+
+        on = {"triton.schedule_tree_mode": "take_all"}
+        with mock.patch.multiple(cost, GUARDS=(), MARGIN=0.0):
+            _, calls = self._no_guards(fn, (x,), (realization, "_role_order"), on)
+        self.assertIn(["l2", "l1"], calls)
+
     def test_recompute_through_a_chunked_grid_slot(self):
         # ghostnet's channel sums (MOD_TILING.md 5b): a channels-last pointwise
         # producer that is also an output (so it is materialized), a split
@@ -23147,6 +23190,32 @@ class TestLevelRoles(TestCase):
             nests2 = [(["l1", "l0"], 2, 1)]
             roles = realization._level_roles(["l0", "l1"], nests2, "l0", 1, sizes)
             self.assertEqual(roles, {"l0": "tile", "l1": "seq"})
+
+    def test_carried_levels_take_the_budget_first(self):
+        # two members under loop l1[91] over loop l2[128], 2 live values per
+        # element: one reduces l2, the other reduces l1 and iterates l2 under
+        # it, so its carry spans l2 and l2 must be a tile. Each level fits as
+        # the only tile and the two together do not: the level decided first
+        # is the tile. _role_order puts the carried level l2 before the lane
+        rows = types.SimpleNamespace(parallel=["l0", "l1"], reduced=["l2"])
+        cols = types.SimpleNamespace(parallel=["l0", "l2"], reduced=["l1"])
+        path = ["l1", "l2"]
+        placed = [(rows, path), (cols, path)]
+        sizes = {"l1": sympy.Integer(91), "l2": sympy.Integer(128)}
+        nests = [(path, 2, 1)]
+        order = realization._role_order(path, placed, OrderedSet())
+        self.assertEqual(order, ["l2", "l1"])
+        with inductor_config.patch({"triton.persistent_reductions": True}):
+            roles = realization._level_roles(order, nests, "l1", 1, sizes)
+            self.assertEqual(roles, {"l2": "tile", "l1": "seq"})
+            # control: the lane-first order makes the lane the tile
+            roles = realization._level_roles(path, nests, "l1", 1, sizes)
+            self.assertEqual(roles, {"l1": "tile", "l2": "seq"})
+        # no member carries across a loop, or the carried level is a chunked
+        # level: the order stands
+        self.assertEqual(realization._role_order(path, placed[:1], OrderedSet()), path)
+        chunk = OrderedSet(["l2"])
+        self.assertEqual(realization._role_order(path, placed, chunk), path)
 
     def test_levels_order_under_different_ancestors(self):
         # B sits under A in one nest and under C in another ([A, B], [C, B]):
