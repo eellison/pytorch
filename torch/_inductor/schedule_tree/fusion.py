@@ -2365,6 +2365,28 @@ class Scored(NamedTuple):
     form: tuple[str, str]
 
 
+def _split_sizes_agree(node: BaseSchedulerNode) -> bool:
+    """What `MixOrderReduction.get_numel_rnumel` asserts of a node of split
+    reductions: they share one (numel, rnumel) pair. `stock_mix_order_chunk`
+    joins a neighbor to one side of Inductor's node, and a column sum joined
+    to a column sum of another width is a node that helper cannot take."""
+    if not MixOrderReduction.is_split_reduction(node):
+        return True
+    sv, sizes = V.graph.sizevars, []
+    for s in node.get_nodes():
+        buf = s.node if isinstance(s, SchedulerNode) and s.is_reduction() else None
+        if not isinstance(buf, ir.ComputedBuffer):
+            continue
+        ranges, rranges = buf._original_ranges, buf._original_reduction_ranges
+        if ranges is None or rranges is None:
+            return False
+        sizes.append([sv.simplify(sympy_product(r)) for r in (ranges, rranges)])
+    same = sv.statically_known_equals
+    return bool(sizes) and all(
+        same(x, y) for o in sizes[1:] for x, y in zip(sizes[0], o)
+    )
+
+
 def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | None:
     """Rows per program of the mix-order kernel Inductor's own pass would
     launch for this pair (`realization.split_chunk`); None when that pass
@@ -2387,6 +2409,8 @@ def stock_mix_order_chunk(a: BaseSchedulerNode, b: BaseSchedulerNode) -> int | N
     with mix_on, V.graph.sizevars.shape_env.suppress_guards():
         for x, y in pairs:
             if any(type(s) not in plain for s in (x, y)):
+                continue
+            if not (_split_sizes_agree(x) and _split_sizes_agree(y)):
                 continue
             if MixOrderReduction.can_fuse(x, y):
                 return _rows_chunk(x if MixOrderReduction.is_contiguous_node(x) else y)

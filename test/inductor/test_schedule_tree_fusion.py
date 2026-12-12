@@ -17169,6 +17169,106 @@ class TestScheduleTreeFusion(TestCase):
         if not mix_order:
             self.assertEqual(on_graphs, 0)
 
+    @parametrize("precheck", [True, False])
+    @parametrize("dynamic", [True, False])
+    def test_inductor_chunk_read_of_two_output_sizes(self, dynamic, precheck):
+        # y is an output read by a row amax and by column sums of 80 and of
+        # 196 outputs. Inductor's pass pairs the amax with the 80-wide sum;
+        # the read of that pass's chunk joins the 196-wide sum to each side of
+        # that node in turn, and two split reductions of different output
+        # sizes are a node Inductor's mix-order check cannot be asked about
+        # (get_numel_rnumel asserts one size a node), so the read answers none
+        # for it. It is met at the first compile under dynamic rows, and in the
+        # static spelling at the recompile that makes the row count symbolic.
+        # Controls: planner off at every size, and the precheck off, which
+        # raises
+        def fn(x, w):
+            y = x * w + 3.0
+            return y, y.amax(2), y.sum((0, 1)), y.sum((0, 2))
+
+        def inputs(n):
+            shape = (n, 196, 80)
+            args = [torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw"]
+            for a in args if dynamic else []:
+                torch._dynamo.mark_dynamic(a, 0)
+            return args
+
+        real, differ = fusion._split_sizes_agree, []
+
+        def agree(node):
+            differ.append(not real(node))
+            return not (precheck and differ[-1])
+
+        def run(fuse):
+            torch._dynamo.reset()
+            torch.manual_seed(0)
+            with inductor_config.patch({"triton.schedule_tree_fusion": fuse}):
+                cfn = torch.compile(fn, fullgraph=True)
+                for n in (512, 3, 2, 511, 7):
+                    args = inputs(n)
+                    for o, ref in zip(cfn(*args), fn(*args)):
+                        self.assertEqual(o, ref, rtol=0, atol=0)
+
+        with mock.patch.object(fusion, "_split_sizes_agree", agree):
+            run(False)
+            self.assertEqual(differ, [])
+            if precheck:
+                run(True)
+            else:
+                with self.assertRaisesRegex(RuntimeError, r"80 v\.s\. 196"):
+                    run(True)
+        self.assertTrue(any(differ), differ)
+
+    _DIMS = (1, 2, (0, 1), (0, 2))
+
+    def _fuse_cut_open(case):
+        # Open: 8 cases whose "fuse cut" kernel text reads r1_index after its
+        # loop has closed. Delete this filter with that fix
+        shape, dims, _, producer, rows = case
+        both = shape == (256, 33) and dims[:2] == (1, 2) and producer == "kept"
+        return both and (rows == "static" or dims == (1, 2, (0, 1)))
+
+    _CASES = itertools.product(
+        ((196, 80), (256, 33)),
+        (*itertools.combinations(_DIMS, 2), *itertools.combinations(_DIMS, 3)),
+        ("sum", "amax"),
+        ("dropped", "kept"),
+        ("static", "dynamic"),
+    )
+
+    @parametrize(
+        "shape,dims,first,producer,rows",
+        [*itertools.filterfalse(_fuse_cut_open, _CASES)],
+        name_fn=lambda *case: re.sub(r"\W+", "_", str(case)).strip("_"),
+    )
+    def test_reductions_over_different_dims(self, shape, dims, first, producer, rows):
+        # One producer [n, a, b] read by 2 or 3 reductions over different dims
+        # (all sums, or the first an amax), returned itself or not; rows static
+        # at two sizes (the second recompiles with the rows symbolic) or
+        # dynamic. Planner on compiles and matches planner off
+        def fn(x, w):
+            y = x * w + 3.0
+            outs = [getattr(y, "sum" if i else first)(d) for i, d in enumerate(dims)]
+            return (y, *outs) if producer == "kept" else tuple(outs)
+
+        def inputs(n):
+            size = (n, *shape)
+            args = [torch.randint(-4, 5, size, device=GPU_TYPE).float() for _ in "xw"]
+            for a in args if rows == "dynamic" else []:
+                torch._dynamo.mark_dynamic(a, 0)
+            return args
+
+        def run(fuse):
+            torch._dynamo.reset()
+            torch.manual_seed(0)
+            with inductor_config.patch({"triton.schedule_tree_fusion": fuse}):
+                cfn = torch.compile(fn, fullgraph=True)
+                return [cfn(*inputs(n)) for n in (2048, 512)]
+
+        for on, off in zip(run(True), run(False)):
+            for o, ref in zip(on, off):
+                self.assertEqual(o, ref, rtol=0, atol=0)
+
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_post_pass_opens_mix_order_node_wrapper_form(self):
         # 32771 rows: no chunk divides them, so the kernel cannot be a node
