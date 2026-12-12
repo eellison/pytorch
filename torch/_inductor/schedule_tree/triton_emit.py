@@ -2524,6 +2524,51 @@ class Emitter:
                     f"tl.store({ptr} + ({pid}) * {numel_s} + {inner_s}, {v}, {mask})"
                 )
                 return
+            if s.buf.role == "workspace" and chunked is not None:
+                # a partial under a batch outside the chunked rows: its address
+                # holds the chunked dim only as div / mod of whole chunks, which
+                # are the program's
+                per_program = {
+                    f: f.func(
+                        sympy.Symbol("x_chunk_pid", integer=True, nonnegative=True),
+                        sympy.Integer(int(f.args[1]) // int(chunk)),
+                        *f.args[2:],
+                    )
+                    for f in index.atoms(FloorDiv, ModularIndexing)
+                    if f.args[0] in syms
+                    and f.args[1].is_Integer
+                    and int(f.args[1]) % int(chunk) == 0
+                }
+                if per_program:
+                    ptr, _, off = self.workspace[s.buf]
+                    gen = (index + off).xreplace(per_program)
+                    if gen.free_symbols & syms:
+                        raise NotImplementedError(
+                            f"schedule_tree: partial {s.buf.name} index {index} is not a program's"
+                        )
+                    spanned = OrderedSet(self.p.index_dims(s.index)) | OrderedSet(
+                        s.value.dims
+                    )
+                    dims = [
+                        d for d in self.p.dims if d in spanned and d is not self.chunked
+                    ]
+                    whole = {
+                        e.symbol(): self.tree_of[ix.dim].index_sym()
+                        for ix, e in self.entry.items()
+                        if e.expr == self.tree_of[ix.dim].index_sym()
+                    }
+                    gen_s = k.index_to_str(gen.xreplace(whole))
+                    if not dims:
+                        ones = ", ".join(["1"] * k.triton_tensor_ndim())
+                        gen_s = f"tl.full([{ones}], {gen_s}, tl.int32)"
+                    mask = (
+                        " & ".join(self.tree_of[d].mask_name() for d in dims) or "None"
+                    )
+                    code.writeline(
+                        f"x_chunk_pid = tl.program_id({self.p.grid_dims.index(chunked)})"
+                    )
+                    code.writeline(f"tl.store({ptr} + ({gen_s}), {v}, {mask})")
+                    return
             if s.buf.role == "workspace":
                 ptr, _, off = self.workspace[s.buf]
                 index = index + off

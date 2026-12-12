@@ -1035,20 +1035,27 @@ def _layout(
 def _chunked_shape(
     kernel: Kernel,
 ) -> tuple[list[str], str, list[Member]] | None:
-    """Inductor's mix-order shape on a chunked kernel (CHUNKED_ROWS.md): the
-    rows R are the chunked atoms, one other atom k; the column members
-    (grid_reduced == R) reduce exactly R and are parallel along k, the
-    other reductions (row stats) reduce exactly k and are parallel along R,
-    pointwise members along R + k; every member sits under all of R and k.
-    No grid atom (the wrapper finalize), or one grid atom p every member is
-    parallel along (MO2's node form: R is one program's chunk, p the chunk
-    index the column members' own [P, cols] buffers are indexed by).
+    """The chunked-rows shape, read off the kernel's own loops
+    (CHUNKED_ROWS.md): the rows R are the chunked atoms, one other atom k;
+    the column members (grid_reduced == R) reduce exactly R and are parallel
+    along k, the other reductions (row stats) reduce exactly k and are
+    parallel along R, pointwise members along R + k; every member sits under
+    all of R and k. At most one grid atom p, which every member is parallel
+    along. With the wrapper finalize p is a batch outside the rows: a
+    program is one chunk of one element of p, a partial per (element, chunk,
+    column), and the wrapper reduces the chunks of each element. With the
+    node form R is one program's chunk and p the chunk index the column
+    members' own [P, cols] buffers are indexed by.
     Returns (R, k, column members)."""
     if kernel.chunked is None or len(kernel.grid) > 1:
         return None
+    rows, size = kernel.chunked
     if kernel.grid and kernel.finalize.get("chunk") != "node":
-        return None  # a grid atom beside rows that are not one chunk: not the shape
-    rows, _ = kernel.chunked
+        # no chunk spans two elements of the batch: the chunk divides the rows
+        # of one element, read off static sizes (no guard; the batch is free)
+        each = V.graph.sizevars.simplify(sympy_product(kernel.sizes[a] for a in rows))
+        if not each.is_number or int(each) % int(size):
+            return None
     grid = OrderedSet(kernel.grid)
     others = [a for a in kernel.sizes if a not in rows and a not in grid]
     if len(others) != 1:
@@ -1153,9 +1160,10 @@ def _realize_chunked(
     sv = V.graph.sizevars
     sizes = kernel.sizes
     chunk, ncol = sympy.Integer(kernel.chunked[1]), sizes[k]  # type: ignore[index]
-    # the node form's chunk index is the outer digit of the flat rows
+    # the grid atom is the outer digit of the flat rows: the node form's
+    # chunk index, the wrapper form's batch
     node = kernel.finalize.get("chunk") == "node"
-    rows = [*kernel.grid, *rows] if node else rows
+    rows = [*kernel.grid, *rows]
     padded = nrow = sv.simplify(sympy_product(sizes[a] for a in rows))
     if node:
         # a row count the chunk does not divide: the chunk index is a ceil,
@@ -1261,7 +1269,7 @@ def _realize_chunked(
     # a column member holding the rows in its own order flattens them that
     # way (the planner's node2 entries are div / mod of its own var order)
     for m in cols:
-        held = [*kernel.grid, *m.grid_reduced] if node else m.grid_reduced
+        held = [*kernel.grid, *m.grid_reduced]
         if held != rows:
             made = sorted(kernel.producers(m).values())
             if made:

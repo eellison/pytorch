@@ -290,7 +290,9 @@ def storage_consistent(
         if ws.shape and chunked:
             g = chunked[0]
             parts = -(-_hint(g.dim.extent) // _hint(g.chunk))
-            if _hint(ws.shape[0]) != parts:
+            # the programs of one chunk across a batch outside the rows share
+            # a slot: the slots divide the programs
+            if parts % _hint(ws.shape[0]):
                 out.append(
                     f"{ws.name} has {ws.shape[0]} parts for {parts} programs of {g.dim.name}"
                 )

@@ -72,6 +72,7 @@ from torch._inductor.schedule_tree.structure import (
     WHOLE,
 )
 from torch._inductor.scheduler import (
+    FusedMixOrderReductions,
     FusedSchedulerNode,
     MixOrderReduction,
     Scheduler,
@@ -15527,6 +15528,61 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(read for read, _ in calls))
         self.assertEqual([added for _, added in calls if added], [])
 
+    def _pooled_norm_backward(self, B, S, D):
+        """A LayerNorm backward's dx over [B, S, D] with its two row sums, and
+        two sums of what it reads over S alone: each reduces the rows of one
+        batch element. (fn, args)."""
+
+        def fn(g, x, rstd, w):
+            m = g * w
+            sum1, sum2 = m.sum(2, keepdim=True), (m * x).sum(2, keepdim=True)
+            dx = rstd / D * (m * D - sum1 - x * sum2)
+            return dx, (g * x).sum(1), g.sum(1)
+
+        def rand(*shape):
+            return torch.randn(*shape, device=GPU_TYPE)
+
+        torch.manual_seed(0)
+        return fn, [rand(B, S, D), rand(B, S, D), rand(B, S, 1).abs(), rand(D)]
+
+    def test_chunked_rows_under_a_batch(self):
+        # the column sums reduce the rows of each batch element, a batch
+        # outside the chunked rows: a program is one chunk of one batch
+        # element. No mix-order node of Inductor's exists here
+        fn, args = self._pooled_norm_backward(512, 144, 256)
+        real, batch = realization._chunked_shape, []
+
+        def shape_of(kernel):
+            out = real(kernel)
+            if kernel.grid and kernel.finalize.get("chunk") != "node":
+                batch.append(out is not None)
+            return out
+
+        made = mock.patch.object(FusedMixOrderReductions, "__init__", return_value=None)
+        with mock.patch.object(realization, "_chunked_shape", shape_of), made as node:
+            self._forced_chunked(fn, args, 5)
+        self.assertTrue(batch and all(batch), batch)
+        node.assert_not_called()
+
+    def test_chunked_rows_under_a_dynamic_batch_installs_no_guard(self):
+        # the chunk divides the rows of one batch element by their static
+        # size, so the batch stays free: one compiled graph serves other
+        # batch sizes and the guard set is within planner off's
+        fn, args = self._pooled_norm_backward(512, 144, 256)
+        seam = {
+            "ST_FUSION_DECISION_BYPASS": "1",
+            "ST_FUSION_DECISION_PREFER": "chunked",
+        }
+        on = {
+            "triton.schedule_tree_mode": "additive",
+            "triton.mix_order_reduction": False,
+        }
+        gate = (realization, "_chunked_shape")
+        with mock.patch.dict(os.environ, seam):
+            codes, shapes = self._no_guards(fn, args, gate, on, sizes=(7, 3, 2, 300))
+        self.assertTrue(any(s is not None for s in shapes), shapes)
+        self.assertTrue(any("x_chunk_pid = tl.program_id" in c for c in codes))
+
     def test_chunked_row_side_in_another_axis_order(self):
         # row-side members written as (b, r) and, the last row sum, as (r, b):
         # another stride per row atom slot
@@ -15708,7 +15764,9 @@ class TestScheduleTreeFusion(TestCase):
             tot = _node("op2", [], [(d0, 768)], [("buf1", d0)], [("buf2", 0)], "sum")
             k = Kernel([row_sum(), col_sum(), tot], chunked=(cols, 64))
             self.assertIn("op2 is an epilogue of op1 (reads buf1)", k.error)
-            # a column member reducing one row atom: not the shape
+            # a column member reducing one row atom: the other is a batch
+            # outside the rows (the test below), and not the shape when a
+            # chunk would span two of its elements
             partial = _node(
                 "op1",
                 [(d0, 768), (d2, 1370)],
@@ -15718,7 +15776,50 @@ class TestScheduleTreeFusion(TestCase):
                 "sum",
             )
             k = Kernel([row_sum(), partial], chunked=({"op1": [d1]}, 64))
+            self.assertIsNone(k.error, k.error)
+            self.assertEqual((k.sizes[k.grid[0]], k.chunked[0]), (1370, [R[0]]))
+            self.assertIsNotNone(_chunked_shape(k))
+            k = Kernel([row_sum(), partial], chunked=({"op1": [d1]}, 48))
             self.assertTrue(k.error or _chunked_shape(k) is None, k.error)
+
+    def test_chunked_rows_under_a_batch_structure(self):
+        # hand-built members (no scheduler node of any kind): rows d1 under a
+        # batch d0 that every member is parallel along. The batch is the one
+        # grid atom and the shape holds when the chunk divides the rows of
+        # one batch element, read off static sizes: a dynamic batch passes
+        # and installs no guard, dynamic rows decline
+        from torch._inductor.schedule_tree.realization import _chunked_shape
+
+        def kernel(B, S, D, chunk):
+            x, xt = D * (S * d0 + d1) + d2, D * (S * d0 + d2) + d1
+            row, col = [(d0, B), (d1, S)], [(d0, B), (d1, D)]
+            w0, w1 = [("buf0", S * d0 + d1)], [("buf1", D * d0 + d1)]
+            stat = _node("op0", row, [(d2, D)], [("x", x)], w0, "sum")
+            pool = _node("op1", col, [(d2, S)], [("x", xt)], w1, "sum")
+            return Kernel([stat, pool], chunked=({"op1": [d2]}, chunk))
+
+        with V.set_graph_handler(_FakeGraph()):
+            env = V.graph.sizevars.shape_env
+            batch = env.create_symbol(7, ConstantSource("batch"), positive=True)
+            seq = env.create_symbol(144, ConstantSource("seq"), positive=True)
+            for B, S, chunk, holds in (
+                (512, 144, 16, True),
+                (batch, 144, 16, True),
+                (512, 144, 32, False),
+                (512, seq, 16, False),
+            ):
+                k = kernel(B, S, 256, chunk)
+                self.assertIsNone(k.error, k.error)
+                (p,), (R, size) = k.grid, k.chunked
+                self.assertEqual((k.sizes[p], len(R), size), (B, 1, chunk))
+                self.assertEqual(k.finalize, {"chunk": "wrapper"})
+                guards = len(env.guards)
+                shape = _chunked_shape(k)
+                self.assertEqual(len(env.guards), guards)
+                self.assertEqual(shape is not None, holds, (B, S, chunk))
+                if holds:
+                    self.assertEqual(shape[0], R)
+                    self.assertEqual([m.name for m in shape[2]], ["op1"])
 
     def test_q1_mxfp4_pack(self):
         # one kernel (the base's 43.4 us against Inductor's 53.8), taken by

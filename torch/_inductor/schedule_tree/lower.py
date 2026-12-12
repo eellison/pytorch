@@ -1133,6 +1133,7 @@ class _Recorder(DefaultHandler):
         if not splittable(rtype):
             raise NotImplementedError(f"schedule_tree: split partial of {rtype}")
         parts_each, slots = [], []
+        batch_digits: dict[sympy.Symbol, sympy.Expr] = {}
         lane_dims = OrderedSet(lw.real.indices[a].dim for a in lw.kernel.lane_reduced)
         for h in his:
             chunk = lw.prog.chunk_of(h.dim)
@@ -1147,8 +1148,34 @@ class _Recorder(DefaultHandler):
                 slots.append(h.sym)
             else:
                 n = V.graph.sizevars.simplify((h.dim.extent + chunk - 1) // chunk)
+                part = FloorDiv(lw.real.indices[h.dim.name].sym, chunk)
+                # digits of the chunked dim in the member's address are a batch
+                # outside its rows. A program is one chunk of one element: the
+                # digits are the program's, the slot its chunk within the
+                # element, and the wrapper's reduce over the slots is unchanged.
+                # The rows of one element are static (realization's check); the
+                # batch need not be
+                outer = [
+                    ix
+                    for _, _, ixs in ivars
+                    for ix in ixs
+                    if ix.dim is h.dim and ix.sym in index.free_symbols
+                ]
+                if outer and lw.kernel.finalize.get("chunk") != "node":
+                    steps = [ix.divisor for ix in outer]
+                    each = min(steps) if all(d.is_Integer for d in steps) else None
+                    if each is None or each % chunk or any(d % each for d in steps):
+                        why = f"{outer} are not digits over whole chunks of {h.dim}"
+                        raise NotImplementedError(f"schedule_tree: {why}")
+                    for ix in outer:
+                        step = sympy.Integer(ix.divisor // chunk)
+                        batch_digits[ix.sym] = ModularIndexing(part, step, ix.length)
+                    inner = sympy.Integer(each // chunk)
+                    parts_each.append(inner)
+                    slots.append(ModularIndexing(part, sympy.S.One, inner))
+                    continue
                 parts_each.append(n)
-                slots.append(FloorDiv(lw.real.indices[h.dim.name].sym, chunk))
+                slots.append(part)
         if lw.kernel.finalize.get("chunk") == "node":
             if len(his) != 1 or lw.prog.chunk_of(his[0].dim) is None:
                 raise NotImplementedError("schedule_tree: node form over lane slots")
@@ -1159,6 +1186,7 @@ class _Recorder(DefaultHandler):
         cut = self.leaf.member.partition
         whole = [(cut[v].cuts[-1] if v in cut else r, ixs) for v, r, ixs in ivars]
         numel = sympy.Mul(*[r for r, ixs in whole if not any(h in ixs for h in his)])
+        index = index.xreplace(batch_digits)
         flat = sympy.S.Zero
         for i, slot in enumerate(slots):
             flat = flat + slot * sympy.Mul(*parts_each[i + 1 :])
