@@ -1527,6 +1527,20 @@ def _placement_paths(kernel: Kernel) -> list[tuple[Member, list[str]]]:
     return placed
 
 
+def _undecided(
+    selected: Any, grid: list[str], sizes: sympy.Expr, members: list[Member]
+) -> bool:
+    """Inductor's selection had nothing to go on for a fused node of a
+    symbolic size: the members' splits fell back to one var over the grid
+    atoms and no tiling coalesces anything, so its flat default is not a
+    choice. The static spelling gets no selection for the same node and
+    takes one tree per grid atom; both grids are legal (a preference)."""
+    (_, scores), norm = selected
+    if len(members) < 2 or len(grid) < 2 or not sizes.free_symbols:
+        return False
+    return len(norm.index_vars) == 1 and all(v == 0 for v in (scores or {}).values())
+
+
 def _realize_generalized_levels(
     kernel: Kernel, snodes: list[Any], lane_inputs: bool = False, emit: bool = False
 ) -> tuple[Realization | Split | None, str]:
@@ -1835,6 +1849,8 @@ def _realize_generalized_levels(
     pw_trees: list[tuple[str, sympy.Expr]] | None = None
     if not scalar and not chunked and not private:
         selected = select_tiling(kernel, grid, union, nodes, numel, runion, members)
+        if selected is not None and _undecided(selected, grid, numel * runion, members):
+            selected = None
         if selected is not None:
             (tiling, scores), _ = selected
             pw_trees = [

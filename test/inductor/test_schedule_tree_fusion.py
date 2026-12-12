@@ -7538,6 +7538,32 @@ class TestScheduleTreeFusion(TestCase):
             self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
             self.assertIn(f"tl.where({pred}, ", k)
 
+    def test_undecided_selection_takes_one_tree_per_grid_atom(self):
+        # symbolic rows and width: each member's Inductor split is the unsplit
+        # fallback (one var over both grid atoms, nothing coalesces), so the
+        # selection's flat default is not a choice and the grid is one tree
+        # per atom, as the static spelling gets. Two legal grids: no guard,
+        # one compiled graph, exact at sizes that are a multiple of no block
+        def fn(x, w):
+            y = x * w + 3.0
+            return y, y.sum((0, 1))
+
+        def two_d(codes):
+            fused = [k for k in codes[0].split("@triton.jit")[1:] if "out_ptr1" in k]
+            self.assertTrue(fused, codes[0])
+            return {"YBLOCK" in k for k in fused}
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        sizes = ((511, 79), (129, 33), (7, 80), (3, 5), (2, 3))
+        kw = dict(sizes=sizes, tol=dict(rtol=0, atol=0), dims=(0, 2))
+        codes, calls = self._no_guards(fn, (x, w), (realization, "_undecided"), **kw)
+        self.assertIn(True, calls)
+        self.assertEqual(two_d(codes), {True})
+        with mock.patch.object(realization, "_undecided", return_value=False):
+            codes, _ = self._no_guards(fn, (x, w), (Cmp, "_rel_"), **kw)
+        self.assertEqual(two_d(codes), {False})
+
     def test_split_overrun_bound(self):
         # a split whose chunks do not divide the reduced size (symbolic rows:
         # 2 x ceil(s / 2); static: 3 x 86 over 256 rows): the fused producer's
