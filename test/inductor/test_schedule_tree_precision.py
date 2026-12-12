@@ -404,7 +404,9 @@ class TestAcceptancePaths(TestCase):
         emit.assert_not_called()
 
     def test_a_refused_alternate_text_keeps_one_text(self):
-        plan = types.SimpleNamespace(frozen=None, src="first")
+        ns = types.SimpleNamespace
+        k = ns(divisible_twin=None, args=ns(sizevars=[]), range_trees=[])
+        plan = ns(frozen=None, src="first", emitter=ns(k=k), kernel=ns(members=[]))
         config = {"triton.autotune_at_compile_time": False, "deterministic": False}
         with inductor_config.patch(config):
             other = fusion._other_text(plan, 0, lambda: (None, REFUSED))

@@ -556,12 +556,21 @@ class TestScheduleTreeFusion(TestCase):
         return cfn
 
     def _no_guards(
-        self, fn, args, gate, on=None, sizes=(7, 3, 2, 3989), tol=None, dims=(0,)
+        self,
+        fn,
+        args,
+        gate,
+        on=None,
+        sizes=(7, 3, 2, 3989),
+        tol=None,
+        dims=(0,),
+        first=None,
     ):
         """`dims` of every arg with args[0]'s row count are symbolic. With `on`
-        patched in, `gate` (module, function name) is called, one compiled
-        graph serves `sizes` (one per dim) and the guard set is within the
-        tree-off compile's.
+        patched in, `gate` (module, function name) is called, one graph
+        compiled at the args (cut to `first`, as a size, where given) serves
+        `sizes` (one per dim) and the guard set is within the tree-off
+        compile's.
         Control: an evaluate_expr planted in `gate` shows in the guard set.
         Returns the codes of the compile with `on` and what `gate` returned."""
         rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
@@ -586,21 +595,25 @@ class TestScheduleTreeFusion(TestCase):
                 sv.evaluate_expr(sympy.Ge(syms[0], 12345))
             return real(*a, **kw)
 
+        def cut(n):
+            ns = dict(zip(dims, n if isinstance(n, tuple) else (n,)))
+            at = tuple(slice(ns.get(d)) for d in range(max(dims) + 1))
+            return [a[at].contiguous() if len(a) == rows else a for a in args]
+
         def run(patch, sizes=()):
-            full = [a.clone() for a in args]
-            for a in full:
-                for d in dims if len(a) == rows else ():
+            ref = args if first is None else cut(first)
+            full = [a.clone() for a in ref]
+            for a, whole in zip(full, args):
+                for d in dims if len(whole) == rows else ():
                     torch._dynamo.mark_dynamic(a, d)
             torch._dynamo.reset()
             with inductor_config.patch(patch or {}):
                 cfn = torch.compile(fn, fullgraph=True)
                 out, codes = run_and_get_code(cfn, *full)
-                self._close(out, fn(*args), tol)
+                self._close(out, fn(*ref), tol)
                 graphs = counters["stats"]["unique_graphs"]
                 for n in sizes:
-                    ns = dict(zip(dims, n if isinstance(n, tuple) else (n,)))
-                    cut = tuple(slice(ns.get(d)) for d in range(max(dims) + 1))
-                    part = [a[cut].contiguous() if len(a) == rows else a for a in args]
+                    part = cut(n)
                     self._close(cfn(*part), fn(*part), tol)
                 self.assertEqual(counters["stats"]["unique_graphs"], graphs)
             return codes
@@ -617,6 +630,48 @@ class TestScheduleTreeFusion(TestCase):
                 run(on)
             self.assertNotEqual(captured[1], captured[2])
         return codes, calls
+
+    @contextlib.contextmanager
+    def _tile_launches(self, pick=None):
+        """A fused node whose second text is a tile over a dynamic extent
+        (compiled at 48 channels: a block of 64), on integer values, so the
+        sums are exact in any order: the graph, its input and, per launch of
+        a text of the node, (it has a fits test, the call's channels, the
+        stream was capturing). `pick`: the text the first call's choice
+        returns, the timed one without it."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x):
+            m = x.sum(-1)
+            return m - m.sum(-1, keepdim=True), (m * m).sum(-1)
+
+        x = (torch.arange(64 * 100 * 8, device=GPU_TYPE) % 7 - 3.0).reshape(64, 100, 8)
+        ran, real, choose = [], CachingAutotuner.run, launch.TextChoice._choose
+
+        def run(tuner, *args, **kwargs):
+            if isinstance(tuner, launch.TreeAutotuner):
+                capturing = torch.cuda.is_current_stream_capturing()
+                ran.append((bool(tuner.fits), args[0].shape[1], capturing))
+            return real(tuner, *args, **kwargs)
+
+        def picked(choice, args, kwargs):
+            # nothing is timed into a recording
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+            timed = choose(choice, args, kwargs)
+            return timed if pick is None else pick
+
+        patch = {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_multi_text": "on",
+        }
+        with (
+            mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"}),
+            inductor_config.patch(patch),
+            mock.patch.object(CachingAutotuner, "run", run),
+            mock.patch.object(launch.TextChoice, "_choose", picked),
+        ):
+            yield fn, x, ran
 
     @contextlib.contextmanager
     def _cheap_eager_finalize(self):
@@ -8968,8 +9023,9 @@ class TestScheduleTreeFusion(TestCase):
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     @unittest.mock.patch.dict(os.environ, {"ST_MULTI_TEXT": "1"})
     def test_multi_text_dynamic_rows(self):
-        # a second text takes the first's place only at static sizes: under a
-        # symbolic batch the node keeps one text, and asking adds no guard
+        # under a symbolic batch the second text's numels are the call's, by
+        # position among the first's: no tile is bounded (the reduce extents
+        # are static), so no text has a fits test, and asking adds no guard
         B, H, S = 6, 4, 2048
         scores = torch.randn(B, H, S, S, device=GPU_TYPE, dtype=torch.bfloat16)
         sinks = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -8980,8 +9036,188 @@ class TestScheduleTreeFusion(TestCase):
             return torch.softmax(x, -1)[..., :-1].to(scores.dtype)
 
         gate, tol = (fusion, "_other_text"), dict(rtol=2e-2, atol=2e-2)
-        _, texts = self._no_guards(fn, (scores, sinks), gate, sizes=(5, 3, 2), tol=tol)
-        self.assertEqual(OrderedSet(texts), {(None, "one text: dynamic sizes")})
+        codes, texts = self._no_guards(
+            fn, (scores, sinks), gate, sizes=(5, 3, 2), tol=tol
+        )
+        self.assertEqual([why for _, why in texts], [""])
+        self.assertIn("TextChoice(", codes[0])
+        self.assertNotIn("schedule_tree_fits", codes[0])
+
+    @parametrize("pick", [None, 0, 1])
+    def test_multi_text_dynamic_extent(self, pick):
+        # a tile over a symbolic reduce extent is a text at one block (the
+        # power of two over the hint): past the block it drops elements, so
+        # it carries a fits test and the launch asks it on every call's
+        # integers. One graph serves sizes on both sides of the block, bit
+        # equal to eager, with no guard; the tile never launches past 64
+        gate, exact = (fusion, "_other_text"), dict(rtol=0, atol=0)
+        sizes = (17, 64, 65, 100, 40)
+        with self._tile_launches(pick) as (fn, x, ran):
+            codes, texts = self._no_guards(
+                fn, (x,), gate, sizes=sizes, tol=exact, dims=(1,), first=48
+            )
+        self.assertEqual([why for _, why in texts], [""])
+        self.assertEqual(codes[0].count("'schedule_tree_fits': {'r0_numel': 64}"), 1)
+        tiles = [n for tile, n, _ in ran if tile]
+        self.assertLessEqual(max(tiles, default=0), 64)
+        if pick is not None:
+            # the compile's call, the sizes, the planted-guard compile's call
+            self.assertEqual(tiles, [48, 17, 64, 40, 48] if pick else [])
+            looped = [n for tile, n, _ in ran if not tile]
+            self.assertEqual(looped, [65, 100] if pick else [48, *sizes, 48])
+
+    def test_multi_text_dynamic_extent_forced_text(self):
+        # a harness pin (TextChoice.force) is asked the fits test like a
+        # choice: within the block the tile launches, past it the first text.
+        # The tuner's own run refuses what reaches it past the block. Control,
+        # in the harness only: with neither test the tile runs at 65 channels
+        # and drops the last (its loads and stores stay inside the buffers)
+        from torch._inductor.schedule_tree import launch
+
+        made, init = [], launch.TextChoice.__init__
+
+        def spy(choice, *args, **kwargs):
+            init(choice, *args, **kwargs)
+            made.append(choice)
+
+        def call(n):
+            part = x[:, :n].contiguous()
+            torch._dynamo.mark_dynamic(part, 1)
+            return cfn(part), fn(part)
+
+        with (
+            self._tile_launches(0) as (fn, x, ran),
+            mock.patch.object(launch.TextChoice, "__init__", spy),
+        ):
+            cfn = torch.compile(fn, fullgraph=True)
+            self.assertEqual(*call(48), rtol=0, atol=0)
+            (choice,) = made
+            tile = choice.force(1)
+            self.assertEqual(tile.fits, ((tile.fn.arg_names.index("r0_numel"), 64),))
+            for n in (17, 65, 64, 100):
+                self.assertEqual(*call(n), rtol=0, atol=0)
+            launches = [(tile, n) for tile, n, _ in ran]
+            want = [(False, 48), (True, 17), (False, 65), (True, 64), (False, 100)]
+            self.assertEqual(launches, want)
+            with mock.patch.object(launch, "_fits", lambda text, take, args: True):
+                past = "launched past its tile: argument 6 is 65, over 64"
+                with self.assertRaisesRegex(AssertionError, past):
+                    call(65)
+                with mock.patch.object(tile, "fits", ()):
+                    out, ref = call(65)
+        self.assertEqual(ran[-1][:2], (False, 65))
+        self.assertNotEqual(out[1], ref[1])
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA graphs")
+    def test_multi_text_dynamic_extent_under_capture(self):
+        # CUDA graphs record per size: a size's warm-up call and its recorded
+        # call both ask the fits test on that size, and a replay launches
+        # nothing from Python. The choice is the first (warm-up) call's
+        with self._tile_launches(1) as (fn, x, ran):
+            cfn = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+            for n in (48, 48, 48, 65, 65, 65, 17, 17, 48):
+                part = x[:, :n].contiguous()
+                torch._dynamo.mark_dynamic(part, 1)
+                out = [o.clone() for o in cfn(part)]
+                self.assertEqual(out, list(fn(part)), rtol=0, atol=0)
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+        live = [(True, 48, False), (False, 65, False), (True, 17, False)]
+        self.assertEqual(ran, [t for a in live for t in (a, (*a[:2], True))])
+
+    def test_multi_text_dynamic_extent_cache_hit(self):
+        # what a cached artifact carries: the fits test is in the tile
+        # kernel's own metadata, so a graph served from the FX graph cache
+        # refuses the tile past its block as the compiled one does
+        forced = torch.compiler.config._config["force_disable_caches"]
+        cached = {"force_disable_caches": False, "fx_graph_cache": True}
+        hits = []
+        with (
+            self._tile_launches(1) as (fn, x, ran),
+            fresh_cache(),
+            mock.patch.object(forced, "env_value_force", False),
+            inductor_config.patch(cached),
+        ):
+            for _ in range(2):
+                torch._dynamo.reset()
+                counters.clear()
+                cfn = torch.compile(fn, fullgraph=True)
+                for n in (48, 65, 40):
+                    part = x[:, :n].contiguous()
+                    torch._dynamo.mark_dynamic(part, 1)
+                    self.assertEqual(cfn(part), fn(part), rtol=0, atol=0)
+                hits.append(counters["inductor"]["fxgraph_cache_hit"])
+        self.assertEqual(hits, [0, 1])
+        self.assertEqual(
+            ran, [(True, 48, False), (False, 65, False), (True, 40, False)] * 2
+        )
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "on"})
+    def test_multi_text_twin_keeps_one_text(self):
+        # a first text that is a twin (int32 sizes under its own test of the
+        # call's sizes) launches one of two builds: no second text beside it
+        x = torch.randn(64, 48, 3, 3, device=GPU_TYPE)
+        x = x.to(memory_format=torch.channels_last)
+        torch._dynamo.mark_dynamic(x, 1)
+
+        def fn(x):
+            d = x.mean(-1)
+            d = d - d.mean(-1, keepdim=True)
+            return d * torch.rsqrt((d * d).mean(-1, keepdim=True) + 1e-6)
+
+        said, other = [], fusion._other_text
+
+        def spy(plan, ws_start, replan):
+            said.append(other(plan, ws_start, replan))
+            return said[-1]
+
+        with mock.patch.object(fusion, "_other_text", spy):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self._close(out, fn(x), dict(rtol=1e-3, atol=1e-2))
+        self.assertIn("DivisibleTwin(", codes[0])
+        self.assertNotIn("TextChoice(", codes[0])
+        self.assertEqual(set(said), {(None, "one text: the first text is a twin")})
+
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
+    @inductor_config.patch({"triton.schedule_tree_multi_text": "on"})
+    @parametrize("dynamic", [True, False])
+    def test_multi_text_ordered_reduction_keeps_one_text(self, dynamic):
+        # numerics="strict": a pair of ordered sums the planner fuses, each
+        # order spelled in the kernel. Under a dynamic size no second text is
+        # asked for (two texts' orders are shown equal at no size but the
+        # compiled one). Upstream Triton has no ordering enum: the
+        # eligibility check is patched and the compile stops at the text
+        def fn(x, w):
+            return x.pow(2).sum(-1), (x * w).sum(-1)
+
+        def text_only(code):
+            texts.append(code)
+            raise RuntimeError("text only")
+
+        said, texts, other = [], [], fusion._other_text
+
+        def spy(plan, ws_start, replan):
+            said.append(other(plan, ws_start, replan))
+            return said[-1]
+
+        x = torch.randn(2048, 768, device=GPU_TYPE)
+        w = torch.randn(768, device=GPU_TYPE)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0)
+        ok = mock.patch.object(lowering, "has_triton_reduction_ordering", lambda: True)
+        stop = mock.patch.object(GraphLowering, "save_output_code", text_only)
+        seen = mock.patch.object(fusion, "_other_text", spy)
+        with ok, stop, seen, inductor_config.patch({"numerics": "strict"}):
+            with self.assertRaisesRegex(RuntimeError, "text only"):
+                torch.compile(fn, fullgraph=True)(x, w)
+        (text,) = texts
+        self.assertEqual(len(re.findall(r"(?m)^def triton_", text)), 1)
+        self.assertIn("'strict_reduction_rblock': 1024", text)
+        self.assertNotIn("TextChoice(", text)
+        ordered = "one text: an ordered reduction under dynamic sizes"
+        self.assertEqual([(t, why == ordered) for t, why in said], [(None, dynamic)])
 
     @parametrize("launched", ["first", "other"])
     def test_multi_text_node_runner_up(self, launched):

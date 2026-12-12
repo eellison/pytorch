@@ -6789,8 +6789,11 @@ def _other_text(
     passed the decision, `Plan.runners_up`), or why the node keeps one. The
     launch times the second against `plan`'s on the first call, so it is made
     only where a first call tunes and the wrapper is Python's, and only where
-    it can take the first's place at the call: static sizes, the same
-    workspaces
+    it can take the first's place at the call: sizes the first's call
+    passes (a text of tiles bounded under a dynamic extent,
+    InductorPlan.tile_bounds, is right up to its blocks: the launch tests
+    them on every call; a first text that is a twin, or an ordered reduction
+    under dynamic sizes, keeps one text), the same workspaces
     (`ws_start`: the first id the codegen plan took) and finalizes, no in-place
     update of a storage with a buffer another node wrote (a text may read an
     input after another text's store to the buffer that reuses it; a storage
@@ -6808,6 +6811,18 @@ def _other_text(
         return None, "one text: the first call does not tune"
     if plan.frozen is not None or os.environ.get("ST_FORCE_FORM"):
         return None, "one text: the config or the form is fixed"
+    if plan.emitter is None:
+        raise AssertionError("schedule_tree: plan was not emitted")
+    k = plan.emitter.k
+    if k.divisible_twin is not None:
+        # a twin launches one of two builds by its own test of the sizes
+        return None, "one text: the first text is a twin"
+    sizes = [*k.args.sizevars, *(t.numel for t in k.range_trees)]
+    snodes = [m.snode for m in plan.kernel.members if m.snode is not None]
+    ordered = any(s.has_strict_reduction() for s in snodes)
+    if ordered and any(sympy.sympify(x).free_symbols for x in sizes):
+        # the texts' orders agree at the sizes compiled for only
+        return None, "one text: an ordered reduction under dynamic sizes"
     ws_end = next(graph.workspace_id)
     graph.workspace_id = itertools.count(ws_start)
     try:
@@ -6827,11 +6842,8 @@ def _other_text(
         if emitter is None:
             raise AssertionError("schedule_tree: plan was not emitted")
         k = emitter.k
-        sizes = [*k.args.sizevars, *(t.numel for t in k.range_trees)]
-        if k.divisible_twin is not None or any(
-            sympy.sympify(x).free_symbols for x in sizes
-        ):
-            return None, "one text: dynamic sizes"
+        # the second text is one build, the one right at every size
+        k.divisible_twin = None
         # a buffer updated in place holds another launch's store by the time
         # a text launches: no text reads what it finds there only where this
         # node writes every buffer of the storage, whole, before it reads it
@@ -6852,16 +6864,20 @@ def _other_text(
         ]
         numels: list[Any] = []
         k.add_numel_to_call_args("", numels, [])
+        numels = [sympy.sympify(getattr(n, "inner_expr", n)) for n in numels]
+        partials = list(emitter.partial_reduces(str))
         calls.append(
             {
                 "buffers": list(zip(call_args, roles, arg_types)),
                 "numels": numels,
+                "dynamic": bool(k.args.sizevars) or any(n.free_symbols for n in numels),
+                "bounded": bool(k.real.inductor.tile_bounds),
+                "reduces": [r for _, r, _ in partials],
                 "removed": k.removed_buffers,
                 "read_back": precision.read_back(emitter.p),
                 "workspaces": k.args.workspace_args,
                 "finalizes": [
-                    (q.buf, q.rtype, q.dtype, q.ws.dtype, v)
-                    for q, _, v in emitter.partial_reduces(str)
+                    (q.buf, q.rtype, q.dtype, q.ws.dtype, v) for q, _, v in partials
                 ],
             }
         )
@@ -6888,9 +6904,11 @@ def _other_text(
         if arg in own["buffers"]:
             buffers.append(str(own["buffers"].index(arg)))
         elif scratch and names[1].count(name) == 1:
-            alloc = graph.wrapper_code.make_buffer_allocation(
-                graph.name_to_buffer[name]
-            )
+            buf = graph.name_to_buffer[name]
+            if any(sympy.sympify(n).free_symbols for n in buf.get_size()):
+                # the launch allocates it outside the call, where no size is
+                return None, "one text: a buffer of a dynamic size one form stores"
+            alloc = graph.wrapper_code.make_buffer_allocation(buf)
             buffers.append("lambda: " + alloc.split(" = ", 1)[1])
         else:
             return None, "one text: the forms' arguments differ"
@@ -6912,8 +6930,21 @@ def _other_text(
     if a != b:
         buf, member = next(e for e in a + b if e not in a or e not in b)
         return None, f"one text: {buf} reaches {member} rounded in one form only"
+    # under dynamic sizes a numel is the call's: each of the second text's is
+    # one the first's call passes, taken by position. A text of bounded tiles
+    # (InductorPlan.tile_bounds) is never the first: the launch tests each
+    # call against the bounds its metadata carries
+    at = {n: len(own["buffers"]) + i for i, n in enumerate(own["numels"])}
+    if own["bounded"]:
+        raise AssertionError("schedule_tree: a first text of bounded tiles")
+    if any(n.free_symbols and n not in at for n in alt["numels"]):
+        return None, "one text: the forms' dynamic sizes differ"
+    if (own["dynamic"] or alt["dynamic"]) and own["reduces"] != alt["reduces"]:
+        # each text's reduces are the choice's, defined outside the call
+        return None, "one text: the forms' reduces differ under dynamic sizes"
+    numels = [f"({at[n]},)" if n.free_symbols else n for n in alt["numels"]]
     if alt["buffers"] != own["buffers"] or alt["numels"] != own["numels"]:
-        tuples = ("".join(f"{x}, " for x in xs) for xs in (buffers, alt["numels"]))
+        tuples = ("".join(f"{x}, " for x in xs) for xs in (buffers, numels))
         other.takes = "(({}), ({}))".format(*tuples)
     return other, ""
 
