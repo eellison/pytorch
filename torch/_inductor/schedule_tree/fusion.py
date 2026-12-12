@@ -2489,7 +2489,8 @@ def select(
         chunks = (config.triton.mix_order_reduction_split_size,)
     # the gate's forced mode; under the arbiter (prune=False) the model only
     # orders the candidates, the measurement decides
-    bypass = not prune or os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    bypass = not prune or forced
     # the sides under each shadow's term, their configs re-chosen there
     with cost.shadow_chain():
         base_chain = _repriced(scheduler, base, base_sources)
@@ -2534,7 +2535,8 @@ def select(
             # when the pair is its mix-order pass's and the saving carries its
             # partials, else the first (chunks ascending) whose partials the
             # saving carries, the first of all when none does or the decision
-            # is bypassed (a forced text stays)
+            # is forced (a forced text stays). The arbiter measures the chunk
+            # the price ships
             priced = []
             for o, c in options:
                 if own_rungs and c.chunk not in rungs:
@@ -2547,7 +2549,7 @@ def select(
                     continue
                 o = o.node_form() if form[0] == "mo2" else o
                 t = (o, cost.fusion_decision(base, o, dev), form)
-                if bypass:
+                if forced:
                     return t
                 priced.append(t)
             if not priced:

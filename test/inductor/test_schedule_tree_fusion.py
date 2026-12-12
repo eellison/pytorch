@@ -17544,6 +17544,63 @@ class TestScheduleTreeFusion(TestCase):
         if not mix_order:
             self.assertEqual(on_graphs, 0)
 
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    @inductor_config.patch({"triton.mix_order_reduction": False})
+    def test_arbiter_times_a_chunked_candidate_at_the_shipped_chunk(self):
+        # a chunked take with no mix-order side: the price ships a chunk past
+        # the first of the ladder, and the record pass times that chunk (its
+        # select() used to return the first rung under the arbiter)
+        rows = 262144
+        s = torch.randn((), device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(256, device=GPU_TYPE)
+        x = torch.randn(rows, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        mean = torch.randn(rows, 1, device=GPU_TYPE)
+        rstd = torch.rand(rows, 1, device=GPU_TYPE) + 0.5
+        args = (s, w, x, mean, rstd)
+
+        def f(s, w, x, mean, rstd):
+            dy = s.float().expand(rows, 256)
+            g = dy * w
+            xhat = (x.float() - mean) * rstd
+            inner = (g * xhat).sum(-1, keepdim=True)
+            dx = rstd / 256 * (256 * g - g.sum(-1, keepdim=True) - xhat * inner)
+            return dx.to(torch.bfloat16), (dy * xhat).sum(0)
+
+        def takes():
+            torch._dynamo.reset()
+            start = len(fusion.shadow_log)
+            torch.compile(f, fullgraph=True)(*args)
+            return [r for r in fusion.shadow_log[start:] if r.status == "tree_fused"]
+
+        shipped = takes()
+        self.assertEqual(len(shipped), 1, shipped)
+        nodes = sorted(shipped[0].nodes)
+        chunk = re.search(r"\(chunked (\d+)\)", shipped[0].estimate)
+        self.assertGreater(int(chunk.group(1)), fusion.CHUNKS[0])
+        timing = fusion.Timing(1.0, 0, instrument="graph_replay")
+        timer = mock.patch.object(fusion, "_time_sequence", return_value=timing)
+        with tempfile.TemporaryDirectory() as d, timer:
+            path = os.path.join(d, "arbiter.jsonl")
+            flags = {
+                "triton.schedule_tree_arbiter": True,
+                "triton.schedule_tree_arbiter_gate": "always",
+                "triton.schedule_tree_arbiter_mode": "record",
+                "triton.schedule_tree_arbiter_budget": 100,
+                "triton.schedule_tree_arbiter_log": path,
+            }
+            with inductor_config.patch(flags):
+                recorded = takes()
+            with open(path) as fh:
+                recs = [json.loads(ln) for ln in fh]
+        self.assertEqual([sorted(r.nodes) for r in recorded], [nodes])
+        decisions = [r for r in recs if r["kind"] == "decision"]
+        mine = [r for r in decisions if sorted(r["region"]) == nodes]
+        self.assertEqual(len(mine), 1, recs)
+        names = [a["name"] for a in mine[0]["alternatives"]]
+        chunked = [name for name in names if "(chunked " in name]
+        self.assertTrue(chunked, names)
+        self.assertEqual([n for n in chunked if chunk.group(0) not in n], [])
+
     @parametrize("precheck", [True, False])
     @parametrize("dynamic", [True, False])
     @parametrize("body", [True, False])
