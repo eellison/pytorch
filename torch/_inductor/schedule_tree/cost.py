@@ -14,7 +14,8 @@ not priced: their configs are the autotuner's):
 `saved` is the bytes the sides move that the candidate does not (shared
 reads, intermediates no longer materialized, with the L2 credit on a re-read
 the sides' working set keeps resident) plus the launches removed; `added`
-is the partials written and read back and the finalizes' launches. The
+is the partials written and read back and the finalizes' launches, beyond
+those the sides hold already (`held_bytes`). The
 guards read the candidate alone: amplification (no access amplified by a
 launch's worth of sectors), occupancy (a wave of programs within the
 margin), latency (its dependent round trips within the margin of its
@@ -675,6 +676,26 @@ def measurement_required(d: Decision) -> list[str]:
     return names if names and all(n in MEASURED_GUARDS for n in names) else []
 
 
+def held_bytes(k: KernelCost, dev: Device) -> tuple[float, float]:
+    """What a kernel's grid-reduced members cost beyond its own bytes: the
+    partials written and read back, and with them the finalizes."""
+    # the partials: the programs write them at the stream's rate; the eager
+    # finalize reads them back at its own measured rate, the node form's
+    # second stages at the stream's, each a kernel over its own partial (one
+    # shape, the members' dtypes) and not under a kernel's floor
+    read_back = float(k.partial_bytes)
+    if k.finalizes:
+        read_back = dev.bytes_of(k.partial_bytes / dev.k.finalize_bandwidth)
+    elif n := k.finalize_launches:
+        shares = k.member_shares if len(k.member_shares) == n else (1 / n,) * n
+        read_back = sum(max(k.partial_bytes * s, floor_bytes(dev)) for s in shares)
+    partials = k.partial_bytes + read_back
+    held = partials + k.finalize_out_bytes
+    held += dev.bytes_of(k.finalizes * dev.k.finalize_seconds)
+    held += k.finalize_launches * launch_bytes(dev)
+    return partials, held
+
+
 def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> Decision:
     """The candidate against the kernels it replaces (the sides as Inductor
     emits them and the split finalizes it absorbs)."""
@@ -690,22 +711,15 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
     reread, dram_phases = reread_cost(cand, dev)
     where = "on chip" if dram_phases == 1 else "from DRAM"
     saved = bytes_base - nbytes + launches * launch_bytes(dev)
-    # the partials: the programs write them at the stream's rate; the eager
-    # finalize reads them back at its own measured rate, the node form's
-    # second stages at the stream's, each a kernel over its own partial (one
-    # shape, the members' dtypes) and not under a kernel's floor
-    read_back = float(cand.partial_bytes)
-    if cand.finalizes:
-        read_back = dev.bytes_of(cand.partial_bytes / dev.k.finalize_bandwidth)
-    elif n := cand.finalize_launches:
-        shares = cand.member_shares if len(cand.member_shares) == n else (1 / n,) * n
-        read_back = sum(max(cand.partial_bytes * s, floor_bytes(dev)) for s in shares)
-    partials = cand.partial_bytes + read_back
-    added = partials + cand.finalize_out_bytes
-    added += dev.bytes_of(cand.finalizes * dev.k.finalize_seconds)
+    partials, added = held_bytes(cand, dev)
+    # a side that holds partials (a kernel taken earlier, Inductor's
+    # mix-order pair) pays for them as it is: the step is charged what the
+    # candidate adds over its sides, so one final kernel is charged the same
+    # whichever join order reaches it
+    paid = sum(held_bytes(k, dev)[1] for k in base)
+    added -= paid
     # the issue beyond the sides is per lane, masked lanes included
     added += dev.bytes_of(cand.issue) / max(cand.fill, 1e-6)
-    added += cand.finalize_launches * launch_bytes(dev)
     lines = [
         f"{cand.name}: {nbytes / 2**20:.1f} MB ({len(cand.loads)} loads,"
         f" {len(cand.stores)} stores"
@@ -716,6 +730,7 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
             if cand.chunk
             else ""
         )
+        + (f", {paid / 2**20:.1f} MB held by the sides" if paid else "")
         + f", {launches:+d} launches"
         + (f" (x{w:.2f} waves)" if w > 1.005 else "")
         + (f", fill {cand.fill:.2f}" if cand.fill < 0.995 else "")
@@ -752,11 +767,12 @@ def fusion_decision(base: list[KernelCost], cand: KernelCost, dev: Device) -> De
         names == ["latency"] and not short and dev.k.device in LATENCY_OVERRIDE
     )
     # the predicted time ratio (predicted_ratio's definition): each side at its
-    # bytes or its round trips plus the launches the candidate saves; the
-    # candidate at its bytes or round trips plus what it adds
+    # bytes or its round trips and what it holds, plus the launches the
+    # candidate saves; the candidate at its bytes or round trips plus all it
+    # holds and its issue
     launches = len(base) - 1 - sum(k.epilogue for k in base)
-    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes(dev)
-    mine = max(decision.bytes, latency_bytes(cand, dev)) + decision.added
+    sides = sum(time_bytes(k, dev) for k in base) + launches * launch_bytes(dev) + paid
+    mine = max(decision.bytes, latency_bytes(cand, dev)) + decision.added + paid
     decision.ratio = mine / max(sides, 1.0)
     return decision
 
@@ -2215,6 +2231,7 @@ __all__ = [
     "KernelFacts",
     "base_bytes",
     "fusion_decision",
+    "held_bytes",
     "device_constants",
     "guards",
     "in_flight_bytes",

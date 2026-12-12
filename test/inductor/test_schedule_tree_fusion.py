@@ -12276,6 +12276,37 @@ class TestScheduleTreeFusion(TestCase):
             self.assertAlmostEqual(d.added, 9 * mb + floor + 6 * mb + launches, delta=1)
         self.assertLess(added[0], added[1])
 
+    def test_join_step_is_charged_what_it_adds_over_its_sides(self):
+        # a second column sum joining a kernel that holds the first: the
+        # side pays for its partial and finalize as it is, so the step is
+        # charged the new ones only, and the steps to one final kernel add
+        # up to that kernel's own charge
+        mb = 2**20
+        dev = cost.Device(132, 60 * mb, k=cost.H100)
+        io = ({"x": (64 * mb, 1.0)}, {"y": (64 * mb, 1.0)})
+        body = cost.KernelCost("body", *io, 1024)
+        col = cost.KernelCost("col", io[0], {}, 1024)
+        eager = {"finalizes": 1, "finalize_out_bytes": 4096}
+        node = {"finalize_launches": 1}
+        for form in (eager, node):
+            twice = {k: 2 * v for k, v in form.items()}
+            one = dataclasses.replace(body, partial_elems=mb, **form)
+            two = dataclasses.replace(body, partial_elems=2 * mb, **twice)
+            first = cost.fusion_decision([body, col], one, dev)
+            second = cost.fusion_decision([one, col], two, dev)
+            whole = cost.fusion_decision([body, col, col], two, dev)
+            held = cost.held_bytes(one, dev)[1]
+            self.assertEqual(first.added, held)
+            self.assertGreater(first.added, 8 * mb)
+            self.assertAlmostEqual(second.added, first.added, delta=1)
+            self.assertAlmostEqual(first.added + second.added, whole.added, delta=1)
+            apart = cost.time_bytes(one, dev) + cost.time_bytes(col, dev) + held
+            fused = second.bytes + second.added + held
+            ratio = fused / (apart + cost.launch_bytes(dev))
+            self.assertAlmostEqual(second.ratio, ratio, places=6)
+            self.assertIn("held by the sides", second.text)
+            self.assertNotIn("held by the sides", first.text)
+
     def test_node_finalize_floor_is_each_kernels(self):
         # the same two partials from a region: fp32 and int64 over
         # [1024, 768], finalized by one kernel each. kernel_costs records
@@ -17385,9 +17416,10 @@ class TestScheduleTreeFusion(TestCase):
 
     @parametrize("precheck", [True, False])
     @parametrize("dynamic", [True, False])
-    def test_inductor_chunk_read_of_two_output_sizes(self, dynamic, precheck):
-        # y is an output read by a row amax and by column sums of 80 and of
-        # 196 outputs. Inductor's pass pairs the amax with the 80-wide sum;
+    @parametrize("body", [True, False])
+    def test_inductor_chunk_read_of_two_output_sizes(self, body, dynamic, precheck):
+        # y is read by a row amax and by column sums of 80 and of 196
+        # outputs. Inductor's pass pairs the amax with the 80-wide sum;
         # the read of that pass's chunk joins the 196-wide sum to each side of
         # that node in turn, and two split reductions of different output
         # sizes are a node Inductor's mix-order check cannot be asked about
@@ -17395,10 +17427,13 @@ class TestScheduleTreeFusion(TestCase):
         # for it. It is met at the first compile under dynamic rows, and in the
         # static spelling at the recompile that makes the row count symbolic.
         # Controls: planner off at every size, and the precheck off, which
-        # raises
+        # raises. With a body kernel making y, the body joins Inductor's pair
+        # first: the node the 196-wide sum then meets is the tree's, the read
+        # is never asked about two sizes, and only the values are checked
         def fn(x, w):
-            y = x * w + 3.0
-            return y, y.amax(2), y.sum((0, 1)), y.sum((0, 2))
+            y = x * w + 3.0 if body else x
+            outs = (y.amax(2), y.sum((0, 1)), y.sum((0, 2)))
+            return (y, *outs) if body else outs
 
         def inputs(n):
             shape = (n, 196, 80)
@@ -17426,12 +17461,13 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(fusion, "_split_sizes_agree", agree):
             run(False)
             self.assertEqual(differ, [])
-            if precheck:
+            if precheck or body:
                 run(True)
             else:
                 with self.assertRaisesRegex(RuntimeError, r"80 v\.s\. 196"):
                     run(True)
-        self.assertTrue(any(differ), differ)
+        self.assertTrue(differ)
+        self.assertEqual(any(differ), not body, differ)
 
     _DIMS = (1, 2, (0, 1), (0, 2))
 
