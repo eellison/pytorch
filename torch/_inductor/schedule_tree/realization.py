@@ -1427,6 +1427,27 @@ def _atom_loop_steps(
     return steps
 
 
+def _role_order(
+    levels: list[str], placed: list[tuple[Member, list[str]]], lo_atoms: Any
+) -> list[str]:
+    """The order the reduce levels take the register budget in: `levels`
+    (the lane first, then outer to inner), with the levels some member
+    iterates under a level it reduces in the program moved to the front.
+    Such a level must be a tile for that member (its carry cannot span a
+    loop), so it is decided before the levels that may loop."""
+    carried = OrderedSet(
+        [
+            b
+            for m, path in placed
+            for i, a in enumerate(path)
+            if a in m.reduced and a not in lo_atoms
+            for b in path[i + 1 :]
+            if b in m.parallel and b not in lo_atoms
+        ]
+    )
+    return sorted(levels, key=lambda a: a not in carried)
+
+
 def _level_roles(
     levels: list[str],
     nests: list[tuple[list[str], int, int]],
@@ -1434,15 +1455,15 @@ def _level_roles(
     grid_floor: int,
     sizes: dict[str, sympy.Expr],
 ) -> dict[str, str]:
-    """Tile or seq per reduce level, decided in `levels` order (the lane
-    first, then outer to inner) from the final roles of the levels outside
-    it: a level is a tile iff, in every nest (path, nest live, chunk) holding
-    it, the program's state (the chunk, the tiles outside it on that path,
-    its own extent, times the nest's live values: program_tile, the one
-    arithmetic every budget reads) fits the register budget. The order the
-    nests are visited in does not enter, and a sibling path's tile does not
-    multiply in: it is a separate tensor in the emitted kernel (every value
-    keeps the shape of the dims it spans)."""
+    """Tile or seq per reduce level, decided in `levels` order (_role_order)
+    from the final roles of the levels decided before it: a level is a tile
+    iff, in every nest (path, nest live, chunk) holding it, the program's
+    state (the chunk, the tiles already decided on that path, its own
+    extent, times the nest's live values: program_tile, the one arithmetic
+    every budget reads) fits the register budget. The order the nests are
+    visited in does not enter, and a sibling path's tile does not multiply
+    in: it is a separate tensor in the emitted kernel (every value keeps the
+    shape of the dims it spans)."""
     roles: dict[str, str] = {}
     for a in levels:
         extent = sizes[a]
@@ -1450,14 +1471,10 @@ def _level_roles(
         for path, nest_live, chunk in nests:
             if not tile or a not in path:
                 continue
-            inner = [b for b in path if b in levels and b != lane_atom]
-            outside = ([lane_atom] if lane_atom in path and a != lane_atom else []) + (
-                inner[: inner.index(a)] if a in inner else []
-            )
             own = {
                 b: next_power_of_2(int(sizes[b]))
-                for b in outside
-                if roles.get(b) == "tile"
+                for b in path
+                if b != a and roles.get(b) == "tile"
             }
             tile = persistent_fits(
                 program_tile(
@@ -1656,7 +1673,8 @@ def _realize_generalized_levels(
     for a in private:
         if next_power_of_2(int(kernel.sizes[a])) > TRITON_MAX_BLOCK["R0_"]:
             return None, "partition: a wide side tile exceeds TRITON_MAX_BLOCK"
-    roles_atom = _level_roles(levels, nests, lane_atom, grid_floor, kernel.sizes)
+    order = _role_order(levels, placed, lo_atoms)
+    roles_atom = _level_roles(order, nests, lane_atom, grid_floor, kernel.sizes)
     roles_atom.update(dict.fromkeys(private, "tile"))
     own_tiles = all(r == "tile" for r in roles_atom.values())
     forced = _forced_form(snodes, own_tiles, kernel.flip_form) if levels else None
