@@ -1343,13 +1343,10 @@ def _stock_pair_ineligible(
 ) -> str | None:
     """Why the post-pass cannot take Inductor's mix-order node as a pair
     member: the cases its own emission (policy.codegen_mix_order) leaves to
-    Inductor, a column side with a pointwise epilogue (it reads the column
-    sums the wrapper finalizes), and the arbiter (no launch of the node to
-    time against)."""
+    Inductor, and a column side with a pointwise epilogue (it reads the
+    column sums the wrapper finalizes)."""
     if config.triton.use_tensor_descriptor:
         return "mix-order node: tensor descriptors"
-    if config.triton.schedule_tree_arbiter:
-        return "mix-order node: no launch to time under the arbiter"
     if any(not s.is_reduction() for s in node.node2.get_nodes()):
         return "mix-order node: the column side has an epilogue"
     return _ineligible(scheduler, node.node1) or _ineligible(scheduler, node.node2)
@@ -4760,10 +4757,24 @@ class Sides:
 
     def launches(self) -> list[Launch]:
         if self._launches is None:
+            sch = self.scheduler
+            stock: dict[int, list[Launch]] = {}
+            gone: list[SchedulerNode] = []
+            for n in self.nodes:
+                if isinstance(n, FusedMixOrderReductions):
+                    launch, absorbed = _stock_pair_launch(sch, n)
+                    stock[id(n)] = [launch]
+                    gone += absorbed
+            nodes = self.nodes
+            if gone:  # the absorbed finalizes leave their containers
+                rest = [n if id(n) in stock else _without(sch, n, gone) for n in nodes]
+                nodes = [n for n in rest if n is not None]
             # nodes stay aligned with their launches (_freeze_sides)
-            self.nodes = _shipped_order(self.scheduler, self.nodes)
+            self.nodes = _shipped_order(sch, nodes)
             self._launches = [
-                l for n in self.nodes for l in _incumbent_launches(self.scheduler, n)
+                l
+                for n in self.nodes
+                for l in stock.get(id(n)) or _incumbent_launches(sch, n)
             ]
         return self._launches
 
@@ -4811,6 +4822,43 @@ def _residual_launches(
     at = next(i for i, n in enumerate(order) if n is tree)
     launches = [_inductor_launch(scheduler, n) for n in order if n is not tree]
     return launches[:at], launches[at:]
+
+
+def _stock_pair_launch(
+    scheduler: Scheduler, node: FusedMixOrderReductions
+) -> tuple[Launch, list[SchedulerNode]]:
+    """Inductor's mix-order node as the planner ships it (policy._plan_pair):
+    the pair's chunked plan with the column side's split finalizes absorbed,
+    each the wrapper's finalize of its partial (an after-statement bound to
+    the finalize's output), and those finalizes. Not comparable where the
+    pair stays Inductor's own emission."""
+    why = _stock_pair_ineligible(scheduler, node)
+    members = node.get_nodes()
+    names = OrderedSet(s.get_name() for s in members)
+    absorbed: list[SchedulerNode] = []
+    renames: dict[str, str] = {}
+    for c in node.node2.get_nodes():
+        if why is not None or not MixOrderReduction.is_split_reduction(c):
+            continue
+        f = split_finalize(c)
+        if f is None or f.get_name() in names:
+            why = f"{c.get_name()}: split partial without an absorbable finalize"
+        elif any(f.get_name() in s.ancestors for s in members):
+            why = f"{f.get_name()}: finalize ahead of a member"
+        else:
+            renames[c.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
+            absorbed.append(f)
+    device = node.get_device()
+    plan = None
+    if why is None and device is not None:
+        plan, why = _as_stock_pair(
+            scheduler, node, functools.partial(plan_or_decline, renames=renames)
+        )
+    if plan is None or device is None:
+        raise NotImplementedError(
+            f"arbiter: the mix-order node {node.get_name()} ships as Inductor emits it ({why})"
+        )
+    return _plan_launch(plan, device), absorbed
 
 
 def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
@@ -5337,6 +5385,8 @@ def _freeze_sides(sides: Sides, timing: Timing | None) -> None:
     if len(launches) != len(sides.nodes):
         return
     for i, node in enumerate(sides.nodes):
+        if isinstance(node, FusedMixOrderReductions):
+            continue  # the planner's emission of the pair tunes its own chunk
         frozen = frozen_of(timing, launches, i)
         if frozen is not None:
             table[frozenset(n.get_name() for n in node.get_nodes())] = frozen

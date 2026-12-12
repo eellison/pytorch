@@ -17349,13 +17349,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(opened)
         self.assertEqual(set(opened), {None})
 
-    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
-    def test_post_pass_opened_mix_order_node_keeps_inductor_chunk(self):
-        # layer_norm backward of a broadcast dy: g.sum(-1) is a row sum only
-        # the row side reads, left a kernel of its own beside the mix-order
-        # node. Inductor's pass would fuse the pair with that sum inside the
-        # row side, so the larger kernel keeps that pass's rows per program
-        rows = 262144
+    def _norm_backward_of_broadcast_dy(self, rows):
+        """layer_norm backward of a broadcast dy over rows x 256 and its
+        inputs: g.sum(-1) is a row sum only the row side reads, left a kernel
+        of its own beside Inductor's mix-order node."""
         s = torch.randn((), device=GPU_TYPE, dtype=torch.bfloat16)
         w = torch.randn(256, device=GPU_TYPE)
         x = torch.randn(rows, 256, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -17370,6 +17367,14 @@ class TestScheduleTreeFusion(TestCase):
             dx = rstd / 256 * (256 * g - g.sum(-1, keepdim=True) - xhat * inner)
             return dx.to(torch.bfloat16), (dy * xhat).sum(0)
 
+        return f, (s, w, x, mean, rstd)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    def test_post_pass_opened_mix_order_node_keeps_inductor_chunk(self):
+        # Inductor's pass would fuse the pair with the row sum inside the
+        # row side, so the larger kernel keeps that pass's rows per program
+        rows = 262144
+        f, args = self._norm_backward_of_broadcast_dy(rows)
         real, chunks = fusion.stock_mix_order_chunk, []
 
         def spy(a, b):
@@ -17377,9 +17382,9 @@ class TestScheduleTreeFusion(TestCase):
             return chunks[-1][2]
 
         with mock.patch.object(fusion, "stock_mix_order_chunk", spy):
-            arms = self._mix_order_node_arms(f, lambda fn: fn(s, w, x, mean, rstd))
+            arms = self._mix_order_node_arms(f, lambda fn: fn(*args))
         new, old = arms[True], arms[False]
-        chunk = fusion.split_chunk(rows, x.device)
+        chunk = fusion.split_chunk(rows, args[2].device)
         self.assertGreater(chunk, fusion.CHUNKS[0])
         opened = [c for *sides, c in chunks if "FusedMixOrderReductions" in sides]
         self.assertEqual(set(opened), {chunk})
@@ -17390,6 +17395,77 @@ class TestScheduleTreeFusion(TestCase):
         row_sum = f"empty_strided_cuda(({rows}, 1)"
         self.assertIn(row_sum, old.code)
         self.assertNotIn(row_sum, new.code)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    @parametrize("launched", [True, False])
+    def test_arbiter_times_a_mix_order_side_as_the_planner_ships_it(self, launched):
+        # the take above under the arbiter in record mode. Its sides are
+        # Inductor's mix-order node and the row sum. The planner ships that
+        # node as one kernel whose wrapper finalizes the column partials
+        # (policy._plan_pair), so the sides' sequence is that launch, the
+        # finalize its after-statement, and the row sum: Inductor's
+        # split-finalize kernel is not launched beside it, the capture runs,
+        # and the take has a decision record with both alternatives timed.
+        # Control: the node's launch refused, where the pair is declined
+        f, args = self._norm_backward_of_broadcast_dy(262144)
+        ref = f(*args)
+        seen: list[list[fusion.Launch]] = []
+        real: list[fusion.Timing] = []
+        measure = fusion._time_sequence
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            seen.append(list(launches))
+            if len(seen) == 1:
+                real.append(measure(scheduler, launches, device, None, inputs))
+            return fusion.Timing(1.0, 0, instrument="graph_replay")
+
+        torch._dynamo.reset()
+        start = len(fusion.shadow_log)
+        with contextlib.ExitStack() as stack:
+            d = stack.enter_context(tempfile.TemporaryDirectory())
+            path = os.path.join(d, "arbiter.jsonl")
+            flags = {
+                "triton.schedule_tree_arbiter": True,
+                "triton.schedule_tree_arbiter_gate": "always",
+                "triton.schedule_tree_arbiter_mode": "record",
+                "triton.schedule_tree_arbiter_budget": 100,
+                "triton.schedule_tree_arbiter_log": path,
+            }
+            stack.enter_context(inductor_config.patch(flags))
+            stack.enter_context(mock.patch.object(fusion, "_time_sequence", timer))
+            if not launched:
+                err = NotImplementedError("arbiter: forced")
+                seam = mock.patch.object(fusion, "_stock_pair_launch", side_effect=err)
+                stack.enter_context(seam)
+            out = torch.compile(f, fullgraph=True)(*args)
+            with open(path) as fh:
+                recs = [json.loads(ln) for ln in fh]
+        for o, r in zip(out, ref):
+            tol = 2e-2 * float(r.abs().max())
+            self.assertEqual(o.float(), r.float(), rtol=2e-2, atol=tol)
+        fused = [r for r in fusion.shadow_log[start:] if r.status == "tree_fused"]
+        decisions = [r for r in recs if r["kind"] == "decision"]
+        declined = [r["why"] for r in recs if r.get("disposition") == "declined"]
+        if not launched:
+            self.assertEqual((fused, decisions, real), ([], [], []))
+            self.assertIn("arbiter: forced", declined)
+            return
+        self.assertEqual(len(fused), 1, fused)
+        self.assertEqual(len(fused[0].nodes), 4)
+        mine = [r for r in decisions if set(r["region"]) == set(fused[0].nodes)]
+        self.assertEqual(len(mine), 1, decisions)
+        self.assertEqual(mine[0]["default"], "inductor")
+        alts = [(a["timed"], a["failed"]) for a in mine[0]["alternatives"]]
+        self.assertEqual(alts, [(True, ""), (True, "")])
+        # the sides are the arbiter's default, timed first
+        after = [stmt for l in seen[0] for stmt in l.after]
+        self.assertEqual((len(seen[0]), len(after)), (2, 1))
+        pat = r"^_fin\d+ = \{\w+\}\[[^\]]+\]\.view\(\d+, \d+\)\.sum\(dim=0\)\.view\(\[[\d, ]*\]\)$"
+        self.assertRegex(after[0], pat)
+        # the capture itself succeeded (a failed capture falls back to do_bench)
+        self.assertEqual(len(real), 1)
+        self.assertEqual((real[0].failed, real[0].instrument), ("", "graph_replay"))
+        self.assertTrue(math.isfinite(real[0].ms) and real[0].ms > 0, real[0])
 
     @parametrize("mix_order", [True, False])
     def test_inductor_chunk_read_installs_no_guard(self, mix_order):
