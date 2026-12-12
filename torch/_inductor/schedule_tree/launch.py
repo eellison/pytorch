@@ -194,7 +194,7 @@ class TreeAutotuner(th.CachingAutotuner):
         self.compiled_in = triton_cache_dir(self.triton_meta.get("device", 0))
         meta, name = self.inductor_meta, self.filename
         # FITS_KEY by position among a launch's arguments (the signature less
-        # the config's constants): `run` refuses a call past one
+        # the config's constants): `check_fits` refuses a call past one
         passed = [n for n in self.fn.arg_names if n not in self.configs[0].kwargs]
         fits = meta.get(FITS_KEY) or {}
         self.fits = tuple((passed.index(n), most) for n, most in fits.items())
@@ -414,13 +414,23 @@ class TreeAutotuner(th.CachingAutotuner):
         )
         return row
 
-    def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+    def check_fits(self, args: Sequence[Any]) -> None:
+        """Raises where a call's integers are past what the text's body fixed
+        (`fits`). Every launch of this tuner asks first: `run`, `bench` (the
+        autotuner's tuning launches through it) and TextChoice._check."""
         for at, most in self.fits:
             if args[at] > most:
                 raise AssertionError(
                     f"schedule_tree: {self.fn.__name__} launched past its tile: "
                     f"argument {at} is {args[at]}, over {most}"
                 )
+
+    def bench(self, launcher: Any, *args: Any, **kwargs: Any) -> float:
+        self.check_fits(args)
+        return super().bench(launcher, *args, **kwargs)
+
+    def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        self.check_fits(args)
         out = super().run(*args, stream=stream, **kwargs)
         if len(self.launchers) == 1 and not self.triton_interpret:
             self.origin = launch_origin(self, self.declared)
@@ -728,6 +738,7 @@ class TextChoice:
             reduced = [None] * len(reduces[id(text)])
             try:
                 own = clones if take is None else _taken(take, clones)
+                text.check_fits(own)
                 text.reset_to_zero_args(*own)
                 text.launchers[0](*own, stream=stream)
                 reduced = [f(*_workspaces(text, own)) for f in reduces[id(text)]]

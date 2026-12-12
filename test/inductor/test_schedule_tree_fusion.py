@@ -9049,7 +9049,7 @@ class TestScheduleTreeFusion(TestCase):
         # power of two over the hint): past the block it drops elements, so
         # it carries a fits test and the launch asks it on every call's
         # integers. One graph serves sizes on both sides of the block, bit
-        # equal to eager, with no guard; the tile never launches past 64
+        # equal to eager, with no guard; the tile launches up to 64 only
         gate, exact = (fusion, "_other_text"), dict(rtol=0, atol=0)
         sizes = (17, 64, 65, 100, 40)
         with self._tile_launches(pick) as (fn, x, ran):
@@ -9059,18 +9059,19 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([why for _, why in texts], [""])
         self.assertEqual(codes[0].count("'schedule_tree_fits': {'r0_numel': 64}"), 1)
         tiles = [n for tile, n, _ in ran if tile]
-        self.assertLessEqual(max(tiles, default=0), 64)
-        if pick is not None:
-            # the compile's call, the sizes, the planted-guard compile's call
-            self.assertEqual(tiles, [48, 17, 64, 40, 48] if pick else [])
-            looped = [n for tile, n, _ in ran if not tile]
-            self.assertEqual(looped, [65, 100] if pick else [48, *sizes, 48])
+        looped = [n for tile, n, _ in ran if not tile]
+        # the compile's call, the sizes, the planted-guard compile's call;
+        # with the pick free the first call's timing says which text
+        picked = bool(tiles) if pick is None else bool(pick)
+        self.assertEqual(tiles, [48, 17, 64, 40, 48] if picked else [])
+        self.assertEqual(looped, [65, 100] if picked else [48, *sizes, 48])
 
     def test_multi_text_dynamic_extent_forced_text(self):
         # a harness pin (TextChoice.force) is asked the fits test like a
         # choice: within the block the tile launches, past it the first text.
-        # The tuner's own run refuses what reaches it past the block. Control,
-        # in the harness only: with neither test the tile runs at 65 channels
+        # The tuner's own launches (run, bench, the tuning that benches, the
+        # check mode's) refuse what reaches them past the block. Control, in
+        # the harness only: with neither test the tile runs at 65 channels
         # and drops the last (its loads and stores stay inside the buffers)
         from torch._inductor.schedule_tree import launch
 
@@ -9092,15 +9093,27 @@ class TestScheduleTreeFusion(TestCase):
             cfn = torch.compile(fn, fullgraph=True)
             self.assertEqual(*call(48), rtol=0, atol=0)
             (choice,) = made
-            tile = choice.force(1)
+            first, tile = choice.thunks[0](), choice.force(1)
             self.assertEqual(tile.fits, ((tile.fn.arg_names.index("r0_numel"), 64),))
-            for n in (17, 65, 64, 100):
-                self.assertEqual(*call(n), rtol=0, atol=0)
+            with mock.patch.object(first, "run", wraps=first.run) as looped:
+                for n in (17, 65, 64, 100):
+                    self.assertEqual(*call(n), rtol=0, atol=0)
+            at65 = looped.call_args_list[0].args
+            self.assertEqual(at65[0].shape[1], 65)
             launches = [(tile, n) for tile, n, _ in ran]
             want = [(False, 48), (True, 17), (False, 65), (True, 64), (False, 100)]
             self.assertEqual(launches, want)
+            past = "launched past its tile: argument 6 is 65, over 64"
+            own = at65 if choice.take is None else launch._taken(choice.take, at65)
+            with self.assertRaisesRegex(AssertionError, past):
+                tile.bench(tile.launchers[0], *own)
+            with self.assertRaisesRegex(AssertionError, past):
+                tile.autotune_to_one_config(*own)
+            ids = (id(first), id(tile))
+            takes, none = dict(zip(ids, choice.takes)), dict.fromkeys(ids, ())
+            self.assertEqual(choice._check([first, tile], takes, none, at65), [first])
+            self.assertIn(past, choice.record[tile.kernel_hash]["dropped"])
             with mock.patch.object(launch, "_fits", lambda text, take, args: True):
-                past = "launched past its tile: argument 6 is 65, over 64"
                 with self.assertRaisesRegex(AssertionError, past):
                     call(65)
                 with mock.patch.object(tile, "fits", ()):
@@ -23690,6 +23703,11 @@ class _FakeText:
     def reset_to_zero_args(self, *args):
         pass
 
+    def check_fits(self, args):
+        from torch._inductor.schedule_tree import launch
+
+        launch.TreeAutotuner.check_fits(self, args)
+
     def get_device_interface(self):
         return types.SimpleNamespace(
             get_raw_stream=lambda device: 0, current_device=lambda: 0
@@ -23864,13 +23882,14 @@ class TestTextChoice(TestCase):
         self.assertEqual((a.runs, b.runs, choice.origin), (0, 0, None))
 
     def test_tuner_refuses_a_launch_past_its_fits_test(self):
-        # the text's own launch, under no choice: whatever calls it
+        # the text's own launches, under no choice: whatever calls them
         from torch._inductor.schedule_tree import launch
 
-        ns = types.SimpleNamespace
-        tuner = ns(fits=((2, 64),), fn=ns(__name__="triton_tile"))
+        tuner = _FakeText("tile", [(64, 0, 1.0)], fits=((2, 64),))
         with self.assertRaisesRegex(AssertionError, "launched past its tile.*is 65"):
             launch.TreeAutotuner.run(tuner, "x", "y", 65, stream=0)
+        with self.assertRaisesRegex(AssertionError, "launched past its tile.*is 65"):
+            launch.TreeAutotuner.bench(tuner, None, "x", "y", 65)
 
     def test_force_raises_for_a_text_that_was_not_built(self):
         from torch._inductor.schedule_tree import launch
