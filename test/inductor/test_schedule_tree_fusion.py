@@ -17700,6 +17700,80 @@ class TestScheduleTreeFusion(TestCase):
                 self.assertEqual(o, ref, rtol=0, atol=0)
 
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
+    @parametrize("spelled", [True, False])
+    def test_arbiter_times_a_side_that_absorbed_a_finalize(self, spelled):
+        # the shorter-outer-run take under the arbiter in record mode. Its
+        # row side is a tree node of an earlier round that absorbed a column
+        # sum's finalize: the wrapper writes that output after the kernel,
+        # which the sequence spells as the launch's after-statement
+        # (_plan_launch). The side is timed as it ships, the record pass
+        # forms the takes of the default arm and the last one has its record.
+        # Control: such a side refused, where the pair is declined
+        fn, args = self._norm_backward(512, False)
+        ref64 = fn(*(t.double() for t in args), dt=torch.float64)
+        ref = tuple(r.float() for r in ref64)
+        real: list[fusion.Timing] = []
+        measure, incumbent = fusion._time_sequence, fusion._incumbent_launches
+
+        def timer(scheduler, launches, device, bound=None, inputs=None):
+            if len(launches) > 1 and any(l.after for l in launches):
+                real.append(measure(scheduler, launches, device, None, inputs))
+            return fusion.Timing(1.0, 0, instrument="graph_replay")
+
+        def refuse(scheduler, node):
+            if fusion._absorbed(node):
+                raise NotImplementedError("arbiter: forced")
+            return incumbent(scheduler, node)
+
+        def takes(flags, *patches):
+            torch._dynamo.reset()
+            start = len(fusion.shadow_log)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(inductor_config.patch(flags))
+                for patch in patches:
+                    stack.enter_context(patch)
+                out = torch.compile(fn, fullgraph=True)(*args)
+            self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
+            log = fusion.shadow_log[start:]
+            return sorted(sorted(r.nodes) for r in log if r.status == "tree_fused")
+
+        shipped = takes({})
+        last = max(shipped, key=len)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arbiter.jsonl")
+            flags = {
+                "triton.schedule_tree_arbiter": True,
+                "triton.schedule_tree_arbiter_gate": "always",
+                "triton.schedule_tree_arbiter_mode": "record",
+                "triton.schedule_tree_arbiter_budget": 100,
+                "triton.schedule_tree_arbiter_log": path,
+            }
+            patches = [mock.patch.object(fusion, "_time_sequence", timer)]
+            if not spelled:
+                patches.append(mock.patch.object(fusion, "_incumbent_launches", refuse))
+            recorded = takes(flags, *patches)
+            with open(path) as fh:
+                recs = [json.loads(ln) for ln in fh]
+        decisions = [r for r in recs if r["kind"] == "decision"]
+        mine = [r for r in decisions if sorted(r["region"]) == last]
+        declined = [r["why"] for r in recs if r.get("disposition") == "declined"]
+        if not spelled:
+            self.assertNotIn(last, recorded)
+            self.assertEqual(mine, [])
+            self.assertTrue(any("arbiter: forced" in why for why in declined), declined)
+            return
+        self.assertEqual(recorded, shipped)
+        self.assertEqual(len(mine), 1, decisions)
+        alts = [(a["timed"], a["failed"]) for a in mine[0]["alternatives"]]
+        self.assertEqual(alts, [(True, ""), (True, "")])
+        self.assertFalse([why for why in declined if "cannot spell" in why])
+        # the captures themselves succeeded (a failed capture falls back to do_bench)
+        self.assertTrue(real)
+        kinds = {(t.failed, t.instrument) for t in real}
+        self.assertEqual(kinds, {("", "graph_replay")})
+        self.assertTrue(all(math.isfinite(t.ms) and t.ms > 0 for t in real), real)
+
+    @inductor_config.patch({"triton.schedule_tree_mode": "additive"})
     def test_post_pass_opens_mix_order_node_wrapper_form(self):
         # 32771 rows: no chunk divides them, so the kernel cannot be a node
         # with finalize kernels and ships in the wrapper form (the wrapper

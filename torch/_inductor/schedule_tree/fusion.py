@@ -4866,12 +4866,13 @@ def _stock_pair_launch(
 def _incumbent_launches(scheduler: Scheduler, node: BaseSchedulerNode) -> list[Launch]:
     """A side as it will execute: a node the tree already fused in an
     earlier round runs its own plan (ScheduleTreeFusedNode.plan), not
-    Inductor's codegen of its member nodes, its partials' finalize as the
-    launch's after-statements; a plan whose finalize the sequence cannot
-    spell is not comparable (declined, the incumbent stands); any other
-    node runs as Inductor emits it."""
+    Inductor's codegen of its member nodes, its partials' finalize (the
+    finalizes it absorbed among them) as the launch's after-statements; a
+    plan whose finalize the sequence cannot spell is not comparable
+    (declined, the incumbent stands); any other node runs as Inductor emits
+    it."""
     if isinstance(node, ScheduleTreeFusedNode):
-        if node.absorbed or node.plan.emitter is None:
+        if node.plan.emitter is None:
             raise NotImplementedError(
                 f"arbiter: the incumbent {node.get_name()} carries finalize work the sequence cannot spell"
             )
