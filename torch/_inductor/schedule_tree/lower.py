@@ -253,6 +253,7 @@ class _Recorder(DefaultHandler):
         # replay folds onto the main replay's n-th result (`folds`); a
         # reduction member's own store waits for the last replay (`deferred`)
         self.piece: tuple[sympy.Symbol, sympy.Expr] | None = None
+        self.home = region  # where each replay of the body starts
         self.calls = 0
         self.folds: list[Any] = []
         self.deferred: dict[str, tuple[sympy.Expr, Any, Any]] = {}
@@ -277,6 +278,16 @@ class _Recorder(DefaultHandler):
         return bool(self.leaf.member.partition) and not self.recomputing
 
     @property
+    def folds_sides(self) -> bool:
+        """The cut var is one the member reduces: a side piece is one more
+        element of the reduction, folded onto the main piece's result, and
+        the member's store waits for the last fold. A reduction cut on a var
+        it iterates (another member's reduce var of the same range) has a
+        reduction and a store of its own per piece instead."""
+        m = self.leaf.member
+        return self.partitioned and any(v in m.reduce_vars for v in m.partition)
+
+    @property
     def folding(self) -> bool:
         """Decided predicates are recorded as constants: under a partition's
         replays those the piece's range decides, elsewhere in a generalized
@@ -290,6 +301,9 @@ class _Recorder(DefaultHandler):
         c = sympy.sympify(c)
         self.piece, self.calls = (sym, c), 0
         self.leaf.subs[sym] = c
+        if not self.folds_sides:
+            # the main replay's reduction left the member after its loops
+            self.region = self.home
 
     def flush(self) -> None:
         """After the last replay: the reduction members' stores, of the
@@ -1036,7 +1050,7 @@ class _Recorder(DefaultHandler):
         if self.recomputing:
             self.lw.recompute_value = value
             return
-        if self.partitioned and reduction and not self.flushing:
+        if self.folds_sides and reduction and not self.flushing:
             # a partitioned reduction's result is final after the last replay
             self.deferred[name] = (index, value, mode)
             return
@@ -1137,11 +1151,17 @@ class _Recorder(DefaultHandler):
             (hi,), (part,) = his, slots
             digits = [ix.sym for _, _, ixs in ivars for ix in ixs if ix.dim is hi.dim]
             return lw.param(name, "out"), index.xreplace(dict.fromkeys(digits, part))
-        numel = sympy.Mul(*[r for _, r, ixs in ivars if not any(h in ixs for h in his)])
+        # a cut var's range is its main piece's; the slice holds every piece
+        cut = self.leaf.member.partition
+        whole = [(cut[v].cuts[-1] if v in cut else r, ixs) for v, r, ixs in ivars]
+        numel = sympy.Mul(*[r for r, ixs in whole if not any(h in ixs for h in his)])
         flat = sympy.S.Zero
         for i, slot in enumerate(slots):
             flat = flat + slot * sympy.Mul(*parts_each[i + 1 :])
         out = lw.renames.get(name, name)
+        if out in lw.prog.partials:
+            # a later piece's store of the same member
+            return lw.prog.partials[out].ws, index + numel * flat
         dtype = V.graph.get_dtype(out)
         ws_dtype = partial_dtype(dtype)
         ws = Param(
@@ -1167,7 +1187,7 @@ class _Recorder(DefaultHandler):
             # a wrapper finalize of its partials stays torch's own sum
             self.lw.rtype_of[out] = rtype
             return out
-        if self.partitioned and not self.nested:
+        if self.folds_sides and not self.nested:
             return self._partitioned_reduction(dtype, src_dtype, rtype, value)
         if not self.leaf.partial_over:
             self.lw.prog.n_reductions += 1

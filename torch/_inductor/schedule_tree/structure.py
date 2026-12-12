@@ -613,13 +613,12 @@ class Partition:
         return "[" + ", ".join(f"{lo}:{hi}" for lo, hi in self.pieces) + "]"
 
 
-def _cut_on_iterated_var(body: LoopBody, cut: dict[sympy.Symbol, Partition]) -> bool:
-    """A reduction cut on a var it iterates (another member's reduce var of
-    the same range, cut for that member). The side lowering takes a side
-    piece for one more element of the member's own reduction: it records the
-    side's reads after the reduction's loop, folds the side value onto the
-    main result unreduced and keeps one store."""
-    return bool(body.reduce_vars) and any(v not in body.reduce_vars for v in cut)
+def _cut_off_body(body: LoopBody, cut: dict[sympy.Symbol, Partition]) -> bool:
+    """A cut keyed by a var the member's body does not have. The proposer
+    (peel.candidates) reads the node's own body; a member read as a window
+    reduction (window.py) has the window's vars instead, and the cut var
+    would become one more var of the member that its body never takes."""
+    return any(v not in body.var_ranges for v in cut)
 
 
 @dataclasses.dataclass
@@ -1256,8 +1255,8 @@ class Member:
         # side lowering folds it onto the main result unreduced
         if len(body.reduce_vars) > 1 and any(v in body.reduce_vars for v in partition):
             partition, bad = {}, "partition: side piece spans reduction vars"
-        if _cut_on_iterated_var(body, partition):
-            partition, bad = {}, "partition: a reduction cut on a var it iterates"
+        if _cut_off_body(body, partition):
+            partition, bad = {}, "partition: a cut on a var the body does not have"
         var_ranges = dict(body.var_ranges)
         for v, spec in partition.items():
             var_ranges[v] = sympy.Integer(spec.extent)

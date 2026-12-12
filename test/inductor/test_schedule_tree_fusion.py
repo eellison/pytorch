@@ -5436,16 +5436,16 @@ class TestScheduleTreeFusion(TestCase):
             self.assertTrue(fused, cm.output)
 
     @parametrize("producer", ["dropped", "kept"])
-    def test_reduction_cut_on_a_var_it_iterates_is_refused(self, producer):
+    def test_fuse_cut_reduction_that_iterates_the_cut_dim(self, producer):
         # row sums and column sums of one [n, 256, 33] producer with the lane
-        # decided first (the order before the role order, forced): "fuse cut"
-        # cuts the 33 dim 32 + 1 for the row sum that reduces it, and the
-        # column sum iterates that dim. The side lowering has no spelling for
-        # that member, so the cut is refused and another form is taken. One
-        # compiled function at 2048 rows, then at 512 (a recompile, the rows
-        # symbolic); integer data, so fp32 is exact and equals the float64
-        # result. Control: without the refusal the kernel reads the tail
-        # column after the loop over rows has closed
+        # decided first (the order before the role order, forced): the pair
+        # is "fuse cut", the 33 dim cut 32 + 1 for the row sum that reduces
+        # it. The column sum iterates that dim, so each of its pieces is a
+        # reduction with a store of its own. One compiled function at 2048
+        # rows, then at 512 (a recompile, the rows symbolic); integer data, so
+        # fp32 is exact and equals the float64 result. Control: a side piece
+        # folded onto the main result, as for a member that reduces the cut
+        # dim, reads the tail column after the loop over rows has closed
         def fn(x, w):
             y = x * w + 3.0
             outs = (y.sum(1), y.sum(2))
@@ -5470,19 +5470,17 @@ class TestScheduleTreeFusion(TestCase):
                 taken.append(any(cut in l for l in cm.output))
             return taken
 
-        def unrefused(body, partition):
-            return False
-
+        folded = property(lambda rec: rec.partitioned)
         with mock.patch.object(realization, "_role_order", lane_first):
-            self.assertEqual(run(), [False, False])
-            with mock.patch.object(structure, "_cut_on_iterated_var", unrefused):
+            self.assertEqual(run(), [True, True])
+            with mock.patch.object(lower._Recorder, "folds_sides", folded):
                 with self.assertRaisesRegex(Exception, "r1_index is not defined"):
                     run()
 
-    def test_refused_cut_installs_no_guard(self):
-        # the refusal reads which vars a member reduces, never a size: with
-        # the rows symbolic and the lane decided first, the pair whose cut is
-        # refused serves every row count on the guards of the tree-off compile
+    def test_fuse_cut_on_an_iterated_var_installs_no_guard(self):
+        # the per-piece lowering reads the cut's static pieces, never a size:
+        # with the rows symbolic and the lane decided first, the "fuse cut"
+        # pair serves every row count on the guards of the tree-off compile
         x = torch.randn(2048, 256, 33, device=GPU_TYPE)
 
         def fn(x):
@@ -5491,9 +5489,37 @@ class TestScheduleTreeFusion(TestCase):
         def lane_first(levels, placed, lo):
             return levels
 
+        log, gate = "torch._inductor.schedule_tree", (structure, "_cut_off_body")
         with mock.patch.object(realization, "_role_order", lane_first):
-            _, calls = self._no_guards(fn, (x,), (structure, "_cut_on_iterated_var"))
+            with self.assertLogs(log, level="DEBUG") as cm:
+                self._no_guards(fn, (x,), gate)
+        self.assertTrue(any("schedule_tree: fuse cut taken" in l for l in cm.output))
+
+    @parametrize("width", [9, 33])
+    def test_cut_keyed_off_a_window_member_is_refused(self, width):
+        # sums over dim 1 and over dim 2 of one [n, 4, width] tensor: the sum
+        # over the 4 dim is unrolled and read as a window reduction, and the
+        # cut proposed for it (the width cut for the sum that reduces it) is
+        # keyed by the unrolled node's own var, which the window's body does
+        # not have. That cut is refused and another form is taken; integer
+        # data, exact against float64, no guard beyond the tree-off compile.
+        # Control: without the refusal the lowering hands the body one index
+        # too many
+        x = torch.randint(-4, 5, (2048, 4, width), device=GPU_TYPE).float()
+
+        def fn(x):
+            return x.sum(1), x.sum(2)
+
+        def unrefused(body, cut):
+            return False
+
+        tol = dict(rtol=0, atol=0)
+        _, calls = self._no_guards(fn, (x,), (structure, "_cut_off_body"), tol=tol)
         self.assertIn(True, calls)
+        torch._dynamo.reset()
+        with mock.patch.object(structure, "_cut_off_body", unrefused):
+            with self.assertRaisesRegex(Exception, "Index length mismatch"):
+                torch.compile(fn, fullgraph=True)(x)
 
     def test_role_order_installs_no_guard(self):
         # the role order reads which levels a member reduces and iterates,
