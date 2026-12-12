@@ -43,6 +43,11 @@ STAGED_KEY = "schedule_tree_staged"
 # inductor_meta: block name -> the largest block the kernel launches with
 # (realization.block_bound): its text masks no lane past the extent
 MAX_BLOCKS_KEY = "schedule_tree_max_blocks"
+# inductor_meta: numel argument -> the most it may be on a call the kernel's
+# text is right at (a tile over a dynamic extent, InductorPlan.tile_bounds)
+FITS_KEY = "schedule_tree_fits"
+
+TESTED_REDUCES = "schedule_tree: a text under a fits test beside per-text reduces"
 
 KINDS = {
     "pointwise": th.HeuristicType.POINTWISE,
@@ -188,6 +193,11 @@ class TreeAutotuner(th.CachingAutotuner):
         # temporary one, no longer the current one at the first launch
         self.compiled_in = triton_cache_dir(self.triton_meta.get("device", 0))
         meta, name = self.inductor_meta, self.filename
+        # FITS_KEY by position among a launch's arguments (the signature less
+        # the config's constants): `run` refuses a call past one
+        passed = [n for n in self.fn.arg_names if n not in self.configs[0].kwargs]
+        fits = meta.get(FITS_KEY) or {}
+        self.fits = tuple((passed.index(n), most) for n, most in fits.items())
         # the cells a cost guard refuses: the tail of the list as declared
         listed, tail = kwargs["configs"], meta.get(adjust.REFUSED_KEY, 0)
         self.refused: list[Any] = listed[len(listed) - tail :]
@@ -405,6 +415,12 @@ class TreeAutotuner(th.CachingAutotuner):
         return row
 
     def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        for at, most in self.fits:
+            if args[at] > most:
+                raise AssertionError(
+                    f"schedule_tree: {self.fn.__name__} launched past its tile: "
+                    f"argument {at} is {args[at]}, over {most}"
+                )
         out = super().run(*args, stream=stream, **kwargs)
         if len(self.launchers) == 1 and not self.triton_interpret:
             self.origin = launch_origin(self, self.declared)
@@ -416,8 +432,9 @@ class TreeAutotuner(th.CachingAutotuner):
                 )
             if inductor_config.triton.schedule_tree_inflight_read:
                 self.inflight_row = self._inflight_read()
-            # checked: later launches go straight to the autotuner's run
-            self.run = super().run  # type: ignore[method-assign]
+            if not self.fits:
+                # checked: later launches go straight to the autotuner's run
+                self.run = super().run  # type: ignore[method-assign]
         return out
 
 
@@ -475,6 +492,14 @@ class TextChoice:
     first call, in every process (no choice is stored: a warm autotune cache
     skips each text's tuning, not the comparison), so no later call compiles
     or tunes.
+    A text after the first may be right only where the call's sizes are
+    within what its body fixed (TreeAutotuner.fits, from its own metadata);
+    the first is right at every call. Each call tests its own integers,
+    whatever was chosen or forced: the choice is made on the first call every
+    text is right at, outside a CUDA graph capture, and a call the chosen text
+    is not right at launches the first, so one size always computes the same
+    way once the choice is made. Such a text has no reduces of its own
+    (`finalizes`): `finalize` could not follow the launched text per call.
     `finalizes`: where the texts reduce their partials by different
     expressions, per text one callable per finalized buffer, the call's
     workspaces to the buffer's value. A text is then timed as its launch and
@@ -520,12 +545,25 @@ class TextChoice:
 
     def run(self, *args: Any, stream: Any, **kwargs: Any) -> Any:
         if self.chosen is None:
+            first = self.thunks[0]()
+            others = [(t(), take) for t, take in zip(self.thunks[1:], self.takes[1:])]
+            tested = any(t.fits for t, _ in others)
+            if tested and self.finalizes:
+                raise AssertionError(TESTED_REDUCES)
+            # with a text not right at every call, the choice is owed until a
+            # call every text is right at, outside a CUDA graph capture
+            # (nothing is timed into a recording): the first text until then
+            fit = all(_fits(t, take, args) for t, take in others)
+            if tested and (not fit or torch.cuda.is_current_stream_capturing()):
+                return first.run(*args, stream=stream, **kwargs)
             with self.lock:
                 if self.chosen is None:
                     i = self._choose(args, kwargs)
                     if self.finalizes:
                         self.reduces = self.finalizes[i]
                     self.take, self.chosen = self.takes[i], self.thunks[i]()
+        if not _fits(self.chosen, self.take, args):
+            return self.thunks[0]().run(*args, stream=stream, **kwargs)
         if self.take is not None:
             args = _taken(self.take, args)
         return self.chosen.run(*args, stream=stream, **kwargs)
@@ -538,6 +576,8 @@ class TextChoice:
         text = self.thunks[i]()
         if isinstance(text, NotBuilt):
             raise text.error
+        if text.fits and self.finalizes:
+            raise AssertionError(TESTED_REDUCES)
         with self.lock:
             if self.finalizes:
                 self.reduces = self.finalizes[i]
@@ -724,6 +764,8 @@ class NotBuilt:
     """Stands in the wrapper module for a text other than a node's first
     whose kernel did not compile (alternate)."""
 
+    fits: tuple[tuple[int, int], ...] = ()
+
     def __init__(self, error: Exception):
         self.error = error
         self.why = f"{type(error).__name__}: {error}"[:300]
@@ -760,8 +802,8 @@ def alternate(define: Callable[[], Any]) -> Any:
 
 
 # TextChoice.takes: (buffers: an index into the call's arguments or an
-# allocation, numels)
-Takes = tuple[Sequence[int | Callable[[], Any]], Sequence[int]]
+# allocation, numels: a constant or, in a tuple, the index of the call's)
+Takes = tuple[Sequence[int | Callable[[], Any]], Sequence[int | tuple[int]]]
 
 
 def _workspaces(text: TreeAutotuner, args: Sequence[Any]) -> list[Any]:
@@ -771,7 +813,18 @@ def _workspaces(text: TreeAutotuner, args: Sequence[Any]) -> list[Any]:
 
 def _taken(take: Takes, args: Sequence[Any]) -> tuple[Any, ...]:
     buffers, numels = take
-    return (*(args[b] if isinstance(b, int) else b() for b in buffers), *numels)
+    sized = (args[n[0]] if isinstance(n, tuple) else n for n in numels)
+    return (*(args[b] if isinstance(b, int) else b() for b in buffers), *sized)
+
+
+def _fits(text: Any, take: Takes | None, args: Sequence[Any]) -> bool:
+    """Whether the call's sizes are within what `text`'s body fixed
+    (TreeAutotuner.fits): tested on every call, before `take` allocates."""
+    fits = text.fits
+    if fits and take is not None:
+        sized = (args[n[0]] if isinstance(n, tuple) else n for n in take[1])
+        args = (*take[0], *sized)
+    return all(args[at] <= most for at, most in fits)
 
 
 def _config_dict(config: Any) -> dict[str, int]:

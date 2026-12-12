@@ -23429,13 +23429,15 @@ class _FakeText:
     """What launch.TextChoice asks of a text's tuner: `cells` are (blocks,
     spills, ms) per config, an ms that is an exception is one bench raises;
     precompile raises `broken`; a launch fills the last argument with `fill`
-    or raises it."""
+    or raises it. `fits`: (position among its arguments, most) pairs the text
+    is right within (launch.TreeAutotuner.fits)."""
 
     triton_interpret = False
     _plugins = ()
 
-    def __init__(self, name, cells, broken=None, fill=0.0, descent=None):
+    def __init__(self, name, cells, broken=None, fill=0.0, descent=None, fits=()):
         self.kernel_hash, self.cells, self.broken, self.fill = name, cells, broken, fill
+        self.fits = fits
         # descent: the (block, spills, ms) cell coordinate descent finds
         self.inductor_meta = {"coordinate_descent_tuning": descent is not None}
         self.descent = descent
@@ -23556,6 +23558,83 @@ class TestTextChoice(TestCase):
         self.assertIs(choice.force(0), a)
         self.assertEqual((choice.run("x", "y", stream=0), a.args), ("a", ("x", "y")))
         self.assertEqual((a.tunes, b.tunes, len(a.launchers)), (0, 0, int(first_call)))
+
+    def test_text_past_its_fits_test_is_not_launched(self):
+        # a text right only up to a size: the choice is owed until a call it
+        # is right at, and every call past it launches the first text
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 64),))
+        choice = self._choice(a, b, takes=[((1, 0), ((2,), 7))])
+        capturing = mock.patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        )
+        with capturing:
+            self.assertEqual(choice.run("x", "y", 100, stream=0), "a")
+            self.assertEqual((choice.origin, b.args), (None, None))
+            sizes = (48, 100, 64, 65)
+            ran = [choice.run("x", "y", n, stream=0) for n in sizes]
+        self.assertEqual((ran, choice.origin), (["b", "a", "b", "a"], "tuner"))
+        self.assertEqual((a.args, b.args), (("x", "y", 65), ("y", "x", 64, 7)))
+
+    def test_force_does_not_launch_a_text_past_its_fits_test(self):
+        a = _FakeText("a", [(64, 0, 1.0)])
+        b = _FakeText("b", [(64, 0, 5.0)], fits=((1, 64),))
+        choice = self._choice(a, b)
+        choice.force(1)
+        ran = [choice.run("x", n, stream=0) for n in (100, 48, 65)]
+        self.assertEqual((ran, choice.origin), (["a", "b", "a"], "forced"))
+
+    @parametrize("fits", [(), ((1, 64),)])
+    def test_no_choice_under_capture_with_a_fits_test(self, fits):
+        # texts right at every size are compared at the first call as before;
+        # with a fits test the choice waits for a call outside a capture, and
+        # a capture's call past the test launches the first text
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [(64, 0, 1.0)], fits=fits)
+        choice = self._choice(a, b)
+        with mock.patch("torch.cuda.is_current_stream_capturing") as capturing:
+            capturing.return_value = True
+            got = choice.run("x", 48, stream=0)
+            first = ("a", None) if fits else ("b", "tuner")
+            self.assertEqual((got, choice.origin), first)
+            capturing.return_value = False
+            self.assertEqual(choice.run("x", 48, stream=0), "b")
+            capturing.return_value = True
+            ran = [choice.run("x", n, stream=0) for n in (48, 100)]
+        self.assertEqual(ran, ["b", "a"] if fits else ["b", "b"])
+
+    def test_fits_test_is_asked_before_a_take_allocates(self):
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 64),))
+        made = []
+        take = ((0, lambda: made.append("buf") or len(made)), ((1,),))
+        choice = self._choice(a, b, takes=[take])
+        with mock.patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            ran = [choice.run("x", n, stream=0) for n in (100, 48, 100, 48)]
+        # one buffer for the comparison, one per launch of the second text
+        self.assertEqual((ran, len(made)), (["a", "b", "a", "b"], 3))
+        self.assertEqual(b.args, ("x", 3, 48))
+
+    def test_text_under_a_fits_test_has_no_reduces_of_its_own(self):
+        # a call past the test launches the first text, whose reduces
+        # `finalize` would not follow: refused before any launch
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((1, 64),))
+        choice = self._choice(a, b, finalizes=[[lambda w: w], [lambda w: w]])
+        with self.assertRaisesRegex(AssertionError, "beside per-text reduces"):
+            choice.run("x", 48, stream=0)
+        with self.assertRaisesRegex(AssertionError, "beside per-text reduces"):
+            choice.force(1)
+        self.assertEqual((a.runs, b.runs, choice.origin), (0, 0, None))
+
+    def test_tuner_refuses_a_launch_past_its_fits_test(self):
+        # the text's own launch, under no choice: whatever calls it
+        from torch._inductor.schedule_tree import launch
+
+        ns = types.SimpleNamespace
+        tuner = ns(fits=((2, 64),), fn=ns(__name__="triton_tile"))
+        with self.assertRaisesRegex(AssertionError, "launched past its tile.*is 65"):
+            launch.TreeAutotuner.run(tuner, "x", "y", 65, stream=0)
 
     def test_force_raises_for_a_text_that_was_not_built(self):
         from torch._inductor.schedule_tree import launch
