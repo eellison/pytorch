@@ -5419,6 +5419,32 @@ class TestScheduleTreeFusion(TestCase):
             refused = any(refusal in l for l in cm.output)
             self.assertEqual((fused, refused), (not lane_first, lane_first), cm.output)
 
+    def test_role_order_closes_a_fuse_cut_compile_error(self):
+        # sums over dim 1 and over dim 2 of one [n, 256, 33] tensor: with the
+        # lane decided first the planner took "fuse cut", whose kernel reads
+        # r1_index outside its loop and does not compile. With carried levels
+        # first the pair is one plain fuse. Control: the lane-first order
+        # still reaches that kernel and raises (the fuse cut text is not fixed
+        # here; drop the control when it is)
+        def fn(x):
+            return x.sum(1), x.sum(2)
+
+        def lane_first(levels, placed, lo):
+            return levels
+
+        for rows in (2048, 512):
+            x = torch.randn(rows, 256, 33, device=GPU_TYPE)
+            torch._dynamo.reset()
+            with self.assertLogs("torch._inductor.schedule_tree", level="DEBUG") as cm:
+                out = torch.compile(fn, fullgraph=True)(x)
+            self.assertEqual(out, fn(x), atol=1e-3, rtol=1e-4)
+            fused = any("schedule_tree: fuse taken" in l for l in cm.output)
+            self.assertTrue(fused, cm.output)
+            torch._dynamo.reset()
+            patch = mock.patch.object(realization, "_role_order", lane_first)
+            with patch, self.assertRaisesRegex(Exception, "r1_index is not defined"):
+                torch.compile(fn, fullgraph=True)(x)
+
     def test_role_order_installs_no_guard(self):
         # the role order reads which levels a member reduces and iterates,
         # never a size: with the batch dim symbolic, the fused row and column
