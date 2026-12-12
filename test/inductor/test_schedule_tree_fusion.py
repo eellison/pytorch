@@ -7774,8 +7774,11 @@ class TestScheduleTreeFusion(TestCase):
         # the buffers on those lanes. Exact float32 integers, one compiled
         # graph at row counts the chunks do not divide and below one chunk,
         # the tree-off guard set. Control: with the proof answering False the
-        # load is back in the loop under the predicate
-        from torch._inductor.schedule_tree import lower
+        # load is back in the loop under the predicate. Every launch runs
+        # under the load check: the lifted load reads elements 0 to 79 of the
+        # 80 its buffer holds, at every row count and config, and no load of
+        # any text goes unchecked
+        from torch._inductor.schedule_tree import load_bounds, lower
 
         def fn(x, w, m):
             y = x * w - m
@@ -7798,13 +7801,78 @@ class TestScheduleTreeFusion(TestCase):
         def lifted(code):
             return {text(k) for k in code.split("@triton.jit")[1:] if "out_ptr1" in k}
 
-        codes, calls = self._no_guards(fn, (x, w, m), gate, sizes=sizes, tol=exact)
+        with load_bounds.checked_launches() as reads:
+            codes, calls = self._no_guards(fn, (x, w, m), gate, sizes=sizes, tol=exact)
         self.assertEqual(lifted(codes[0]), {(1, 2, 2)})
         self.assertEqual(set(calls), {True})
+        lifts = [r for r in reads if "tl.load(in_ptr2 + (x0), xmask, " in r.line]
+        self.assertEqual({(r.low, r.high, r.held) for r in lifts}, {(0, 79, 80)})
+        self.assertLessEqual({512, *sizes}, {r.ints[0] for r in lifts})
+        self.assertGreater(len({str(r.config) for r in lifts}), 1)
+        self.assertEqual([r.line for r in reads if not r.checked], [])
         with mock.patch.object(lower._Recorder, "inside", lambda *a: False):
             kw = dict(sizes=(511,), tol=exact)
             codes, _ = self._no_guards(fn, (x, w, m), (Member, "under_mask"), **kw)
         self.assertEqual(lifted(codes[0]), {(0, 3, 3)})
+
+    def test_load_check_fails_a_lift_wrongly_proved(self):
+        # y = x * w - pad(ma + mb, (0, 16)): ma and mb hold 64 of the 80
+        # columns, so the proof declines both and their loads stay in the loop
+        # under the pad's mask (elements 0 to 63). Control: with the proof
+        # forced True both loads are lifted under xmask alone and would read
+        # elements 64 to 79 of buffers that hold 64; the values come out exact
+        # either way (the pad's where drops those lanes), so only the load
+        # check sees it: it raises on the host before that kernel is launched
+        from torch._inductor.schedule_tree import load_bounds, lower
+
+        def fn(x, w, ma, mb):
+            y = x * w - F.pad(ma + mb, (0, 16))
+            return y, y.sum((0, 1))
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        ma, mb = (torch.randint(-4, 5, (64,), device=GPU_TYPE).float() for _ in "ab")
+        args, gate, exact = (
+            (x, w, ma, mb),
+            (lower._Recorder, "inside"),
+            dict(rtol=0, atol=0),
+        )
+        with load_bounds.checked_launches() as reads:
+            _, calls = self._no_guards(fn, args, gate, sizes=(511, 129, 7), tol=exact)
+        self.assertEqual(set(calls), {False})
+        pads = [r for r in reads if r.held == 64]
+        self.assertEqual({(r.checked, r.low, r.high) for r in pads}, {(True, 0, 63)})
+        self.assertEqual([r.line for r in reads if not r.checked], [])
+        wrong = r"BOUNDS: .* reads elements 0 to 79 of in_ptr2, which holds 64 "
+        with (
+            mock.patch.object(lower._Recorder, "inside", lambda *a: True),
+            load_bounds.checked_launches(),
+            self.assertRaisesRegex(Exception, wrong),
+        ):
+            self._no_guards(fn, args, gate, sizes=(511,), tol=exact)
+
+    def test_split_wrap_with_an_empty_input(self):
+        # y = x * w - pad(e, one row)[0] with e [4, 0, 80]: an input that
+        # holds nothing, rows of x and w symbolic. No text loads from e (the
+        # pad of an empty dim is its fill), values exact, one compiled graph,
+        # and under the load check no load of any text goes unchecked
+        from torch._inductor.schedule_tree import load_bounds, lower
+
+        def fn(x, w, e):
+            y = x * w - F.pad(e, (0, 0, 0, 1))[0]
+            return y, y.sum((0, 1))
+
+        shape = (512, 196, 80)
+        x, w = (torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw")
+        e = torch.empty(4, 0, 80, device=GPU_TYPE)
+        gate, kw = (
+            (lower._Recorder, "hoists"),
+            dict(sizes=(511, 129, 7), tol=dict(rtol=0, atol=0)),
+        )
+        with load_bounds.checked_launches() as reads:
+            self._no_guards(fn, (x, w, e), gate, **kw)
+        self.assertTrue(reads)
+        self.assertEqual([r.line for r in reads if not r.checked or not r.held], [])
 
     def test_forced_held(self):
         # a whole-tensor amax replicated into the cast it scales: the held move
@@ -18810,6 +18878,69 @@ class TestScheduleTreeLegality(TestCase):
                 self.assertFalse(inside([z + 1, 0], [1, 1], 0))
                 self.assertTrue(inside([z + 1, 80], [80, 1], c))
             self.assertEqual(sv.shape_env.guards, [])
+
+    def test_load_check_on_a_written_text(self):
+        # load_bounds alone, no GPU: a reduction text over [129, 80] with a
+        # per-column load of a second buffer. As shipped that load is in the
+        # loop under its predicate and in range; lifted above the loop under
+        # xmask alone it reads 16 past a buffer of 64 and any element of an
+        # empty one; an index made of loaded data is reported unchecked, not
+        # passed, and data in a Python condition raises; an address that wraps
+        # at the text's int32 is read wrapped, and unwrapped where the signature
+        # says int64; `//` truncates as the text's does; a program's offset
+        # spread over a block; the same reads when programs and trips are taken
+        # in small runs
+        from torch._inductor.schedule_tree import load_bounds
+
+        text = """
+def k(in_ptr0, in_ptr1, out_ptr0, ks0, xnumel, r0_numel, XBLOCK, R0_BLOCK):
+    xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:, None]
+    xmask = xindex < xnumel
+    r0_base = tl.arange(0, R0_BLOCK)[None, :]
+    LIFT
+    for r0_offset in tl.range(0, r0_numel, R0_BLOCK):
+        r0_index = r0_offset + r0_base
+        r0_mask = r0_index < r0_numel
+        tmp0 = tl.load(in_ptr0 + (xindex + 80*r0_index), r0_mask & xmask)
+        tmp1 = tl.load(in_ptr1 + (xindex), r0_mask & (xindex < ks0) & xmask)
+    tl.store(out_ptr0 + (xindex), tmp0 * tmp1, xmask)
+"""
+        meta, rows = {"grid_type": "Grid1D"}, 129
+
+        def reads(lift, held, cfg, ks0="i64"):
+            sig = {"ks0": ks0, "xnumel": "i32", "r0_numel": "i32"}
+            bufs = (torch.zeros(rows, 80), torch.zeros(held), torch.zeros(80))
+            args, k = (*bufs, held, 80, rows), text.replace("LIFT", lift)
+            got = load_bounds.check_text(k, args, sig, meta, cfg)
+            return [(r.ptr, r.checked, r.low, r.high, r.held, r.outside) for r in got]
+
+        lifted = "tmp9 = tl.load(in_ptr1 + (xindex), xmask)"
+        inner = "tl.load(in_ptr1 + (xindex % 8), xmask)"
+        gather = f"tmp9 = tl.load(in_ptr0 + ({inner}.to(tl.int64)), xmask)"
+        wraps = "tmp9 = tl.load(in_ptr1 + (xindex * (ks0 * 33554432)), xmask)"
+        shipped = [
+            ("in_ptr0", True, 0, 80 * rows - 1, 80 * rows, False),
+            ("in_ptr1", True, 0, 63, 64, False),
+        ]
+        trunc = "tmp9 = tl.load(in_ptr1 + ((xindex - 80) // 64 + 1), xmask)"
+        offset = "tl.full([1, 1], tl.program_id(0) * XBLOCK, tl.int32)"
+        spread = f"tmp9 = tl.load(in_ptr1 + ({offset}.broadcast_to(XBLOCK, 1)), xmask)"
+        branch = "tmp9 = 1 if tl.load(in_ptr1 + (xindex), xmask) else 0"
+        cfgs = ({"XBLOCK": 64, "R0_BLOCK": 64}, {"XBLOCK": 1, "R0_BLOCK": 2048})
+        for cfg, lanes in itertools.product(cfgs, (load_bounds.LANES, 256)):
+            with mock.patch.object(load_bounds, "LANES", lanes):
+                self.assertEqual(reads("pass", 64, cfg), shipped)
+                self.assertEqual(reads(lifted, 80, cfg)[0][2:], (0, 79, 80, False))
+                self.assertEqual(reads(lifted, 64, cfg)[0][2:], (0, 79, 64, True))
+                self.assertEqual(reads(lifted, 0, cfg)[0][2:], (0, 79, 0, True))
+                got = [r[:2] for r in reads(gather, 64, cfg)[:2]]
+                self.assertEqual(got, [("in_ptr1", True), ("in_ptr0", False)])
+                self.assertRaisesRegex(TypeError, "condition", reads, branch, 64, cfg)
+                self.assertEqual(reads(wraps, 64, cfg, "i32")[0][2:4], (-(2**31), 0))
+                self.assertEqual(reads(wraps, 64, cfg)[0][2:4], (0, 79 * 2**31))
+                self.assertEqual(reads(trunc, 64, cfg)[0][2:4], (0, 1))
+                top = 79 // cfg["XBLOCK"] * cfg["XBLOCK"]
+                self.assertEqual(reads(spread, 64, cfg)[0][2:4], (0, top))
 
     def test_cmp_relax_follows_the_sign_of_the_floordiv(self):
         # a = s - s//2 (= ceil(s/2)) and b = s - (s+1)//2 (= floor(s/2)): at
