@@ -53,7 +53,7 @@ from ..scheduler import (
 from ..utils import aggregate_origins, Placeholder, prefix_is_reduction, sympy_product
 from ..virtualized import V
 from . import cost, fallback, invariants, precision
-from .configs import lane_floor, persistent_programs
+from .configs import lane_floor, persistent_fits, persistent_programs
 from .loopir import (
     defs,
     Fold,
@@ -1989,7 +1989,7 @@ def propose(members: list[Member]) -> list[Candidate]:
     finalized after the kernel), in both constructions the IR has: the
     `chunked` fact and, when one var spans R, the split of that var. The
     chunk is a placeholder the fusion decision replaces."""
-    Kernel(members)  # unify, so atoms are comparable across members
+    kernel = Kernel(members)  # unify, so atoms are comparable across members
     out = [Candidate("fuse")]
     # one group per atom set: a free-order sum over R is the same under any
     # one-to-one walk of R, so each column member keeps its own order of it
@@ -2036,7 +2036,7 @@ def propose(members: list[Member]) -> list[Candidate]:
                         "grid_reduce", tuple(col_vars), rows, None, split, spanning
                     )
                 out.append(cand)
-    out += _lane_candidates(members)
+    out += _lane_candidates(members, kernel.sizes)
     # the x-kept form beside each chunkless grid_reduce candidate: the
     # reduced side's own kernel as Inductor emits it (its text, its X block
     # list) with the partials stored per lane
@@ -2049,7 +2049,34 @@ def propose(members: list[Member]) -> list[Candidate]:
     return out
 
 
-def _lane_candidates(members: list[Member]) -> list[Candidate]:
+def _outer_run_holds(
+    c: Member, members: list[Member], run: list[str], sizes: dict[str, Any]
+) -> bool:
+    """The two size-only checks of a shorter outer run (the grid keeps `run`,
+    c reduces its other atoms inside the program), both refusals the
+    realization would give later: the launch is not a collapse on the grid
+    the structure picks (realization.collapsed), and what c iterates under
+    its in-program reduce loops holds as a tile at the minimum of two live
+    values (a carry cannot span a looped level)."""
+    reducers = OrderedSet([o.name for o in members if any(a in run for a in o.reduced)])
+    grid = OrderedSet(
+        a
+        for m in members
+        for a in (*m.parallel, *run)
+        if all(a in o.parallel or (a in run and o.name in reducers) for o in members)
+    )
+    hint = V.graph.sizevars.optimization_hint
+    sms = DeviceProperties.create(c.snode.get_device()).multi_processor_count
+    programs = math.prod(hint(sizes[a]) for a in grid)
+    if collapsed(members, sizes, programs, sms) is not None:
+        return False
+    tile = [sizes[a] for a in c.parallel if a not in grid]
+    if not all(e.is_Integer for e in tile):
+        return False
+    return persistent_fits(math.prod(next_power_of_2(int(e)) for e in tile), 2)
+
+
+def _lane_candidates(members: list[Member], sizes: dict[str, Any]) -> list[Candidate]:
     """The grid-reduce move without a chunk: every reduce var of a column
     member whose atoms another member is parallel along joins the grid, one
     partial per lane along them, the finalize reducing the slots (a row
@@ -2057,9 +2084,13 @@ def _lane_candidates(members: list[Member]) -> list[Candidate]:
     S), where the chunked spelling kept B a 2-wide tile under the column
     loop). Every reduction member reducing those atoms grid-reduces them
     too. The partials (a slot per program) are priced by the decision: a
-    column sum's would be the matrix again, and the chunked spelling wins."""
+    column sum's would be the matrix again, and the chunked spelling wins.
+    Each shorter outer run of those atoms is a candidate too where its sizes
+    hold (_outer_run_holds): the atoms left out stay reduce loops of the
+    column member inside the program, so they leave the grid for every
+    member (a LayerNorm backward's column sums over (B, T) beside its row
+    kernel: B on the grid, one partial per B instead of one per row)."""
     out: list[Candidate] = []
-    by = {m.name: m for m in members}
     for c in members:
         if not c.is_reduction or not splittable(c.rtype) or c.snode is None:
             continue
@@ -2077,39 +2108,51 @@ def _lane_candidates(members: list[Member]) -> list[Candidate]:
                 atoms.add(c.split_atom[(v, p)])
         if not atoms:
             continue
-
-        def selection(o: Member) -> list[Any] | None:
-            """o's reduce vars holding the atoms, as whole vars and outer runs
-            (var, place); None when the atoms sit inside a var's chain."""
-            sel: list[Any] = []
-            for u in o.reduce_vars:
-                if u not in o.var_splits:
-                    continue
-                places = [p for p, _ in reversed(o.var_splits[u])]
-                held = [p for p in places if o.split_atom[(u, p)] in atoms]
-                if not held:
-                    continue
-                if held != places[: len(held)]:
-                    return None
-                sel.append(u if len(held) == len(places) else (u, held[-1]))
-            return sel
-
-        levels: dict[str, Any] = {}
-        for o in members:
-            if not o.is_reduction:
-                continue
-            sel = selection(o)
-            if sel is None:
-                levels = {}
-                break
-            if sel:
-                levels[o.name] = sel
-        if not levels or not all(splittable(by[n].rtype) for n in levels):
-            continue
-        cand = Candidate("grid_reduce", tuple(levels), tuple(atoms), None, None, levels)
-        if cand not in out:
-            out.append(cand)
+        runs = [list(atoms)]
+        for k in range(len(atoms) - 1, 0, -1):
+            if _outer_run_holds(c, members, list(atoms)[:k], sizes):
+                runs.append(list(atoms)[:k])
+        for run in runs:
+            cand = _lane_candidate(members, run)
+            if cand is not None and cand not in out:
+                out.append(cand)
     return out
+
+
+def _lane_candidate(members: list[Member], atoms: list[str]) -> Candidate | None:
+    """The lane candidate grid-reducing `atoms`, or None when a reduction
+    member holds them inside a var's chain or is not splittable."""
+    by = {m.name: m for m in members}
+
+    def selection(o: Member) -> list[Any] | None:
+        """o's reduce vars holding the atoms, as whole vars and outer runs
+        (var, place); None when the atoms sit inside a var's chain."""
+        sel: list[Any] = []
+        for u in o.reduce_vars:
+            if u not in o.var_splits:
+                continue
+            places = [p for p, _ in reversed(o.var_splits[u])]
+            held = [p for p in places if o.split_atom[(u, p)] in atoms]
+            if not held:
+                continue
+            if held != places[: len(held)]:
+                return None
+            sel.append(u if len(held) == len(places) else (u, held[-1]))
+        return sel
+
+    levels: dict[str, Any] = {}
+    for o in members:
+        if not o.is_reduction:
+            continue
+        sel = selection(o)
+        if sel is None:
+            levels = {}
+            break
+        if sel:
+            levels[o.name] = sel
+    if not levels or not all(splittable(by[n].rtype) for n in levels):
+        return None
+    return Candidate("grid_reduce", tuple(levels), tuple(atoms), None, None, levels)
 
 
 def _held_candidates(

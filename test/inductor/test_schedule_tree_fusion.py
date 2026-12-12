@@ -979,6 +979,57 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(dims), 1, dims)
         self.assertIn((16 * 512, "grid"), dims[0], dims)
 
+    def _norm_backward(self, rows, returned):
+        """A LayerNorm backward over [rows, 59, 128] whose producer sums three
+        bf16 inputs, two of them permuted, sliced from 91: dx with its two row
+        sums, the two column sums over (rows, 59), the producer when
+        `returned`. (fn, args), fn(*args, dt) the same math in dt."""
+        T, S, D = 91, 59, 128
+
+        def fn(a, b, c, x, rstd, w, dt=torch.float32):
+            add2 = a.permute(0, 2, 1).to(dt) + b.to(dt) + c.permute(0, 2, 1).to(dt)
+            s = add2[:, :S]
+            m = s * w
+            sum1, sum2 = m.sum(2, keepdim=True), (m * x).sum(2, keepdim=True)
+            dx = rstd / D * (m * D - sum1 - x * sum2)
+            outs = (dx, (s * x).sum((0, 1)), s.sum((0, 1)))
+            return (add2, *outs) if returned else outs
+
+        def rand(*shape):
+            return torch.randn(*shape, device=GPU_TYPE)
+
+        a, b, c = (rand(rows, *s).bfloat16() for s in ((D, T), (T, D), (D, T)))
+        return fn, (a, b, c, rand(rows, S, D), rand(rows, S, 1).abs(), rand(D))
+
+    @parametrize("returned,launches", [(True, (4, 6)), (False, (1, 3))])
+    def test_lane_candidate_offers_the_shorter_outer_run(self, returned, launches):
+        # dx is a row kernel over (B, S); the column sums reduce (B, S).
+        # Across both atoms a column sum keeps a partial per row, the matrix
+        # again; across B alone it reduces S inside the program beside dx, a
+        # partial per B. Values against float64 at 512 rows and at 2048.
+        # Control: without the shorter run the column sum that reduces what
+        # dx reads stays a kernel of its own, with its finalize
+        def run(rows):
+            fn, args = self._norm_backward(rows, returned)
+            ref = fn(*(t.double() for t in args), dt=torch.float64)
+            torch._dynamo.reset()
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            self._close(out, tuple(r.float() for r in ref), dict(rtol=1e-3, atol=1e-2))
+            return len(kernel_names(codes))
+
+        self.assertEqual(run(512), launches[0])
+        run(2048)
+        with mock.patch.object(fusion, "_outer_run_holds", lambda *a: False):
+            self.assertEqual(run(512), launches[1])
+
+    def test_shorter_outer_run_installs_no_guard(self):
+        # the two checks of a shorter run read size hints and static extents:
+        # with the rows symbolic one graph serves every row count on the
+        # guards of the tree-off compile
+        fn, args = self._norm_backward(512, False)
+        _, calls = self._no_guards(fn, args, (fusion, "_outer_run_holds"))
+        self.assertIn(True, calls)
+
     def test_joined_body_is_memoized_for_a_no_op(self):
         calls = []
 
@@ -11257,7 +11308,10 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([k.name for k in seen if not k.config or k.unlisted], [])
         self.assertEqual(dict(cost.unlisted_kernels), {})
         self.assertLess(max(k.programs for k in lanes), 128 * 16 * 112 * 112)
-        self.assertTrue(all("YBLOCK" in k.config for k in lanes), lanes[0].config)
+        # A shorter outer run keeps a reduce loop in the program: a reduction list
+        grids = [k for k in lanes if "R0_BLOCK" not in k.config]
+        self.assertTrue(grids, [k.config for k in lanes])
+        self.assertTrue(all("YBLOCK" in k.config for k in grids), grids[0].config)
 
         unknown = lambda *a: ([{}], "unknown")  # noqa: E731
         with unittest.mock.patch.object(cost, "_emitted_configs", unknown):
