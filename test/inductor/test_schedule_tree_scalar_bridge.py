@@ -101,8 +101,10 @@ class TestScheduleTreeScalarBridge(TestCase):
     def setUp(self):
         super().setUp()
         # each test reads the planner's records of its own compile: an FX
-        # graph cache hit (a second run on one cache directory) leaves none
-        caches = config.patch(force_disable_caches=True)
+        # graph cache hit (a second run on one cache directory) leaves none.
+        # Strict: a planner-on raise fails the test, not a planner-off retry.
+        flags = {"force_disable_caches": True, "triton.schedule_tree_strict": True}
+        caches = config.patch(flags)
         caches.__enter__()
         self.addCleanup(caches.__exit__, None, None, None)
 
