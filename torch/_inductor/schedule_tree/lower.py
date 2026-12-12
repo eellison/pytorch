@@ -641,13 +641,17 @@ class _Recorder(DefaultHandler):
     def inside(self, buf: Param, index: sympy.Expr) -> bool:
         """The address stays in the buffer at every value of its slots (each
         in [0, length) on the lanes of its dims' own masks): affine with
-        coefficients >= 0 and its top within the layout's last element."""
+        coefficients >= 0 and its top within the layout's last element, of a
+        buffer every dim of which is proved at least 1 (the last element of
+        [4, 0, 8] is 23 by its strides and its storage holds nothing)."""
         prog = self.lw.prog
+        cmp = Cmp()
         if buf.stride is None or gathered(index, prog):
+            return False
+        if not all(cmp.leq(1, n) for n in buf.shape):
             return False
         length = {ix.sym: ix.length for ix in prog.indices}
         syms = [s for s in index.free_symbols if s in length]
-        cmp = Cmp()
         top = index
         if syms:
             try:

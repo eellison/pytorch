@@ -18761,7 +18761,10 @@ class TestScheduleTreeLegality(TestCase):
         # a negative coefficient, a FloorDiv, a gathered symbol, an expanded
         # buffer (stride 0: its last element is the column's), a row address
         # whose buffer has fewer rows, and the column alone where the row
-        # count admits 0 (the last element is not known to exist). No guards
+        # count admits 0 (the last element is not known to exist). A dim that
+        # is 0 or admits 0 declines whatever the strides put the last element
+        # at ([4, 0, 80] by its strides ends at 239 and holds nothing), and a
+        # hint of 5 on that dim proves nothing. No guards
         from torch._inductor.schedule_tree import loopir, lower
 
         with V.set_graph_handler(_FakeGraph()):
@@ -18797,6 +18800,15 @@ class TestScheduleTreeLegality(TestCase):
             self.assertFalse(inside([n - 1, 80], [80, 1], 80 * r + c))
             self.assertFalse(inside([z, 80], [80, 1], c))
             self.assertFalse(inside([n, 80], None, c))
+            self.assertTrue(inside([4, 1, 80], [80, 80, 1], c))
+            for hint in (None, 5):
+                if hint:
+                    sv.shape_env.backed_var_to_val[z] = sympy.Integer(hint)
+                self.assertFalse(inside([4, 0, 80], [80, 80, 1], c))
+                self.assertFalse(inside([4, z, 80], [80, 80, 1], c))
+                self.assertFalse(inside([z, 80], [0, 1], c))
+                self.assertFalse(inside([z + 1, 0], [1, 1], 0))
+                self.assertTrue(inside([z + 1, 80], [80, 1], c))
             self.assertEqual(sv.shape_env.guards, [])
 
     def test_cmp_relax_follows_the_sign_of_the_floordiv(self):
