@@ -15813,6 +15813,35 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(batch and all(batch), batch)
         node.assert_not_called()
 
+    def test_chunked_rows_under_a_batch_prices_the_emitted_workspaces(self):
+        # the batch is a digit of the partial's slot (a partial per element,
+        # chunk and column): the priced partials and the eager finalize's
+        # output are the emitted workspaces [chunks of one element, batch x
+        # cols] and their row. Before: the batch was priced in the row and
+        # again in the chunks, 512 times the workspaces
+        fn, args = self._pooled_norm_backward(512, 144, 256)
+        record, seen = fusion._shadow_tree_record, []
+
+        def emitted(snodes, plan, *a, **kw):
+            hint = V.graph.sizevars.optimization_hint
+            ws = [p.ws for p in plan.emitter.p.partials.values()]
+            shapes = [[hint(n) for n in w.shape] for w in ws]
+            nbytes = sum(math.prod(s) * w.dtype.itemsize for s, w in zip(shapes, ws))
+            priced = cost.kernel_costs("k", plan.kernel, plan.real, V.graph.scheduler)
+            seen.append((shapes, nbytes, plan.kernel.chunked[1], priced))
+            return record(snodes, plan, *a, **kw)
+
+        with mock.patch.object(fusion, "_shadow_tree_record", emitted):
+            self._forced_chunked(fn, args, 5)
+        self.assertEqual(len(seen), 1, seen)
+        shapes, nbytes, chunk, priced = seen[0]
+        self.assertEqual(shapes, [[144 // chunk, 512 * 256]] * 2)
+        self.assertTrue(priced)
+        for k in priced:
+            self.assertEqual(k.cols, 2 * 256, k.config)
+            self.assertEqual(k.partial_bytes, nbytes, k.config)
+            self.assertEqual(k.finalize_out_bytes, 2 * 512 * 256 * 4, k.config)
+
     def test_chunked_rows_under_a_dynamic_batch_installs_no_guard(self):
         # the chunk divides the rows of one batch element by their static
         # size, so the batch stays free: one compiled graph serves other

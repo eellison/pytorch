@@ -1224,9 +1224,10 @@ def kernel_facts(
 
     # the partials as the lowering emits them (partial_target): per buffer
     # of a grid-reduced member a row of the member's parallel atoms (a kept
-    # grid atom is one), less the node form's chunk index, whose slot is the
-    # chunk; the lane spelling has a row per lane along the grid-reduced
-    # atoms, fixed by the structure and not by a config's blocks
+    # grid atom is one), less the ones in the chunked dim, which index the
+    # slot (the node form's chunk index, the wrapper form's batch: `rows`
+    # counts its elements); the lane spelling has a row per lane along the
+    # grid-reduced atoms, fixed by the structure and not by a config's blocks
     cols = partial_elems = partial_nbytes = member_nbytes = out_bytes = 0
     member_sizes = []
     for m in members:
@@ -1235,9 +1236,10 @@ def kernel_facts(
         own = [
             a
             for a in m.parallel
-            if not (node and chunked is not None and _dim_of(a) == chunked.dim.name)
+            if not (chunked is not None and _dim_of(a) == chunked.dim.name)
         ]
         row = math.prod(hint(kernel.sizes[a]) for a in own)
+        out_row = math.prod(hint(kernel.sizes[a]) for a in m.parallel)
         slots = (
             math.prod(hint(kernel.sizes[a]) for a in m.grid_reduced)
             if kernel.lane_reduced
@@ -1251,11 +1253,11 @@ def kernel_facts(
             partial_nbytes += max(slots, 1) * row * itemsize
             member_sizes.append(max(slots, 1) * row * dtype.itemsize)
             member_nbytes += member_sizes[-1]
-            # an eager finalize writes its reduce's output, one row in the
-            # workspace's element (the member's buffer keeps the layout of
-            # the split the plan absorbed, [its parts, row]); the node
-            # form's second stages are priced as kernels
-            out_bytes += 0 if node else row * itemsize
+            # an eager finalize writes its reduce's output, the member's
+            # whole row in the workspace's element (the member's buffer keeps
+            # the layout of the split the plan absorbed, [its parts, row]);
+            # the node form's second stages are priced as kernels
+            out_bytes += 0 if node else out_row * itemsize
     partial_width = partial_nbytes / (partial_elems or cols) if cols else 4.0
     member_width = member_nbytes / (partial_elems or cols) if cols else 4.0
 
