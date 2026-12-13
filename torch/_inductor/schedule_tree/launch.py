@@ -43,8 +43,10 @@ STAGED_KEY = "schedule_tree_staged"
 # inductor_meta: block name -> the largest block the kernel launches with
 # (realization.block_bound): its text masks no lane past the extent
 MAX_BLOCKS_KEY = "schedule_tree_max_blocks"
-# inductor_meta: numel argument -> the most it may be on a call the kernel's
-# text is right at (a tile over a dynamic extent, InductorPlan.tile_bounds)
+# inductor_meta: size or numel argument -> the most it may be, or the (least,
+# most) it may be, on a call the kernel's text is right at (a tile over a
+# dynamic extent, InductorPlan.tile_bounds; with a pair per symbolic size
+# where its 32-bit index arithmetic rests on the test, Adapter.index_tested)
 FITS_KEY = "schedule_tree_fits"
 
 TESTED_REDUCES = "schedule_tree: a text under a fits test beside per-text reduces"
@@ -197,7 +199,8 @@ class TreeAutotuner(th.CachingAutotuner):
         # the config's constants): `check_fits` refuses a call past one
         passed = [n for n in self.fn.arg_names if n not in self.configs[0].kwargs]
         fits = meta.get(FITS_KEY) or {}
-        self.fits = tuple((passed.index(n), most) for n, most in fits.items())
+        ends = {n: b if isinstance(b, tuple) else (0, b) for n, b in fits.items()}
+        self.fits = tuple((passed.index(n), lo, hi) for n, (lo, hi) in ends.items())
         # the cells a cost guard refuses: the tail of the list as declared
         listed, tail = kwargs["configs"], meta.get(adjust.REFUSED_KEY, 0)
         self.refused: list[Any] = listed[len(listed) - tail :]
@@ -418,11 +421,11 @@ class TreeAutotuner(th.CachingAutotuner):
         """Raises where a call's integers are past what the text's body fixed
         (`fits`). Every launch of this tuner asks first: `run`, `bench` (the
         autotuner's tuning launches through it) and TextChoice._check."""
-        for at, most in self.fits:
-            if args[at] > most:
+        for at, least, most in self.fits:
+            if not least <= args[at] <= most:
                 raise AssertionError(
                     f"schedule_tree: {self.fn.__name__} launched past its tile: "
-                    f"argument {at} is {args[at]}, over {most}"
+                    f"argument {at} is {args[at]}, not in {least}..{most}"
                 )
 
     def bench(self, launcher: Any, *args: Any, **kwargs: Any) -> float:
@@ -781,7 +784,7 @@ class NotBuilt:
     """Stands in the wrapper module for a text other than a node's first
     whose kernel did not compile (alternate)."""
 
-    fits: tuple[tuple[int, int], ...] = ()
+    fits: tuple[tuple[int, int, int], ...] = ()
 
     def __init__(self, error: Exception):
         self.error = error
@@ -840,8 +843,9 @@ def _fits(text: Any, take: Takes | None, args: Sequence[Any]) -> bool:
     fits = text.fits
     if fits and take is not None:
         sized = (args[n[0]] if isinstance(n, tuple) else n for n in take[1])
-        args = (*take[0], *sized)
-    return all(args[at] <= most for at, most in fits)
+        # a size among the buffers is the first's by position; none is allocated
+        args = (*(args[b] if isinstance(b, int) else b for b in take[0]), *sized)
+    return all(least <= args[at] <= most for at, least, most in fits)
 
 
 def _config_dict(config: Any) -> dict[str, int]:

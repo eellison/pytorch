@@ -9135,7 +9135,7 @@ class TestScheduleTreeFusion(TestCase):
             self.assertEqual(*call(48), rtol=0, atol=0)
             (choice,) = made
             first, tile = choice.thunks[0](), choice.force(1)
-            self.assertEqual(tile.fits, ((tile.fn.arg_names.index("r0_numel"), 64),))
+            self.assertEqual(tile.fits, ((tile.fn.arg_names.index("r0_numel"), 0, 64),))
             with mock.patch.object(first, "run", wraps=first.run) as looped:
                 for n in (17, 65, 64, 100):
                     self.assertEqual(*call(n), rtol=0, atol=0)
@@ -9144,7 +9144,7 @@ class TestScheduleTreeFusion(TestCase):
             launches = [(tile, n) for tile, n, _ in ran]
             want = [(False, 48), (True, 17), (False, 65), (True, 64), (False, 100)]
             self.assertEqual(launches, want)
-            past = "launched past its tile: argument 6 is 65, over 64"
+            past = "launched past its tile: argument 6 is 65, not in 0..64"
             own = at65 if choice.take is None else launch._taken(choice.take, at65)
             with self.assertRaisesRegex(AssertionError, past):
                 tile.bench(tile.launchers[0], *own)
@@ -9355,6 +9355,174 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("DivisibleTwin(", codes[0])
         self.assertNotIn("TextChoice(", codes[0])
         self.assertEqual(set(said), {(None, "one text: the first text is a twin")})
+
+    @contextlib.contextmanager
+    def _wide_tile_launches(self):
+        """Weight standardization of a channels-last weight under a symbolic
+        channel count (compiled at 128): the fused node's first text loops,
+        its second is a tile of sibling nests bounded at 128 channels, and
+        the tile is picked. The graph, its input, the config and, per launch
+        of a text of the node, (it has a fits test, the call's channels)."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x):
+            w = x.permute(0, 3, 1, 2)
+            y = F.batch_norm(w.reshape(1, w.shape[0], -1), None, None, training=True)
+            return y.reshape_as(w) * 0.5
+
+        x = torch.randint(-3, 4, (1024, 3, 3, 300), device=GPU_TYPE).float()
+        ran, real, choose = [], CachingAutotuner.run, launch.TextChoice._choose
+
+        def run(tuner, *args, **kwargs):
+            if isinstance(tuner, launch.TreeAutotuner):
+                ran.append((bool(tuner.fits), args[0].shape[3]))
+            return real(tuner, *args, **kwargs)
+
+        def tile(choice, args, kwargs):
+            choose(choice, args, kwargs)
+            return 1
+
+        on = {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_multi_text": "on",
+        }
+        with (
+            mock.patch.dict(
+                os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_WALK_TEXT": "0"}
+            ),
+            mock.patch.object(CachingAutotuner, "run", run),
+            mock.patch.object(launch.TextChoice, "_choose", tile),
+        ):
+            yield fn, x, on, ran
+
+    def _wide_tile_calls(self, fn, x, sizes):
+        """The codes of one compile of `fn` at 128 channels, dim 3 symbolic,
+        that serves `sizes` channels."""
+        cfn, tol = torch.compile(fn, fullgraph=True), dict(rtol=1e-3, atol=1e-2)
+
+        def cut(n):
+            part = x[..., :n].contiguous()
+            torch._dynamo.mark_dynamic(part, 3)
+            return part
+
+        out, codes = run_and_get_code(cfn, cut(128))
+        self._close(out, fn(cut(128)), tol)
+        graphs = counters["stats"]["unique_graphs"]
+        for n in sizes:
+            self._close(cfn(cut(n)), fn(cut(n)), tol)
+        self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+        return codes
+
+    def test_bounded_tile_indexes_in_32_bits_inside_its_fits_test(self):
+        # a bounded tile of sibling nests under a symbolic extent indexes in
+        # 32 bits by the hints, a preference: the box of its sizes and numels
+        # inside which every index expression it prints, and each product or
+        # sum within one, stays in int32 (TritonKernel._ks32_ranges) is its
+        # fits test, a size on both sides, and a call outside the box launches
+        # the first text, looped and 64-bit. One graph, no guard
+        gate = (realization.SiblingNestFeatures, "index_tested")
+        sizes = (37, 100, 129, 300)
+        with self._wide_tile_launches() as (fn, x, on, ran):
+            codes, tested = self._no_guards(
+                fn, (x,), gate, on, sizes=sizes, dims=(3,), first=128
+            )
+        self.assertIn(True, tested)
+        fits = "'schedule_tree_fits': {'ks0': (1, 16384), 'r3_numel': (0, 128), 'r0_numel': (0, 128)}"
+        self.assertEqual(codes[0].count(fits), 1)
+        looped, tile = codes[0].split(fits)
+        tile = tile[: tile.index("'''")]
+        self.assertIn("ks0_32 = ks0.to(tl.int32)", tile)
+        self.assertIn("xoffset = tl.program_id(0) * XBLOCK", tile)
+        self.assertNotIn("tl.int64", tile)
+        self.assertIn("xoffset = tl.program_id(0).to(tl.int64) * XBLOCK", looped)
+        self.assertNotIn("ks0_32", looped)
+        tiles = [(True, 128), (True, 37), (True, 100), (False, 129), (False, 300)]
+        self.assertEqual(ran[:5], tiles)
+
+    def test_bounded_tile_launches_inside_its_index_bounds_only(self):
+        # Control of the size's compare, both ends: with its bounds cut to
+        # 40..64 channels the calls at 128, 37 and 100, all inside the tile's
+        # 128 lanes, launch the first text; values are right at every size
+        from torch._inductor.codegen.triton import TritonKernel
+
+        real = TritonKernel._ks32_ranges
+
+        def cut(kernel, signature):
+            ranges = real(kernel, signature)
+            return {n: (40, 64) if n == "ks0" else r for n, r in ranges.items()}
+
+        with (
+            self._wide_tile_launches() as (fn, x, on, ran),
+            inductor_config.patch(on),
+            mock.patch.object(TritonKernel, "_ks32_ranges", cut),
+        ):
+            self._wide_tile_calls(fn, x, (37, 50, 100, 64))
+        tiles = [(False, 128), (False, 37), (True, 50), (False, 100), (True, 64)]
+        self.assertEqual(ran, tiles)
+
+    def test_bounded_tile_without_index_bounds_is_made_again_in_64_bits(self):
+        # no box found (here: none looked for): the tile is not lost, the
+        # same form is planned once more with its tile indexed in 64 bits
+        from torch._inductor.codegen.triton import TritonKernel
+
+        said, real = [], fusion._other_text
+
+        def text(*args):
+            said.append(real(*args))
+            return said[-1]
+
+        with (
+            self._wide_tile_launches() as (fn, x, on, ran),
+            inductor_config.patch(on),
+            mock.patch.object(TritonKernel, "_ks32_ranges", lambda *args: {}),
+            mock.patch.object(fusion, "_other_text", text),
+        ):
+            codes = self._wide_tile_calls(fn, x, (37, 129))
+        (none, why), (other, _) = said
+        self.assertIsNone(none)
+        self.assertIn(triton_emit.NO_INDEX_BOUNDS, why)
+        self.assertIsNotNone(other)
+        fits = "'schedule_tree_fits': {'r0_numel': 128, 'r3_numel': 128}"
+        self.assertEqual(codes[0].count(fits), 1)
+        tile = codes[0].split(fits)[1]
+        self.assertIn("program_id(0).to(tl.int64)", tile[: tile.index("'''")])
+        self.assertEqual(ran, [(True, 128), (True, 37), (False, 129)])
+
+    @parametrize("tested", [False, True])
+    def test_tested_index_width_declines_a_program_slice_store(self, tested):
+        # a partial's slice stored by program id (the node form of a column
+        # sum over 32768 rows) multiplies the id by the slice's numel outside
+        # the index sites a tested kernel records: a kernel whose 32-bit width
+        # rests on those sites' bounds (here every kernel, by the mock) does
+        # not print it, and the planner keeps a form without that store
+        args = (
+            torch.randn(32768, 768, device=GPU_TYPE),
+            torch.randn(768, device=GPU_TYPE),
+        )
+        said, init, record = [], triton_emit.Adapter.__init__, fusion.record_disposition
+
+        def width(kernel, *numels, **kwargs):
+            init(kernel, *numels, **kwargs)
+            kernel.index_tested = tested
+
+        def keep(kind, name, why, **more):
+            said.append(str(why))
+            return record(kind, name, why, **more)
+
+        fusion.shadow_log.clear()
+
+        with (
+            mock.patch.object(triton_emit.Adapter, "__init__", width),
+            mock.patch.object(fusion, "record_disposition", keep),
+        ):
+            out, codes = run_and_get_code(torch.compile(t6_rms_col), *args)
+        self._close(out, t6_rms_col(*args), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual("tl.num_programs(0)) * r0_numel" in codes[0], not tested)
+        declined = [why for why in said if triton_emit.NO_INDEX_BOUNDS in why]
+        self.assertEqual(bool(declined), tested, said)
+        tree = [r.kernel_name for r in fusion.shadow_log if r.status != "fallback"]
+        self.assertEqual(kernel_names(codes)[:1], tree[:1])
 
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
@@ -24003,8 +24171,8 @@ class _FakeText:
     """What launch.TextChoice asks of a text's tuner: `cells` are (blocks,
     spills, ms) per config, an ms that is an exception is one bench raises;
     precompile raises `broken`; a launch fills the last argument with `fill`
-    or raises it. `fits`: (position among its arguments, most) pairs the text
-    is right within (launch.TreeAutotuner.fits)."""
+    or raises it. `fits`: (position among its arguments, least, most) triples
+    the text is right within (launch.TreeAutotuner.fits)."""
 
     triton_interpret = False
     _plugins = ()
@@ -24142,7 +24310,7 @@ class TestTextChoice(TestCase):
         # a text right only up to a size: the choice is owed until a call it
         # is right at, and every call past it launches the first text
         a = _FakeText("a", [(64, 0, 5.0)])
-        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 64),))
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 0, 64),))
         choice = self._choice(a, b, takes=[((1, 0), ((2,), 7))])
         capturing = mock.patch(
             "torch.cuda.is_current_stream_capturing", return_value=False
@@ -24157,13 +24325,13 @@ class TestTextChoice(TestCase):
 
     def test_force_does_not_launch_a_text_past_its_fits_test(self):
         a = _FakeText("a", [(64, 0, 1.0)])
-        b = _FakeText("b", [(64, 0, 5.0)], fits=((1, 64),))
+        b = _FakeText("b", [(64, 0, 5.0)], fits=((1, 0, 64),))
         choice = self._choice(a, b)
         choice.force(1)
         ran = [choice.run("x", n, stream=0) for n in (100, 48, 65)]
         self.assertEqual((ran, choice.origin), (["a", "b", "a"], "forced"))
 
-    @parametrize("fits", [(), ((1, 64),)])
+    @parametrize("fits", [(), ((1, 0, 64),)])
     def test_no_choice_under_capture_with_a_fits_test(self, fits):
         # texts right at every size are compared at the first call as before;
         # with a fits test the choice waits for a call outside a capture, and
@@ -24184,7 +24352,7 @@ class TestTextChoice(TestCase):
 
     def test_fits_test_is_asked_before_a_take_allocates(self):
         a = _FakeText("a", [(64, 0, 5.0)])
-        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 64),))
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((2, 0, 64),))
         made = []
         take = ((0, lambda: made.append("buf") or len(made)), ((1,),))
         choice = self._choice(a, b, takes=[take])
@@ -24198,7 +24366,7 @@ class TestTextChoice(TestCase):
         # a call past the test launches the first text, whose reduces
         # `finalize` would not follow: refused before any launch
         a = _FakeText("a", [(64, 0, 5.0)])
-        b = _FakeText("b", [(64, 0, 1.0)], fits=((1, 64),))
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((1, 0, 64),))
         choice = self._choice(a, b, finalizes=[[lambda w: w], [lambda w: w]])
         with self.assertRaisesRegex(AssertionError, "beside per-text reduces"):
             choice.run("x", 48, stream=0)
@@ -24206,11 +24374,24 @@ class TestTextChoice(TestCase):
             choice.force(1)
         self.assertEqual((a.runs, b.runs, choice.origin), (0, 0, None))
 
+    def test_fits_test_has_two_ends(self):
+        # a size the second text divides by is tested from below too; one
+        # among its buffers is the first call's, by position
+        a = _FakeText("a", [(64, 0, 5.0)])
+        b = _FakeText("b", [(64, 0, 1.0)], fits=((1, 16, 64), (2, 0, 64)))
+        choice = self._choice(a, b, takes=[((0, 1), ((1,),))])
+        with mock.patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            ran = [choice.run("x", n, stream=0) for n in (8, 48, 65, 16, 15)]
+        self.assertEqual(ran, ["a", "b", "a", "b", "a"])
+        self.assertEqual(b.args, ("x", 16, 16))
+        with self.assertRaisesRegex(AssertionError, "is 15, not in 16..64"):
+            b.check_fits(("x", 15, 15))
+
     def test_tuner_refuses_a_launch_past_its_fits_test(self):
         # the text's own launches, under no choice: whatever calls them
         from torch._inductor.schedule_tree import launch
 
-        tuner = _FakeText("tile", [(64, 0, 1.0)], fits=((2, 64),))
+        tuner = _FakeText("tile", [(64, 0, 1.0)], fits=((2, 0, 64),))
         with self.assertRaisesRegex(AssertionError, "launched past its tile.*is 65"):
             launch.TreeAutotuner.run(tuner, "x", "y", 65, stream=0)
         with self.assertRaisesRegex(AssertionError, "launched past its tile.*is 65"):

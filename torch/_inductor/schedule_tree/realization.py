@@ -603,7 +603,12 @@ class SiblingNestFeatures(SIMDKernelFeatures):
     reduction_numel stays the product over the nests, the tiling's and the
     configs' count. 32 bits only where every size is statically known to fit:
     a guard on the largest nest's count is one no Inductor kernel of the
-    graph need have, so none is appended and an unproven kernel is 64-bit."""
+    graph need have, so none is appended and an unproven kernel is 64-bit.
+    A bounded tile (`bounded`: InductorPlan.tile_bounds) is the exception:
+    every launch of it tests the call's sizes (launch.FITS_KEY), so it is
+    32-bit where the hints fit, still without a guard, and its emission owes
+    the test the bounds its index arithmetic stays in int32 under
+    (triton_emit.Adapter.index_tested)."""
 
     def __init__(
         self,
@@ -611,15 +616,32 @@ class SiblingNestFeatures(SIMDKernelFeatures):
         numel: sympy.Expr,
         reduction_numel: sympy.Expr,
         nest_numel: sympy.Expr,
+        bounded: bool = False,
     ) -> None:
         super().__init__(nodes, numel, reduction_numel)
         self.nest_numel = nest_numel
+        self.bounded = bounded
+
+    def _width(self, fits: Any) -> torch.dtype:
+        return _unguarded_index_dtype(self, self.numel * self.nest_numel, fits)
+
+    def index_tested(self) -> bool:
+        """32 bits by the hints and by no proof: a bounded tile's width."""
+        int_max = torch.iinfo(torch.int32).max
+        known = V.graph.sizevars.statically_known_true
+        if (
+            not self.bounded
+            or self._width(lambda e: known(e <= int_max)) == torch.int32
+        ):
+            return False
+        return self._width(expr_fits_within_32bit) == torch.int32
 
     def select_index_dtype(self) -> torch.dtype:
         int_max = torch.iinfo(torch.int32).max
         known = V.graph.sizevars.statically_known_true
-        count = self.numel * self.nest_numel
-        return _unguarded_index_dtype(self, count, lambda e: known(e <= int_max))
+        if self.index_tested():
+            return torch.int32
+        return self._width(lambda e: known(e <= int_max))
 
 
 def realize_inductor(
@@ -1976,7 +1998,8 @@ def _realize_generalized_levels(
     indices.update(_entry_order(dims, slots))
     features = (SIMDKernelFeatures if emit else PlanningFeatures)(nodes, numel, runion)
     if rnest != runion:
-        features = SiblingNestFeatures(nodes, numel, runion, rnest)
+        bounded = bool(tile_bounds) and not kernel.index64
+        features = SiblingNestFeatures(nodes, numel, runion, rnest, bounded)
     kwargs: dict[str, Any] = {
         "features": features,
         "tiling_scores": scores,

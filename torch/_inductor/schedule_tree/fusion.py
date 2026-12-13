@@ -100,7 +100,7 @@ from .structure import (
     shared_cmp_memo,
     splittable,
 )
-from .triton_emit import Emitter, TreeComboKernel
+from .triton_emit import Emitter, NO_INDEX_BOUNDS, TreeComboKernel
 
 
 if TYPE_CHECKING:
@@ -1474,6 +1474,7 @@ def realize_candidate(
     flip_form: bool = False,
     reemit: bool = False,
     emit: bool = False,
+    index64: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -1508,7 +1509,7 @@ def realize_candidate(
     probe = (_forced_form(snodes, True) or {}).get("atom_loop")
     if atom_loop is None and probe is not None and probe.order != "tree":
         atom_loop = probe
-    kernel = Kernel(*args, x_kept, atom_loop, flip_form)
+    kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -1516,7 +1517,7 @@ def realize_candidate(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(*args, x_kept, atom_loop, flip_form)
+        kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     if backend is None:
@@ -1556,7 +1557,7 @@ def realize_candidate(
                     real = res
                     break
                 split.update(res)
-                kernel = Kernel(*args, x_kept, atom_loop, flip_form)
+                kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
                 if kernel.error:
                     return None, _why(kernel.error, members, "illegal")
             else:
@@ -1631,6 +1632,7 @@ def plan_kernel(
     atom_loop: AtomLoop | None = None,
     flip_form: bool = False,
     reemit: bool = False,
+    index64: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -1662,6 +1664,7 @@ def plan_kernel(
             flip_form=flip_form,
             reemit=reemit,
             emit=codegen,
+            index64=index64,
         )
         if realized is None:
             return None, why
@@ -6757,6 +6760,11 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         for head, form_args, form_kwargs in slot:
             replan = functools.partial(plan_or_decline, *form_args, **form_kwargs)
             plan.other, why = _other_text(plan, ws_start, replan)
+            if plan.other is None and NO_INDEX_BOUNDS in why:
+                # the same form, its bounded tile indexed in 64 bits
+                said.append(head + NO_INDEX_BOUNDS)
+                replan = functools.partial(replan, index64=True)
+                plan.other, why = _other_text(plan, ws_start, replan)
             if plan.other is not None:
                 extents = {d.name: d.extent for d in plan.other.real.dims}
                 steps = plan.other.real.inductor.atom_steps.items()

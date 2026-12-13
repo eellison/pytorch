@@ -108,7 +108,7 @@ from .loopir import (
     values,
     walk,
 )
-from .realization import tensor_axes
+from .realization import SiblingNestFeatures, tensor_axes
 from .split_tile import LANES, split_lanes
 from .structure import Cmp, FINALIZE_OPS, storage_of
 from .tiling import unguarded_split
@@ -672,6 +672,11 @@ def launch_configs(
     return heuristic, out, ""
 
 
+# the decline of a bounded tile whose 32-bit index width has no bounds to
+# test a call against: codegen_tree_node makes the form again in 64 bits
+NO_INDEX_BOUNDS = "no int32 bounds on a bounded tile's index arithmetic"
+
+
 class Adapter(TritonKernel):
     """TritonKernel hosting the ops handler, CSE, args and indexing for a
     Program; its range trees are the Program's dims, and its prologue, body
@@ -708,6 +713,13 @@ class Adapter(TritonKernel):
                 "schedule_tree: programmatic dependent launch (PDL) placement"
             )
         super().__init__(numels, **kwargs)
+        # a bounded tile's 32-bit width rests on the launch's test of the
+        # call's sizes (SiblingNestFeatures): every index expression the text
+        # prints is recorded in ks32_sites, and the decorator hands the test
+        # the bounds none of them leaves int32 under
+        features = kwargs["features"]
+        tested = isinstance(features, SiblingNestFeatures) and features.index_tested()
+        self.index_tested = tested
         if real.inductor.generalized:
             self.no_x_dim = real.inductor.no_x_dim
             self.min_blocks = dict(real.inductor.min_blocks)
@@ -867,6 +879,32 @@ class Adapter(TritonKernel):
     def ks32_enabled(self) -> bool:
         return config.triton.ks32 or config.triton.schedule_tree_ks32
 
+    def index_to_str(self, index: sympy.Expr) -> str:
+        if self.index_tested and not isinstance(index, list):
+            self.ks32_sites.append(self.rename_indexing(index))
+        return super().index_to_str(index)
+
+    def narrow_index_str(self, index: sympy.Expr, address: bool = False) -> str | None:
+        if self.index_tested and address:
+            # the whole address, ahead of the part TritonKernel records and
+            # entry_def_lines reads back as the last site
+            self.ks32_sites.append(self.rename_indexing(index))
+        return super().narrow_index_str(index, address)
+
+    def codegen_kernel(self, name: str | None = None) -> str:
+        src = super().codegen_kernel(name)
+        if self.index_tested:
+            # one build, the 32-bit one: its bounds are the launch's test
+            self.divisible_twin = None
+            for size in self._ks32_names():
+                generic = f"{size}_32 = {size}\n"
+                if src.count(generic) != 1:
+                    raise AssertionError(
+                        f"schedule_tree: {size}_32 defined {src.count(generic)} times"
+                    )
+                src = src.replace(generic, f"{size}_32 = {size}.to(tl.int32)\n")
+        return src
+
     def _get_persistent_reduction_block(self, rnumel: Any) -> int:
         bounds = self.real.inductor.tile_bounds
         for tree in self.range_trees if bounds else ():
@@ -912,10 +950,32 @@ class Adapter(TritonKernel):
         if plan.tile_bounds:
             # the text is right only on a call within its tiles: the test
             # travels with it, on its own numel arguments (launch.FITS_KEY)
-            fits = {f"{p}numel": b for p, b in plan.tile_bounds.items()}
+            fits: dict[str, Any] = {f"{p}numel": b for p, b in plan.tile_bounds.items()}
             passed = [a.name for a in signature if isinstance(a, SizeArg)]
             if any(n not in passed for n in fits):
                 raise AssertionError(f"schedule_tree: {fits} not among {passed}")
+            if self.index_tested:
+                # the box over the symbolic sizes and numels inside which no
+                # recorded expression, nor a product or sum within one, leaves
+                # int32 (_ks32_interval): a size is tested on both sides (it
+                # divides), a numel from zero up to its tile at most
+                ranges = self._ks32_ranges(signature)
+                if not ranges:
+                    raise NotImplementedError(NO_INDEX_BOUNDS)
+                if any(n not in ranges for n in fits):
+                    raise AssertionError(f"schedule_tree: {fits} not among {ranges}")
+                fits = {
+                    n: (lo, hi) if n.startswith("ks") else (0, min(hi, fits.get(n, hi)))
+                    for n, (lo, hi) in ranges.items()
+                }
+                # the prologue's rnumel, the numels' product, is no site
+                reduced = [t for t in self.range_trees if t.is_reduction]
+                most = [
+                    fits[n][1] if (n := f"{t.prefix}numel") in fits else int(t.numel)
+                    for t in reduced
+                ]
+                if math.prod(most) > torch.iinfo(torch.int32).max:
+                    raise NotImplementedError(NO_INDEX_BOUNDS)
             inductor_meta[FITS_KEY] = fits
         pins = block_pins(self.prog.grid, self.prog.loop_dims())
         loads = OrderedSet(
@@ -1343,6 +1403,10 @@ class Emitter:
             if not body_only:
                 self.name_halves(root.code)
             k.tree_body = root.code
+            if body_only and k.index_tested:
+                raise AssertionError(
+                    "schedule_tree: a tested index width, no decorator"
+                )
             return root.code.getvalue() if body_only else k.codegen_kernel()
 
     def name_halves(self, code: IndentedBuffer) -> None:
@@ -2539,6 +2603,9 @@ class Emitter:
                 else:
                     numel_s = k.index_to_str(numel)
                 mask = " & ".join(self.tree_of[d].mask_name() for d in dims) or "None"
+                if k.index_tested:
+                    # the program's slice offset below is no recorded site
+                    raise NotImplementedError(NO_INDEX_BOUNDS)
                 pid = f"tl.program_id({axis}) + {nth} * tl.num_programs({axis})"
                 code.writeline(
                     f"tl.store({ptr} + ({pid}) * {numel_s} + {inner_s}, {v}, {mask})"
