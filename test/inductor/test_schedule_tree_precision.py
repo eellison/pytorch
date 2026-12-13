@@ -619,6 +619,23 @@ def kernel_names(codes):
     return [name for src in codes for name in re.findall(r"def (triton_\w+)\(", src)]
 
 
+def _attempts(real, took, unsplit_only):
+    """Test-side wrapper of fuse_candidates: records what each attempt
+    returned. `unsplit_only` declines the as-is attempt planned ahead of the
+    first unsplit attempt (the call that carries a floor)."""
+
+    def attempts(*a, **kw):
+        kind = "unsplit" if "floor" in kw else "as_is"
+        asked = any(k == "unsplit" for k, _ in took)
+        if unsplit_only and kind == "as_is" and not asked:
+            return None, "as-is attempt declined by the test"
+        plan, why = real(*a, **kw)
+        took.append((kind, plan is not None))
+        return plan, why
+
+    return attempts
+
+
 def _refusal(buf, dtype, reader, kernel, verb="feeds"):
     return f"narrows an internal edge: {buf} ({dtype}) {verb} {reader}, forwarded at compute precision in Inductor's kernel {kernel}"
 
@@ -830,13 +847,25 @@ class TestInternalEdge(TestCase):
         # Inductor's reader already sees the rounded sum
         self.assertLessEqual(gap, tol)
 
-    def test_the_node_form_keeps_the_second_stage_with_its_reader(self):
-        # the planner's own choice, no seam: the forms that finish the sum in
-        # the wrapper are refused and the pair is taken in node form, the
-        # second stage and its reader Inductor's kernel
+    @parametrize("attempt", ("unsplit", "as_is"))
+    def test_the_node_form_keeps_the_second_stage_with_its_reader(self, attempt):
+        # no seam in the product: the unsplit attempt's forms that finish the
+        # sum in the wrapper are refused and it takes the pair in node form,
+        # the second stage and its reader Inductor's kernel. The pair reaches
+        # that where its as-is attempt declines; at its own price the as-is
+        # attempt takes, lowering's split kept, and what the refusals leave
+        # of the unsplit attempt saves less
         x, w = _terms(32768, 768, torch.bfloat16)
         unmixed = {"triton.mix_order_reduction": False}
-        r = self._run(_col_sum, (x, w), off=unmixed, **unmixed)
+        took = []
+        wrapper = _attempts(fusion.fuse_candidates, took, attempt == "unsplit")
+        with mock.patch.object(fusion, "fuse_candidates", wrapper):
+            r = self._run(_col_sum, (x, w), off=unmixed, **unmixed)
+        if attempt == "as_is":
+            self.assertEqual(took, [("as_is", True), ("unsplit", False)])
+        else:
+            self.assertIn(("unsplit", True), took)
+            self.assertNotIn(("as_is", True), took)
         self.assertIn(("buf2", "op3", "forwarded"), r.feeds)
         why = _refusal("buf2", torch.bfloat16, "op3", "op2_op3")
         self.assertGreater(len(r.refused), 0)
@@ -1079,12 +1108,31 @@ class TestAcceptancePathsOnDevice(TestCase):
         self.assertEqual(r.kernels, r.ref_kernels)
         self.assertEqual(r.out, r.ref)
 
-    def test_the_wrapper_form_after_a_node_form_is_checked(self):
+    @parametrize("attempt", ("unsplit", "as_is"))
+    def test_the_wrapper_form_after_a_node_form_is_checked(self, attempt):
         # the node form is refused, then the wrapper form the take path
-        # plans in its place: the pair stays unfused
+        # plans in its place: the pair stays unfused. Both are forms of the
+        # unsplit attempt, which the pair reaches where its as-is attempt
+        # declines; at its own price the as-is attempt is taken (planned
+        # first: the mocked verdict answers only once the node form's path
+        # is entered, and it is not) and neither form is asked
         x, w = _terms(32768, 768, torch.float32)
         path = (fusion, "_take_node_form")
-        r = self._path(_col_sum, (x, w), path, after=True, off=UNMIXED, **UNMIXED)
+        took = []
+        wrapper = _attempts(fusion.fuse_candidates, took, attempt == "unsplit")
+        with mock.patch.object(fusion, "fuse_candidates", wrapper):
+            kw = dict(after=True, off=UNMIXED, **UNMIXED)
+            r = self._path(_col_sum, (x, w), path, **kw)
+        if attempt == "as_is":
+            self.assertEqual(took, [("as_is", True), ("unsplit", False)])
+            self.assertEqual((r.returned, r.fired), ([], []))
+            self.assertEqual([status for status, _, _ in r.shadow], ["tree_fused"])
+            # another order of fp32 adds than Inductor's kernels: _reader's
+            # tolerance at each output's size
+            for out, ref in zip(r.out, r.ref):
+                err = float((out.double() - ref.double()).abs().max())
+                self.assertLessEqual(err, 4e-5 * float(ref.abs().max()))
+            return
         self.assertGreater(len(r.returned), 0)
         for plan, why, _ in r.returned:
             self.assertIsNone(plan)

@@ -705,6 +705,25 @@ class TestScheduleTreeFusion(TestCase):
         with mock.patch.object(cost, "fusion_decision", spy):
             yield seen
 
+    @contextlib.contextmanager
+    def _as_is_net(self, net):
+        """The as-is attempt of a pair split at lowering saves `net` (None:
+        its own price). Yields (the as-is net, the unsplit plan's net or
+        None) of every step where both attempts were priced."""
+        real, both = fusion.fuse_candidates, []
+
+        def priced(*a, **kw):
+            plan, why = real(*a, **kw)
+            if "floor" not in kw:
+                if plan is not None and net is not None:
+                    plan.net = net
+            elif kw["floor"] is not None:
+                both.append((kw["floor"], None if plan is None else plan.net))
+            return plan, why
+
+        with mock.patch.object(fusion, "fuse_candidates", priced):
+            yield both
+
     def _wrapper_added(self, kc, dev):
         """A wrapper-form candidate's added bytes by hand: the partials
         written, read back at the eager finalize's rate, its outputs and its
@@ -1085,6 +1104,27 @@ class TestScheduleTreeFusion(TestCase):
         fn, args = self._norm_backward(512, False)
         _, calls = self._no_guards(fn, args, (fusion, "_outer_run_holds"))
         self.assertIn(True, calls)
+
+    @parametrize("as_is,launches", [("priced", 1), ("under", 1), ("over", 2)])
+    def test_split_pair_takes_the_attempt_that_saves_more(self, as_is, launches):
+        # the column sums of the norm backward are split at lowering. Fused
+        # as they are their finalizes stay kernels; unsplit, the finalizes
+        # are absorbed. Both attempts are planned, and the unsplit one takes
+        # only at a net no lower than the as-is plan's. At their own prices
+        # unsplit saves more here; with the as-is net set under every price
+        # unsplit still takes, set over every price the as-is plan does
+        fn, args = self._norm_backward(512, False)
+        ref = fn(*(t.double() for t in args), dt=torch.float64)
+        net = {"priced": None, "under": float("-inf"), "over": float("inf")}[as_is]
+        with self._as_is_net(net) as both:
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self._close(out, tuple(r.float() for r in ref), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual(len(kernel_names(codes)), launches)
+        self.assertTrue(both)
+        for floor, unsplit in both:
+            self.assertTrue(unsplit is None or unsplit >= floor, both)
+        taken = [unsplit is not None for _, unsplit in both]
+        self.assertEqual(taken, [as_is != "over"] * len(both), both)
 
     def test_joined_body_is_memoized_for_a_no_op(self):
         calls = []
@@ -14971,7 +15011,11 @@ class TestScheduleTreeFusion(TestCase):
             torch.compile(fn)(*args)
         lanes = [x for x in seen if "(lanes) cut" in x[1].name]
         self.assertTrue(lanes, [x[1].name for x in seen])
-        base, cand, dev, d = lanes[0]
+        # the as-is attempt prices the form first, against the two sides with
+        # the sink's finalize left a kernel: a sure decline
+        self.assertFalse(any(x[3].profitable for x in lanes if len(x[0]) == 2))
+        # the verdict read here is the unsplit attempt's, against the three
+        base, cand, dev, d = next(x for x in lanes if len(x[0]) == 3)
         self.assertFalse(d.profitable, d.text)
         self.assertEqual(d.failed, [], d.text)
         self.assertIn("under the margin", d.text)
@@ -15489,9 +15533,14 @@ class TestScheduleTreeFusion(TestCase):
             ("prod", torch.int16),
         ],
     )
-    def test_mix_order_chunked_narrow_int_carry(self, rtype, dtype):
+    @parametrize("attempt", ["unsplit", "as_is"])
+    def test_mix_order_chunked_narrow_int_carry(self, attempt, rtype, dtype):
         # tl.sum widens a sub-32-bit int: the chunk loop's carry is declared
-        # in TritonKernel's accumulator type and the chunk is cast to it
+        # in TritonKernel's accumulator type and the chunk is cast to it. The
+        # column sum is split at lowering and at its own price the as-is
+        # attempt saves more here: the chunked form is read with the unsplit
+        # attempt pinned. Unpinned the as-is plan takes and has no chunk
+        # loop; its partials are accumulated by TritonKernel in that type
         from torch._inductor.codegen.triton import triton_acc_type
 
         torch.manual_seed(0)
@@ -15505,15 +15554,23 @@ class TestScheduleTreeFusion(TestCase):
             return x.float().sum(1), s, s.to(torch.int32) * 3 + 1
 
         fusion.shadow_log.clear()
-        out, codes = run_and_get_code(torch.compile(f), x)
-        self.assertTrue(
-            any(r.realizer == "inductor-chunked" for r in fusion.shadow_log)
-        )
+        pinned = attempt == "unsplit"
+        with self._as_is_net(float("-inf") if pinned else None) as both:
+            out, codes = run_and_get_code(torch.compile(f), x)
+        self.assertTrue(both)
+        self.assertEqual([net is not None for _, net in both], [pinned] * len(both))
+        chunked = any(r.realizer == "inductor-chunked" for r in fusion.shadow_log)
+        self.assertEqual(chunked, pinned)
         ref = f(x)
         self.assertGreater(ref[1].unique().numel(), 1)
         self.assertEqual(out, ref, exact_dtype=True)
         acc, code = triton_acc_type(dtype), "\n".join(codes)
         ident, fn = (0, "tl.sum") if rtype == "sum" else (1, "triton_helpers.prod")
+        if not pinned:
+            self.assertNotIn("accum0", code)
+            init = rf"_tmp\d+ = tl\.full\(\[[^\]]*\], {ident}, " + re.escape(acc)
+            self.assertRegex(code, init)
+            return
         self.assertIn(f"accum0 = tl.full([R0_BLOCK], {ident}, {acc})", code)
         self.assertRegex(code, re.escape(fn) + r"\(tmp\d+, 0\)\.to\(" + re.escape(acc))
 

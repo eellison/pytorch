@@ -128,6 +128,9 @@ class Plan:
     emitter: Emitter | None = None  # the planning emission, reused at codegen
     src: str = ""
     estimate: str = ""  # the fusion decision's decision text (post-pass plans)
+    # the decision's net saving of the taken candidate against the kernels it
+    # replaces (post-pass plans; None where the arbiter's measurement took it)
+    net: float | None = None
     # the config the arbiter measured the kernel at: every emission of this
     # plan (the codegen re-plan of a fused node included) writes it into
     # the kernel's text when the emission is the measured kernel
@@ -806,6 +809,15 @@ def _emitted_rtype(buf: ir.ComputedBuffer) -> str | None:
     if not isinstance(red, ir.Reduction):
         return None
     return or_of_bool_sum(red.reduction_type, red.src_dtype, red.dtype)
+
+
+def _adds_in_int1(f: SchedulerNode) -> bool:
+    """TritonKernel emits this node's sum in an int1 accumulator: it wraps."""
+    red = f.node.data if isinstance(f.node, ir.ComputedBuffer) else None
+    if not isinstance(red, ir.Reduction):
+        return False
+    rtype = red.reduction_type
+    return or_of_bool_sum(rtype, red.src_dtype, red.dtype) != rtype
 
 
 def split_finalize(snode: BaseSchedulerNode) -> SchedulerNode | None:
@@ -5560,6 +5572,7 @@ def fuse_candidates(
     base_sources: list[tuple[str, Any, Any]] | None = None,
     stock_chunk: int | None = None,
     scan: ScanRecord | None = None,
+    floor: float | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -5567,7 +5580,9 @@ def fuse_candidates(
     lowering-split member -> its finalize) lets a grid-reduce take be the
     node form (`_take_node_form`); the wrapper form otherwise. With `sides`
     (Inductor's kernels for the pair) under the arbiter, the measurement
-    decides among every candidate that plans (`_arbitrated`)."""
+    decides among every candidate that plans (`_arbitrated`). `floor`: the
+    net saving at which the as-is attempt planned over the same nodes; a
+    candidate priced under it is dropped."""
     if scan is not None:
         scan.proposed += 1
     members = [Member.from_scheduler_node(s, window=True) for s in snodes]
@@ -5706,8 +5721,13 @@ def fuse_candidates(
         plan.estimate = estimate
         return plan, "", ""
 
-    for at_scored, (cand, realized_as, rz, _, (form, why)) in enumerate(scored):
+    for at_scored, (cand, realized_as, rz, rank, (form, why)) in enumerate(scored):
         priced = "node" if form == "mo2" else "wrapper"
+        if floor is not None and -rank < floor:
+            under = f"net saving {-rank / 2**20:.1f} MB, under the as-is attempt's {floor / 2**20:.1f} MB"
+            whys.append(f"{cand}: {under}")
+            drop(cand, priced, priced, "attempts", Decline(under, "policy"))
+            continue
         rechunked = cand.chunk != realized_as.chunk
         if rechunked:
             rz, miss = realize_or_decline(scheduler, snodes, cand)
@@ -5720,7 +5740,7 @@ def fuse_candidates(
                 scheduler, snodes, cand, rz, base, renames, pending
             )
             if plan is not None:
-                plan.estimate = f"{text}; {plan.estimate}"
+                plan.estimate, plan.net = f"{text}; {plan.estimate}", -rank
                 if recs:
                     recs[id(realized_as)].take(plan)
                 return plan, ""
@@ -5752,6 +5772,7 @@ def fuse_candidates(
                 if other is not None and other.src not in texts:
                     texts.append(other.src)
                     plan.runners_up.append(other)
+        plan.net = -rank
         return plan, ""
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
@@ -6056,12 +6077,27 @@ def _try_fuse(
             out.append((prog, _emitted_stores(cache.get(("plan", id(n))))))
         return out
 
+    def as_is() -> tuple[Plan | None, str]:
+        return fuse_candidates(
+            scheduler,
+            members,
+            costs[:2],
+            renames,
+            side_programs=side_programs,
+            sides=Sides(scheduler, [a, b]),
+            base_sources=sources[:2],
+            stock_chunk=stock_chunk,
+            scan=scan,
+        )
+
     why = ""
+    split: tuple[Plan | None, str] | None = None
     if pending:
         sides = Sides(
             scheduler, [a, b] + _containers(scheduler, (f for _, f in pending))
         )
-        if config.triton.schedule_tree_arbiter:
+        arbiter = config.triton.schedule_tree_arbiter
+        if arbiter:
             try:
                 sides.launches()  # Inductor's kernels, before the bodies change
             except NotImplementedError as e:
@@ -6071,6 +6107,20 @@ def _try_fuse(
         # Inductor's kernels for the half edges, before the bodies change
         precision.warm(scheduler, [s for n in (a, b) for s in _members(n)])
         precision.warm(scheduler, [f for _, f in pending])
+        # no order between the two attempts. Where lowering's split may stay
+        # (no member is Inductor's mix-order node) it is planned as it is
+        # first, on the bodies untouched, and the unsplit attempt then takes
+        # only at a net saving no lower: each net is against the kernels its
+        # attempt replaces, so over the same nodes this compares the as-is
+        # kernel with the finalizes it leaves against the unsplit kernel, and
+        # a tie is unsplit's. The arbiter's measurement and the forced mode
+        # keep unsplit first, and so does a finalize the as-is attempt would
+        # leave to TritonKernel as a sum it adds in int1 (or_of_bool_sum)
+        forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+        int1 = any(_adds_in_int1(f) for _, f in pending)
+        if len(kernels) == len(pending) and not (arbiter or forced or int1):
+            split = as_is()
+        floor = None if split is None or split[0] is None else split[0].net
         restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
         trial = dict(renames)
         for s, f in pending:
@@ -6086,8 +6136,15 @@ def _try_fuse(
             base_sources=sources,
             stock_chunk=stock_chunk,
             scan=scan,
+            floor=floor,
         )
         if plan is not None:
+            if floor is not None and plan.net is not None:
+                over = f"as-is attempt: net saving {floor / 2**20:.1f} MB, not above the unsplit attempt's {plan.net / 2**20:.1f} MB"
+                names = [m.get_name() for m in members]
+                more: dict[str, Any] = {"step": "attempts", "ended": True, "bases": 2}
+                more.update(why_kind="policy", text=over, members=names)
+                record_disposition("dropped", "+".join(names), over, **more)
             # a node-form member's finalize stays a graph node, and the pair
             # is no longer a lowering split the next round would restore
             for s, _ in pending:
@@ -6102,17 +6159,7 @@ def _try_fuse(
             cache["last_why"] = f"unsplit: {why}"
             return None
         why = f"unsplit: {why}; split: "
-    plan, why2 = fuse_candidates(
-        scheduler,
-        members,
-        costs[:2],
-        renames,
-        side_programs=side_programs,
-        sides=Sides(scheduler, [a, b]),
-        base_sources=sources[:2],
-        stock_chunk=stock_chunk,
-        scan=scan,
-    )
+    plan, why2 = split or as_is()
     if plan is None:
         log.debug(
             "schedule_tree: %s + %s rejected: %s%s",
