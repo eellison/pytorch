@@ -448,6 +448,11 @@ class TreeAutotuner(th.CachingAutotuner):
         return out
 
 
+class TreeDebugAutotuner(TreeAutotuner, th.DebugAutotuner):
+    """A tree kernel's tuner under config.profile_bandwidth. The profiling
+    run launches through `bench`, so it asks the fits test as `run` does."""
+
+
 def kernel(
     kind: str,
     size_hints: dict[str, int],
@@ -464,7 +469,7 @@ def kernel(
         inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
         size_hints["x"] = 1
-    tuner = functools.partial(TreeAutotuner, declared=configs, reemit=reemit)
+    made = {"declared": configs, "reemit": reemit}
     return th.cached_autotune(
         size_hints,
         th._explicit_configs(configs),
@@ -472,7 +477,8 @@ def kernel(
         inductor_meta=inductor_meta,
         heuristic_type=KINDS[kind],
         filename=filename,
-        caching_autotuner_cls=tuner,  # type: ignore[arg-type]
+        caching_autotuner_cls=functools.partial(TreeAutotuner, **made),  # type: ignore[arg-type]
+        debug_autotuner_cls=functools.partial(TreeDebugAutotuner, **made),  # type: ignore[arg-type]
     )
 
 

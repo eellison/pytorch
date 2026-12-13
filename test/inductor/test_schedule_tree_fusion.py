@@ -9204,6 +9204,65 @@ class TestScheduleTreeFusion(TestCase):
             ran, [(True, 48, False), (False, 65, False), (True, 40, False)] * 2
         )
 
+    @parametrize("dynamic", [False, True])
+    def test_multi_text_under_bandwidth_profiling(self, dynamic):
+        # config.profile_bandwidth builds each kernel with the class handed in
+        # as debug_autotuner_cls, whose run launches through bench: the
+        # node's texts are under the fits test there as well
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import launch
+
+        benched, bench = [], CachingAutotuner.bench
+
+        def spy(tuner, launcher, *args, **kwargs):
+            if isinstance(tuner, launch.TreeDebugAutotuner):
+                benched.append((tuner, args[0].shape[1]))
+            return bench(tuner, launcher, *args, **kwargs)
+
+        profile = {"profile_bandwidth": True, "profile_bandwidth_regex": ""}
+        with (
+            self._tile_launches(1 if dynamic else None) as (fn, x, ran),
+            inductor_config.patch(profile),
+            mock.patch.object(CachingAutotuner, "bench", spy),
+        ):
+            cfn = torch.compile(fn, fullgraph=True)
+            for n in (48, 65) if dynamic else (48,):
+                part = x[:, :n].contiguous()
+                if dynamic:
+                    torch._dynamo.mark_dynamic(part, 1)
+                self.assertEqual(cfn(part), fn(part), rtol=0, atol=0)
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+        self.assertEqual(len({id(t) for t, _ in benched}), 2)
+        launched = list(dict.fromkeys((bool(t.fits), n) for t, n in benched))
+        tested = [(False, 48), (True, 48), (False, 65)]
+        self.assertEqual(launched, tested if dynamic else [(False, 48)])
+
+    def test_multi_text_dynamic_extent_keeps_tail_mask(self):
+        # a tile under a fits test launches at every extent up to its block,
+        # zero included, and zero is a multiple of every block: an extent
+        # known to be a multiple of the block (stood in for here) does not
+        # drop the tile's mask. Text only: nothing of the node is launched,
+        # since a tile without its mask would read past its input
+        from torch._inductor.codegen import triton as triton_codegen
+        from torch._inductor.schedule_tree import launch
+
+        real = triton_codegen.constant_mask
+
+        def multiple(numel, block, *args):
+            symbolic = bool(sympy.sympify(numel).free_symbols)
+            return (symbolic and block == 64) or real(numel, block, *args)
+
+        with (
+            self._tile_launches(1) as (fn, x, _),
+            mock.patch.object(triton_codegen, "constant_mask", multiple),
+            mock.patch.object(launch.TextChoice, "run", lambda *args, **kwargs: None),
+        ):
+            part = x[:, :48].contiguous()
+            torch._dynamo.mark_dynamic(part, 1)
+            _, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), part)
+        tile = code[code.index("'schedule_tree_fits': {'r0_numel': 64}") :]
+        self.assertIn("r0_mask = r0_index < r0_numel", tile[: tile.index("'''")])
+
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
     @inductor_config.patch({"triton.schedule_tree_multi_text": "on"})

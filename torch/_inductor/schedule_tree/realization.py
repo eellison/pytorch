@@ -1956,7 +1956,9 @@ def _realize_generalized_levels(
         bound = None if prefix in pinned else block_bound(prefix, numels[prefix])
         if bound is not None:
             max_blocks[f"{prefix.upper()}BLOCK"] = bound
-        tails[prefix] = not _constant_mask(
+        # a tile under a fits test is launched at any extent up to its block,
+        # zero included, so a multiple of the block does not drop its mask
+        tails[prefix] = prefix in tile_bounds or not _constant_mask(
             prefix,
             numels[prefix],
             is_r,
@@ -1964,7 +1966,7 @@ def _realize_generalized_levels(
             "z" in numels,
             is_r and roles[prefix] == "tile",
             True,
-            tile_bounds.get(prefix),
+            None,
             bound=bound,
         )
     for p, b in steps.items():
