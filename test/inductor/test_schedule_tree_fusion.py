@@ -10203,7 +10203,7 @@ class TestScheduleTreeFusion(TestCase):
         # 4 programs per SM, 528 resident, a 24.75 MB footprint on chip): ok;
         # the chunked node form (no re-read) is the take either way
         self.assertIn("ok saved", split)
-        self.assertIn("re-reads 8.8 MB on chip", split)
+        self.assertIn("re-reads 8.7 MB on chip", split)
         self.assertIn("node form: saved", fused[0].estimate)
         self._close(out, t6_softmax_col(x), dict(rtol=1e-3, atol=1e-2))
 
@@ -12815,6 +12815,46 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(len(stored), 1)
         self.assertEqual(priced, stored)
         self.assertEqual(out, torch.softmax(x, -1))
+
+    def test_priced_stores_of_a_chunked_kernel_are_the_emitted_stores(self):
+        # LN bwd as one chunked kernel (Inductor's mix-order pass off): the
+        # chunk loop walks the rows and the columns are a persistent tile, so
+        # the two row sums fold over the tile and close no loop. dx reads the
+        # sums in the region that defines them (lower.py load forwards the
+        # stores) and the text stores dx and the partials alone. The stores
+        # and read-backs the model prices are the lowered kernel's (before:
+        # the two row sums were priced as stored and read back, and so was a
+        # per-element producer read beside them)
+        seen = []
+        record = fusion._shadow_tree_record
+
+        def emitted(snodes, plan, kernel_name, *a, **kw):
+            facts = cost.kernel_facts("k", plan.kernel, plan.real, V.graph.scheduler)
+            kc = cost.kernel_cost("k", plan.kernel, plan.real, V.graph.scheduler)
+            bufs = [*kc.stores, *facts.partial_bufs]
+            priced = sorted(plan.renames.get(b, b) for b in bufs)
+            ptrs, prog = plan.emitter.k.args.output_buffers, plan.emitter.p
+            seen.append((kernel_name, facts, priced, ptrs, list(prog.reloads)))
+            return record(snodes, plan, kernel_name, *a, **kw)
+
+        fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
+        ref = fn()
+        torch._dynamo.reset()
+        hook = mock.patch.object(fusion, "_shadow_tree_record", emitted)
+        with inductor_config.patch({"triton.mix_order_reduction": False}), hook:
+            out, codes = run_and_get_code(torch.compile(fn))
+        held = [s for s in seen if s[1].chunked is not None and s[1].plan.persistent]
+        self.assertEqual(len(held), 1, [(s[0], s[1].looped) for s in seen])
+        name, facts, priced, ptrs, reloads = held[0]
+        code = "\n".join(codes)
+        text = code[code.index(f"def {name}") :]
+        text = text[: text.index("'''")]
+        buf_of = {ptr: buf for buf, ptr in ptrs.items()}
+        stored = sorted({buf_of[p] for p in re.findall(r"tl\.store\((\w+)", text)})
+        self.assertEqual(reloads, [])
+        self.assertEqual([buf for _, buf in facts.read_back], reloads)
+        self.assertEqual(priced, stored)
+        self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
     def test_cost_at_prices_a_config_from_the_facts(self):
         # kernel_costs is cost_at over the facts' list, price_cell is the

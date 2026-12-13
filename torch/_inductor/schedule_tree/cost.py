@@ -1310,22 +1310,21 @@ def kernel_facts(
         rc = tuple(lp for lp, _ in region_of.get(m.name, ()))
         if rc[: len(wc)] != wc:
             return True
-        # the reader also consumes the result of a reduction folded in the
-        # writer's nest: it runs after that nest closes (the lowering opens
-        # a sibling nest for it) and the writer's value, held per element
-        # inside the nest, is read back (Q_ln_fp8: the normalized row is
-        # stored beside the row amax and reloaded to quantize)
+        # the reader also consumes the result of a reduction of the writer's
+        # nest and runs where that result is defined: the buffer is read back
+        # when the writer's region is not a prefix of that place (Q_ln_fp8:
+        # the normalized row, held per element inside the loop its row amax
+        # closes, is stored and reloaded to quantize). A reduction over a
+        # persistent tile closes no loop (a persistent kernel, or a chunked
+        # one that holds its rows whole) and a writer reduced over the same
+        # loop is defined beside it: the store is forwarded
         wn = region_of.get(w.name, ())
-        if not wn:
-            # the writer sits under no looped Loop (a persistent kernel holds
-            # the whole row): no nest closes over its value
-            return False
         return any(
             (r := writer_of.get(a.buf)) is not None
             and r is not w
             and r.is_reduction
-            and bool(r.reduced)
             and region_of.get(r.name, ()) == wn
+            and defined_in(r)[: len(wc)] != wc
             for a in m.accesses
             if not a.is_write
         )
