@@ -102,6 +102,12 @@ from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 
 
+try:
+    from . import schedule_tree_load_bounds as load_bounds
+except ImportError:
+    import schedule_tree_load_bounds as load_bounds
+
+
 E4 = torch.float8_e4m3fn
 
 
@@ -7926,8 +7932,6 @@ class TestScheduleTreeFusion(TestCase):
         # under the load check: the lifted load reads elements 0 to 79 of the
         # 80 its buffer holds, at every row count and config, and no load of
         # any text goes unchecked
-        from torch._inductor.schedule_tree import load_bounds, lower
-
         def fn(x, w, m):
             y = x * w - m
             return y, y.sum((0, 1))
@@ -7971,8 +7975,6 @@ class TestScheduleTreeFusion(TestCase):
         # elements 64 to 79 of buffers that hold 64; the values come out exact
         # either way (the pad's where drops those lanes), so only the load
         # check sees it: it raises on the host before that kernel is launched
-        from torch._inductor.schedule_tree import load_bounds, lower
-
         def fn(x, w, ma, mb):
             y = x * w - F.pad(ma + mb, (0, 16))
             return y, y.sum((0, 1))
@@ -8004,8 +8006,6 @@ class TestScheduleTreeFusion(TestCase):
         # holds nothing, rows of x and w symbolic. No text loads from e (the
         # pad of an empty dim is its fill), values exact, one compiled graph,
         # and under the load check no load of any text goes unchecked
-        from torch._inductor.schedule_tree import load_bounds, lower
-
         def fn(x, w, e):
             y = x * w - F.pad(e, (0, 0, 0, 1))[0]
             return y, y.sum((0, 1))
@@ -20005,8 +20005,6 @@ class TestScheduleTreeLegality(TestCase):
         # says int64; `//` truncates as the text's does; a program's offset
         # spread over a block; the same reads when programs and trips are taken
         # in small runs
-        from torch._inductor.schedule_tree import load_bounds
-
         text = """
 def k(in_ptr0, in_ptr1, out_ptr0, ks0, xnumel, r0_numel, XBLOCK, R0_BLOCK):
     xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:, None]

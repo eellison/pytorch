@@ -29,9 +29,8 @@ from unittest import mock
 import numpy as np
 
 import torch
+from torch._inductor.runtime import triton_heuristics as th
 from torch.utils._ordered_set import OrderedSet
-
-from ..runtime import triton_heuristics as th
 
 
 if TYPE_CHECKING:
