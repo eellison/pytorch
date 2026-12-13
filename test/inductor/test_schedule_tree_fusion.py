@@ -10697,6 +10697,43 @@ class TestScheduleTreeFusion(TestCase):
         self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
         self._close(out, fn(*args), dict(rtol=1e-4, atol=1e-3))
 
+    @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
+    def test_masked_load_under_a_predicate_spelled_over_a_loop(self):
+        # a pad of a pad (the shape of a relative-position shift): the inner
+        # pad's index is computed under the outer pad's predicate, so
+        # TritonKernel spells it over every open loop (indexing's need_dense)
+        # and the inner predicate's block has the loop's axis although its
+        # value does not vary along it. The load under it is then not
+        # reduction-invariant and takes the loop's mask beside the tile's; the
+        # program's lanes agree (they were the tile's alone, a raise). The pad
+        # runs along the 4-wide tile axis, the 513-wide axis is the inner loop
+        B, L, T, D = 37, 12, 4, 513
+
+        def fn(x, y):
+            p = F.pad(F.pad(x, (1, 0)), (1, 0))
+            s = (y + p[:, None, :, None]).sum(-1)
+            s2 = s.sum(-1)
+            return s, s2, s2.sum(-1)
+
+        args = (
+            torch.randn(B, T - 2, device=GPU_TYPE),
+            torch.randn(B, L, T, D, device=GPU_TYPE),
+        )
+        with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+            ref = torch.compile(fn)(*args)
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        out, codes = run_and_get_code(torch.compile(fn), *args)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(fused, [(r.nodes, str(r.why)) for r in fusion.shadow_log])
+        src = "\n".join(codes)
+        padded = re.findall(
+            r"tl\.load\(in_ptr1 \+ \(.+?\)\), (.+?), eviction_policy", src
+        )
+        self.assertIn("r0_mask & r2_mask", " ".join(padded), src)
+        self._close(out, ref, dict(rtol=1e-4, atol=1e-3))
+        self._close(out, fn(*args), dict(rtol=1e-4, atol=1e-3))
+
     # ---- the hook: named terms per candidate (MIXORDER_FP_PLAN.md section 3);
     # every constant has a negative control that flips a known decision
 

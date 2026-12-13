@@ -684,19 +684,21 @@ class _Recorder(DefaultHandler):
     def index_dims(self, index: sympy.Expr) -> list[Dim]:
         return self.lw.prog.index_dims(index)
 
-    def invariant(self, dims: list[Dim]) -> bool:
+    def invariant(self, index: sympy.Expr, dims: list[Dim]) -> bool:
         """TritonKernel._reduction_invariant_indexing_shape: inside the
         reduction, a masked load whose address and predicate leave some
         reduction axis out keeps that axis (and every pointwise axis it does
         not span) singleton, with the masks of the axes it spans alone; a
         fixed-size (tile) reduction axis can be left out only when its extent
         is provably positive, a loop runs no body when empty; never in a
-        mix-order kernel."""
+        mix-order kernel. An axis the address or the predicate is broadcast
+        over (Lowering.dense) is not left out: Inductor reads block shapes."""
         if not self.in_reduction:
             return False
         if self.lw.real.inductor.kernel_kwargs.get("mix_order_reduction"):
             return False
         span = OrderedSet(dims) | self.lw.span_of(self.pred)
+        span |= self.lw.dense_of(index, self.pred)
         reduced = [d for d in self.lw.prog.dims if d not in self.lw.prog.grid_dims]
         omitted = [d for d in reduced if d not in span]
         if not omitted:
@@ -871,7 +873,7 @@ class _Recorder(DefaultHandler):
                 ]
                 direct = lw.prog.index_dims(index, indirect=False)
                 if any(d not in direct for d in active):
-                    if self.invariant(dims):
+                    if self.invariant(index, dims):
                         lanes = lw.lanes_of(index)
                     else:
                         dims = lanes = active
@@ -900,6 +902,9 @@ class _Recorder(DefaultHandler):
                 fresh["ld"] = ld
                 lw.load_stmt[out] = ld
                 self.place(region, ld)
+                dense = lw.dense_of(index) if free else lw.dense_of(index, self.pred)
+                if dense:
+                    lw.dense[out] = dense
                 return lw.define(out, span, buf.dtype, region, lw.span_of(mask))
 
             # keyed on the canonical address, mask and the spelled `other` (a
@@ -1939,6 +1944,11 @@ class Lowering:
         # dims whose range-tree masks a Value carries (TritonKernel's
         # mask_vars): a load's own mask, an op's operands' lanes
         self.lanes: dict[Any, OrderedSet[Dim]] = {}
+        # loop axes a Value's block is broadcast over without varying along
+        # them: an index_expr under a load mask is spelled over every open
+        # loop (TritonKernel.indexing's need_dense), and so is what is
+        # computed from it or loaded under it
+        self.dense: dict[Any, OrderedSet[Dim]] = {}
         self.rtype_of: dict[Any, str] = {}  # reduction result -> its rtype
         # index expressions and constants by Value, for a partition's
         # predicate folding (only a partitioned member's replays read it)
@@ -2013,6 +2023,14 @@ class Lowering:
 
     def span_of(self, v: Any) -> OrderedSet[Dim]:
         return self.span.get(v, OrderedSet()) if v is not None else OrderedSet()
+
+    def dense_of(self, *operands: Any) -> OrderedSet[Dim]:
+        out: OrderedSet[Dim] = OrderedSet()
+        for a in operands:
+            gathered = isinstance(a, sympy.Expr)
+            for v in map(self.prog.indirect.get, a.free_symbols) if gathered else [a]:
+                out |= self.dense.get(v, OrderedSet())
+        return out
 
     def lanes_of(self, index: sympy.Expr) -> list[Dim]:
         """TritonKernel.indexing's masks of an address it does not broadcast:
@@ -2097,6 +2115,14 @@ class Lowering:
             else:
                 span |= self.span_of(a)
                 lanes |= self.lanes.get(a, OrderedSet())
+        dense = self.dense_of(*args)
+        if name in ("index_expr", "value_expr") and region.pred is not None:
+            # a chunked loop's tree is not active in its body
+            open_loops = [l.dim for l in region.loops if not self.prog.chunk_of(l.dim)]
+            if args[0] != 0 and any(d not in span for d in open_loops):
+                dense |= OrderedSet(open_loops)
+        if dense:
+            self.dense[out] = dense
         dtype = self.op_dtype(name, args, kwargs or {})
         return self.define(out, span, dtype, region, lanes)
 
