@@ -666,11 +666,11 @@ def realize_inductor(
     if kernel.side_pieces:
         return _realize_generalized(kernel, snodes, chunked_only, generalized, emit)
     shape, _ = _inductor_shape(kernel)
-    if shape is None or kernel.pieces or generalized:
+    if shape is None or kernel.pieces or generalized or kernel.own_realizer:
         # a partitioned kernel's extents are the pieces', not the nodes' features
         # the single-node path's generalized candidate (a digit split's lane
         # group) votes its lane over the inputs too; a tree-shaped fused
-        # kernel keeps the linked vote
+        # kernel keeps the linked vote, and so does one marked own_realizer
         return _realize_generalized(kernel, snodes, chunked_only, generalized, emit)
     res, why = _realize_inductor_shaped(
         kernel, shape, snodes, backend, chunked_only, combo_mask, retile, reemit, emit

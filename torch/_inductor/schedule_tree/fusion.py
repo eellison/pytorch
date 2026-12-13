@@ -32,7 +32,7 @@ import sympy
 import torch
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, Identity, Mod, ModularIndexing
 
 from .. import config, ir, metrics
 from ..runtime.hints import DeviceProperties
@@ -892,7 +892,9 @@ def _keeping_deps(snode: SchedulerNode, recompute: Callable[[], None]) -> None:
 
 
 def _two_stage(
-    buf: ir.ComputedBuffer, parts: int, chunk: int | None = None
+    buf: ir.ComputedBuffer,
+    parts: int | sympy.Expr,
+    chunk: int | sympy.Expr | None = None,
 ) -> tuple[
     ir.Reduction,
     ir.FixedLayout,
@@ -907,7 +909,9 @@ def _two_stage(
     dtypes and hint) over the buffer that holds the partials. A buffer
     already split by the lowering is split from its unsplit form. `chunk`:
     the rows of every part but a short last one (an ordered sum's aligned
-    chunks), where the default is the rows spread evenly."""
+    chunks), where the default is the rows spread evenly; a chunk known to
+    divide the rows (`proven_recut`'s quotient, `parts` then symbolic) leaves
+    no part short and the loader writes no mask."""
     red = buf.data
     if not isinstance(red, ir.Reduction):
         raise AssertionError(
@@ -933,8 +937,13 @@ def _two_stage(
     default = ir.Reduction.default_value(rtype, dst_dtype)
     # the loader masks when its `split` does not divide the rows: for fixed
     # chunks that is the chunk (a short last part), not the part count
+    # a symbolic chunk is opaque to sympy while Inductor joins the digits of
+    # the flat index: a chunk that is a multiple of an inner range is dropped
+    # from that digit alone and the digits no longer join; normalize_index
+    # drops the Identity
+    spelled = block if chunk is None or isinstance(chunk, int) else Identity(block)
     wrapper = ir.Reduction._multilayer_wrap_loader(
-        inner_fn, rranges, numel, parts if chunk is None else chunk, block, default
+        inner_fn, rranges, numel, parts if chunk is None else chunk, spelled, default
     )
 
     def partial_fn(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
@@ -956,7 +965,7 @@ def _two_stage(
     )
     layout = ir.FixedLayout(device, inter_dtype, [parts, *ranges])
     hint = ir.Reduction._multilayer_second_step_hint(
-        parts,
+        parts if isinstance(parts, int) else V.graph.sizevars.optimization_hint(parts),
         V.graph.sizevars.optimization_hint(sympy_product(ranges)),
         red.reduction_hint,
     )
@@ -1246,14 +1255,17 @@ def _refresh_container(snode: SchedulerNode) -> None:
 
 
 def resplit_lowering_pair(
-    partial: SchedulerNode, finalize: SchedulerNode, parts: int
+    partial: SchedulerNode,
+    finalize: SchedulerNode,
+    parts: int | sympy.Expr,
+    chunk: sympy.Expr | None = None,
 ) -> Callable[[], None]:
     """MO2: a reduction the lowering split (its partial `partial`, its second
     stage `finalize`, as split_finalize pairs them) re-split into `parts`
     chunks in place: the partial's buffer becomes the `[parts, *ranges]`
     partial (its only consumer is the finalize), the finalize's buffer the
     second stage over it; names, consumers and the schedule unchanged.
-    Returns the exact undo."""
+    `chunk`: `_two_stage`'s. Returns the exact undo."""
     pbuf, fbuf = partial.node, finalize.node
     if not isinstance(pbuf, ir.ComputedBuffer) or not isinstance(
         fbuf, ir.ComputedBuffer
@@ -1265,7 +1277,7 @@ def resplit_lowering_pair(
     # the nodes' own state too: a partial restored by _cancel_split has the
     # unsplit body over the lowering-split buffer data
     states = [_node_state(partial), _node_state(finalize)]
-    data, layout, second, _ = _two_stage(pbuf, parts)
+    data, layout, second, _ = _two_stage(pbuf, parts, chunk)
     pbuf.data, pbuf.layout = data, layout
     pbuf._split_size = parts
     fbuf.data = second(pbuf)
@@ -1285,6 +1297,91 @@ def resplit_lowering_pair(
         _refresh_container(finalize)
 
     return undo
+
+
+# a re-cut's part count is taken within this ratio of lowering's at the hint
+RECUT_NEAR = 2
+
+
+def proven_recut(
+    partial: SchedulerNode, finalize: SchedulerNode
+) -> tuple[sympy.Expr, sympy.Expr, str] | str | None:
+    """The late cut of a lowering-split pair over a dynamic row count whose
+    parts lowering masks (its part count is not known to divide the rows, so
+    every load of the first stage carries the tail's predicate): `(parts,
+    block, text)`, the part count nearest lowering's at the hint among the
+    products of the row count's own factors, taken within RECUT_NEAR of it,
+    and the quotient as the block. `parts * block` is the row count factor by
+    factor, and the shape env is asked the loader's own question with
+    statically_known_true (no guard is installed), so every part is full and
+    ir.Reduction._multilayer_wrap_loader writes no predicate at any size. The
+    hint is read only for the nearness. Why the pair keeps lowering's cut
+    when it is masked and dynamic and has no such count; None for any other
+    pair (one already re-split among them)."""
+    pbuf, fbuf = partial.node, finalize.node
+    if (
+        not isinstance(pbuf, ir.ComputedBuffer)
+        or pbuf._original_reduction_ranges is None
+    ):
+        return None
+    stage = next(
+        (
+            e.stage
+            for e in V.graph.split_events or ()
+            if e.kind == "block"
+            and e.partials[0] is pbuf
+            and e.partial_nodes[0] is pbuf.data
+        ),
+        None,
+    )
+    rranges = [sympy.sympify(r) for r in pbuf._original_reduction_ranges]
+    numel = sympy_product(rranges)
+    if stage is None or not stage.masked or not numel.free_symbols:
+        return None
+    if not isinstance(stage.parts, (int, sympy.Integer)):
+        return None
+    reds = (pbuf.data, getattr(fbuf, "data", None))
+    if any(getattr(r, "strict_reduction_rblock", None) is not None for r in reds):
+        return "an ordered sum keeps lowering's cut"
+    if stage.dense_dim is not None:
+        return "lowering reindexed the split to a dense dim"
+    sv, lowering = V.graph.sizevars, int(stage.parts)
+    # the factors in the ranges' order, outer first
+    coeff, powers = sympy.Integer(1), []
+    for r in rranges:
+        c, factors = r.as_coeff_mul()
+        coeff *= c
+        powers += [f.as_base_exp() for f in factors]
+    if coeff < 1 or any(not (e.is_Integer and e > 0) for _, e in powers):
+        return f"{numel} rows are not a product of whole powers"
+    hints = [sv.optimization_hint(b) for b, _ in powers]
+    cands: dict[sympy.Expr, tuple[float, tuple[int, ...], int]] = {}
+    for d in sympy.divisors(int(coeff)):
+        for ks in itertools.product(*(range(int(e) + 1) for _, e in powers)):
+            parts = sympy.Mul(d, *(b**k for (b, _), k in zip(powers, ks)))
+            at = d * math.prod(h**k for h, k in zip(hints, ks))
+            if parts == 1 or parts == numel or at < 1:
+                continue
+            # a tie goes to the count made of the outer ranges, whose block
+            # keeps the inner ranges whole
+            key = (max(at, lowering) / min(at, lowering), ks[::-1], d)
+            if parts not in cands or key < cands[parts]:
+                cands[parts] = key
+    for parts, (near, _, _) in sorted(cands.items(), key=lambda c: c[1]):
+        block = numel / parts
+        if not block.is_integer or sympy.expand(parts * block - numel) != 0:
+            continue
+        if not all(
+            sv.statically_known_geq(p, 1)
+            and sv.statically_known_true(sympy.Eq(Mod(numel, p), 0))
+            for p in (parts, block)
+        ):
+            continue
+        text = f"{parts} parts of {block} rows, {near:.2f}x lowering's {lowering} at the hint"
+        if near > RECUT_NEAR:
+            return f"nearest proven cut is {text}: outside {RECUT_NEAR}x"
+        return parts, block, text
+    return f"no part count is proven to divide {numel} rows"
 
 
 def _node_state(snode: SchedulerNode) -> tuple[Any, ...]:
@@ -1484,6 +1581,7 @@ def realize_candidate(
     reemit: bool = False,
     emit: bool = False,
     index64: bool = False,
+    own_realizer: bool = False,
 ) -> tuple[Realized | None, str]:
     """Structure -> legality -> realization, without a lowering: what the
     hook estimates. `candidate` (a fusion candidate of the planner's, from
@@ -1495,7 +1593,8 @@ def realize_candidate(
     generalized branch, so the node goes to Inductor's codegen; `chunked_only`
     (the mix-order planner's pair, stage 1) takes the chunked-grid plan or
     declines. `retile`: a lone node may take the 2-D tiling its own accesses
-    pay for (retile.py); `generalized` skips the Inductor-shaped attempt.
+    pay for (retile.py); `generalized` skips the Inductor-shaped attempt;
+    `own_realizer`: Kernel's.
     `emit` (plan_kernel's codegen): the index width is Inductor's guarded
     read; a candidate's is read without a guard (PlanningFeatures)."""
     backend = _triton_backend(scheduler, snodes[0])
@@ -1518,7 +1617,8 @@ def realize_candidate(
     probe = (_forced_form(snodes, True) or {}).get("atom_loop")
     if atom_loop is None and probe is not None and probe.order != "tree":
         atom_loop = probe
-    kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
+    forms = (x_kept, atom_loop, flip_form, index64, own_realizer)
+    kernel = Kernel(*args, *forms)
     # the size default's third arm: a candidate split split at a reference
     # boundary, then unified again (REALIZER_SHAPES.md)
     for _ in range(4):
@@ -1526,7 +1626,7 @@ def realize_candidate(
             break
         split.update(kernel.wanted_split)
         refined |= OrderedSet(kernel.wanted_split)
-        kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
+        kernel = Kernel(*args, *forms)
     if kernel.error:
         return None, _why(kernel.error, members, "illegal")
     if backend is None:
@@ -1566,7 +1666,7 @@ def realize_candidate(
                     real = res
                     break
                 split.update(res)
-                kernel = Kernel(*args, x_kept, atom_loop, flip_form, index64)
+                kernel = Kernel(*args, *forms)
                 if kernel.error:
                     return None, _why(kernel.error, members, "illegal")
             else:
@@ -1642,6 +1742,7 @@ def plan_kernel(
     flip_form: bool = False,
     reemit: bool = False,
     index64: bool = False,
+    own_realizer: bool = False,
 ) -> tuple[Plan | None, str]:
     """realize_candidate (unless `realized` is given) then lowering +
     emission (kept for codegen). `combo` (a ComboKernel sub-kernel, stage 1)
@@ -1674,6 +1775,7 @@ def plan_kernel(
             reemit=reemit,
             emit=codegen,
             index64=index64,
+            own_realizer=own_realizer,
         )
         if realized is None:
             return None, why
@@ -1977,6 +2079,9 @@ class Candidate:
     # the realization walks the tree's small padded tile levels in steps
     # (Kernel.atom_loop): a second form of the same tree
     atom_loop: AtomLoop | None = None
+    # Kernel.own_realizer: the candidates of a late re-cut whose masked take
+    # the tree realized, and of a node that holds such a plan
+    own_realizer: bool = False
 
     @property
     def chunk(self) -> int:
@@ -2377,6 +2482,7 @@ def realize_or_decline(
             partition=cand.partition,
             x_kept=cand.x_kept,
             atom_loop=cand.atom_loop,
+            own_realizer=cand.own_realizer,
         )
     except Exception as e:
         if config.triton.schedule_tree_strict:
@@ -2955,6 +3061,7 @@ def _replan(
         partition=of.partition,
         x_kept=k.x_kept,
         atom_loop=k.atom_loop,
+        own_realizer=k.own_realizer,
     )
     return args, kwargs
 
@@ -5708,6 +5815,7 @@ def fuse_candidates(
     floor: float | None = None,
     finish: str | None = None,
     interim: str | None = None,
+    own_realizer: bool = False,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -5721,7 +5829,8 @@ def fuse_candidates(
     (Inductor's mix-order pass is on; goes with the default's flip): a
     grid-reduce take is `_take_node_form`'s node form as before; "first"
     offers `_node_finish` once no candidate planned in any form, "only"
-    never (an as-is plan may still stand for the pair)."""
+    never (an as-is plan may still stand for the pair). `own_realizer`: every
+    candidate's (Candidate.own_realizer)."""
     if scan is not None:
         scan.proposed += 1
     members = [Member.from_scheduler_node(s, window=True) for s in snodes]
@@ -5758,7 +5867,8 @@ def fuse_candidates(
     proposals.append((None, members))
     arbiter_on = config.triton.schedule_tree_arbiter and sides is not None
     for part, ms in proposals:
-        cands = [dataclasses.replace(c, partition=part) for c in propose(ms)]
+        marks = dict(partition=part, own_realizer=own_realizer)
+        cands = [dataclasses.replace(c, **marks) for c in propose(ms)]
         while cands:
             cand = cands.pop(0)
             rz, why = realize_or_decline(scheduler, snodes, cand)
@@ -6242,7 +6352,13 @@ def _try_fuse(
             out.append((prog, _emitted_stores(cache.get(("plan", id(n))))))
         return out
 
-    def as_is(costs: list[KernelCost], finish: str | None) -> tuple[Plan | None, str]:
+    # a node that holds a re-cut the tree realized keeps the tree's realizer
+    # when it grows: Inductor's node schedule refused the masked members
+    keeps = any(n.plan.kernel.own_realizer for n in carriers)
+
+    def as_is(
+        costs: list[KernelCost], finish: str | None, own_realizer: bool = keeps
+    ) -> tuple[Plan | None, str]:
         # a pair that chose the node finish keeps the choice (its body is
         # the unsplit one since its take): the splits left as they are are
         # the other pairs'
@@ -6262,6 +6378,7 @@ def _try_fuse(
             stock_chunk=stock_chunk,
             scan=scan,
             finish=finish,
+            own_realizer=own_realizer,
         )
 
     forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
@@ -6374,9 +6491,55 @@ def _try_fuse(
         still = OrderedSet(s.get_name() for s, _ in plan.node_finish)
         return plan, absorbed + [f for s, f in carried if s.get_name() not in still], []
 
+    def recut_at_take(plan: Plan) -> Plan:
+        # the cut is decided here, at the take: a pair lowering masked over a
+        # dynamic row count is re-cut to parts the dims prove full, and the take
+        # is the plan over the re-cut bodies when that plans. A pair that chose the
+        # node finish has no cut of lowering's left and is not asked; while a side
+        # carries a node finish the other pairs keep lowering's cut, by name
+        cuts = [(s, f, proven_recut(s, f)) for s, f in pending if s not in chose]  # type: ignore[arg-type]
+        names = "+".join(m.get_name() for m in members)
+        for s, _, cut in cuts:
+            if isinstance(cut, str):
+                record_disposition(
+                    "recut", names, cut, applied=False, partial=s.get_name()
+                )
+        recuts = [(s, f, cut) for s, f, cut in cuts if isinstance(cut, tuple)]
+        if recuts and (arbiter or carried):
+            text = "the arbiter measured lowering's cut"
+            text = text if arbiter else "a side carries the node finish"
+            record_disposition("recut", names, text, applied=False)
+            recuts = []
+        if recuts:
+            side_programs()  # the sides as lowered, before the bodies change
+            undos = [resplit_lowering_pair(s, f, *cut[:2]) for s, f, cut in recuts]  # type: ignore[arg-type]
+            # the cut changes, not the form: the realizer of the masked take stays
+            recut, why3 = as_is(costs, None, keeps or plan.real.inductor.generalized)
+            text = "; ".join(cut[2] for _, _, cut in recuts)
+            if recut is None:
+                for u in reversed(undos):
+                    u()
+                text = f"{text}: the re-cut bodies do not plan: {why3}"
+            else:
+                plan = recut
+                # the finalizes are other kernels now: their prices go
+                fs = [f for _, f, _ in recuts]
+                for n in fs + _containers(scheduler, fs):
+                    for key in [
+                        k
+                        for k in cache
+                        if k == id(n) or (isinstance(k, tuple) and id(n) in k)
+                    ]:
+                        cache.pop(key)
+            record_disposition("recut", names, text, applied=recut is not None)
+        return plan
+
     if not carried or forced or arbiter:
         got = attempt(costs, None)
-        return None if got is None else got[:2]
+        if got is None:
+            return None
+        # nothing to restore: the as-is plan stands, on lowering's splits
+        return (got[0] if got[2] else recut_at_take(got[0])), got[1]
     # a finish is a whole alternative for a kernel that carries the node
     # finish: the round is priced under each, its sides and its forms at that
     # finish, each on the bodies as they are. It is taken if either passes,
@@ -6410,6 +6573,8 @@ def _try_fuse(
     if restores:
         for s, _ in pending:
             _cancel_split(s)  # type: ignore[arg-type]
+    else:
+        recut_at_take(plan)  # declined by name: a side carries the node finish
     others = [
         f"the {f} finish's {p / 2**20:.1f} MB" for p, f, _ in passed if f != finish
     ]

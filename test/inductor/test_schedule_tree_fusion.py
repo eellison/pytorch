@@ -574,6 +574,7 @@ class TestScheduleTreeFusion(TestCase):
         first=None,
         mark=None,
         base=None,
+        sets=None,
     ):
         """`dims` of every arg with args[0]'s row count are symbolic (`mark`:
         mark_dynamic's keywords, a bound). With `on`
@@ -584,17 +585,19 @@ class TestScheduleTreeFusion(TestCase):
         mix-order pass is a constraint violation).
         Control: an evaluate_expr planted in `gate` (inside the bound) shows
         in the guard set, as a constraint violation under a bound.
+        `sets`: receives the guard expressions (tree off, `on`, planted), and
+        the compare of the first two is the caller's.
         Returns the codes of the compile with `on` and what `gate` returned."""
         rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
         planted = (mark or {}).get("max", 24690) // 2
         mod, name = gate
         real, calls, captured, orig = getattr(mod, name), [], [], GraphLowering.codegen
+        exprs: list[list[sympy.Basic]] = []
 
         def codegen(self_, *a, **kw):
             res = orig(self_, *a, **kw)
-            captured.append(
-                sorted(str(g.expr) for g in self_.sizevars.shape_env.guards)
-            )
+            exprs.append([g.expr for g in self_.sizevars.shape_env.guards])
+            captured.append(sorted(map(str, exprs[-1])))
             return res
 
         def counted(*a, **kw):
@@ -638,7 +641,8 @@ class TestScheduleTreeFusion(TestCase):
             self.assertTrue(calls)
             # not equality: the index-width bound of an Inductor kernel that
             # is not emitted is not installed
-            self.assertLessEqual(set(captured[1]), set(captured[0]))
+            if sets is None:
+                self.assertLessEqual(set(captured[1]), set(captured[0]))
             with mock.patch.object(mod, name, guarded):
                 if mark is None:
                     run(on)
@@ -646,6 +650,8 @@ class TestScheduleTreeFusion(TestCase):
                 else:
                     # under a bound a narrowing guard violates the constraint
                     self.assertRaises(ConstraintViolationError, run, on)
+        if sets is not None:
+            sets.extend(exprs)
         return codes, calls
 
     @contextlib.contextmanager
@@ -7776,6 +7782,326 @@ class TestScheduleTreeFusion(TestCase):
         kw = dict(sizes=(511, 129, 7, 3, 2), tol=dict(rtol=0, atol=0))
         self._no_guards(fn, (x,), (realization, "select_tiling"), **kw)
 
+    @staticmethod
+    def _recut_case():
+        """A product stored and summed over the three outer dims of
+        [128, s, s, 16], and its inputs (100 by 100, to compile at 96 by 96):
+        lowering cuts the sum's 128*s*s rows into 1024 parts it cannot prove
+        full, so its first stage's loads carry the tail's predicate."""
+
+        def fn(x, w):
+            y = x * w
+            return y, y.sum((0, 1, 2))
+
+        shape = (128, 100, 100, 16)
+        return fn, [torch.randint(-4, 5, shape, device=GPU_TYPE).float() for _ in "xw"]
+
+    @contextlib.contextmanager
+    def _recuts(self):
+        """The re-cut records (why, applied) written while the block runs."""
+        said, record = [], fusion.record_disposition
+
+        def keep(kind, name, why, **more):
+            if kind == "recut":
+                said.append((why, more["applied"]))
+            return record(kind, name, why, **more)
+
+        with mock.patch.object(fusion, "record_disposition", keep):
+            yield said
+
+    TAIL = r"tmp\d+ = tmp\d+ < tmp\d+\n"
+
+    def _fused_forms(self, codes):
+        """(has a y tree, compares) of every text that stores two outputs."""
+        fused = [k for k in codes[0].split("@triton.jit")[1:] if "out_ptr1" in k]
+        self.assertTrue(fused, codes[0])
+        return {("YBLOCK" in k, len(re.findall(self.TAIL, k))) for k in fused}
+
+    @staticmethod
+    def _implied_bound(new, held):
+        """`new` is an int32 bound true wherever the guard `held` is: the same
+        relation and right side, and held's left side over new's is a monomial
+        in size symbols with a positive whole coefficient and whole powers (at
+        least 1 at every size). Structural, not an evaluation at sizes."""
+        most = torch.iinfo(torch.int32).max
+        if not all(isinstance(g, sympy.Le) and g.rhs == most for g in (new, held)):
+            return False
+        coeff, rest = sympy.cancel(held.lhs / new.lhs).as_coeff_Mul()
+        powers = [p for p in rest.as_powers_dict().items() if p[0] != 1]
+        sizes = all(b.is_Symbol and b.is_integer and b.is_positive for b, _ in powers)
+        whole = all(e.is_Integer and e > 0 for _, e in powers)
+        return coeff.is_Integer and coeff > 0 and sizes and whole
+
+    def test_late_recut_of_masked_dynamic_split(self):
+        # the take re-cuts the pair to 8*s parts of 16*s rows (1.33x lowering's
+        # 1024 at 96): every part is full at any size, so the fused text has no
+        # compare. Exact on one graph at sizes where 1024 parts leave a tail
+        # (97 by 97, 5 by 7) and where they do not (96 by 90). The one guard
+        # beyond planner off's is Inductor's index-width bound on the re-cut
+        # partial buffer (16 * parts; its second-stage kernel asks it too),
+        # implied by the bound on 16 * rows that both arms hold. Controls: the
+        # planted guard is not an implied bound, and int32 bounds of the right
+        # relation that are not implied (a larger coefficient, a higher power,
+        # a symbol the held guard lacks) are refused. The form is the masked
+        # take's: a y tree over the parts in every fused text
+        fn, args = self._recut_case()
+        sizes = ((97, 97), (96, 90), (33, 96), (5, 7), (2, 3))
+        kw = dict(sizes=sizes, tol=dict(rtol=0, atol=0), dims=(1, 2), first=(96, 96))
+        sets: list[list[str]] = []
+        with self._recuts() as said:
+            gate = (fusion, "proven_recut")
+            codes, calls = self._no_guards(fn, args, gate, sets=sets, **kw)
+        parts, block, text = next(c for c in calls if isinstance(c, tuple))
+        cut = r"8\*(s\d+) parts of 16\*(s\d+) rows, 1\.33x lowering's 1024 at the hint"
+        self.assertRegex(text, cut)
+        self.assertEqual([applied for _, applied in said], [True, True], said)
+        self.assertEqual(self._fused_forms(codes), {(True, 0)})
+        off, on, planted = sets
+        (new,) = (g for g in on if g not in off)
+        self.assertEqual(new, sympy.Le(16 * parts, torch.iinfo(torch.int32).max))
+        self.assertTrue(any(self._implied_bound(new, g) for g in on if g in off))
+        (bad,) = (g for g in planted if g not in on)
+        self.assertFalse(any(self._implied_bound(bad, g) for g in planted), bad)
+        self.assertFalse(any(self._implied_bound(g, new) for g in off))
+        s, t = sympy.symbols("s t", integer=True, positive=True)
+        most = torch.iinfo(torch.int32).max
+        held, other = sympy.Le(16 * s * t, most), sympy.Le(16 * t, most)
+        self.assertTrue(self._implied_bound(sympy.Le(8 * s, most), held))
+        self.assertFalse(self._implied_bound(sympy.Le(32 * s, most), held))
+        self.assertFalse(self._implied_bound(sympy.Le(8 * s * t**2, most), held))
+        self.assertFalse(self._implied_bound(sympy.Le(8 * s, most), other))
+
+    @parametrize("case", ["own_mask", "width", "lifts", "wrongly_proved", "empty"])
+    def test_late_recut_of_the_masked_wrap_graphs(self, case):
+        # the graphs of the six tests that hold proven_recut to None (width:
+        # test_split_wrap_fuses_under_a_symbolic_width's and
+        # test_undecided_selection_takes_one_tree_per_grid_atom's, one graph),
+        # with the re-cut on: 2*s parts of 98 rows (1.31x lowering's 784 at 512
+        # rows), no tail compare left (wrongly_proved keeps the two of its pad).
+        # Exact on one graph at row counts 784 parts leave a tail at and below
+        # one part; strict is on and no record is a fallback; under the load
+        # check no load goes unchecked; every guard beyond planner off's is an
+        # int32 bound implied by one both arms hold
+        def ints(*shape):
+            return torch.randint(-4, 5, shape, device=GPU_TYPE).float()
+
+        def fn(*args):
+            y = bodies[case](*args)
+            return y, y.sum((0, 1))
+
+        bodies = {
+            "own_mask": lambda x, w: x * w + 3.0,
+            "width": lambda x, w: x * w + 3.0,
+            "lifts": lambda x, w, m: x * w - m,
+            "wrongly_proved": lambda x, w, ma, mb: x * w - F.pad(ma + mb, (0, 16)),
+            "empty": lambda x, w, e: x * w - F.pad(e, (0, 0, 0, 1))[0],
+        }
+        more = {
+            "lifts": (ints(80),),
+            "wrongly_proved": (ints(64), ints(64)),
+            "empty": (torch.empty(4, 0, 80, device=GPU_TYPE),),
+        }
+        args = (ints(512, 196, 80), ints(512, 196, 80), *more.get(case, ()))
+        wide = dict(sizes=((511, 79), (129, 33), (7, 80), (3, 5), (2, 3)), dims=(0, 2))
+        kw = wide if case == "width" else dict(sizes=(511, 129, 7, 3, 2))
+
+        sets: list[list[sympy.Basic]] = []
+        gate, exact = (fusion, "proven_recut"), dict(rtol=0, atol=0)
+        with self._recuts() as said, load_bounds.checked_launches() as reads:
+            codes, calls = self._no_guards(fn, args, gate, sets=sets, tol=exact, **kw)
+        (text,) = {c[2] for c in calls if isinstance(c, tuple)}
+        cut = r"^2\*s\d+ parts of 98 rows, 1\.31x lowering's 784 at the hint$"
+        self.assertRegex(text, cut)
+        self.assertEqual([applied for _, applied in said], [True, True], said)
+        pads = 2 * (case == "wrongly_proved")
+        self.assertEqual(self._fused_forms(codes), {(True, pads)})
+        self.assertEqual([r.line for r in reads if not r.checked], [])
+        fallbacks = [r.why for r in fusion.shadow_log if r.status == "fallback"]
+        self.assertEqual(fallbacks, [])
+        off, on, _ = sets
+        new = [g for g in on if g not in off]
+        self.assertEqual(len(new), 1, new)
+        self.assertTrue(any(self._implied_bound(new[0], g) for g in on if g in off))
+
+    @parametrize("chooses", [True, False])
+    def test_late_recut_leaves_a_pair_that_chose_the_node_finish(self, chooses):
+        # two column sums choose the node finish at the first take; the unsplit
+        # attempt is then refused (test side, in the forced mode), so the
+        # growth round is the as-is plan over a side that carries the node
+        # finish. The take asks proven_recut for the new pairs only, and the
+        # count proven for them (test side: 512 parts of 32 rows) is declined
+        # by name. Control: the unsplit attempt refused from the start, no
+        # pair chooses, the same two pairs are asked and the count is applied
+        def fn(g, w):
+            m = torch.sin(g) * w
+            return m, m.sum(0), (m * m).sum(0), g.sum(0), (g * g).sum(0)
+
+        torch.manual_seed(0)
+        args = [torch.randn(*s, device=GPU_TYPE) for s in ((16384, 2560), (2560,))]
+        asked, chose, plan_all = [], [], fusion.fuse_candidates
+
+        def proven(partial, finalize):
+            asked.append(partial.get_name())
+            first = asked.count(asked[-1]) == 1
+            return (512, 32, "512 parts by the test") if first else None
+
+        def planned(*a, **kw):
+            if "floor" in kw and (chose or not chooses):
+                return None, "the unsplit attempt is refused by the test"
+            plan, why = plan_all(*a, **kw)
+            if plan is not None:
+                chose.extend(s.get_name() for s, _ in plan.node_finish)
+            return plan, why
+
+        with (
+            self._recuts() as said,
+            mock.patch.object(fusion, "proven_recut", proven),
+            mock.patch.object(fusion, "fuse_candidates", planned),
+        ):
+            env = {"ST_FUSION_DECISION_BYPASS": "1"}
+            out, _, _, fused, _ = self._node_finish_run(fn, args, env=env)
+        self._close(out, fn(*args), dict(rtol=1e-3, atol=1e-2))
+        self.assertEqual([len(r.nodes) for r in fused], [5])
+        if chooses:
+            self.assertEqual(chose, ["op1", "op3"])
+            self.assertEqual(asked, ["op5", "op7"])
+            self.assertEqual(said, [("a side carries the node finish", False)])
+        else:
+            self.assertEqual(chose, [])
+            self.assertEqual(asked, ["op1", "op3", "op1", "op3", "op5", "op7"])
+            self.assertEqual([applied for _, applied in said], [True, True], said)
+
+    @parametrize("arm", ["tree", "inductor", "unmarked", "grown", "grown_unkept"])
+    def test_late_recut_keeps_the_realizer_of_the_masked_take(self, arm):
+        # tree: the masked take of the re-cut case is refused by the
+        # Inductor-shaped attempt and realized by the tree's rules (a y tree
+        # over lowering's parts). The re-cut bodies would pass that attempt, so
+        # the re-cut plan is marked own_realizer and the emitted texts (the
+        # codegen re-plans from the kernel's facts) keep the y tree. inductor:
+        # two sums over one product read in two layouts are a take in
+        # Inductor's form; re-cut, it stays in Inductor's form, unmarked.
+        # unmarked: the control, the tree arm with the mark dropped: the re-cut
+        # applies and the y tree is gone. grown: two sums and two stored results;
+        # the node of the sums and one result is re-cut and marked, then takes
+        # the other result, and the grown plan reads the mark off the node's
+        # plan. grown_unkept: its control, the mark dropped at the growth only
+        def two_layouts(a, b, c, m):
+            t = a + b
+            return (t * (c - m)).sum((0, 2, 3)), t.sum((0, 2, 3))
+
+        def two_results(x, w):
+            return (x * w).sum((0, 1, 2)), (x + w).sum((0, 1, 2)), x - 1.0, w + 1.0
+
+        def ints(*shape):
+            return torch.randint(-2, 3, shape, device=GPU_TYPE).float()
+
+        grows = arm.startswith("grown")
+        if arm == "inductor":
+            a, m = ints(512, 24, 14, 14), ints(1, 24, 1, 1)
+            last = dict(memory_format=torch.channels_last)
+            b, c = (ints(512, 24, 14, 14).contiguous(**last) for _ in "bc")
+            fn, marked, rest, dims = two_layouts, [a, b, c], [m], (0,)
+            other = [t[:511] for t in marked]
+        else:
+            fn, args = self._recut_case()
+            fn = two_results if grows else fn
+            marked, rest, dims = [t[:, :96, :96].contiguous() for t in args], [], (1, 2)
+            other = [t[:, :97, :97].contiguous() for t in args]
+        for t, d in itertools.product(marked, dims):
+            torch._dynamo.mark_dynamic(t, d)
+        real, fuse, plans = fusion._try_fuse, fusion.fuse_candidates, []
+
+        def taken(*a, **kw):
+            res = real(*a, **kw)
+            plans.extend([] if res is None else [res[0]])
+            return res
+
+        def unmarked(scheduler, members, *a, **kw):
+            keep = kw.pop("own_realizer", False) and grows and len(members) < 4
+            return fuse(scheduler, members, *a, **kw, own_realizer=keep)
+
+        def compiled(recut):
+            torch._dynamo.reset()
+            with mock.patch.object(fusion, "_try_fuse", taken), self._recuts() as said:
+                with mock.patch.object(fusion, "proven_recut", recut):
+                    cfn = torch.compile(fn, fullgraph=True)
+                    out, codes = run_and_get_code(cfn, *marked, *rest)
+            self.assertEqual(out, fn(*marked, *rest), rtol=0, atol=0)
+            self.assertEqual(cfn(*other, *rest), fn(*other, *rest), rtol=0, atol=0)
+            self.assertEqual([applied for _, applied in said], [True] * (recut is cut))
+            plan, forms = plans[-1], self._fused_forms(codes)
+            return plan.kernel.own_realizer, plan.real.inductor.generalized, forms
+
+        cut, tree = fusion.proven_recut, arm != "inductor"
+        kept = arm in ("tree", "grown")
+        self.assertEqual(compiled(lambda *a: None), (False, tree, {(tree, 1)}))
+        drop = unmarked if arm in ("unmarked", "grown_unkept") else fuse
+        with mock.patch.object(fusion, "fuse_candidates", drop):
+            self.assertEqual(compiled(cut), (kept, kept, {(kept, 0)}))
+        if grows:
+            marks = [(len(p.kernel.members), p.kernel.own_realizer) for p in plans[-2:]]
+            self.assertEqual(marks, [(3, True), (4, kept)])
+
+    @parametrize("arm", ["far", "short", "ordered", "static"])
+    def test_late_recut_controls(self, arm):
+        # far: the same cut outside the nearness bound keeps lowering's parts,
+        # and the text keeps the tail predicate the re-cut removes. short: a
+        # count forced to one that does not divide the rows (7*s parts of
+        # floor(128*s/7) rows) is refused by the tree's own read check: the
+        # undo restores lowering's cut. ordered: a pair whose second stage is
+        # an ordered sum keeps lowering's cut, by name (marked here: lowering
+        # specializes an ordered sum's row count). static: no pair is asked
+        fn, args = self._recut_case()
+        real = fusion.proven_recut
+
+        def short(partial, finalize):
+            cut = real(partial, finalize)
+            if not isinstance(cut, tuple):
+                return cut
+            parts = cut[0] * 7 / 8
+            return parts, FloorDiv(cut[0] * cut[1], parts), "forced"
+
+        def ordered(partial, finalize):
+            data = finalize.node.data
+            finalize.node.data = dataclasses.replace(data, strict_reduction_rblock=1)
+            try:
+                return real(partial, finalize)
+            finally:
+                finalize.node.data = data
+
+        gate = {"short": short, "ordered": ordered}.get(arm, real)
+        near = 1.25 if arm == "far" else fusion.RECUT_NEAR
+        x, w = (a[:, :96, :96].contiguous() for a in args)
+        for a in (x, w) if arm != "static" else ():
+            torch._dynamo.mark_dynamic(a, 1)
+            torch._dynamo.mark_dynamic(a, 2)
+        with (
+            mock.patch.object(fusion, "proven_recut", gate),
+            mock.patch.object(fusion, "RECUT_NEAR", near),
+            self._recuts() as said,
+        ):
+            cfn = torch.compile(fn, fullgraph=True)
+            (y, total), codes = run_and_get_code(cfn, x, w)
+        self.assertEqual(y, x * w, rtol=0, atol=0)
+        self.assertEqual(total, (x * w).sum((0, 1, 2)), rtol=0, atol=0)
+        self.assertEqual(re.search(self.TAIL, codes[0]) is None, arm == "static")
+        cut = r"8\*s\d+ parts of 16\*s\d+ rows, 1.33x lowering's 1024 at the hint"
+        why = {
+            "far": f"^nearest proven cut is {cut}: outside 1.25x$",
+            "short": "^forced: the re-cut bodies do not plan: fuse: op1 reads buf0 past ",
+            "ordered": "^an ordered sum keeps lowering's cut$",
+        }.get(arm)
+        self.assertEqual([applied for _, applied in said], [False] * (why is not None))
+        for text, _ in said:
+            self.assertRegex(text, why)
+        if why is not None:
+            # lowering's cut is back whole: a compile that asks no cut has the
+            # same text past the line that numbers the compile
+            torch._dynamo.reset()
+            with mock.patch.object(fusion, "proven_recut", lambda *a: None):
+                _, held = run_and_get_code(torch.compile(fn, fullgraph=True), x, w)
+            self.assertEqual(*(c[0].partition("\n")[2] for c in (codes, held)))
+
     def _one_predicate(self, code):
         """Every text of the kernel that fuses a split reduction with a
         producer of two loads has one compare, the reducer's own: it selects
@@ -7790,6 +8116,8 @@ class TestScheduleTreeFusion(TestCase):
             self.assertRegex(k, rf"tl\.store\(out_ptr0 \+ .*, {mask}\)")
             self.assertIn(f"tl.where({pred}, ", k)
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_undecided_selection_takes_one_tree_per_grid_atom(self):
         # symbolic rows and width: each member's Inductor split is the unsplit
         # fallback (one var over both grid atoms, nothing coalesces), so the
@@ -7894,6 +8222,8 @@ class TestScheduleTreeFusion(TestCase):
     def test_split_wrap_declines_a_loaded_gather(self):
         self._declines_a_loaded_gather((512, 196, 80), (0, 1), (511, 257, 7, 3))
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_split_wrap_fuses_under_own_mask(self):
         # y = x * w + 3 over [s, 196, 80] and its sum over (n, hw): Inductor's
         # ceil split reads y's flat reduced index through
@@ -7924,6 +8254,8 @@ class TestScheduleTreeFusion(TestCase):
             with self.assertRaisesRegex(AssertionError, "Tensor-likes are not"):
                 self._no_guards(fn, (x, w), gate, sizes=(511,), tol=exact)
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_split_wrap_fuses_under_a_symbolic_width(self):
         # the same split with the kept width a symbol of its own: y is
         # [s0, 196, s1] and the split's slots are s1 * ceil(196*s0 / S), which
@@ -7941,6 +8273,8 @@ class TestScheduleTreeFusion(TestCase):
         codes, _ = self._no_guards(fn, (x, w), (Cmp, "_rel_"), **kw)
         self._one_predicate(codes[0])
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_split_wrap_lifts_loads_proved_in_range(self):
         # y = x * w - m over [s, 196, 80] and its sum over (n, hw), m per
         # column [80]. The lanes of the last chunk past 196*s run under the
@@ -7989,6 +8323,8 @@ class TestScheduleTreeFusion(TestCase):
             codes, _ = self._no_guards(fn, (x, w, m), (Member, "under_mask"), **kw)
         self.assertEqual(lifted(codes[0]), {(0, 3, 3)})
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_load_check_fails_a_lift_wrongly_proved(self):
         # y = x * w - pad(ma + mb, (0, 16)): ma and mb hold 64 of the 80
         # columns, so the proof declines both and their loads stay in the loop
@@ -8023,6 +8359,8 @@ class TestScheduleTreeFusion(TestCase):
         ):
             self._no_guards(fn, args, gate, sizes=(511,), tol=exact)
 
+    # the subject is the masked wrap, kept wherever no cut is proven: re-cut held
+    @mock.patch.object(fusion, "proven_recut", lambda *a: None)
     def test_split_wrap_with_an_empty_input(self):
         # y = x * w - pad(e, one row)[0] with e [4, 0, 80]: an input that
         # holds nothing, rows of x and w symbolic. No text loads from e (the

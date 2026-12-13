@@ -2161,6 +2161,7 @@ class Kernel:
         atom_loop: AtomLoop | None = None,
         flip_form: bool = False,
         index64: bool = False,
+        own_realizer: bool = False,
     ) -> None:
         """`split` seeds a place in a member var, keyed (member name, the
         var's position in the member's own var order) so the key survives a
@@ -2195,12 +2196,16 @@ class Kernel:
         launch.TextChoice), as ST_FORCE_FORM=flip asks it. `index64`: a
         bounded tile of the realization indexes in 64 bits (the second text
         made again where its emission found no bounds its index arithmetic
-        stays in int32 under, triton_emit.NO_INDEX_BOUNDS)."""
+        stays in int32 under, triton_emit.NO_INDEX_BOUNDS). `own_realizer`:
+        the realization skips the Inductor-shaped attempt and takes the
+        tree's rules per level (a late re-cut of a node whose masked take
+        did: the cut changes, not the form)."""
         self.cmp = Cmp()
         self.x_kept = x_kept
         self.atom_loop = atom_loop
         self.flip_form = flip_form
         self.index64 = index64
+        self.own_realizer = own_realizer
         self.error: str | None = None
         self.side_pieces: dict[str, list[Piece]] = {}
         # the held move: a split whose inner atoms stay inside the program as
