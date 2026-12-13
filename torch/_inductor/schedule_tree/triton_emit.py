@@ -2500,6 +2500,11 @@ class Emitter:
                     )
                 axis = self.p.grid_dims.index(chunked)
                 inner = index.xreplace(dict.fromkeys(slots, sympy.S.Zero))
+                if s.buf.role == "out" and len(slots) == 1:
+                    # the member's own buffer is laid out as Inductor decided
+                    # (a partial the lowering split is [*ranges, parts] in its
+                    # own stride order): a program's row is the slot's stride
+                    numel = sympy.expand(index - inner).coeff(slots[0])
                 if (
                     len(slots) != 1
                     or sympy.expand(index - inner - numel * slots[0]) != 0

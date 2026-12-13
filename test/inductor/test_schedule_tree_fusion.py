@@ -15930,6 +15930,59 @@ class TestScheduleTreeFusion(TestCase):
         self.assertTrue(any(read for read, _ in calls))
         self.assertEqual([added for _, added in calls if added], [])
 
+    def test_chunked_at_the_rows_of_a_partial_the_lowering_split(self):
+        # two column sums the lowering split on its own, fused as they are,
+        # keep their partials [cols, parts] in the buffers' own stride order.
+        # Joined with the row sums in chunks of exactly a part's rows, every
+        # program stores its row of that buffer: the slot's stride is the
+        # buffer's, not a [parts, cols] workspace's. The price declines the
+        # join, hence the one forced decision
+        C = 144
+
+        def fn(dy, w, x, mean, rstd):
+            t = dy.float().contiguous().view(294912, 2, 16, 2).permute(0, 2, 1, 3)
+            t = t.contiguous().view(128, C, 256, 4).permute(0, 3, 2, 1)
+            t = t.contiguous().view(512, 256, C)
+            g, xh = t * w, (x.float() - mean) * rstd
+            s1, s2 = g.sum(2, keepdim=True), (g * xh).sum(2, keepdim=True)
+            dx = (rstd / C) * (g * C - s1 - xh * s2)
+            return (t * xh).sum((0, 1)), t.sum((0, 1)), dx.to(torch.bfloat16)
+
+        decide, forced = cost.fusion_decision, []
+
+        def decision(base, kc, *a, **kw):
+            d = decide(base, kc, *a, **kw)
+            sides = "+".join(b.name for b in base)
+            if kc.chunk != 256 or not kc.finalizes or sides != "op0_op2_op4+op5_op6":
+                return d
+            forced.append(kc.name)
+            return dataclasses.replace(d, saved=d.saved + 2**40, failed=[])
+
+        torch.manual_seed(0)
+        bf16, cl = torch.bfloat16, torch.channels_last
+        dy = torch.randn(128, C, 32, 32, device=GPU_TYPE, dtype=bf16)
+        x = torch.randn(512, 256, C, device=GPU_TYPE, dtype=bf16)
+        mean, rstd = (torch.randn(512, 256, 1, device=GPU_TYPE) for _ in range(2))
+        args = [dy.to(memory_format=cl), torch.randn(C, device=GPU_TYPE), x, mean, rstd]
+        with inductor_config.patch({"triton.mix_order_reduction": False}):
+            with inductor_config.patch({"triton.schedule_tree_fusion": False}):
+                off = torch.compile(fn)
+                ref, other = off(*args), off(*[a * 1.25 + 0.5 for a in args])
+            torch._dynamo.reset()
+            start = len(fusion.shadow_log)
+            with mock.patch.object(cost, "fusion_decision", decision):
+                out, codes = run_and_get_code(torch.compile(fn), *args)
+        self.assertTrue(forced)
+        recs = [(r.status, r.nodes) for r in fusion.shadow_log[start:]]
+        self.assertEqual([len(n) for st, n in recs if st == "tree_fused"], [5], recs)
+        pid = r"\(tl\.program_id\(0\) \+ 0 \* tl\.num_programs\(0\)\) \* r0_numel"
+        stores = re.findall(rf"tl\.store\(out_ptr\d+ \+ {pid} \+ r0_index, ", codes[0])
+        self.assertEqual(len(stores), 2, codes[0])
+        for o, r, c in zip(out, ref, other):
+            tol = 1e-4 * float(r.abs().max())
+            self.assertEqual(o.float(), r.float(), rtol=1e-4, atol=tol)
+            self.assertFalse(torch.allclose(o, c, rtol=1e-4, atol=tol))
+
     def _pooled_norm_backward(self, B, S, D):
         """A LayerNorm backward's dx over [B, S, D] with its two row sums, and
         two sums of what it reads over S alone: each reduces the rows of one
