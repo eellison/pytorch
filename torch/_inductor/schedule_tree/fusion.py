@@ -96,6 +96,7 @@ from .structure import (
     contiguous_atom,
     Kernel,
     Member,
+    node_cuts,
     Partition,
     shared_cmp_memo,
     splittable,
@@ -142,6 +143,14 @@ class Plan:
     # MO2's node form: the lowering-split members re-split in the scheduler to
     # the chunk's parts, whose finalizes stay graph nodes (not absorbed)
     node_finalized: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    # the lowering-split pairs (partial, finalize) whose finalize stays a graph
+    # node under this kernel, the chunked wrapper form's plan as it is
+    # (`_node_finish`). Chosen at the take and carried through the kernel's
+    # later rounds; the pairs' buffers are cut once, when the post pass has
+    # no pair left for the kernel (`_cut_node_finish`)
+    node_finish: list[tuple[SchedulerNode, SchedulerNode]] = dataclasses.field(
+        default_factory=list
+    )
     # the node form's finalizes where its price is lower with them as ONE
     # kernel over the partials, and that price against the price with a kernel
     # per finalize: the post pass plans the kernel after its pairs
@@ -1810,7 +1819,10 @@ def _cost_alone(
                 return cache[id(node)]
             k, r = rz.kernel, rz.real
             r.alone = True
-        cache[id(node)] = (cost.kernel_cost(node.get_name(), k, r, scheduler), "")
+        kc = cost.kernel_cost(node.get_name(), k, r, scheduler)
+        if isinstance(node, ScheduleTreeFusedNode) and node.plan.node_finish:
+            kc = kc.node_form()  # the plan is the wrapper form's
+        cache[id(node)] = (kc, "")
         cache[("real", id(node))] = r
         cache[("kr", id(node))] = (k, r)
     return cache[id(node)]
@@ -2400,10 +2412,13 @@ def _repriced(
     base's."""
     if not sources or len(sources) != len(base):
         return base
-    return [
-        dataclasses.replace(cost.kernel_cost(n, k, r, scheduler), epilogue=b.epilogue)
-        for (n, k, r), b in zip(sources, base)
-    ]
+    out = []
+    for (n, k, r), b in zip(sources, base):
+        kc = cost.kernel_cost(n, k, r, scheduler)
+        if b.finalize_launches and not kc.finalize_launches:
+            kc = kc.node_form()  # a side that carries a node finish
+        out.append(dataclasses.replace(kc, epilogue=b.epilogue))
+    return out
 
 
 class Scored(NamedTuple):
@@ -2482,6 +2497,7 @@ def select(
     pending: dict[BaseSchedulerNode, SchedulerNode] | None = None,
     realize: Callable[[Candidate], Realized | None] | None = None,
     stock_chunk: int | None = None,
+    finish: str | None = None,
 ) -> tuple[list[Scored], str]:
     """The fusion decision (MIXORDER_FP_PLAN.md section 3; the profitability check and the feasibility guards): each realized candidate
     against the kernels it replaces (`base`: the sides as Inductor emits
@@ -2494,7 +2510,10 @@ def select(
     chunks share the candidate's grid; a split chunk is a boundary of the
     rows var, so its grid is its own and `realize` makes it). The taken
     candidates, largest net saving first, each with the candidate it was
-    realized as and the form it was priced in, and the decision text."""
+    realized as and the form it was priced in, and the decision text.
+    `finish`: the one finish a round on a node-finished kernel is priced
+    under, its sides in `base` priced the same: "node" offers the node form
+    only, "wrapper" every form with its finalizes in the wrapper."""
     dev = cost.device_constants(device)
     bytes_base, base_lines = cost.base_bytes(base, dev)
     scored: list[Scored] = []
@@ -2560,7 +2579,9 @@ def select(
                 form = ("wrapper", f"{c} does not realize")
                 if r is not None:
                     form = finalize_form(c, r, pending)
-                if narrow is not None and form[0] != "mo2":
+                if finish == "wrapper" and form[0] == "mo2":
+                    form = ("wrapper", "")
+                if (narrow is not None or finish == "node") and form[0] != "mo2":
                     continue
                 o = o.node_form() if form[0] == "mo2" else o
                 t = (o, cost.fusion_decision(base, o, dev), form)
@@ -2590,6 +2611,9 @@ def select(
             notes.append(f"{cand}: {narrow}")
             refused += 1
             record_disposition("legality", str(cand), narrow, at="select")
+            continue
+        if form[0] == "refused":
+            notes.append(f"{cand}: not a node finish")
             continue
         # the per-program chain's verdict, recorded beside the decision's
         # own while the term is off (the held-out run reads it out of sample)
@@ -2853,6 +2877,112 @@ def _take_node_form(
             why = d.text
     undo()
     return None, f"node form: {why}", none
+
+
+def _node_finish(
+    scheduler: Scheduler,
+    snodes: list[BaseSchedulerNode],
+    cand: Candidate,
+    rz: Realized,
+    base: list[KernelCost],
+    renames: dict[str, str],
+    pending: dict[BaseSchedulerNode, SchedulerNode],
+) -> tuple[Plan | None, str]:
+    """A taken grid-reduce candidate with its finalizes as graph nodes. The
+    first step is the chunked wrapper form's plan as it is (its realization,
+    its shape tests, its partial address), priced as `select` priced the node
+    form; the take records only the pairs (`Plan.node_finish`). Their buffers
+    are cut once, to the parts of the chunk the kernel ended with, when the
+    post pass has no pair left for it (`_cut_node_finish`): until then a
+    later round plans the pairs again from their unsplit form, so there is no
+    trial cut and no undo. Limits: `finalize_form`'s, and what the cut
+    buffer's store needs, tested here: static parts over the pair's own
+    ranges (sizevars.simplify only, no guard). Otherwise the wrapper form
+    stands."""
+    form, why = finalize_form(cand, rz, pending)
+    if form != "mo2":
+        return None, f"node form: {why}"
+    by = {s.get_name(): s for s in snodes}
+    pairs = [(by[n], pending[by[n]]) for n in cand.group]  # type: ignore[union-attr]
+    kc = cost.kernel_cost(str(cand), rz.kernel, rz.real, scheduler).node_form()
+    dev = cost.device_constants(snodes[0].get_device())  # type: ignore[arg-type]
+    d = cost.fusion_decision(base, kc, dev)
+    if not d.profitable and os.environ.get("ST_FUSION_DECISION_BYPASS") != "1":
+        return None, f"node form: {d.text}"
+    # the pairs under their own names: no wrapper binds a finalize's buffer
+    outs = OrderedSet(s.get_outputs()[0].get_name() for s, _ in pairs)
+    kept = {k: v for k, v in renames.items() if k not in outs}
+    kw: dict[str, Any] = dict(renames=kept, chunked=cand.chunked, realized=rz)
+    kw.update(partition=cand.partition, window=True)
+    plan, why = plan_or_decline(scheduler, snodes, cand.split, cand.grid_reduced, **kw)
+    if plan is None or plan.emitter is None:
+        return None, f"node form: {why}"
+    simplify = V.graph.sizevars.simplify
+    for (_, f), buf in zip(pairs, outs):
+        part = plan.emitter.p.partials.get(buf)
+        if part is None or not simplify(part.ws.shape[0]).is_Integer:
+            return None, f"node form: {buf}: no static partial"
+        ranges = sympy_product(f.node.data.ranges)  # type: ignore[union-attr]
+        if simplify(ranges - part.ws.shape[1]) != 0:
+            held = f"partials of {part.ws.shape[1]}, not {ranges}"
+            return None, f"node form: {buf}: {held}"
+    plan.estimate = f"node form: {d.text}"
+    plan.node_finish = pairs  # type: ignore[assignment]
+    # the same form with its finalizes as one kernel, at the same price with
+    # one finalize launch: asked for where that is the lower price
+    one_kc = dataclasses.replace(kc, finalize_launches=1, member_shares=())
+    one = cost.fusion_decision(base, one_kc, dev)
+    if len(pairs) > 1 and one.net > d.net:
+        price = f"{one.text} vs a kernel per finalize: {d.text}"
+        plan.finisher = ([f for _, f in pairs], price)
+    return plan, ""
+
+
+def _replan(
+    scheduler: Scheduler, snodes: list[BaseSchedulerNode], of: Plan, codegen: bool
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """plan_kernel's arguments for `of`'s kernel again: realization is a pure
+    function of the tree, recomputed on the current bodies."""
+    k = of.kernel
+    args = (scheduler, snodes, k.split, _grid_reduced_vars(of), of.renames)
+    kwargs: dict[str, Any] = dict(
+        codegen=codegen,
+        refined=k.refined,
+        window=of.window,
+        chunked=k.chunked_vars,
+        held=k.held,
+        frozen=of.frozen,
+        partition=of.partition,
+        x_kept=k.x_kept,
+        atom_loop=k.atom_loop,
+    )
+    return args, kwargs
+
+
+def _cut_node_finish(node: ScheduleTreeFusedNode) -> None:
+    """A final kernel's node finishes made real: each pair's graph buffer is
+    cut to the parts the kernel's partials have (`[parts, *ranges]`, the
+    finalize the second stage over it, an ordinary node), the member keeps
+    its unsplit body, and the kernel's lowering is made again so its partial
+    store goes to that buffer (lower.partial_target reads `node_cuts`). The
+    cut is not undone: the take tested what the store needs, so a plan that
+    fails here is a planner bug, raised (the planner-off retry's)."""
+    plan = node.plan
+    if plan.emitter is None:
+        raise AssertionError(f"{node.get_name()}: node finish without an emission")
+    for s, f in plan.node_finish:
+        buf = s.get_outputs()[0].get_name()
+        ws = plan.emitter.p.partials[buf].ws
+        parts = int(V.graph.sizevars.simplify(ws.shape[0]))
+        resplit_lowering_pair(s, f, parts)
+        _cancel_split(s)
+        node_cuts(V.graph)[buf] = parts
+    args, kwargs = _replan(node.scheduler, list(node.members), plan, codegen=False)
+    cut, why = plan_or_decline(*args, **kwargs)
+    if cut is None:
+        raise AssertionError(f"schedule_tree: {node.get_name()}: node finish: {why}")
+    plan.kernel, plan.real = cut.kernel, cut.real
+    plan.emitter, plan.src = cut.emitter, cut.src
 
 
 def _plan_finisher(
@@ -5576,6 +5706,8 @@ def fuse_candidates(
     stock_chunk: int | None = None,
     scan: ScanRecord | None = None,
     floor: float | None = None,
+    finish: str | None = None,
+    interim: str | None = None,
 ) -> tuple[Plan | None, str]:
     """propose -> realize each candidate -> select -> lower the best that
     lowers (and, lowered, still passes with the issue term). The decline
@@ -5585,7 +5717,11 @@ def fuse_candidates(
     (Inductor's kernels for the pair) under the arbiter, the measurement
     decides among every candidate that plans (`_arbitrated`). `floor`: the
     net saving at which the as-is attempt planned over the same nodes; a
-    candidate priced under it is dropped."""
+    candidate priced under it is dropped. `finish`: `select`'s. `interim`
+    (Inductor's mix-order pass is on; goes with the default's flip): a
+    grid-reduce take is `_take_node_form`'s node form as before; "first"
+    offers `_node_finish` once no candidate planned in any form, "only"
+    never (an as-is plan may still stand for the pair)."""
     if scan is not None:
         scan.proposed += 1
     members = [Member.from_scheduler_node(s, window=True) for s in snodes]
@@ -5652,6 +5788,7 @@ def fuse_candidates(
         pending=pending,
         realize=lambda c: realize_or_decline(scheduler, snodes, c)[0],
         stock_chunk=stock_chunk,
+        finish=finish,
     )
     recs: dict[int, LoweredRecord] = {}
     if _record_lowered(scan) and not arbiter_on:
@@ -5682,9 +5819,11 @@ def fuse_candidates(
         # later step dropped (working on `form`): its own record with the text
         # uncut. The pair's one "declined" line joins every candidate's why
         # and is cut, so only the first survived there. A refused node form
-        # leaves the wrapper form to try, so it does not end the candidate
+        # leaves the wrapper form to try, so it does not end the candidate,
+        # and neither does a step that leaves its node finish to try
         more: dict[str, Any] = {"step": step, "form": form, "priced": priced}
-        more.update(ended=step != "node form", why_kind=kind_of(why))
+        waits = any(c is cand for c, *_ in later)
+        more.update(ended=step != "node form" and not waits, why_kind=kind_of(why))
         more.update(text=str(why), members=names)
         record_disposition("dropped", str(cand), str(why), bases=len(base), **more)
 
@@ -5724,6 +5863,7 @@ def fuse_candidates(
         plan.estimate = estimate
         return plan, "", ""
 
+    later: list[tuple[Candidate, Candidate, Realized, float]] = []
     for at_scored, (cand, realized_as, rz, rank, (form, why)) in enumerate(scored):
         priced = "node" if form == "mo2" else "wrapper"
         if floor is not None and -rank < floor:
@@ -5739,17 +5879,23 @@ def fuse_candidates(
                 drop(cand, priced, priced, "realize at the chunk", miss)
                 continue
         if form == "mo2":
-            plan, why, _ = _take_node_form(
-                scheduler, snodes, cand, rz, base, renames, pending
-            )
+            args = (scheduler, snodes, cand, rz, base, renames, pending)
+            if interim is None:
+                plan, why = _node_finish(*args)  # type: ignore[arg-type]
+            else:
+                plan, why, _ = _take_node_form(*args)  # type: ignore[arg-type]
             if plan is not None:
                 plan.estimate, plan.net = f"{text}; {plan.estimate}", -rank
                 if recs:
                     recs[id(realized_as)].take(plan)
                 return plan, ""
+            if interim == "first":
+                later.append((cand, realized_as, rz, rank))
         if why:
             whys.append(f"{cand}: {why if form == 'mo2' else f'node form: {why}'}")
             drop(cand, priced, "node", "node form", why)
+        if finish == "node":
+            continue  # the wrapper finish is the round's other pricing
         plan, step, why = wrapper_form(cand, rz, form, rechunked)
         if plan is None:
             at = "" if step == "lowering" else f" {step.removesuffix(' price')}"
@@ -5776,6 +5922,17 @@ def fuse_candidates(
                     texts.append(other.src)
                     plan.runners_up.append(other)
         plan.net = -rank
+        return plan, ""
+    while later:
+        cand, realized_as, rz, rank = later.pop(0)
+        plan, why = _node_finish(scheduler, snodes, cand, rz, base, renames, pending)  # type: ignore[arg-type]
+        if plan is None:
+            whys.append(f"{cand}: {why}")
+            drop(cand, "node", "node", "node finish", why)
+            continue
+        plan.estimate, plan.net = f"{text}; {plan.estimate}", -rank
+        if recs:
+            recs[id(realized_as)].take(plan)
         return plan, ""
     return None, Decline("; ".join(whys), kind_of(whys and whys[0]))
 
@@ -6038,7 +6195,12 @@ def _try_fuse(
     # the finalizes of Inductor's mix-order node are sums in its wrapper,
     # not kernels of the base
     own = _stock_pair_members(a, b)
-    kernels = [f for s, f in pending if s not in own]
+    # nor is the finalize of a pair that already chose the node finish: its
+    # side is priced with it, and the pair has no as-is form left
+    carriers = [n for n in (a, b) if isinstance(n, ScheduleTreeFusedNode)]
+    chose = [s for n in carriers for s, _ in n.plan.node_finish]
+    carried = [(s, f) for s, f in pending if s in chose]
+    kernels = [f for s, f in pending if s not in own + chose]
     for f in kernels:
         c, why = _cost_alone(scheduler, f, cache)
         if c is not None:
@@ -6080,100 +6242,180 @@ def _try_fuse(
             out.append((prog, _emitted_stores(cache.get(("plan", id(n))))))
         return out
 
-    def as_is() -> tuple[Plan | None, str]:
+    def as_is(costs: list[KernelCost], finish: str | None) -> tuple[Plan | None, str]:
+        # a pair that chose the node finish keeps the choice (its body is
+        # the unsplit one since its take): the splits left as they are are
+        # the other pairs'
+        kept = dict(renames)
+        for s, f in carried:
+            kept[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
+        finalizes = _containers(scheduler, (f for _, f in carried))
         return fuse_candidates(
             scheduler,
             members,
             costs[:2],
-            renames,
+            kept,
+            dict(carried) or None,
             side_programs=side_programs,
-            sides=Sides(scheduler, [a, b]),
+            sides=Sides(scheduler, [a, b] + finalizes),
             base_sources=sources[:2],
             stock_chunk=stock_chunk,
             scan=scan,
+            finish=finish,
         )
 
-    why = ""
-    split: tuple[Plan | None, str] | None = None
-    if pending:
-        sides = Sides(
-            scheduler, [a, b] + _containers(scheduler, (f for _, f in pending))
-        )
-        arbiter = config.triton.schedule_tree_arbiter
-        if arbiter:
-            try:
-                sides.launches()  # Inductor's kernels, before the bodies change
-            except NotImplementedError as e:
-                log.debug("schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), e)
-                cache["last_why"] = str(e)
+    forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
+    arbiter = config.triton.schedule_tree_arbiter
+
+    def attempt(
+        costs: list[KernelCost], finish: str | None
+    ) -> tuple[Plan, list[SchedulerNode], list[Callable[[], None]]] | None:
+        # the round at one pricing of its sides: the plan, the finalizes it
+        # absorbs and the undo of the splits cancelled for it
+        why = ""
+        split: tuple[Plan | None, str] | None = None
+        if pending:
+            sides = Sides(
+                scheduler, [a, b] + _containers(scheduler, (f for _, f in pending))
+            )
+            if arbiter:
+                try:
+                    sides.launches()  # Inductor's kernels, before the bodies change
+                except NotImplementedError as e:
+                    log.debug(
+                        "schedule_tree: %s + %s: %s", a.get_name(), b.get_name(), e
+                    )
+                    cache["last_why"] = str(e)
+                    return None
+            # Inductor's kernels for the half edges, before the bodies change
+            precision.warm(scheduler, [s for n in (a, b) for s in _members(n)])
+            precision.warm(scheduler, [f for _, f in pending])
+            # no order between the two attempts. Where lowering's split may stay
+            # (no member is Inductor's mix-order node) it is planned as it is
+            # first, on the bodies untouched, and the unsplit attempt then takes
+            # only at a net saving no lower: each net is against the kernels its
+            # attempt replaces, so over the same nodes this compares the as-is
+            # kernel with the finalizes it leaves against the unsplit kernel, and
+            # a tie is unsplit's. The arbiter's measurement and the forced mode
+            # keep unsplit first, and so does a finalize the as-is attempt would
+            # leave to TritonKernel as a sum it adds in int1 (or_of_bool_sum)
+            int1 = any(_adds_in_int1(f) for _, f in pending)
+            stays = bool(kernels) and len(kernels) + len(carried) == len(pending)
+            if stays and not (arbiter or forced or int1):
+                split = as_is(costs, finish)
+            floor = None if split is None or split[0] is None else split[0].net
+            # Inductor's pass is on and no side carries a node finish: the
+            # node form is `_take_node_form`'s as before, and the node finish
+            # is offered only where no as-is plan stands or is still to try
+            interim = None
+            if config.triton.mix_order_reduction and not carried:
+                last = floor is None and (split is not None or not stays)
+                interim = "first" if last else "only"
+            restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
+            trial = dict(renames)
+            for s, f in pending:
+                trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
+            plan, why = fuse_candidates(
+                scheduler,
+                members,
+                costs,
+                trial,
+                dict(pending),
+                side_programs,
+                sides=sides,
+                base_sources=sources,
+                stock_chunk=stock_chunk,
+                scan=scan,
+                floor=floor,
+                finish=finish,
+                interim=interim,
+            )
+            if plan is not None:
+                if floor is not None and plan.net is not None:
+                    over = f"as-is attempt: net saving {floor / 2**20:.1f} MB, not above the unsplit attempt's {plan.net / 2**20:.1f} MB"
+                    names = [m.get_name() for m in members]
+                    more: dict[str, Any] = {
+                        "step": "attempts",
+                        "ended": True,
+                        "bases": 2,
+                    }
+                    more.update(why_kind="policy", text=over, members=names)
+                    record_disposition("dropped", "+".join(names), over, **more)
+                # a node-form member's finalize stays a graph node, and the pair
+                # is no longer a lowering split the next round would restore
+                for s, _ in pending:
+                    if s.get_name() in plan.node_finalized:
+                        finalizes.pop(s, None)
+                kept = plan.node_finalized | OrderedSet(
+                    s.get_name() for s, _ in plan.node_finish
+                )
+                absorbs = absorbed + [f for s, f in pending if s.get_name() not in kept]
+                return plan, absorbs, restores
+            for r in restores:
+                r()
+            if not stays:
+                # left split, the node's wrapper sums would become kernels (or
+                # every pair chose the node finish: no split is left to keep)
+                cache["last_why"] = f"unsplit: {why}"
                 return None
-        # Inductor's kernels for the half edges, before the bodies change
-        precision.warm(scheduler, [s for n in (a, b) for s in _members(n)])
-        precision.warm(scheduler, [f for _, f in pending])
-        # no order between the two attempts. Where lowering's split may stay
-        # (no member is Inductor's mix-order node) it is planned as it is
-        # first, on the bodies untouched, and the unsplit attempt then takes
-        # only at a net saving no lower: each net is against the kernels its
-        # attempt replaces, so over the same nodes this compares the as-is
-        # kernel with the finalizes it leaves against the unsplit kernel, and
-        # a tie is unsplit's. The arbiter's measurement and the forced mode
-        # keep unsplit first, and so does a finalize the as-is attempt would
-        # leave to TritonKernel as a sum it adds in int1 (or_of_bool_sum)
-        forced = os.environ.get("ST_FUSION_DECISION_BYPASS") == "1"
-        int1 = any(_adds_in_int1(f) for _, f in pending)
-        if len(kernels) == len(pending) and not (arbiter or forced or int1):
-            split = as_is()
-        floor = None if split is None or split[0] is None else split[0].net
-        restores = [_cancel_split(s) for s, _ in pending]  # type: ignore[arg-type]
-        trial = dict(renames)
-        for s, f in pending:
-            trial[s.get_outputs()[0].get_name()] = f.get_outputs()[0].get_name()
-        plan, why = fuse_candidates(
-            scheduler,
-            members,
-            costs,
-            trial,
-            dict(pending),
-            side_programs,
-            sides=sides,
-            base_sources=sources,
-            stock_chunk=stock_chunk,
-            scan=scan,
-            floor=floor,
-        )
-        if plan is not None:
-            if floor is not None and plan.net is not None:
-                over = f"as-is attempt: net saving {floor / 2**20:.1f} MB, not above the unsplit attempt's {plan.net / 2**20:.1f} MB"
-                names = [m.get_name() for m in members]
-                more: dict[str, Any] = {"step": "attempts", "ended": True, "bases": 2}
-                more.update(why_kind="policy", text=over, members=names)
-                record_disposition("dropped", "+".join(names), over, **more)
-            # a node-form member's finalize stays a graph node, and the pair
-            # is no longer a lowering split the next round would restore
-            for s, _ in pending:
-                if s.get_name() in plan.node_finalized:
-                    finalizes.pop(s, None)
-            kept = plan.node_finalized
-            return plan, absorbed + [f for s, f in pending if s.get_name() not in kept]
-        for r in restores:
-            r()
-        if len(kernels) < len(pending):
-            # left split, the node's wrapper sums would become kernels
-            cache["last_why"] = f"unsplit: {why}"
+            why = f"unsplit: {why}; split: "
+        plan, why2 = split or as_is(costs, finish)
+        if plan is None:
+            log.debug(
+                "schedule_tree: %s + %s rejected: %s%s",
+                a.get_name(),
+                b.get_name(),
+                why,
+                why2,
+            )
+            cache["last_why"] = f"{why}{why2}"
             return None
-        why = f"unsplit: {why}; split: "
-    plan, why2 = split or as_is()
-    if plan is None:
-        log.debug(
-            "schedule_tree: %s + %s rejected: %s%s",
-            a.get_name(),
-            b.get_name(),
-            why,
-            why2,
-        )
-        cache["last_why"] = f"{why}{why2}"
+        # a pair the as-is plan did not node-finish again is the kernel's whole
+        still = OrderedSet(s.get_name() for s, _ in plan.node_finish)
+        return plan, absorbed + [f for s, f in carried if s.get_name() not in still], []
+
+    if not carried or forced or arbiter:
+        got = attempt(costs, None)
+        return None if got is None else got[:2]
+    # a finish is a whole alternative for a kernel that carries the node
+    # finish: the round is priced under each, its sides and its forms at that
+    # finish, each on the bodies as they are. It is taken if either passes,
+    # at the finish whose kernel after the round is the lower price (as the
+    # next round prices it as a side), node on a tie; the cut is still made
+    # once, at the end, for the finish the kernel ends with
+    dev = cost.device_constants(a.get_device())  # type: ignore[arg-type]
+    at_wrapper = list(costs)
+    for i, n in enumerate((a, b)):
+        if isinstance(n, ScheduleTreeFusedNode) and n.plan.node_finish:
+            at_wrapper[i] = cost.kernel_cost(
+                n.get_name(), *cache[("kr", id(n))], scheduler
+            )
+    passed = []
+    whys = []
+    for finish, priced in (("node", costs), ("wrapper", at_wrapper)):
+        got = attempt(priced, finish)
+        if got is None:
+            whys.append(f"{finish} finish: {cache['last_why']}")
+            continue
+        for r in got[2]:
+            r()
+        kc = cost.kernel_cost(a.get_name(), got[0].kernel, got[0].real, scheduler)
+        kc = kc.node_form() if got[0].node_finish else kc
+        after = cost.time_bytes(kc, dev) + cost.held_bytes(kc, dev)[1]
+        passed.append((after, finish, got))
+    if not passed:
+        cache["last_why"] = "; ".join(whys)
         return None
-    return plan, absorbed
+    after, finish, (plan, absorbs, restores) = min(passed, key=lambda t: t[0])
+    if restores:
+        for s, _ in pending:
+            _cancel_split(s)  # type: ignore[arg-type]
+    others = [
+        f"the {f} finish's {p / 2**20:.1f} MB" for p, f, _ in passed if f != finish
+    ]
+    against = "; ".join(others + whys)
+    plan.estimate = f"{plan.estimate}; {finish} finish: the kernel after the round {after / 2**20:.1f} MB, against {against}"
+    return plan, absorbs
 
 
 def _without(
@@ -6337,6 +6579,9 @@ def _fuse_post_pass(
     stock_pairs: dict[BaseSchedulerNode, list[tuple[str, int]]] = {}
     # the taken node forms' `Plan.finisher`, planned after the pairs
     finishers: list[tuple[list[SchedulerNode], str]] = []
+    # the kernels whose node finishes are cut (`_cut_node_finish`): the
+    # buffers are the graph's now, so no later pair re-plans one
+    final: OrderedSet[int] = OrderedSet()
     st = _arbiter_state()
 
     Row = tuple[int, BaseSchedulerNode, str | None, list[BaseSchedulerNode], str]
@@ -6362,6 +6607,12 @@ def _fuse_post_pass(
     changed = True
     while changed:
         changed = False
+        # the finalizes of the node finishes not cut yet: the cut changes
+        # their bodies, so a pair with one waits for it
+        carriers = [n for n in nodes if isinstance(n, ScheduleTreeFusedNode)]
+        carriers = [n for n in carriers if n.plan.node_finish and id(n) not in final]
+        carried = OrderedSet(f for n in carriers for _, f in n.plan.node_finish)
+        waits = False
         for i, a, why_a, partners, where in rows():
             for b in partners:
                 if not _shares_data(a, b):
@@ -6445,8 +6696,17 @@ def _fuse_post_pass(
                 if _has_intermediate(scheduler, b, a, behind):
                     note_pair(a, b, "intermediate", where)
                     continue
+                if any(m in carried for n in (a, b) for m in n.get_nodes()):
+                    waits = True
+                    continue
                 key = pair_id(a, b)
                 if key in tried:
+                    continue
+                if id(a) in final or id(b) in final:
+                    # said for a pair that waited on the cut: one declined
+                    # before it keeps its reason
+                    if not any(k[:2] == (id(a), id(b)) for k in said):
+                        note_pair(a, b, "node finish: final", where)
                     continue
                 marks = scan.marks() if scan is not None else (0, 0, 0)
                 passed = st["passing"]
@@ -6498,12 +6758,25 @@ def _fuse_post_pass(
                 scheduler.node_to_stream[node3] = scheduler.get_node_stream(a)
                 scheduler.node_to_mempool[node3] = scheduler.node_to_mempool.get(a)
                 nodes.insert(i, node3)
-                if plan.finisher is not None:
+                if plan.finisher is not None and not plan.node_finish:
                     finishers.append(plan.finisher)
                 fused_any = changed = True
                 break
             if changed:
                 break
+        if changed:
+            continue
+        # no pair left for any kernel: the node finishes chosen are cut, at
+        # the parts their kernels ended with, and the pairs that waited
+        # get their turn
+        for n in carriers:
+            _cut_node_finish(n)
+            for s, _ in n.plan.node_finish:
+                finalizes.pop(s, None)
+            if n.plan.finisher is not None:
+                finishers.append(n.plan.finisher)
+            final.add(id(n))
+        changed = waits
     for finalizes_of, price in finishers:
         made = _plan_finisher(scheduler, finalizes_of, price)
         if made is None:
@@ -6649,6 +6922,7 @@ def _force_node_finalize(
     for node in nodes:
         if (
             not isinstance(node, ScheduleTreeFusedNode)
+            or node.plan.node_finish
             or "wrapper" not in node.plan.kernel.finalize.values()
         ):
             out.append(node)
@@ -6715,23 +6989,7 @@ def codegen_tree_node(node: ScheduleTreeFusedNode, backend: Any) -> None:
         # the planner's codegen count: one per emitted mix-order kernel
         metrics.codegen_mix_order_reduction += 1
 
-    def replan_of(of: Plan) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        # realization is a pure function of the tree; recompute it on the current bodies
-        k = of.kernel
-        args = (node.scheduler, snodes, k.split, _grid_reduced_vars(of), of.renames)
-        kwargs: dict[str, Any] = dict(
-            codegen=True,
-            refined=k.refined,
-            window=of.window,
-            chunked=k.chunked_vars,
-            held=k.held,
-            frozen=of.frozen,
-            partition=of.partition,
-            x_kept=k.x_kept,
-            atom_loop=k.atom_loop,
-        )
-        return args, kwargs
-
+    replan_of = functools.partial(_replan, node.scheduler, snodes, codegen=True)
     args, kwargs = replan_of(node.plan)
     ws_start = next(V.graph.workspace_id)
     V.graph.workspace_id = itertools.count(ws_start)

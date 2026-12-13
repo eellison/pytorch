@@ -110,7 +110,7 @@ from .loopir import (
 )
 from .realization import SiblingNestFeatures, tensor_axes
 from .split_tile import LANES, split_lanes
-from .structure import Cmp, FINALIZE_OPS, storage_of
+from .structure import Cmp, FINALIZE_OPS, node_cuts, storage_of
 from .tiling import unguarded_split
 
 
@@ -2611,7 +2611,8 @@ class Emitter:
                     f"tl.store({ptr} + ({pid}) * {numel_s} + {inner_s}, {v}, {mask})"
                 )
                 return
-            if s.buf.role == "workspace" and chunked is not None:
+            to_node = s.buf.name in node_cuts(V.graph)
+            if (s.buf.role == "workspace" or to_node) and chunked is not None:
                 # a partial under a batch outside the chunked rows: its address
                 # holds the chunked dim only as div / mod of whole chunks, which
                 # are the program's
@@ -2627,7 +2628,12 @@ class Emitter:
                     and int(f.args[1]) % int(chunk) == 0
                 }
                 if per_program:
-                    ptr, _, off = self.workspace[s.buf]
+                    if to_node:
+                        ptr, off = self.ptr[s.buf], sympy.S.Zero
+                        k.num_store += 1
+                        k.store_buffer_names.add(s.buf.name)
+                    else:
+                        ptr, _, off = self.workspace[s.buf]
                     gen = (index + off).xreplace(per_program)
                     if gen.free_symbols & syms:
                         raise NotImplementedError(

@@ -835,6 +835,18 @@ _SUPPORTED_REDUCTIONS = (
 # it; tuple rtypes (welford, online softmax) wait for their own finalize.
 FINALIZE_OPS = {"sum": "sum", "prod": "prod", "max": "amax", "min": "amin"}
 
+# Per graph: a lowering-split pair's partial buffer -> the parts the post
+# pass cut it to once its kernel was final (fusion._cut_node_finish). The
+# member keeps its unsplit body; every later plan of it stores the chunked
+# form's partials into that [parts, *ranges] buffer, and the second stage
+# stays a graph node over it. Read by the structure (the kernel's finalize
+# kind), the lowering and the emitter
+NODE_CUTS: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
+
+
+def node_cuts(graph: Any) -> dict[str, int]:
+    return NODE_CUTS.setdefault(graph, {})
+
 
 def splittable(rtype: str | None) -> bool:
     from .loopir import RTYPES
@@ -2378,7 +2390,10 @@ class Kernel:
                     return
                 m.reduced.remove(atom)
                 m.grid_reduced.append(atom)
-                self.finalize[atom] = "wrapper"
+                # over a buffer the post pass cut (NODE_CUTS) the finalize is
+                # a graph node
+                to_node = any(b in node_cuts(V.graph) for b in m.writes)
+                self.finalize[atom] = "node finish" if to_node else "wrapper"
                 self.moves.append(f"grid_reduce:{name_}.{atom}")
         # a grid level is shared: every member reducing that atom splits it
         # the same way (its split is one atom), so it can join the grid
@@ -2450,7 +2465,12 @@ class Kernel:
                         )
                         return
             self.chunked = (rows, chunk)
-            self.finalize["chunk"] = "wrapper"
+            # the wrapper form's kernel either way; over buffers the post
+            # pass cut (NODE_CUTS) its finalizes are graph nodes
+            cut = node_cuts(V.graph)
+            cols = [self.by_name[n] for n in col_vars]
+            to_node = any(b in cut for m in cols for b in m.writes)
+            self.finalize["chunk"] = "node finish" if to_node else "wrapper"
             for name_ in col_vars:
                 self.moves.append(f"blocked:{name_}.{{{', '.join(rows)}}}")
         # an atom is a grid atom iff every member is parallel along it or

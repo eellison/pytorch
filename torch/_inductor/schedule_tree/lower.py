@@ -80,6 +80,7 @@ from .structure import (
     Leaf as TreeLeaf,
     Loop as TreeLoop,
     Member,
+    node_cuts,
     normalize_index,
     Piece,
     splittable,
@@ -1072,6 +1073,10 @@ class _Recorder(DefaultHandler):
             # memory holds the sum, not the value); a later load is a Load
             lw.defs.setdefault(name, []).append((value, index, self.region))
         his = self.leaf.partial_over
+        if not his and name in node_cuts(V.graph):
+            # a final value stored into the [parts, *ranges] buffer
+            why = f"node finish of {name}: the member is not grid-reduced"
+            raise NotImplementedError(f"schedule_tree: {why}")
         if his:
             buf, index = self.partial_target(name, index, value, his)
         else:
@@ -1197,6 +1202,19 @@ class _Recorder(DefaultHandler):
         for i, slot in enumerate(slots):
             flat = flat + slot * sympy.Mul(*parts_each[i + 1 :])
         out = lw.renames.get(name, name)
+        cut_to = node_cuts(V.graph).get(name)
+        if cut_to is not None:
+            # the partial's own address, into the pair's graph buffer: the
+            # second stage is a graph node, so no Partial and no wrapper finalize
+            total = V.graph.sizevars.simplify(sympy.Mul(*parts_each))
+            buf = lw.param(name, "out")
+            held = V.graph.sizevars.simplify(sympy.Mul(*buf.shape[1:]) - numel)
+            if out != name or total != cut_to or held != 0:
+                why = f"{total} slots of {numel}, cut to {buf.shape}"
+                raise NotImplementedError(
+                    f"schedule_tree: node finish of {name}: {why}"
+                )
+            return buf, index + numel * flat
         if out in lw.prog.partials:
             # a later piece's store of the same member
             return lw.prog.partials[out].ws, index + numel * flat

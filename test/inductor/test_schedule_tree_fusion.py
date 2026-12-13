@@ -90,7 +90,7 @@ from torch._inductor.utils import (
     run_and_get_code as _run_and_get_code,
 )
 from torch._inductor.virtualized import V
-from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.experimental.symbolic_shapes import ConstraintViolationError, ShapeEnv
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -572,15 +572,21 @@ class TestScheduleTreeFusion(TestCase):
         tol=None,
         dims=(0,),
         first=None,
+        mark=None,
+        base=None,
     ):
-        """`dims` of every arg with args[0]'s row count are symbolic. With `on`
+        """`dims` of every arg with args[0]'s row count are symbolic (`mark`:
+        mark_dynamic's keywords, a bound). With `on`
         patched in, `gate` (module, function name) is called, one graph
         compiled at the args (cut to `first`, as a size, where given) serves
         `sizes` (one per dim) and the guard set is within the tree-off
-        compile's.
-        Control: an evaluate_expr planted in `gate` shows in the guard set.
+        compile's (`base` patched in: under a bound a guard of Inductor's
+        mix-order pass is a constraint violation).
+        Control: an evaluate_expr planted in `gate` (inside the bound) shows
+        in the guard set, as a constraint violation under a bound.
         Returns the codes of the compile with `on` and what `gate` returned."""
         rows, tol = args[0].shape[0], tol or dict(rtol=1e-3, atol=1e-2)
+        planted = (mark or {}).get("max", 24690) // 2
         mod, name = gate
         real, calls, captured, orig = getattr(mod, name), [], [], GraphLowering.codegen
 
@@ -599,7 +605,7 @@ class TestScheduleTreeFusion(TestCase):
             sv = V.graph.sizevars
             syms = [s for s in sv.shape_env.var_to_val if str(s).startswith("s")]
             if syms:
-                sv.evaluate_expr(sympy.Ge(syms[0], 12345))
+                sv.evaluate_expr(sympy.Ge(syms[0], planted))
             return real(*a, **kw)
 
         def cut(n):
@@ -612,7 +618,7 @@ class TestScheduleTreeFusion(TestCase):
             full = [a.clone() for a in ref]
             for a, whole in zip(full, args):
                 for d in dims if len(whole) == rows else ():
-                    torch._dynamo.mark_dynamic(a, d)
+                    torch._dynamo.mark_dynamic(a, d, **(mark or {}))
             torch._dynamo.reset()
             with inductor_config.patch(patch or {}):
                 cfn = torch.compile(fn, fullgraph=True)
@@ -626,7 +632,7 @@ class TestScheduleTreeFusion(TestCase):
             return codes
 
         with mock.patch.object(GraphLowering, "codegen", codegen):
-            run({"triton.schedule_tree_fusion": False})
+            run({**(base or {}), "triton.schedule_tree_fusion": False})
             with mock.patch.object(mod, name, counted):
                 codes = run(on, sizes)
             self.assertTrue(calls)
@@ -634,8 +640,12 @@ class TestScheduleTreeFusion(TestCase):
             # is not emitted is not installed
             self.assertLessEqual(set(captured[1]), set(captured[0]))
             with mock.patch.object(mod, name, guarded):
-                run(on)
-            self.assertNotEqual(captured[1], captured[2])
+                if mark is None:
+                    run(on)
+                    self.assertNotEqual(captured[1], captured[2])
+                else:
+                    # under a bound a narrowing guard violates the constraint
+                    self.assertRaises(ConstraintViolationError, run, on)
         return codes, calls
 
     @contextlib.contextmanager
@@ -745,15 +755,17 @@ class TestScheduleTreeFusion(TestCase):
         )
 
     @contextlib.contextmanager
-    def _late_node_form_decline(self):
-        """The node form declining at its own realization: inside
-        `_take_node_form`, after the members are re-split, the node candidate
-        does not realize. Yields the counts of re-splits and of their undos."""
+    def _late_node_form_decline(self, entry="_take_node_form"):
+        """The node form declining late. The arbiter's `_take_node_form`:
+        after the members are re-split, the node candidate does not realize.
+        The default path's `_node_finish`: its one plan declines (nothing is
+        re-split there). Yields the counts of declines, re-splits and undos."""
         counts = {"resplit": 0, "undone": 0, "declined": 0}
         inside = []
-        real_take = fusion._take_node_form
+        real_take = getattr(fusion, entry)
         real_realize = fusion.realize_or_decline
         real_resplit = fusion.resplit_lowering_pair
+        real_plan = fusion.plan_or_decline
 
         def take(*args, **kwargs):
             inside.append(True)
@@ -763,10 +775,16 @@ class TestScheduleTreeFusion(TestCase):
                 inside.pop()
 
         def realize(*args):
-            if inside:
+            if inside and entry == "_take_node_form":
                 counts["declined"] += 1
                 return None, "forced: the re-split members do not realize"
             return real_realize(*args)
+
+        def plan(*args, **kwargs):
+            if inside and entry == "_node_finish":
+                counts["declined"] += 1
+                return None, "forced: the node finish does not plan"
+            return real_plan(*args, **kwargs)
 
         def resplit(*args):
             undo = real_resplit(*args)
@@ -779,8 +797,9 @@ class TestScheduleTreeFusion(TestCase):
             return counted
 
         with (
-            mock.patch.object(fusion, "_take_node_form", take),
+            mock.patch.object(fusion, entry, take),
             mock.patch.object(fusion, "realize_or_decline", realize),
+            mock.patch.object(fusion, "plan_or_decline", plan),
             mock.patch.object(fusion, "resplit_lowering_pair", resplit),
         ):
             yield counts
@@ -6108,7 +6127,9 @@ class TestScheduleTreeFusion(TestCase):
         )
 
     def test_forced_grid_reduce_node_form(self):
-        # the split form under Inductor's own split reductions: the node form
+        # the split form under Inductor's own split reductions: the node
+        # finish in the candidate's own spelling (no chunked kernel is built
+        # in its place)
         def fn(x):
             return x.sum(dim=1), x.sum(dim=0)
 
@@ -6117,15 +6138,15 @@ class TestScheduleTreeFusion(TestCase):
             fn,
             (x,),
             lambda c: c.kind == "grid_reduce" and c.split is not None,
-            "blocked:",
+            "split:",
             patch={"split_reductions": True, "triton.mix_order_reduction": False},
         )
-        self.assertTrue(
-            any("'chunk': 'node'" in (r.tree or "") for r in fused),
-            [r.tree for r in fused],
-        )
+        trees = [r.tree or "" for r in fused]
+        node = [t for t in trees if re.search(r"finalize \{'\w+': 'node finish'\}", t)]
+        self.assertTrue(node, trees)
+        self.assertFalse(any(m.startswith("blocked:") for r in fused for m in r.moves))
 
-    def _split_pinned(self, fn, args, configs=None, patch=None, code=None):
+    def _split_pinned(self, fn, args, configs=None, patch=None, code=None, seam=None):
         """`fn` with only the split grid_reduce proposed and taken, every buffer
         the wrapper allocates NaN-filled (a partial slot no program writes shows
         in the result); `configs` replaces the kernel's emitted list. Returns the
@@ -6161,6 +6182,7 @@ class TestScheduleTreeFusion(TestCase):
             mock.patch.object(fusion, "propose", split),
             mock.patch.object(triton_emit, "config_lists", listed),
             mock.patch.object(guards, f"_empty_strided_{GPU_TYPE}", poisoned),
+            mock.patch.dict(os.environ, seam or {}),
         ):
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
         if code is not None:
@@ -11533,7 +11555,7 @@ class TestScheduleTreeFusion(TestCase):
             fn, (), "additive", patch=patch, fullgraph=False
         )
         self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
-        self.assertIn("finalize {'chunk': 'node'}", fused[0].tree)
+        self.assertRegex(fused[0].tree, r"finalize \{'\w+': 'node finish'\}")
         self.assertIn("(chunked 16): ok", fused[0].estimate)
         self.assertIn("2 finalize kernels", fused[0].estimate)
         self.assertTrue(
@@ -12856,6 +12878,49 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual(priced, stored)
         self._close(out, ref, dict(rtol=1e-3, atol=1e-2))
 
+    def test_priced_loads_walk_a_buffer_once_per_order(self):
+        # x + x.T loads x twice, by rows and by columns: no lane's element of
+        # the first walk is its element of the second, and the price counts
+        # the buffer twice, as the text loads it (before: the two spellings'
+        # elements were capped at the buffer, one load against the text's
+        # two). Patches read beside the plain view are two walks as well: a
+        # view of a permute reads a var through several terms, none of them
+        # whole. Control: two halves of one walk are the buffer once
+        seen = []
+        record = fusion._shadow_tree_record
+
+        def emitted(snodes, plan, kernel_name, *a, **kw):
+            kc = cost.kernel_cost("k", plan.kernel, plan.real, V.graph.scheduler)
+            priced = {plan.renames.get(b, b): n for b, (n, _) in kc.loads.items()}
+            seen.append((kernel_name, priced, plan.emitter.k.args.input_buffers))
+            return record(snodes, plan, kernel_name, *a, **kw)
+
+        def patches(x):
+            y = x.view(8, 16, 2, 16, 2, 144).permute(0, 2, 4, 1, 3, 5)
+            return y.reshape(32, 256, 144) + x.view(32, 256, 144)
+
+        def halves(x):
+            return x[:, :1024] + x[:, 1024:]
+
+        sq = torch.randn(2048, 2048, device=GPU_TYPE)
+        grid = torch.randn(8, 32, 32, 144, device=GPU_TYPE)
+        fns = ((lambda x: x + x.T, sq, 2), (patches, grid, 2), (halves, sq, 1))
+        for fn, x, walks in fns:
+            del seen[:]
+            torch._dynamo.reset()
+            with (
+                inductor_config.patch({"triton.schedule_tree_mode": "take_all"}),
+                mock.patch.object(fusion, "_shadow_tree_record", emitted),
+            ):
+                out, codes = run_and_get_code(torch.compile(fn), x)
+            ((name, priced, ptrs),) = seen
+            text = codes[0][codes[0].index(f"def {name}") :]
+            text = text[: text.index("'''")]
+            ((buf, nbytes),) = priced.items()
+            self.assertEqual(re.findall(r"tl\.load\((\w+)", text), [ptrs[buf]] * 2)
+            self.assertEqual(nbytes, walks * x.nbytes)
+            self.assertEqual(out, fn(x))
+
     def test_cost_at_prices_a_config_from_the_facts(self):
         # kernel_costs is cost_at over the facts' list, price_cell is the
         # cell's time_bytes and guards, and the same facts price a config the
@@ -13258,8 +13323,8 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_node_form_late_decline_reprices_the_wrapper(self):
         # the screen says node form and the take path declines it late: the
-        # members are re-split and the node candidate then does not realize
-        # (forced). The re-splits are undone, and the wrapper form that
+        # node finish's one plan declines (forced). Nothing was re-split (the
+        # cut is made only once a kernel is final), and the wrapper form that
         # stands in is priced again at its own price: declined at the
         # measured eager finalize; taken where that is cheap, the emitted
         # finalize the eager one and the recorded decision the wrapper's
@@ -13269,7 +13334,7 @@ class TestScheduleTreeFusion(TestCase):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             with (
-                self._late_node_form_decline() as counts,
+                self._late_node_form_decline("_node_finish") as counts,
                 inductor_config.patch({"triton.mix_order_reduction": False}),
                 mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "0"}),
                 self._declines() as declines,
@@ -13278,14 +13343,13 @@ class TestScheduleTreeFusion(TestCase):
                 out, codes = run_and_get_code(torch.compile(fn))
             self._close(out, fn(), dict(rtol=1e-3, atol=1e-2))
             self.assertGreater(counts["declined"], 0)
-            self.assertGreater(counts["resplit"], 0)
-            self.assertEqual(counts["undone"], counts["resplit"])
+            self.assertEqual((counts["resplit"], counts["undone"]), (0, 0))
             fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
             return fused, declines, "\n".join(codes), priced
 
         fused, declines, code, _ = run()
         self.assertEqual(fused, [], [r.estimate for r in fused])
-        late = [m for m in declines if "do not realize" in m]
+        late = [m for m in declines if "does not plan" in m]
         self.assertTrue(late, declines)
         self.assertRegex(late[0], r"wrapper form: [^;|]*2 finalizes")
         self.assertNotIn("ws_ptr", code)
@@ -14204,7 +14268,7 @@ class TestScheduleTreeFusion(TestCase):
 
     def test_node_form_declines_without_chunked_grid_dim(self):
         # integration's after-sweep: eleven BB repros raised StopIteration in
-        # _take_node_form, which opened with next(g for g in real.grid if
+        # the node form's take, which opened with next(g for g in real.grid if
         # g.chunk is not None) on a grid_reduce realized without a chunked
         # grid dim. The node form declines by name there and the wrapper
         # form stands. The shape is forced: the realization handed to the
@@ -14214,7 +14278,7 @@ class TestScheduleTreeFusion(TestCase):
         # again at its own price: declined with the measured eager finalize,
         # taken, the recorded price the wrapper's, when that finalize is cheap
         fn = layer_norm_fwd_bwd(8192, 768, torch.float32)
-        real_take = fusion._take_node_form
+        real_take = fusion._node_finish
 
         def unchunked(scheduler, snodes, cand, rz, *rest):
             grid = [loopir.GridDim(g.dim, None) for g in rz.real.grid]
@@ -14225,7 +14289,7 @@ class TestScheduleTreeFusion(TestCase):
             torch._dynamo.reset()
             fusion.shadow_log.clear()
             with (
-                unittest.mock.patch.object(fusion, "_take_node_form", unchunked),
+                unittest.mock.patch.object(fusion, "_node_finish", unchunked),
                 inductor_config.patch({"triton.mix_order_reduction": False}),
                 mock.patch.dict(os.environ, {"ST_WRAPPER_FINALIZE": "0"}),
                 self._declines() as declines,
@@ -14618,7 +14682,7 @@ class TestScheduleTreeFusion(TestCase):
         with unittest.mock.patch.object(cost, "GUARDS", soft):
             names, rec, code = run({"ST_WRAPPER_FINALIZE": "0"})
         self.assertEqual(len(names), 3, names)
-        self.assertIn("finalize {'chunk': 'node'}", rec.tree)
+        self.assertIn("finalize {'chunk': 'node finish'}", rec.tree)
         self.assertIn("2 finalize kernels", rec.estimate)
         self.assertEqual(
             code.count("tl.program_id(0) + 0 * tl.num_programs(0)) * r0_numel"), 2
@@ -14674,6 +14738,272 @@ class TestScheduleTreeFusion(TestCase):
         self.assertIn("2 finalizes", rec.estimate)
         self.assertIn("ws_ptr", code)
         self.assertIn(".sum(dim=0)", code)
+
+    def _node_finish_run(
+        self, fn, args, chunk_at=None, patch=None, env=None, refuse_from=None
+    ):
+        """`fn` compiled with Inductor's mix-order pass off: the outputs, per
+        `fusion._node_finish` call (members, the candidate, chosen, the base
+        kernels priced with finalize kernels), per cut (members, the parts
+        registered), the fused records and the module text. `chunk_at`
+        (call, chunk): that call gets its candidate at the chunk, realized
+        again; `env` is set for the compile; `refuse_from`: the node finish
+        is refused from that call on."""
+        takes, cuts = [], []
+        real_take, real_cut = fusion._node_finish, fusion._cut_node_finish
+
+        def take(scheduler, snodes, cand, rz, base, *rest, **kwargs):
+            if refuse_from is not None and len(takes) >= refuse_from:
+                takes.append((len(snodes), str(cand), False, []))
+                return None, "node form: refused by the test"
+            if chunk_at is not None and len(takes) == chunk_at[0]:
+                cand = cand.with_chunk(chunk_at[1])
+                rz, why = fusion.realize_or_decline(scheduler, snodes, cand)
+                self.assertIsNotNone(rz, why)
+            plan, why = real_take(scheduler, snodes, cand, rz, base, *rest, **kwargs)
+            chosen = plan is not None and bool(plan.node_finish)
+            as_node = [
+                (k.finalize_launches, k.finalizes) for k in base if k.finalize_launches
+            ]
+            takes.append((len(snodes), str(cand), chosen, as_node))
+            return plan, why
+
+        def cut(node, *rest, **kwargs):
+            real_cut(node, *rest, **kwargs)
+            cuts.append((len(node.members), dict(structure.node_cuts(V.graph))))
+
+        torch._dynamo.reset()
+        fusion.shadow_log.clear()
+        fusion.scan_log.clear()
+        with (
+            inductor_config.patch(
+                {"triton.mix_order_reduction": False, **(patch or {})}
+            ),
+            mock.patch.object(fusion, "_node_finish", take),
+            mock.patch.object(fusion, "_cut_node_finish", cut),
+            mock.patch.dict(os.environ, env or {}),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        fused = [r for r in fusion.shadow_log if r.status == "tree_fused"]
+        return out, takes, cuts, fused, "\n".join(codes)
+
+    def test_node_finish_rows_held_as_two_atoms(self):
+        # an operand over T alone holds the rows (B, T) of the column sums as
+        # two atoms, where the node form's own chunked kernel did not plan.
+        # The node finish is the wrapper form's plan, so the shape takes: the
+        # partials go to the graph's [512, 768] buffers at the cut and the
+        # finalizes are kernels (no eager reduce in the wrapper). Control:
+        # the node finish declined, the wrapper form's kernel and its price
+        def fn(g, x, pos, w):
+            m = g * w * pos
+            s = (m * x).sum(2, keepdim=True)
+            dx = m - x * s / 768
+            return dx, (g * x).sum((0, 1)), g.sum((0, 1))
+
+        torch.manual_seed(0)
+        shapes = [(64, 128, 768), (64, 128, 768), (128, 1), (768,)]
+        args = [torch.randn(*s, device=GPU_TYPE) for s in shapes]
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-2)
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args)
+        self._close(out, ref, tol)
+        self.assertEqual([t[2] for t in takes], [True], takes)
+        self.assertEqual([(n, sorted(p.values())) for n, p in cuts], [(4, [512, 512])])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        tree = "blocked {l0, l1} x 16 finalize {'chunk': 'node finish'}"
+        self.assertIn(tree, fused[0].tree)
+        self.assertIn("2 finalize kernels", fused[0].estimate)
+        buf = "empty_strided_cuda((512, 768), (768, 1), torch.float32)"
+        self.assertEqual(code.count(buf), 2)
+        self.assertNotIn("ws_ptr", code)
+        self.assertNotIn(".sum(dim=", code)
+        refused = (None, "node form: refused by the test")
+        with mock.patch.object(fusion, "_node_finish", lambda *a, **k: refused):
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with inductor_config.patch({"triton.mix_order_reduction": False}):
+                out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self._close(out, ref, tol)
+        trees = [r.tree for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertFalse([t for t in trees if "node finish" in t], trees)
+
+    def test_node_finish_cut_is_at_the_last_chunk(self):
+        # two column sums of different widths: two lowering-split pairs. The
+        # first take chooses the node finish for one pair and its kernel
+        # grows by the second pair in the next round, planned again from the
+        # unsplit pairs. The cut is made once, after the last round, at the
+        # parts the kernel ended with: a round handed chunk 32 (past the
+        # price) changes the chunk after the node finish was chosen, both
+        # partials come out at the last round's parts and the other round's
+        # are never a buffer. Every round prices the kernel that chose the
+        # node finish with its finalize as a kernel (no eager finalize in its
+        # base cost)
+        def fn(g, x, w):
+            m = g * w
+            s = (m * x).sum(1, keepdim=True)
+            dx = m - x * s / 768
+            return dx, (g * x).sum(0), (g[:, :384] * x[:, :384]).sum(0)
+
+        torch.manual_seed(0)
+        shapes = [(8192, 768), (8192, 768), (768,)]
+        args = [torch.randn(*s, device=GPU_TYPE) for s in shapes]
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-2)
+        bypass = {"ST_FUSION_DECISION_BYPASS": "1"}
+        legs = (
+            (None, None, (16, 16), 512, 256),
+            ((1, 32), bypass, (16, 32), 256, 512),
+            ((0, 32), bypass, (32, 16), 512, 256),
+        )
+        for at, env, chunks, parts, other in legs:
+            out, takes, cuts, fused, code = self._node_finish_run(fn, args, at, env=env)
+            self._close(out, ref, tol)
+            rounds = [(n, chosen) for n, _, chosen, _ in takes]
+            self.assertEqual(rounds, [(3, True), (4, True)])
+            for take, chunk in zip(takes, chunks):
+                self.assertIn(f" {chunk})", take[1])
+            self.assertEqual(takes[0][3], [])
+            self.assertEqual(takes[1][3], [(1, 0)])
+            self.assertEqual(
+                [(n, sorted(p.values())) for n, p in cuts], [(4, [parts, parts])]
+            )
+            self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+            self.assertRegex(fused[0].tree, r"finalize \{'\w+': 'node finish'\}")
+            for cols in (768, 384):
+                shape = f"({parts}, {cols}), ({cols}, 1)"
+                buf = f"empty_strided_cuda({shape}, torch.float32)"
+                self.assertEqual(code.count(buf), 1, chunks)
+            self.assertNotIn(f"empty_strided_cuda(({other}, ", code)
+            self.assertNotIn("ws_ptr", code)
+        # at its price the grown kernel at chunk 32 is refused: the first
+        # take's node finish stands and is cut at its own parts
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args, (1, 32))
+        self._close(out, ref, tol)
+        rounds = [(n, chosen) for n, _, chosen, _ in takes]
+        self.assertEqual(rounds, [(3, True), (4, False)])
+        self.assertEqual([(n, sorted(p.values())) for n, p in cuts], [(3, [512])])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("finalize {'chunk': 'node finish'}", fused[0].tree)
+        buf = "empty_strided_cuda((512, 768), (768, 1), torch.float32)"
+        self.assertEqual(code.count(buf), 1)
+        self.assertNotIn("ws_ptr", code)
+
+    def test_node_finish_growth_round_is_priced_under_both_finishes(self):
+        # a growth round on a kernel that chose the node finish is priced
+        # under both finishes and the record becomes the one whose kernel
+        # after the round is the lower. Both pass here and node is the lower:
+        # the record stays node and the cut is made once, at the grown
+        # kernel. Flip leg: the node finish is refused in the growth round
+        # (test side), the round is taken at the wrapper finish, the record
+        # flips and nothing is cut
+        def fn(g, x, w):
+            m = torch.sin(g) * w
+            cols = m.sum(0), (m * m).sum(0), g.sum(0), (g * g).sum(0)
+            return m, *cols, (x * w).sum(1)
+
+        torch.manual_seed(0)
+        shapes = [(16384, 2560), (16384, 2560), (2560,)]
+        args = [torch.randn(*s, device=GPU_TYPE) for s in shapes]
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-2)
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args)
+        self._close(out, ref, tol)
+        self.assertEqual([(n, c) for n, _, c, _ in takes], [(4, True), (6, True)])
+        parts = [(n, sorted(p.values())) for n, p in cuts]
+        self.assertEqual(parts, [(6, [1024] * 4)])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertIn("x 16 finalize {'chunk': 'node finish'}", fused[0].tree)
+        est = fused[0].estimate
+        after = r"; node finish: the kernel after the round ([\d.]+) MB, against"
+        priced = re.search(after + r" the wrapper finish's ([\d.]+) MB", est)
+        self.assertIsNotNone(priced, est)
+        self.assertLess(float(priced.group(1)), float(priced.group(2)))
+        self.assertEqual(code.count("empty_strided_cuda((1024, "), 4)
+        self.assertNotIn("ws_ptr", code)
+        self.assertNotIn(".sum(dim=", code)
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args, refuse_from=1)
+        self._close(out, ref, tol)
+        self.assertEqual([(n, c) for n, _, c, _ in takes], [(4, True), (6, False)])
+        self.assertEqual(cuts, [])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        self.assertEqual(len(fused[0].nodes), 6)
+        self.assertIn("finalize {'chunk': 'wrapper'}", fused[0].tree)
+        after = "; wrapper finish: the kernel after the round"
+        self.assertIn(after, fused[0].estimate)
+        self.assertIn("node form: refused by the test", fused[0].estimate)
+        self.assertIn("ws_ptr", code)
+        self.assertEqual(code.count(".sum(dim="), 4)
+        self.assertNotIn("empty_strided_cuda((1024, ", code)
+
+    def test_node_finish_keeps_a_batch(self):
+        # column sums that keep the batch ([B, S, D] summed over S): the
+        # batch stays on the grid and the rows are chunked under it. The
+        # partials go to the graph's [512, 4, 256] buffers at the cut and one
+        # finisher kernel sums both
+        def fn(g, x, rstd, w):
+            m = g * w
+            sum1, sum2 = m.sum(2, keepdim=True), (m * x).sum(2, keepdim=True)
+            dx = rstd / 256 * (m * 256 - sum1 - x * sum2)
+            return dx, (g * x).sum(1), g.sum(1)
+
+        torch.manual_seed(0)
+        shapes = [(4, 8192, 256), (4, 8192, 256), (4, 8192, 1), (256,)]
+        args = [torch.randn(*s, device=GPU_TYPE) for s in shapes]
+        args[2] = args[2].abs()
+        ref, tol = fn(*args), dict(rtol=1e-3, atol=1e-2)
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args)
+        self._close(out, ref, tol)
+        self.assertEqual([(n, chosen) for n, _, chosen, _ in takes], [(5, True)])
+        self.assertEqual([(n, sorted(p.values())) for n, p in cuts], [(5, [512, 512])])
+        self.assertEqual(len(fused), 1, [r.why for r in fusion.shadow_log])
+        tree = "grid ['l1'] blocked {l0} x 16 finalize {'chunk': 'node finish'}"
+        self.assertIn(tree, fused[0].tree)
+        buf = "empty_strided_cuda((512, 4, 256), (1024, 256, 1), torch.float32)"
+        self.assertEqual(code.count(buf), 2)
+        self.assertNotIn("ws_ptr", code)
+        self.assertNotIn(".sum(dim=", code)
+        finishers = [r for r in fusion.shadow_log if r.status == "tree_finisher"]
+        self.assertEqual([len(r.nodes) for r in finishers], [2])
+
+    @parametrize("dim,bound", [(0, None), (1, None), (1, (640, 4096))])
+    def test_node_finish_dynamic_declines_or_holds_without_guards(self, dim, bound):
+        # LN backward by hand. Static with the pass off, the two column sums
+        # take the node finish. Rows symbolic: no chunk divides them and the
+        # wrapper form answers. Columns symbolic without a bound: not taken.
+        # Columns symbolic under a bound: the node finish holds at the static
+        # rows' parts. Two guard compares (_no_guards: one graph serves other
+        # sizes, the guards are within the tree-off compile's, a guard planted
+        # in the form test shows): the pass-off arm against the tree off with
+        # the pass off, and the default arm against the tree off as shipped.
+        # Inductor's own pass guards on 5 MB of input with the tree off, so
+        # the default arm's sizes and the bound stay inside that guard
+        def fn(x, dy, w):
+            xc = x - x.mean(1, keepdim=True)
+            rstd = torch.rsqrt((xc * xc).mean(1, keepdim=True) + 1e-5)
+            xhat = xc * rstd
+            dxhat = dy * w
+            m1 = dxhat.mean(1, keepdim=True)
+            m2 = (dxhat * xhat).mean(1, keepdim=True)
+            return (dxhat - m1 - xhat * m2) * rstd, (dy * xhat).sum(0), dy.sum(0)
+
+        torch.manual_seed(0)
+        shapes = [(8192, 768), (8192, 768), (1, 1)]
+        args = [torch.randn(*s, device=GPU_TYPE) for s in shapes]
+        out, takes, cuts, fused, code = self._node_finish_run(fn, args)
+        self.assertEqual([chosen for _, _, chosen, _ in takes], [True])
+        self.assertEqual([sorted(p.values()) for _, p in cuts], [[512, 512]])
+        off, gate = {"triton.mix_order_reduction": False}, (fusion, "finalize_form")
+        mark = dict(zip(("min", "max"), bound)) if bound else None
+        inside = (6827, 7000, 8000) if dim == 0 else (640, 700, 767)
+        held = r"empty_strided_cuda\(\(512, s\d+\), \(s\d+, 1\), torch.float32\)"
+        stock = r"empty_strided_cuda\(\(s\d+, 64\), \(1, s\d+\), torch.float32\)"
+        for on, sizes in ((off, inside if bound else (7, 3, 2, 3989)), (None, inside)):
+            kw = dict(on=on, base=on, sizes=sizes, dims=(dim,), mark=mark)
+            codes, forms = self._no_guards(fn, args, gate, **kw)
+            code = "".join(codes)
+            self.assertEqual(len(re.findall(held, code)), 2 if bound else 0, code)
+            self.assertNotIn("ws_ptr", code)
+            if on and not bound and dim == 1:
+                self.assertEqual(len(re.findall(stock, code)), 2, code)
+            if dim == 0:
+                self.assertEqual(sorted({form for form, _ in forms}), ["wrapper"])
 
     def test_wrapper_form_partial_is_no_inplace_target(self):
         # LN bwd 8192x768 whose dw column sum also reads X, a computed
@@ -16072,11 +16402,12 @@ class TestScheduleTreeFusion(TestCase):
             log = self._beside_planner_off(fn, [u], [u * 1.25 + 0.5])
         self.assertIn("the kernel 8186 of 8192 rows", log)
 
-    def _forced_chunked(self, fn, args, members):
+    def _forced_chunked(self, fn, args, members, finish="wrapper"):
         """`fn` with the chunked form forced past the price -> its log. One
         tree kernel holds `members` nodes in the chunked form (at these sizes
         the lanes form would hold them too, so it must never be the one
-        taken); outputs as _beside_planner_off."""
+        taken); outputs as _beside_planner_off. `finish`: the column sums'
+        finalize, the wrapper's or a graph node's ("node finish")."""
         seam = {
             "ST_FUSION_DECISION_BYPASS": "1",
             "ST_FUSION_DECISION_PREFER": "chunked",
@@ -16090,7 +16421,14 @@ class TestScheduleTreeFusion(TestCase):
             log = self._beside_planner_off(fn, args, [a * 1.25 + 0.5 for a in args])
         recs = [(r.status, len(r.nodes)) for r in fusion.shadow_log[start:]]
         self.assertEqual([n for st, n in recs if st == "tree_fused"], [members], recs)
-        self.assertRegex(log, r"\(chunked \d+\) taken")
+        fused = [r for r in fusion.shadow_log[start:] if r.status == "tree_fused"]
+        (tree,) = [r.tree for r in fused]
+        chunked = r"blocked \{[^}]*\} x \d+ finalize \{'\w+': 'node finish'\}"
+        if finish == "wrapper":
+            self.assertRegex(log, r"\(chunked \d+\) taken")
+            self.assertNotIn("node finish", tree)
+        else:
+            self.assertRegex(tree, chunked)
         self.assertNotIn("(lanes) taken", log)
         return log
 
@@ -16118,7 +16456,7 @@ class TestScheduleTreeFusion(TestCase):
             for _ in range(2)
         )
         wt = torch.randn(c, device=GPU_TYPE)
-        self._forced_chunked(fn, [a1, a0, wt, a3, m, s], 3)
+        self._forced_chunked(fn, [a1, a0, wt, a3, m, s], 3, "node finish")
 
     def test_chunked_rows_through_a_window_split(self):
         # an input read through a window split whose windows pass a flat
@@ -16139,7 +16477,8 @@ class TestScheduleTreeFusion(TestCase):
         x = torch.randn(n, c, 2 * hh, 2 * wh, device=GPU_TYPE)
         x = x.to(memory_format=torch.channels_last)
         g = torch.randn(hh * wh, n * 4, c, device=GPU_TYPE)
-        self._forced_chunked(fn, [x, g, torch.randn(c, device=GPU_TYPE)], 3)
+        w = torch.randn(c, device=GPU_TYPE)
+        self._forced_chunked(fn, [x, g, w], 3, "node finish")
 
     def test_chunked_rows_through_a_window_split_dynamic_batch(self):
         # the low digits' bound is proved from the loop ranges alone: under a
@@ -17865,17 +18204,39 @@ class TestScheduleTreeFusion(TestCase):
             # cell alone (test_starved_static_list_lists_larger_reduce_blocks)
             # and no price override
             cells = mock.patch.object(cost, "larger_rblocks", lambda *a: [])
-            with log, cells, mock.patch.object(cost, "LATENCY_OVERRIDE", ()):
+            refused = (None, "node form: refused by the test")
+            node = mock.patch.object(fusion, "_node_finish", lambda *a, **k: refused)
+            with log, cells, node, mock.patch.object(cost, "LATENCY_OVERRIDE", ()):
                 out = torch.compile(f, fullgraph=True)(x)
             self.assertTrue(os.path.exists(path), "no arbiter record written")
             with open(path) as fh:
                 recs = [json.loads(ln) for ln in fh]
+            # the node finish as it is: Inductor's node form and the wrapper
+            # form drop as before, neither ends the candidate, and the pair
+            # takes at the node finish
+            os.remove(path)
+            torch._dynamo.reset()
+            fusion.shadow_log.clear()
+            with log, cells, mock.patch.object(cost, "LATENCY_OVERRIDE", ()):
+                took = torch.compile(f, fullgraph=True)(x)
+            with open(path) as fh:
+                kept = [json.loads(ln) for ln in fh]
+        fused = [r.tree for r in fusion.shadow_log if r.status == "tree_fused"]
+        self.assertTrue(len(fused) == 1 and "'node finish'" in fused[0], fused)
+        # the fused sum reads sin before its bf16 store rounds it
+        self.assertEqual(took[0], torch.sin(x))
+        wide = torch.sin(x.float()).sum(0)
+        self.assertEqual(took[1].float(), wide, atol=0.5, rtol=1e-2)
         self.assertEqual(out, f(x), rtol=1e-2, atol=1e-1)
         dropped = [r for r in recs if r.get("disposition") == "dropped"]
         steps = [(r["step"], r["form"], r["priced"], r["ended"]) for r in dropped]
         node_step = ("node form", "node", "node", False)
-        price_step = ("wrapper form price", "wrapper", "node", True)
-        self.assertEqual(steps, [node_step, price_step], recs)
+        price_step = ("wrapper form price", "wrapper", "node", False)
+        finish_step = ("node finish", "node", "node", True)
+        self.assertEqual(steps, [node_step, price_step, finish_step], recs)
+        waits = [r for r in kept if r.get("disposition") == "dropped"]
+        waited = [(r["step"], r["form"], r["priced"], r["ended"]) for r in waits]
+        self.assertEqual(waited, [node_step, price_step], kept)
         for r in dropped:
             self.assertEqual(r["kind"], "disposition")
             self.assertIn("(split ", r["name"])
@@ -17910,10 +18271,12 @@ class TestScheduleTreeFusion(TestCase):
         # reduce block the term stops pricing as starved and the block
         # covering the reduce extent: the form is priced on what it
         # launches, taken, and the tuner times all three. Controls: without
-        # the cells the form is refused as before, a side priced as Inductor
-        # emits it alone gets none, and neither does Inductor's one pick
-        # under deterministic mode. The veto is pinned: an H100's price
-        # overrides a latency-only refusal (cost.LATENCY_OVERRIDE)
+        # the cells, and on Inductor's one pick under deterministic mode,
+        # the form is refused as before and the split candidate takes with
+        # the node finish (the tree's own blocks with the reduce chunk
+        # pinned, the column sum's finalize a kernel); a side priced as
+        # Inductor emits it alone gets no cell. The veto is pinned: an H100's
+        # price overrides a latency-only refusal (cost.LATENCY_OVERRIDE)
         from torch._inductor.schedule_tree import cost
 
         def f(x):
@@ -17980,9 +18343,14 @@ class TestScheduleTreeFusion(TestCase):
         self.assertEqual([t[2] for t in alone], [[]] * len(alone))
 
         recs, emitted = lists(lambda *a: [])
-        self.assertEqual((recs, emitted), ({}, {}))
+        keys = {n: sorted(emitted[n][0]) for n in recs}
+        took = [("'node finish'" in r.tree, keys[n]) for n, r in recs.items()]
+        want = ["XBLOCK", "YBLOCK", "num_stages", "num_warps"]
+        self.assertEqual(took, [(True, want)])
         recs, emitted = lists(cells, deterministic=True)
-        self.assertEqual((recs, emitted), ({}, {}))
+        chunks = {n: sorted({c["YBLOCK"] for c in emitted[n]}) for n in recs}
+        took = [("'node finish'" in r.tree, chunks[n]) for n, r in recs.items()]
+        self.assertEqual(took, [(True, [16])])
         self.assertEqual([t[2] for t in seen if t[2]], [])
 
     @inductor_config.patch({"triton.schedule_tree_mode": "additive"})

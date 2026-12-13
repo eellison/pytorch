@@ -1117,7 +1117,7 @@ class TestAcceptancePathsOnDevice(TestCase):
         # first: the mocked verdict answers only once the node form's path
         # is entered, and it is not) and neither form is asked
         x, w = _terms(32768, 768, torch.float32)
-        path = (fusion, "_take_node_form")
+        path = (fusion, "_node_finish")
         took = []
         wrapper = _attempts(fusion.fuse_candidates, took, attempt == "unsplit")
         with mock.patch.object(fusion, "fuse_candidates", wrapper):
@@ -1134,7 +1134,7 @@ class TestAcceptancePathsOnDevice(TestCase):
                 self.assertLessEqual(err, 4e-5 * float(ref.abs().max()))
             return
         self.assertGreater(len(r.returned), 0)
-        for plan, why, _ in r.returned:
+        for plan, why in r.returned:
             self.assertIsNone(plan)
             self.assertEqual(str(why), f"node form: {MOCKED}")
         self.assertEqual(r.fired[:2], ["inside", "after"])

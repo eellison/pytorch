@@ -1143,8 +1143,9 @@ class KernelFacts:
     configs: list[dict[str, int]]
     unlisted: str
     dev: Device
-    # id(access) -> its index as text, printed once for every config
-    index_text: dict[int, str] = dataclasses.field(default_factory=dict)
+    # id(access) -> its spelling (index text, the order it walks its
+    # buffer in), read once for every config
+    spellings: dict[int, tuple[str, Any]] = dataclasses.field(default_factory=dict)
 
     def known_block(self, prefix: str) -> int | None:
         """The block the realization owns along a dim: a persistent tile's
@@ -1486,6 +1487,22 @@ def cost_at(
             terms.append((f.hint(t.stride), lo, n, weights))
         return terms, dims_used
 
+    def walk_order(terms: list[Any]) -> tuple[Any, ...]:
+        """The order an access walks its buffer in: how far the address
+        moves on the first step of every digit (dim, divisor) of its vars,
+        over the terms that read the digit's var (a view of a permute
+        reads one var through several terms, each (v // lo) % n of it).
+        Two loads of one buffer walk it in two orders when a digit they
+        share has two strides (x and x.T); an offset or a slice of a walk
+        shares its strides."""
+        steps: dict[Any, int] = {}
+        for stride, lo, n, weights in terms:
+            for w, d, q, ln in weights:
+                if ln > 1:
+                    step = stride * ((w // lo) % n if n is not None else w // lo)
+                    steps[d, q] = steps.get((d, q), 0) + step
+        return tuple(sorted((digit, step) for digit, step in steps.items() if step))
+
     def step_lanes(m: Member, acc: Any) -> int | None:
         """The lanes one step of the program gives an access: a grid
         dim's step block, a looped reduce dim's block, a persistent
@@ -1582,9 +1599,13 @@ def cost_at(
 
     # buf -> (index spelling -> elements): distinct spellings of one
     # buffer in one kernel are distinct loads (the lowering does not CSE
-    # them), one spelling shared by members is one; the bytes are the
-    # spellings' elements together, no more than the buffer (pigeonhole)
-    domains: dict[tuple[str, bool], dict[str, int]] = {}
+    # them), one spelling shared by members is one. A spelling is the
+    # index text with the order its access walks the buffer in
+    # (`walk_order`): members that hold the rows in two orders spell one
+    # index and load twice. The bytes of one order are its index texts'
+    # elements together, no more than the buffer (pigeonhole: offsets and
+    # slices of one walk); every further order walks the buffer again
+    domains: dict[tuple[str, bool], dict[tuple[str, Any], int]] = {}
     load_lanes: dict[str, int] = {}  # buf -> the lanes a step gives its loads
     # buf -> (index spelling -> its step's sectors and elements)
     touches: dict[tuple[str, bool], dict[str, tuple[OrderedSet[int], int]]] = {}
@@ -1668,11 +1689,14 @@ def cost_at(
                 )
             key = (buf, acc.is_write)
             spelled = domains.setdefault(key, {})
-            if (spelling := f.index_text.get(id(acc))) is None:
-                spelling = f.index_text[id(acc)] = str(acc.index)
+            if (spelling := f.spellings.get(id(acc))) is None:
+                order: tuple[Any, ...] = ()
+                if not (acc.is_write or acc.indirect) and (acc.terms or acc.priced):
+                    order = walk_order(address_terms(m, acc)[0])
+                spelling = f.spellings[id(acc)] = (str(acc.index), order)
             spelled[spelling] = max(spelled.get(spelling, 0), elems)
             if touch is not None:
-                touches.setdefault(key, {})[spelling] = touch
+                touches.setdefault(key, {})[spelling[0]] = touch
             if not acc.is_write and f.looped_general and m.name in f.nest_of:
                 per_nest = touched.setdefault(buf, {})
                 nest = f.nest_of[m.name]
@@ -1685,6 +1709,15 @@ def cost_at(
         itemsize = f.graph.get_dtype(buf).itemsize
         nbytes = min(numel, sum(spellings.values())) * itemsize
         if not store:
+            # per order: (stride by digit, elements by index text)
+            walks: list[tuple[dict[Any, int], dict[str, int]]] = []
+            for (text, order), n in spellings.items():
+                fits = (w for w in walks if all(w[0].get(d, s) == s for d, s in order))
+                if (walk := next(fits, None)) is None:
+                    walks.append(walk := ({}, {}))
+                walk[0].update(order)
+                walk[1][text] = max(walk[1].get(text, 0), n)
+            nbytes = sum(min(numel, sum(w[1].values())) for w in walks) * itemsize
             nbytes = int(nbytes * (1 + (copies.get(buf, 1) - 1) / dev.k.l2_reread))
         amp = amp_of(list(touches.get((buf, store), {}).values()), itemsize)
         raw_amps[buf] = amp
