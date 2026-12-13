@@ -531,6 +531,51 @@ def normalize_index(
     )
 
 
+def _mod_never_wraps(
+    e: ModularIndexing,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> bool:
+    """0 <= base < d*m over the ranges, for e = ModularIndexing(base, d, m):
+    base is a sum of var terms and a constant whose coefficients are proved
+    >= 0 (a var is never negative, so neither is base) and its top, every var
+    at its range's last value, is proved under d*m."""
+    base, d, m = e.args
+    if not all(_size_expr(a, vars_) and cmp.lt(0, a) for a in (d, m)):
+        return False
+    top = sympy.S.Zero
+    for t in sympy.Add.make_args(sympy.expand(base)):
+        coef, rest = t.as_independent(*vars_, as_Add=False)
+        if not cmp.leq(0, coef):
+            return False
+        if rest == 1:
+            top += coef
+        elif isinstance(rest, sympy.Symbol) and rest in ranges:
+            top += coef * (ranges[rest] - 1)
+        else:
+            return False
+    return cmp.lt(top, d * m)
+
+
+def drop_unwrapped_mods(
+    index: sympy.Expr,
+    ranges: dict[sympy.Symbol, sympy.Expr],
+    vars_: OrderedSet[sympy.Symbol],
+    cmp: Cmp,
+) -> sympy.Expr:
+    """ModularIndexing(base, d, m) as FloorDiv(base, d) where the modulus is
+    proved never to wrap (a view of a symbolic size: with r < s and c < 9,
+    ModularIndexing(r + s*c, 9, s) is FloorDiv(r + s*c, 9)); unproved keeps
+    it. An identity on the lanes inside the ranges, the ones a load's own
+    masks leave on; asked of statically known facts, never a guard."""
+    return index.replace(
+        lambda e: isinstance(e, ModularIndexing)
+        and _mod_never_wraps(e, ranges, vars_, cmp),
+        lambda e: FloorDiv(e.args[0], e.args[1]),
+    )
+
+
 def terms(
     index: sympy.Expr,
     vars_: list[sympy.Symbol],

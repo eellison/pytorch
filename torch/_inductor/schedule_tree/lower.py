@@ -75,6 +75,7 @@ from .loopir import (
 from .realization import tensor_axes
 from .structure import (
     Cmp,
+    drop_unwrapped_mods,
     Kernel,
     Leaf as TreeLeaf,
     Loop as TreeLoop,
@@ -2364,7 +2365,9 @@ class Lowering:
                 ix.sym: ix.length if ix.length is not None else ix.dim.extent
                 for ix in self.prog.indices
             }
-            expr = normalize_index(expr, full, syms, Cmp())
+            cmp = Cmp()
+            expr = normalize_index(expr, full, syms, cmp)
+            expr = drop_unwrapped_mods(expr, full, syms, cmp)
         return expr
 
     def run(self) -> Program:

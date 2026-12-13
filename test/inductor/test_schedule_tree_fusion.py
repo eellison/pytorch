@@ -64,6 +64,7 @@ from torch._inductor.schedule_tree.lower import partial_dtype
 from torch._inductor.schedule_tree.structure import (
     _norm_div,
     Cmp,
+    drop_unwrapped_mods,
     Kernel,
     Member,
     normalize_index,
@@ -9262,6 +9263,70 @@ class TestScheduleTreeFusion(TestCase):
             _, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), part)
         tile = code[code.index("'schedule_tree_fits': {'r0_numel': 64}") :]
         self.assertIn("r0_mask = r0_index < r0_numel", tile[: tile.index("'''")])
+
+    @mock.patch.dict(
+        os.environ, {"ST_FUSION_DECISION_BYPASS": "1", "ST_WALK_TEXT": "0"}
+    )
+    def test_view_modulo_dropped_in_both_texts(self):
+        # weight standardization of a channels-last weight: the variance over
+        # 9*C runs in 9 chunks of C and loads its view at (r + C*c) // 9 % C,
+        # a modulo that never wraps with r < C and c < 9. Both texts of the
+        # node print the FloorDiv alone and keep the "% 9" digit. The load
+        # keeps its dims' masks (the proof covers the lanes inside the ranges
+        # only): the tile launches at tails of its block (37 and 100 of 128),
+        # the looped text past it, in one graph with no guard.
+        # Control: with the proof refused the modulo is in the text
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.schedule_tree import launch
+
+        def fn(x):
+            w = x.permute(0, 3, 1, 2)
+            y = F.batch_norm(w.reshape(1, w.shape[0], -1), None, None, training=True)
+            return y.reshape_as(w) * 0.5
+
+        x = torch.randint(-3, 4, (1024, 3, 3, 300), device=GPU_TYPE).float()
+        ran, real, choose = [], CachingAutotuner.run, launch.TextChoice._choose
+
+        def run(tuner, *args, **kwargs):
+            if isinstance(tuner, launch.TreeAutotuner):
+                ran.append((bool(tuner.fits), args[0].shape[3]))
+            return real(tuner, *args, **kwargs)
+
+        def tile(choice, args, kwargs):
+            choose(choice, args, kwargs)
+            return 1
+
+        on = {
+            "triton.schedule_tree_mode": "take_all",
+            "triton.schedule_tree_multi_text": "on",
+        }
+        gate, sizes = (structure, "_mod_never_wraps"), (37, 100, 129, 300)
+        with (
+            mock.patch.object(CachingAutotuner, "run", run),
+            mock.patch.object(launch.TextChoice, "_choose", tile),
+        ):
+            codes, proved = self._no_guards(
+                fn, (x,), gate, on, sizes=sizes, dims=(3,), first=128
+            )
+            part = x[..., :128].contiguous()
+            torch._dynamo.mark_dynamic(part, 3)
+            with (
+                inductor_config.patch(on),
+                mock.patch.object(structure, "_mod_never_wraps", lambda *args: False),
+            ):
+                _, kept = run_and_get_code(torch.compile(fn, fullgraph=True), part)
+        self.assertEqual(set(proved), {True, False})
+        self.assertEqual(codes[0].count("'schedule_tree_fits'"), 1)
+        loads = [line for line in codes[0].splitlines() if "// 9" in line]
+        self.assertEqual(len(loads), 2, codes[0])
+        for line in loads:
+            self.assertIn("% 9", line)
+            self.assertIn("r2_mask & r3_mask", line)
+        self.assertNotIn("% ks0", codes[0])
+        self.assertEqual(kept[0].count("% ks0"), 2, kept[0])
+        # the first compile's call and the sizes: (under a fits test, channels)
+        tiles = [(True, 128), (True, 37), (True, 100), (False, 129), (False, 300)]
+        self.assertEqual(ran[:5], tiles)
 
     @mock.patch.dict(os.environ, {"ST_FUSION_DECISION_BYPASS": "1"})
     @inductor_config.patch({"triton.schedule_tree_mode": "take_all"})
@@ -20716,6 +20781,31 @@ split node var op1.d1 -> (l1[469], l0[64])
                 with self.assertRaisesRegex(NotImplementedError, "non-separable"):
                     terms(index, vs, rng, cmp)
         self.assertEqual(len(env.guards), n_guards)
+
+    def test_view_modulo_dropped_under_a_range_proof(self):
+        # a view of a symbolic size s: with r < s and c < 9 the address digit
+        # ModularIndexing(r + s*c, 9, s) never wraps and is the FloorDiv. The
+        # proof itself refuses the "% 9" digit of the same base, a range one
+        # longer on either var, an offset of one and a negative coefficient
+        g, s = self._symbolic_graph()
+        base, vs = d0 + s * d1, OrderedSet([d0, d1])
+
+        def drop(e, n0=s, n1=9):
+            return drop_unwrapped_mods(e, {d0: n0, d1: n1}, vs, cmp)
+
+        with V.set_graph_handler(g):
+            cmp = Cmp()
+            view = ModularIndexing(base, 9, s)
+            self.assertEqual(drop(7 * view + d1), 7 * FloorDiv(base, 9) + d1)
+            for kept in [
+                drop(ModularIndexing(base, 1, 9)),
+                drop(view, n0=s + 1),
+                drop(view, n1=10),
+                drop(ModularIndexing(base + 1, 9, s)),
+                drop(ModularIndexing(s * d1 - d0 + s, 9, s)),
+            ]:
+                self.assertTrue(kept.has(ModularIndexing), kept)
+        self.assertEqual(g.sizevars.shape_env.guards, [])
 
     def test_exact_division_under_view_guard(self):
         # x.view(M // 32, 32, N) leaves Eq(4096*s, 131072*(s//32)) in the shape
